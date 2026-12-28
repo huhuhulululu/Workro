@@ -15,6 +15,16 @@ def fail(code, reason):
     sys.exit(code)
 
 
+_CLAUDE_ALIASES = frozenset({"sonnet", "opus", "haiku", "opusplan"})
+_CLAUDE_FULL_MODEL_RE = re.compile(r"\Aclaude-[a-z0-9][a-z0-9._-]{0,127}(?:\[1m\])?\Z", re.ASCII)
+
+
+def _valid_claude_model(value):
+    if any(ch.isspace() for ch in value) or ".." in value or "fast" in value.lower():
+        return False
+    return value.removesuffix("[1m]") in _CLAUDE_ALIASES or bool(_CLAUDE_FULL_MODEL_RE.fullmatch(value))
+
+
 home = Path(os.environ.get("HOME") or Path.home())
 if "DISPATCH_CLAUDE_PAUSED" in os.environ or os.path.lexists(home / ".claude/state/claude-cloud-paused"):
     fail(16, "paused")
@@ -29,6 +39,9 @@ try:
     repo, model, sample, base, branch, goal, agent = (spec[key] for key in
         ("repo", "model", "sample", "base", "branch_out", "goal", "agent"))
     write = spec["write"]
+    # Refuse every bad model string here, also an empty one or one with NUL, before the general spec check.
+    if isinstance(model, str) and not _valid_claude_model(model):
+        fail(PRE_LAUNCH, f"invalid model: {model}")
     if (not all(isinstance(value, str) and value and "\0" not in value
                 for value in (repo, model, sample, base, branch, goal, agent))
             or agent != "claude" or not re.fullmatch(r"[a-fA-F0-9]{40}", base) or not base.strip("0")
@@ -80,9 +93,7 @@ prompt = (f"Start branch {branch} at base commit {base} (a commit SHA, not a bra
           "End the commit message with the exact required attempt trailer in the goal.\n"
           f"Push only branch {branch}; never push main and do not open a PR.\n"
           f"真实样本：{sample}\n\nGoal:\n{goal}")
-argv = ["claude", "--cloud", prompt]
-if model.removesuffix("[1m]") in {"sonnet", "opus", "haiku", "opusplan"}:
-    argv.extend(("--model", model))
+argv = ["claude", "--cloud", prompt, "--model", model]
 
 session = re.compile(rb"(?:https://claude\.ai/code/|\bsession[ _-]?id[\"']?\s*[:=]\s*[\"']?)"
                      rb"([a-z0-9][a-z0-9._-]{0,127})(?=[^a-z0-9._-])", re.I)

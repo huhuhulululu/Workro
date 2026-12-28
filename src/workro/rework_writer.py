@@ -205,7 +205,7 @@ def _has_submitted_family(events, node, family):
     )
 
 
-def _try_claude_first(request, events, node, rejected):
+def _try_claude_fallback(request, events, node, rejected):
     if (rejected is None or rejected["family"] == _CLAUDE_FAMILY
             or _has_submitted_family(events, node, _CLAUDE_FAMILY)):
         return None
@@ -235,20 +235,25 @@ def writer_decision(decision, base, node, placement, rewrite, env, config_dir, s
     if decision.get("placement") and decision.get("step") == "peer":
         return decision
     rejected = _last_rejected_writer(events, node)
-    if not decision.get("placement"):
-        claude = _try_claude_first(request, events, node, rejected)
+    openai_rejected = ((rejected is not None and rejected["family"] == "openai")
+                       or "openai" in _rejected_families(events, node))
+    if openai_rejected:
+        # A codex rewrite would route a rejected family again, so try Claude once then a peer.
+        claude = _try_claude_fallback(request, events, node, rejected)
         if claude is not None:
             return claude
-    if (rejected is not None and rejected["family"] == "openai") or "openai" in _rejected_families(events, node):
-        # A codex rewrite would route a rejected family again, so go straight to a peer.
         return _peer_decision(request, events, node, rejected, placement, None)
     try:
-        if not decision.get("placement"):
+        # Reuse only a recorded Codex route. Any other recorded route did not come from this rework order.
+        if not (decision.get("placement") and decision.get("family") == "openai" and decision.get("agent") == "codex"):
             decision = request("--codex-rewrite")
         if decision.get("family") == "openai" and decision.get("agent") == "codex":
             return decision
         raise _unavailable(placement, config_dir)
     except StrongerWriterUnavailable as stronger:
+        claude = _try_claude_fallback(request, events, node, rejected)
+        if claude is not None:
+            return claude
         return _peer_decision(request, events, node, rejected, placement, stronger)
 
 

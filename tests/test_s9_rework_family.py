@@ -9,7 +9,6 @@ from tests import test_cursor_refusal as cursor_run
 from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
 from tests._helpers_cli_run import git_identity_env
-from tests.test_rework_claude_first import CLAUDE_FLAGS
 from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
 from workro import ledger
 
@@ -341,7 +340,7 @@ raise SystemExit(process.returncode)
         proc = self._run_rework(None, "--est-lines", "50")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         # Round two asks for another family and never repeats the plain route of round one.
-        self.assertEqual(self.route_args(), [[], CLAUDE_FLAGS, ["--codex-rewrite"]])
+        self.assertEqual(self.route_args(), [[], ["--codex-rewrite"]])
         self.assertEqual(self.writers(), [(1, "cursor", "cursor"), (2, "openai", "codex")])
         self.assertEqual(self.submits(), [(1, "cursor"), (2, "openai")])
         self.assertEqual(len(server.bodies), 1)

@@ -356,7 +356,7 @@ class ReworkSeatWaitUnitTests(unittest.TestCase):
                 run_json=fake_run_json, capacity_wait=lambda: 30.0, wait_lock=None,
                 events=events, step="route r-impl",
             )
-        self.assertEqual(calls, [(CLAUDE_FLAGS, 0), (["--codex-rewrite"], 30.0), ([EXCLUDE, "google"], 30.0)])
+        self.assertEqual(calls, [(["--codex-rewrite"], 30.0), (CLAUDE_FLAGS, 0), ([EXCLUDE, "google"], 30.0)])
         self.assertTrue(raised.exception.seat_wait)
         open_state = {"writer_attempt": 1, "escalation": "escalated", "started": 100.0}
         saved, outcome = self._run_stop(open_state, raised.exception)
