@@ -1,0 +1,7 @@
+VERDICT: APPROVE
+NONCE: 44fbd1cb766bd4207af8c095
+SHA: 5b68e6ae90969103e4d1b7089c4bc735d1c65d7e
+The task text and the original goal match; neither adds, omits, nor changes a requirement, number, limit, or order.
+The revision keeps a rework round open only when the last peer route is no_legal_candidate with legal_with_free_seat, after a second router question with empty counts that drops permanently full lanes and still applies the other checks. Combined blockers, a cap of 0, a present-claim pre-submit failure, an expired review clock, and an existing needs_human stop still save needs_human. bin/workro-run stays at 379 lines and only gains the active review deadline argument.
+All seven Verify modules passed under PYTHONPATH=src nice -n 15: tests.test_s9_rework_writer_fallback, tests.test_s9_rework_family, tests.test_rework_seat_wait, tests.test_rework_claude_first, tests.test_s9_host_occupancy, tests.test_entry_sweep_outage, tests.test_boundary.
+Notes: the new tests are longer than the about-200-line size hint; the end-to-end resume checks submits and the openai exclusion, and does not separately pin tier, placement, and data level.
