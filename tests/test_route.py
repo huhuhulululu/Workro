@@ -676,11 +676,10 @@ class RouteBoundaryTest(unittest.TestCase):
         for account in self.x["snapshot"]["accounts"]:
             if account["group"] == "openai" and account["paid"] is False:
                 account["state"] = "exhausted"
-        # For openai only, unknown subscription counts as unavailable for paid fallback;
-        # a non-openai group (anthropic) with an unknown subscription still refuses paid.
+        # Unknown subscription refuses paid for openai as well as non-openai groups.
         self._exhaust_non_openai_free_accounts(self.x)
         self.x["snapshot"]["accounts"][0]["state"] = "unknown"
-        self.assertEqual(self.run_route()["account"], "acct-paid")
+        self._assert_paid_account_refused(self.x, "unknown openai subscription must refuse paid")
         import copy
         ant_sample = copy.deepcopy(self.x)
         ant_sample["snapshot"]["accounts"][5]["state"] = "exhausted"
@@ -4229,11 +4228,11 @@ class ComplexityTieredQuotaRoutingTests(unittest.TestCase):
         self.assertEqual(classify_complexity(node, state_machine_paths=["tests/gate.py"]), "M")
 
     def test_catalog_tier_helper_resolves_effort_and_task_type(self):
-        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "S")
-        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"))
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium"), "M")
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="medium", task_type="implement"), "M")
         self.assertEqual(model_tier_from_catalog("gpt-6.2-sol", effort="high", task_type="implement"), "M")
         self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol", effort="xhigh"))
-        self.assertIsNone(model_tier_from_catalog("gpt-6.2-sol"))
+        self.assertEqual(model_tier_from_catalog("gpt-6.2-sol"), "M")
 
     def test_catalog_avoid_for_disqualifies_matching_effort_even_at_class_s(self):
         config, snapshot = self._base_env()
@@ -4816,3 +4815,166 @@ class LiveReviewLaneRedundancyTests(unittest.TestCase):
         families = {res["family"], res["second_reviewer"]["family"]}
         self.assertEqual(families, {"google", "xai"}, res)
         self.assertEqual({res["lane_id"], res["second_reviewer"]["lane_id"]}, {"agy-cloud", "grok-remote"})
+
+
+class TrustedOAuthCodexLaneTests(unittest.TestCase):
+    NOW = "2026-12-09T12:00:00Z"
+    SHARED_LAUNCH = "acme-gw/codex/gpt-6.2-sol"
+
+    def _coexist_env(self, *, accounts, lanes, key_allow=None, paid_accounts=None, group_members=None):
+        from tests._helpers_route import build_env, make_node
+
+        shared_rating = route_rating(
+            "implement-codex",
+            task_type="implement",
+            agent="codex",
+            family="openai",
+            group="openai",
+            model="gpt-6.2-sol",
+            effort="high",
+            priority=0,
+            source="catalog/model-info.json#gpt-6.2-sol/high",
+        )
+        shared_rating["launch_model"] = self.SHARED_LAUNCH
+        config, snapshot = build_env(
+            [shared_rating],
+            lanes,
+            accounts,
+            groups={"openai": ["openai"], "anthropic": ["anthropic"]},
+            group_members=group_members if group_members is not None else {"openai": ["acct-gw1", "acct-oa1"]},
+            paid_accounts=paid_accounts if paid_accounts is not None else {"openai": ["acct-p1"]},
+            key_allow=[] if key_allow is None else key_allow,
+            taken_at=self.NOW,
+        )
+        config["orca_remote"] = orca_remote(agents=["codex"])
+        node = dict(make_node(task_type="implement", stage="work", risk="normal"),
+                    owned_files=["src/app.py"], est_lines=100)
+        return node, config, snapshot
+
+    def test_trusted_local_oauth_coexists_with_gateway_remote_on_one_rating(self):
+        lanes = [
+            route_lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", priority=0, key="oauth"),
+            route_lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", priority=1, key="gateway"),
+        ]
+        accounts = [
+            account_row("acct-oa1", lane="codex", family="openai", group="openai", paid=False,
+                        state="enough", windows={"5h": 80, "7d": 70}, account_source="orca_oauth"),
+            account_row("acct-gw1", lane="codex", family="openai", group="openai", paid=False,
+                        state="enough", windows={"5h": 80, "7d": 70}),
+        ]
+        key_allow = [{"key": "gateway", "account": "acct-gw1", "model": "gpt-6.2-sol", "allowed": True}]
+        node, config, snapshot = self._coexist_env(accounts=accounts, lanes=lanes, key_allow=key_allow)
+
+        # Force local-only so trusted local OAuth wins: skips key_allow and omits launch_model.
+        local_node = dict(node, data=dict(node["data"], task_local_only=True))
+        res_local = route(local_node, config, snapshot, self.NOW)
+        self.assertEqual((res_local["lane_id"], res_local["account"], res_local["model"]),
+                         ("codex-oauth-local", "acct-oa1", "gpt-6.2-sol"), res_local)
+        self.assertIs(res_local["paid"], False)
+        self.assertNotIn("launch_model", res_local)
+
+        # Remote placement picks codex-remote (key=gateway) and keeps the 3-segment launch_model unchanged.
+        res_remote = route(node, config, snapshot, self.NOW, placement_constraint="host:remote-a")
+        self.assertEqual((res_remote["lane_id"], res_remote["account"], res_remote["launch_model"]),
+                         ("codex-remote", "acct-gw1", self.SHARED_LAUNCH), res_remote)
+
+    def test_invalid_oauth_lanes_and_accounts_excluded_with_oauth_lane_forbids_paid(self):
+        from unittest.mock import patch
+        from tests._helpers_route import build_env, make_node
+
+        # 1. Wrong agent (claude + key=oauth) excluded at lane level before account_reading_missing.
+        claude_rating = route_rating(
+            "implement-claude", task_type="implement", agent="claude", family="anthropic",
+            group="anthropic", model="claude-fable-5-2", effort="high", priority=0,
+            source="catalog/model-info.json#claude-fable-5-2/high",
+        )
+        cfg_agent, snap_agent = build_env(
+            [claude_rating],
+            [route_lane("claude-oauth-local", agent="claude", account_lane="claude", placement="local", key="oauth")],
+            [],
+            groups={"anthropic": ["anthropic"]},
+            taken_at=self.NOW,
+        )
+        res_agent = route(make_node(task_type="implement", stage="work"), cfg_agent, snap_agent, self.NOW)
+        self.assertIsNone(res_agent["placement"])
+        self.assertIn({"cand": "claude-oauth-local/claude-fable-5-2", "reason": "oauth_lane_forbids_paid"},
+                      res_agent["excluded"])
+        self.assertFalse(any(e["reason"] == "account_reading_missing" for e in res_agent["excluded"]))
+
+        # 2. Wrong placement (codex + remote-a + key=oauth) excluded at lane level before account_reading_missing.
+        node_pl, cfg_pl, snap_pl = self._coexist_env(
+            accounts=[],
+            lanes=[route_lane("codex-oauth-remote", agent="codex", account_lane="codex", placement="remote-a", key="oauth")],
+        )
+        res_pl = route(node_pl, cfg_pl, snap_pl, self.NOW)
+        self.assertIsNone(res_pl["placement"])
+        self.assertIn({"cand": "codex-oauth-remote/gpt-6.2-sol", "reason": "oauth_lane_forbids_paid"},
+                      res_pl["excluded"])
+
+        # 3. Trusted OAuth lane rejects paid=True and paid=None before key_not_allowed and may_choose_paid.
+        trusted_lane = [route_lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", key="oauth")]
+        for paid_val, windows in ((True, {"balance": 50}), (None, {"5h": 80, "7d": 70})):
+            with self.subTest(paid=paid_val):
+                acct = account_row("acct-bad", lane="codex", family="openai", group="openai",
+                                   paid=paid_val, state="enough", windows=windows, account_source="orca_oauth")
+                node_acc, cfg_acc, snap_acc = self._coexist_env(
+                    accounts=[acct], lanes=trusted_lane, paid_accounts={"openai": ["acct-bad"]},
+                    group_members={"openai": ["acct-sub1"]},
+                )
+                with patch("workro.route.may_choose_paid", side_effect=AssertionError("must not call may_choose_paid")):
+                    res_acc = route(node_acc, cfg_acc, snap_acc, self.NOW)
+                self.assertIsNone(res_acc["placement"], res_acc)
+                self.assertIn({"cand": "codex-oauth-local/gpt-6.2-sol/acct-bad", "reason": "oauth_lane_forbids_paid"},
+                              res_acc["excluded"])
+                self.assertFalse(any(e["reason"] in ("key_not_allowed", "key_allows_only_exhausted")
+                                     for e in res_acc["excluded"]))
+
+    def test_account_source_isolation_both_directions(self):
+        oauth_lane = route_lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", priority=0, key="oauth")
+        gw_lane = route_lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", priority=1, key="gateway")
+
+        # Direction 1: gateway codex lane with its own account exhausted and a probed OAuth account enough
+        # MUST NOT pick the probed OAuth account.
+        accounts_d1 = [
+            account_row("acct-gw1", lane="codex", family="openai", group="openai", paid=False,
+                        state="exhausted", windows={"5h": 0, "7d": 0}),
+            account_row("acct-oa1", lane="codex", family="openai", group="openai", paid=False,
+                        state="enough", windows={"5h": 90, "7d": 90}, account_source="orca_oauth"),
+        ]
+        key_allow_d1 = [
+            {"key": "gateway", "account": "acct-gw1", "model": "gpt-6.2-sol", "allowed": True},
+            {"key": "gateway", "account": "acct-oa1", "model": "gpt-6.2-sol", "allowed": True},
+        ]
+        node_d1, cfg_d1, snap_d1 = self._coexist_env(accounts=accounts_d1, lanes=[gw_lane], key_allow=key_allow_d1)
+        res_d1 = route(node_d1, cfg_d1, snap_d1, self.NOW)
+        self.assertIsNone(res_d1["placement"], res_d1)
+        self.assertIn({"cand": "codex-remote/gpt-6.2-sol/acct-oa1", "reason": "oauth_account_source_mismatch"},
+                      res_d1["excluded"])
+
+        # An exhausted probed OAuth account alone on a gateway lane must NOT trip key_allows_only_exhausted.
+        accounts_d1_exh = [
+            account_row("acct-oa1", lane="codex", family="openai", group="openai", paid=False,
+                        state="exhausted", windows={"5h": 0, "7d": 0}, account_source="orca_oauth"),
+        ]
+        node_d1e, cfg_d1e, snap_d1e = self._coexist_env(accounts=accounts_d1_exh, lanes=[gw_lane], key_allow=key_allow_d1)
+        res_d1e = route(node_d1e, cfg_d1e, snap_d1e, self.NOW)
+        self.assertIn({"cand": "codex-remote/gpt-6.2-sol/acct-oa1", "reason": "oauth_account_source_mismatch"},
+                      res_d1e["excluded"])
+        self.assertFalse(any(e["reason"] == "key_allows_only_exhausted" for e in res_d1e["excluded"]), res_d1e["excluded"])
+
+        # Direction 2: trusted local OAuth lane with its probed account exhausted and a gateway account enough
+        # MUST NOT pick the gateway account and MUST NOT trip key_allows_only_exhausted.
+        accounts_d2 = [
+            account_row("acct-gw1", lane="codex", family="openai", group="openai", paid=False,
+                        state="enough", windows={"5h": 90, "7d": 90}),
+            account_row("acct-oa1", lane="codex", family="openai", group="openai", paid=False,
+                        state="exhausted", windows={"5h": 0, "7d": 0}, account_source="orca_oauth"),
+        ]
+        node_d2, cfg_d2, snap_d2 = self._coexist_env(accounts=accounts_d2, lanes=[oauth_lane], key_allow=[])
+        res_d2 = route(node_d2, cfg_d2, snap_d2, self.NOW)
+        self.assertIsNone(res_d2["placement"], res_d2)
+        self.assertIn({"cand": "codex-oauth-local/gpt-6.2-sol/acct-gw1", "reason": "oauth_account_source_mismatch"},
+                      res_d2["excluded"])
+        self.assertIn({"cand": "codex-oauth-local/gpt-6.2-sol/acct-oa1", "reason": "capacity_exhausted"},
+                      res_d2["excluded"])
+        self.assertFalse(any(e["reason"] == "key_allows_only_exhausted" for e in res_d2["excluded"]), res_d2["excluded"])

@@ -404,5 +404,160 @@ class ReviewPlanGroupPaidTests(unittest.TestCase):
         self.assertNotIn("paid", plan)
 
 
+class TrustedOAuthAndGroupScopingDispatchTests(CliFlowMixin, unittest.TestCase):
+    SHARED_LAUNCH = "acme-gw/codex/gpt-5.4"
+    ALT_LAUNCH = "acme-gw/codex/gpt-5.4-low"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(str(self.root), os.path.realpath(str(self.root)))
+        self._write("config.json", {"gateway_prefix": "acme-gw"})
+        self._write("keyallow-map.json", {"lanes": {"codex": "codex", "claude": "anthropic"}})
+        routing = self._read("routing.json")
+        routing["ratings"][0]["launch_model"] = self.SHARED_LAUNCH
+        routing["paid_accounts"] = {"openai": [PAID_ACCOUNT]}
+        self._write("routing.json", routing)
+
+    def _read(self, name):
+        return json.loads((self.config_dir / name).read_text(encoding="utf-8"))
+
+    def _write(self, name, doc):
+        (self.config_dir / name).write_text(json.dumps(doc), encoding="utf-8")
+
+    def _dispatch(self):
+        runner, calls = self.make_runner()
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=runner)
+        started = [argv for argv, _ in calls if argv[:3] == ["orca", "orchestration", "worker-start"]]
+        return code, rows[0], started
+
+    def _set_codex_lane(self, *, key, placement="local", launch_model=None):
+        lanes = self._read("lanes.json")
+        lanes["lanes"][0]["key"] = key
+        lanes["lanes"][0]["placement"] = placement
+        if launch_model is not None:
+            lanes["lanes"][0]["launch_model"] = launch_model
+        else:
+            lanes["lanes"][0].pop("launch_model", None)
+        self._write("lanes.json", lanes)
+
+    def _append_route_event(self, **changes):
+        events = Ledger(self.state).read_events()
+        route_events = [ev for ev in events if ev["type"] == "route"]
+        base = {k: v for k, v in route_events[-1].items() if k != "timestamp"}
+        for k, v in changes.items():
+            if v is None:
+                base.pop(k, None)
+            else:
+                base[k] = v
+        base["timestamp"] = route_events[-1]["timestamp"] + 1
+        Ledger(self.state).append(base)
+
+    def test_dispatch_accepts_trusted_local_oauth_omitted_launch_model_even_with_gateway_rating(self):
+        self._set_codex_lane(key="oauth", placement="local")
+        snap = self.fresh_snapshot()
+        snap["accounts"][0]["account_source"] = "orca_oauth"
+        self.intake_plan_claim()
+        with patch("workro.cli.readings.snapshot", return_value=snap):
+            code, rows, err = self.invoke("route", "impl-1")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertNotIn("launch_model", rows[0]["decision"])
+
+        code, row, started = self._dispatch()
+        self.assertEqual(code, 0, row)
+        self.assertEqual(len(started), 1)
+        argv = started[0]
+        self.assertEqual(argv[argv.index("--model") + 1], "gpt-5.4")
+
+    def test_dispatch_refuses_omitted_launch_model_on_gateway_or_paid_or_untrusted_oauth(self):
+        # 1. Gateway lane + omitted launch_model (rating has 3-segment launch_model -> mismatch)
+        self._set_codex_lane(key="gateway", placement="local")
+        self.intake_plan_claim()
+        snap = self.fresh_snapshot()
+        snap["key_allow"] = [{"key": "gateway", "account": "acct-a1", "model": "gpt-5.4", "allowed": True}]
+        with patch("workro.cli.readings.snapshot", return_value=snap):
+            self.assertEqual(self.invoke("route", "impl-1")[0], 0)
+        self._append_route_event(launch_model=None)
+        code, row, started = self._dispatch()
+        self.assertEqual(code, 1, row)
+        self.assertIn(row.get("reason"), ("route_launch_model_mismatch", "launch_model_unqualified"))
+        self.assertEqual(started, [])
+
+        # 2. Gateway lane + omitted launch_model when rating also omits launch_model -> launch_model_unqualified
+        routing = self._read("routing.json")
+        routing["ratings"][0].pop("launch_model", None)
+        self._write("routing.json", routing)
+        code, row, started = self._dispatch()
+        self.assertEqual((code, row.get("reason")), (1, "launch_model_unqualified"), row)
+        self.assertEqual(started, [])
+
+        # 3. Trusted oauth lane with paid=True and omitted launch_model -> refused
+        self._set_codex_lane(key="oauth", placement="local")
+        self._append_route_event(launch_model=None, paid=True, account=PAID_ACCOUNT)
+        code, row, started = self._dispatch()
+        self.assertEqual((code, row.get("reason")), (1, "route_launch_model_mismatch"), row)
+        self.assertEqual(started, [])
+
+        # 4. Trusted oauth lane with paid omitted (None) -> refused
+        self._append_route_event(launch_model=None, paid=None, account=SUB_ACCOUNT)
+        code, row, started = self._dispatch()
+        self.assertEqual((code, row.get("reason")), (1, "route_launch_model_mismatch"), row)
+        self.assertEqual(started, [])
+
+        # 5. Gateway lane with non-3-segment group/ launch_model -> launch_model_unqualified
+        self._set_codex_lane(key="gateway", placement="local")
+        routing = self._read("routing.json")
+        routing["ratings"][0]["launch_model"] = "group/audit-b"
+        self._write("routing.json", routing)
+        self._append_route_event(launch_model="group/audit-b", paid=False, account=SUB_ACCOUNT)
+        code, row, started = self._dispatch()
+        self.assertEqual((code, row.get("reason")), (1, "launch_model_unqualified"), row)
+        self.assertEqual(started, [])
+
+    def test_dispatch_scopes_non_paid_rating_lookup_by_group(self):
+        routing = self._read("routing.json")
+        routing["ratings"].append(dict(
+            routing["ratings"][0],
+            id="impl-codex-alt",
+            group="openai-alt",
+            launch_model=self.ALT_LAUNCH,
+        ))
+        routing["groups"]["openai-alt"] = ["openai"]
+        routing["group_members"]["openai-alt"] = ["acct-alt1"]
+        self._write("routing.json", routing)
+
+        self.intake_plan_claim()
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            code, rows, err = self.invoke("route", "impl-1")
+        self.assertEqual(code, 0, (rows, err))
+        self.assertEqual(rows[0]["decision"]["group"], "openai")
+        self.assertEqual(rows[0]["decision"]["launch_model"], self.SHARED_LAUNCH)
+
+        # Accepted because lookup is scoped to group="openai" (does not collide with openai-alt).
+        code, row, started = self._dispatch()
+        self.assertEqual(code, 0, row)
+        self.assertEqual(len(started), 1)
+
+        # Tampering group to openai-alt with openai's launch_model must be refused.
+        self.tearDown()
+        self.setUp()
+        routing = self._read("routing.json")
+        routing["ratings"].append(dict(
+            routing["ratings"][0],
+            id="impl-codex-alt",
+            group="openai-alt",
+            launch_model=self.ALT_LAUNCH,
+        ))
+        routing["groups"]["openai-alt"] = ["openai"]
+        routing["group_members"]["openai-alt"] = ["acct-alt1"]
+        self._write("routing.json", routing)
+        self.intake_plan_claim()
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            self.assertEqual(self.invoke("route", "impl-1")[0], 0)
+        self._append_route_event(group="openai-alt")
+        code, row, started = self._dispatch()
+        self.assertEqual((code, row.get("reason")), (1, "route_launch_model_mismatch"), row)
+        self.assertEqual(started, [])
+
+
 if __name__ == "__main__":
     unittest.main()

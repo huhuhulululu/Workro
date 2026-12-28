@@ -246,28 +246,66 @@ def _four_unknown_one_exhausted_paid_rows(*, include_paid=True, paid_line=None, 
     return rows
 
 
+def _all_exhausted_paid_rows(*, include_paid=True, paid_line=None, reset=FUTURE_RESET_SHORT, fifth_reset=None):
+    rows = [
+        f"codex    acct-s1   5 hours 0% · 7 days 0%                  暂停     {reset}      实测/remote\n",
+        f"codex    acct-s2   5 hours 0% · 7 days 0%                  暂停     {reset}      实测/remote\n",
+        f"codex    acct-s3   5 hours 0% · 7 days 0%                  暂停     {reset}      实测/remote\n",
+        f"codex    acct-s4   5 hours 0% · 7 days 0%                  暂停     {reset}      实测/remote\n",
+        f"codex    acct-s5   5 hours 0% · 7 days 0%                  暂停     {fifth_reset or reset}      实测/remote\n",
+    ]
+    if include_paid:
+        rows.append(
+            paid_line
+            if paid_line is not None
+            else "openai   acct-p1   余额≈$25.00（网关估）                     可用     -                 实测/remote\n"
+        )
+    return rows
+
+
 class PaidUnknownFallbackTests(unittest.TestCase):
     def test_b1_openai_implement_four_unknown_one_exhausted_routes_paid(self):
         accounts = _parse_summary(_four_unknown_one_exhausted_paid_rows())
         node, config, snapshot = _openai_env(accounts, task_type="implement")
         res = route(node, config, snapshot, NOW_STR)
-        self.assertEqual(res.get("account"), OPENAI_PAID, res)
-        self.assertEqual(res.get("lane_id"), "openai-paid-local", res)
-        self.assertIs(res.get("paid"), True)
-        self.assertEqual(res.get("group"), "openai")
-        self.assertEqual(res.get("launch_model"), OPENAI_PAID_LAUNCH)
+        self.assertIsNone(res.get("placement"), res)
+        self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+        self.assertIn(
+            {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+            res["excluded"],
+        )
         for sub in ("acct-s1", "acct-s2", "acct-s3", "acct-s4"):
             self.assertIn({"cand": f"codex-local/{OPENAI_MODEL}/{sub}", "reason": "capacity_unknown"}, res["excluded"])
+
+        # Only a full set of freshly exhausted OpenAI subscriptions opens the paid seat.
+        exhausted_accounts = _parse_summary(_all_exhausted_paid_rows())
+        node_ok, config_ok, snapshot_ok = _openai_env(exhausted_accounts, task_type="implement")
+        res_ok = route(node_ok, config_ok, snapshot_ok, NOW_STR)
+        self.assertEqual(res_ok.get("account"), OPENAI_PAID, res_ok)
+        self.assertEqual(res_ok.get("lane_id"), "openai-paid-local", res_ok)
+        self.assertIs(res_ok.get("paid"), True)
+        self.assertEqual(res_ok.get("group"), "openai")
+        self.assertEqual(res_ok.get("launch_model"), OPENAI_PAID_LAUNCH)
 
     def test_b2_openai_review_four_unknown_one_exhausted_routes_paid(self):
         accounts = _parse_summary(_four_unknown_one_exhausted_paid_rows())
         node, config, snapshot = _openai_env(accounts, task_type="review")
         res = route(node, config, snapshot, NOW_STR)
-        self.assertEqual(res.get("account"), OPENAI_PAID, res)
-        self.assertEqual(res.get("lane_id"), "openai-paid-local", res)
-        self.assertIs(res.get("paid"), True)
-        self.assertEqual(res.get("group"), "openai")
-        self.assertEqual(res.get("launch_model"), OPENAI_PAID_LAUNCH)
+        self.assertIsNone(res.get("placement"), res)
+        self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+        self.assertIn(
+            {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+            res["excluded"],
+        )
+
+        exhausted_accounts = _parse_summary(_all_exhausted_paid_rows())
+        node_ok, config_ok, snapshot_ok = _openai_env(exhausted_accounts, task_type="review")
+        res_ok = route(node_ok, config_ok, snapshot_ok, NOW_STR)
+        self.assertEqual(res_ok.get("account"), OPENAI_PAID, res_ok)
+        self.assertEqual(res_ok.get("lane_id"), "openai-paid-local", res_ok)
+        self.assertIs(res_ok.get("paid"), True)
+        self.assertEqual(res_ok.get("group"), "openai")
+        self.assertEqual(res_ok.get("launch_model"), OPENAI_PAID_LAUNCH)
 
     def test_b3_one_openai_subscription_enough_routes_subscription_not_paid(self):
         rows = [
@@ -345,16 +383,19 @@ class PaidUnknownFallbackTests(unittest.TestCase):
             with self.subTest(task_type=task_type):
                 node, config, snapshot = _openai_env(copy.deepcopy(accounts), task_type=task_type)
                 res = route(node, config, snapshot, NOW_STR)
-                self.assertEqual(res.get("account"), OPENAI_PAID, res)
-                self.assertEqual(res.get("lane_id"), "openai-paid-local", res)
-                self.assertIs(res.get("paid"), True)
+                self.assertIsNone(res.get("placement"), res)
+                self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+                self.assertIn(
+                    {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+                    res["excluded"],
+                )
                 self.assertIn(
                     {"cand": f"codex-local/{OPENAI_MODEL}/acct-s1", "reason": "capacity_unknown"},
                     res["excluded"],
                 )
 
     def test_b7_exhausted_subscription_with_passed_reset_time_routes_paid(self):
-        accounts = _parse_summary(_four_unknown_one_exhausted_paid_rows(fifth_reset=PAST_RESET_SHORT))
+        accounts = _parse_summary(_all_exhausted_paid_rows(fifth_reset=PAST_RESET_SHORT))
         s5 = next(a for a in accounts if a["account"] == "acct-s5")
         self.assertEqual(s5["state"], "exhausted")
         self.assertEqual(s5["reset_at"], "2026-12-09T11:50:00Z")
@@ -363,9 +404,12 @@ class PaidUnknownFallbackTests(unittest.TestCase):
             with self.subTest(task_type=task_type):
                 node, config, snapshot = _openai_env(copy.deepcopy(accounts), task_type=task_type)
                 res = route(node, config, snapshot, NOW_STR)
-                self.assertEqual(res.get("account"), OPENAI_PAID, res)
-                self.assertEqual(res.get("lane_id"), "openai-paid-local", res)
-                self.assertIs(res.get("paid"), True)
+                self.assertIsNone(res.get("placement"), res)
+                self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+                self.assertIn(
+                    {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+                    res["excluded"],
+                )
                 self.assertIn(
                     {"cand": f"codex-local/{OPENAI_MODEL}/acct-s5", "reason": "capacity_unknown"},
                     res["excluded"],
@@ -394,11 +438,25 @@ class PaidUnknownFallbackTests(unittest.TestCase):
                 )
 
     def test_non_openai_unknown_row_in_same_snapshot_does_not_block_openai_paid(self):
-        rows = _four_unknown_one_exhausted_paid_rows() + [
+        claude_rows = [
             "claude   acct-c1   -                                       未知     -                 实测/remote\n",
             f"claude   acct-c2   5 hours 0% · 7 days 0%                  暂停     {FUTURE_RESET_SHORT}      实测/remote\n",
         ]
-        accounts = _parse_summary(rows)
+        # Unknown OpenAI subscriptions still refuse paid even when another group is also unknown.
+        unknown_accounts = _parse_summary(_four_unknown_one_exhausted_paid_rows() + claude_rows)
+        node_unk, config_unk, snapshot_unk = _openai_env(unknown_accounts, task_type="implement")
+        config_unk["lanes"]["lanes"].append(
+            make_lane("claude-local", agent="claude", account_lane="claude", priority=2, key="key-gw")
+        )
+        res_unk = route(node_unk, config_unk, snapshot_unk, NOW_STR)
+        self.assertIsNone(res_unk.get("placement"), res_unk)
+        self.assertIn(
+            {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+            res_unk["excluded"],
+        )
+
+        # When every configured OpenAI subscription is freshly exhausted, an unknown non-openai row does not block OpenAI paid.
+        accounts = _parse_summary(_all_exhausted_paid_rows() + claude_rows)
         node, config, snapshot = _openai_env(accounts, task_type="implement")
         config["lanes"]["lanes"].append(
             make_lane("claude-local", agent="claude", account_lane="claude", priority=2, key="key-gw")
@@ -496,8 +554,12 @@ class PaidUnknownFallbackTests(unittest.TestCase):
 
         node, config, snapshot = _openai_env(accounts, task_type="implement")
         res = route(node, config, snapshot, NOW_STR)
-        self.assertEqual(res.get("account"), OPENAI_PAID, res)
-        self.assertIs(res.get("paid"), True)
+        self.assertIsNone(res.get("placement"), res)
+        self.assertEqual(res.get("reason"), "no_legal_candidate", res)
+        self.assertIn(
+            {"cand": f"openai-paid-local/{OPENAI_MODEL}/{OPENAI_PAID}", "reason": "subscription_not_exhausted"},
+            res["excluded"],
+        )
         self.assertIn(
             {"cand": f"codex-local/{OPENAI_MODEL}/acct-s3", "reason": "capacity_unknown"},
             res["excluded"],

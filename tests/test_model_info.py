@@ -340,6 +340,7 @@ class TestModelInfoCatalog(unittest.TestCase):
             ("claude-opus-5-5", "high"),
             ("composer-2.5", "high"),
             ("gemini-4-carbon", "medium"),
+            ("gpt-6.2-sol", "medium"),
         }
         for entry in validate_model_info_catalog(CATALOG_PATH):
             model, effort, family = entry["model"], entry["effort"], entry["family"]
@@ -384,7 +385,7 @@ class TestModelInfoCatalog(unittest.TestCase):
             if entry["model"] == model and entry["status"] == "current"
         }
         self.assertEqual(task_types_by_effort, {
-            "high": {"review", "review_std", "diagnose"},
+            "high": {"block_impl", "implement", "review"},
             "xhigh": {"review", "diagnose", "block_impl"},
         })
 
@@ -392,6 +393,77 @@ class TestModelInfoCatalog(unittest.TestCase):
         text = validate_model_info_docs(DOCS_PATH)
         self.assertIn("catalog/model-info.json", text)
         self.assertNotIn("config/model-info.json", text)
+
+    def test_four_new_s_tier_gpt_rows_selectable_locally_without_displacing_grok_s_preference(self) -> None:
+        from workro.route import model_tier_from_catalog
+
+        new_pairs = (
+            ("gpt-6-luna", "low"),
+            ("gpt-6-luna", "medium"),
+            ("gpt-6.1-sol", "low"),
+            ("gpt-6.1-sol", "medium"),
+        )
+        entries = {(e["model"], e["effort"]): e for e in validate_model_info_catalog(CATALOG_PATH)}
+        for model, effort in new_pairs:
+            with self.subTest(model=model, effort=effort):
+                entry = entries[(model, effort)]
+                self.assertEqual(entry["status"], "unlisted")
+                self.assertEqual(entry["best_for"], ["bounded_fix"])
+                self.assertEqual(entry["avoid_for"], [])
+                self.assertEqual(entry["evidence"], [])
+                self.assertTrue(entry["gaps"] and all(isinstance(g, str) and g.strip() for g in entry["gaps"]))
+                self.assertNotIn("tier", entry)
+                self.assertEqual(model_tier_from_catalog(model, effort=effort), "S")
+
+                # Selectable on a local-only class S fixture.
+                source = f"catalog/model-info.json#{model}/{effort}"
+                cfg, snap = build_env(
+                    [rating("impl-s", task_type="implement", agent="codex", family="openai", group="openai",
+                            model=model, effort=effort, source=source)],
+                    [lane("codex-local", agent="codex", placement="local", key="direct")],
+                    [account("acct-oa1", lane="codex", family="openai", group="openai")],
+                )
+                node_s = {
+                    "id": "node-s", "type": "implement", "risk": "small", "stage": "work",
+                    "repo": "org-a/repo-open", "data": node_data(task_local_only=True),
+                    "owned_files": ["src/app.py"], "est_lines": 20,
+                }
+                res = route(node_s, cfg, snap, ROUTE_NOW)
+                self.assertEqual((res["model"], res["effort"], res["placement"]), (model, effort, "local"), res)
+                # Class M excludes S-tier writer with below_min_tier.
+                node_m = dict(node_s, est_lines=101)
+                res_m = route(node_m, cfg, snap, ROUTE_NOW)
+                self.assertEqual(res_m.get("reason"), "no_legal_candidate", res_m)
+                self.assertIn({"cand": f"codex-local/{model}", "reason": "below_min_tier"}, res_m["excluded"])
+
+        # Existing gpt-6.1-sol high entry remains deprecated.
+        self.assertEqual(entries[("gpt-6.1-sol", "high")]["status"], "deprecated")
+
+        # Production class S preference stays grok-4.7 when both grok-4.7 and an S-tier GPT rating exist.
+        cfg_prod, snap_prod = build_env(
+            [
+                rating("impl-grok", task_type="implement", agent="grok", family="xai", group="xai",
+                       model="grok-4.7", effort="high", priority=2, source="catalog/model-info.json#grok-4.7/high"),
+                rating("impl-gpt-s", task_type="implement", agent="codex", family="openai", group="openai",
+                       model="gpt-6-luna", effort="medium", priority=3, source="catalog/model-info.json#gpt-6-luna/medium"),
+            ],
+            [
+                lane("grok-local", agent="grok", placement="local", priority=2, key="direct"),
+                lane("codex-local", agent="codex", placement="local", priority=3, key="direct"),
+            ],
+            [
+                account("acct-g1", lane="grok", family="xai", group="xai"),
+                account("acct-c1", lane="codex", family="openai", group="openai"),
+            ],
+            groups={"xai": ["xai"], "openai": ["openai"]},
+        )
+        prod_node = {
+            "id": "node-s-prod", "type": "implement", "risk": "small", "stage": "work",
+            "repo": "org-a/repo-open", "data": node_data(),
+            "owned_files": ["src/app.py"], "est_lines": 20,
+        }
+        res_prod = route(prod_node, cfg_prod, snap_prod, ROUTE_NOW)
+        self.assertEqual((res_prod["agent"], res_prod["model"]), ("grok", "grok-4.7"), res_prod)
 
 
 class TestModelInfoCatalogNegative(unittest.TestCase):

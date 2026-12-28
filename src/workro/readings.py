@@ -53,6 +53,7 @@ DEFAULT_CAPACITY_TIMEOUT_S = 65
 DEFAULT_CLAUDE_USAGE_TIMEOUT_S = 30.0
 MAX_CLAUDE_USAGE_TIMEOUT_S = 30.0
 DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES = 256 * 1024
+ORCA_OAUTH_ACCOUNT_SOURCE = "orca_oauth"
 DEFAULT_ORCA_TIMEOUT_S = 30
 DEFAULT_PS_TIMEOUT_S = 15
 MAX_ORCA_PAGES = 10
@@ -1285,7 +1286,8 @@ def _summary_7d_missing_or_unknown(detail: str, windows: Mapping[str, Any]) -> b
     return windows.get("7d") is None or _has_unparsable_window_segment(detail, "7d")
 
 
-def _load_claude_usage_argv(
+def _load_config_argv(
+    key: str,
     config_dir: Optional[Any] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[Tuple[str, ...]]:
@@ -1296,12 +1298,219 @@ def _load_claude_usage_argv(
         doc = read_config_object(cfg_path)
     except ConfigFileError:
         return None
-    if "claude_usage_argv" not in doc:
+    if key not in doc:
         return None
-    argv, err = gateway_snapshot.validate_gateway_argv(doc["claude_usage_argv"])
+    argv, err = gateway_snapshot.validate_gateway_argv(doc[key])
     if err is not None or not argv:
         return None
     return argv
+
+
+def _load_claude_usage_argv(
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Tuple[str, ...]]:
+    return _load_config_argv("claude_usage_argv", config_dir=config_dir, env=env)
+
+
+def _load_orca_oauth_accounts_argv(
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Tuple[str, ...]]:
+    return _load_config_argv("orca_oauth_accounts_argv", config_dir=config_dir, env=env)
+
+
+def _orca_oauth_probe_meta(readings_map: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(readings_map, dict) or not readings_map.get("valid"):
+        return None
+    meta = _resolve_channel_meta("codex", readings_map)
+    if meta is None:
+        return None
+    family, group = meta.get("family"), meta.get("group")
+    if (not isinstance(family, str) or not family or family == "unknown"
+            or not isinstance(group, str) or not group or group == "unknown"):
+        return None
+    return meta
+
+
+def _parse_epoch_ms(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return None
+    try:
+        dt = datetime.fromtimestamp(float(raw) / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return None if dt.year < 2000 else dt
+
+
+def _parse_orca_oauth_window(raw_win: Any) -> Tuple[Optional[Any], Optional[datetime], bool]:
+    if not isinstance(raw_win, dict):
+        return None, None, True
+    used = raw_win.get("usedPercent")
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used) or used < 0:
+        return None, None, True
+    rem_f = max(0.0, round(100.0 - float(used), 6))
+    rem: Any = int(rem_f) if rem_f.is_integer() else rem_f
+    raw_reset = raw_win.get("resetsAt")
+    if raw_reset is None:
+        return None, None, True
+    reset_dt = _parse_epoch_ms(raw_reset)
+    if reset_dt is None:
+        return None, None, True
+    return rem, reset_dt, False
+
+
+def _build_orca_oauth_row(
+    account_id: Any,
+    rl_obj: Any,
+    now_dt: datetime,
+    meta: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    raw_id = account_id.strip() if type(account_id) is str else ""
+    if not raw_id:
+        return None
+    handle = _normalize_account_handle("orca_oauth/%s" % raw_id)
+    if handle is None:
+        return None
+    status = rl_obj.get("status") if isinstance(rl_obj, dict) else None
+    status_ok = type(status) is str and status == "ok"
+    rem_5h, reset_5h, bad_5h = _parse_orca_oauth_window(rl_obj.get("session") if isinstance(rl_obj, dict) else None)
+    rem_7d, reset_7d, bad_7d = _parse_orca_oauth_window(rl_obj.get("weekly") if isinstance(rl_obj, dict) else None)
+    windows: Dict[str, Any] = {}
+    if rem_5h is not None:
+        windows["5h"] = rem_5h
+    if rem_7d is not None:
+        windows["7d"] = rem_7d
+    resets = [dt for dt in (reset_5h, reset_7d) if dt is not None]
+    reset_at = _iso_utc(min(resets)) if resets else None
+    any_reset_passed = any(dt <= now_dt for dt in resets)
+    windows_valid = not bad_5h and not bad_7d and rem_5h is not None and rem_7d is not None
+    if not status_ok or not windows_valid or any_reset_passed:
+        state = "unknown"
+    elif rem_5h <= 0 or rem_7d <= 0:
+        exhausted_resets_ok = (
+            (rem_5h > 0 or (reset_5h is not None and reset_5h > now_dt))
+            and (rem_7d > 0 or (reset_7d is not None and reset_7d > now_dt))
+        )
+        state = "exhausted" if exhausted_resets_ok else "unknown"
+    else:
+        state = "enough"
+    row = _make_account(
+        lane="codex",
+        account=handle,
+        state=state,
+        family=meta["family"],
+        group=meta["group"],
+        paid=False,
+        windows=windows,
+        reset_at=reset_at,
+    )
+    row["account_source"] = ORCA_OAUTH_ACCOUNT_SOURCE
+    if state != "enough":
+        row["capacity_unavailable"] = "low_headroom" if state == "exhausted" else "unknown"
+    return row
+
+
+def _parse_orca_oauth_accounts(
+    raw_stdout: str,
+    now_dt: datetime,
+    meta: Dict[str, Any],
+) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(raw_stdout, str) or not raw_stdout.strip():
+        return None
+    try:
+        doc = json.loads(raw_stdout)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or doc.get("ok") is not True:
+        return None
+    result = doc.get("result")
+    if not isinstance(result, dict):
+        return None
+    codex_obj = result.get("codex")
+    rate_limits = result.get("rateLimits")
+    if not isinstance(codex_obj, dict) or not isinstance(rate_limits, dict):
+        return None
+    raw_accounts = codex_obj.get("accounts")
+    if not isinstance(raw_accounts, list):
+        return None
+    managed_ids = set()
+    for entry in raw_accounts:
+        if not isinstance(entry, dict):
+            continue
+        aid = entry.get("id") if type(entry.get("id")) is str else entry.get("accountId")
+        if type(aid) is str and aid.strip():
+            managed_ids.add(aid.strip())
+    rows: List[Dict[str, Any]] = []
+    seen_handles = set()
+
+    def _add_entry(aid: Any, rl: Any) -> None:
+        built = _build_orca_oauth_row(aid, rl, now_dt, meta)
+        if built is None or built["account"] in seen_handles:
+            return
+        seen_handles.add(built["account"])
+        rows.append(built)
+
+    active_id = codex_obj.get("activeAccountId")
+    active_rl = rate_limits.get("codex")
+    if type(active_id) is str and active_id.strip() in managed_ids and isinstance(active_rl, dict):
+        _add_entry(active_id.strip(), active_rl)
+    inactive = rate_limits.get("inactiveCodexAccounts")
+    if inactive is not None:
+        if not isinstance(inactive, list):
+            return None
+        for entry in inactive:
+            if not isinstance(entry, dict):
+                continue
+            aid = entry.get("accountId") if type(entry.get("accountId")) is str else entry.get("id")
+            rl = entry.get("rateLimits") if isinstance(entry.get("rateLimits"), dict) else entry
+            _add_entry(aid, rl)
+    return rows
+
+
+def _probe_orca_oauth_accounts(
+    now_dt: datetime,
+    readings_map: Optional[Dict[str, Any]],
+    *,
+    config_dir: Optional[Any] = None,
+    env: Optional[Mapping[str, str]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+    timeout_s: float = DEFAULT_CLAUDE_USAGE_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES,
+) -> Optional[List[Dict[str, Any]]]:
+    from . import gateway_snapshot
+
+    argv = _load_orca_oauth_accounts_argv(config_dir=config_dir, env=env)
+    if not argv:
+        return None
+    meta = _orca_oauth_probe_meta(readings_map)
+    if meta is None:
+        return None
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return None
+    eff_timeout = min(float(timeout_s), MAX_CLAUDE_USAGE_TIMEOUT_S)
+    if type(max_output_bytes) is not int or max_output_bytes <= 0:
+        return None
+    eff_max_bytes = min(max_output_bytes, DEFAULT_CLAUDE_USAGE_MAX_OUTPUT_BYTES)
+    exec_fn = runner if runner is not None else gateway_snapshot._run_bounded
+    child_env = _claude_probe_env(env)
+    out, err = gateway_snapshot._invoke_source(exec_fn, list(argv), eff_timeout, eff_max_bytes, child_env)
+    if err is not None or out is None:
+        return None
+    return _parse_orca_oauth_accounts(out, now_dt, meta)
+
+
+def _merge_probed_accounts(
+    accounts: List[Dict[str, Any]],
+    probed_rows: Sequence[Dict[str, Any]],
+) -> None:
+    existing = {(row.get("lane"), row.get("account")) for row in accounts if isinstance(row, dict)}
+    for row in probed_rows:
+        pair = (row.get("lane"), row.get("account"))
+        if pair in existing:
+            continue
+        existing.add(pair)
+        accounts.append(row)
 
 
 def _claude_probe_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
@@ -1702,6 +1911,8 @@ def _collect_accounts(
     run_cmd: RunCmdFn, now_dt: datetime, freshness_s: int, capacity_script: Optional[str] = None,
     readings_map: Optional[Dict[str, Any]] = None,
     claude_usage_runner: Optional[Callable[..., Any]] = None,
+    config_dir: Optional[Any] = None,
+    orca_oauth_runner: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     script, err = _validate_capacity_script(capacity_script)
     if err is not None or script is None:
@@ -1714,7 +1925,7 @@ def _collect_accounts(
         return [], None, False
     if not isinstance(out, str):
         return [], None, False
-    probe_fn = (lambda: _probe_claude_usage_7d(runner=claude_usage_runner)) if rc == 0 else None
+    probe_fn = (lambda: _probe_claude_usage_7d(config_dir=config_dir, runner=claude_usage_runner)) if rc == 0 else None
     accounts, generated_at, is_fresh = _parse_capacity_summary_with_meta(
         out, now=now_dt, freshness_s=freshness_s, readings_map=readings_map,
         claude_7d_probe=probe_fn,
@@ -1722,6 +1933,12 @@ def _collect_accounts(
     if rc != 0:
         _force_unknown(accounts)
         return accounts, generated_at, False
+    if is_fresh and freshness_s > 0:
+        probed = _probe_orca_oauth_accounts(
+            now_dt, readings_map, config_dir=config_dir, runner=orca_oauth_runner,
+        )
+        if probed:
+            _merge_probed_accounts(accounts, probed)
     return accounts, generated_at, is_fresh
 
 
@@ -1994,6 +2211,8 @@ def _accounts_from_gateway_snapshot(
     snap: Dict[str, Any], readings_map: Optional[Dict[str, Any]], now_dt: datetime, freshness_s: int,
     claude_7d_probe: Optional[Callable[[], Optional[Any]]] = None,
     claude_account: Optional[str] = None,
+    config_dir: Optional[Any] = None,
+    orca_oauth_runner: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
     from . import gateway_snapshot
 
@@ -2070,6 +2289,8 @@ def _accounts_from_gateway_snapshot(
             fresh_times.append(own_time)
         elif own_time is not None:
             stale.append(built)
+    gateway_ok = _gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")
+    primary_fresh_or_empty = bool(fresh_times) or not read_times
     claude_meta = (
         _claude_gateway_probe_meta(readings_map)
         if claude_7d_probe is not None and freshness_s > 0 and not any(a.get("lane") == "claude" for a in accounts)
@@ -2084,6 +2305,13 @@ def _accounts_from_gateway_snapshot(
         )
         accounts.append(_gateway_claude_row(claude_meta, acct_handle, probed_7d))
         if probed_7d is not None:
+            fresh_times.append(now_dt)
+    if gateway_ok and freshness_s > 0 and primary_fresh_or_empty:
+        probed = _probe_orca_oauth_accounts(
+            now_dt, readings_map, config_dir=config_dir, runner=orca_oauth_runner,
+        )
+        if probed:
+            _merge_probed_accounts(accounts, probed)
             fresh_times.append(now_dt)
     fresh = bool(fresh_times)
     generated = min(fresh_times or read_times, default=None)
@@ -2111,6 +2339,7 @@ def snapshot(
     config_dir: Any = None,
     gateway_runner: Optional[Callable[..., Any]] = None,
     claude_usage_runner: Optional[Callable[..., Any]] = None,
+    orca_oauth_runner: Optional[Callable[..., Any]] = None,
     include_remote_load: Optional[bool] = None,
     remote_load_reader: Optional[Callable[[], Tuple[int, str]]] = None,
     remote_load_cache_path: Optional[Path] = None,
@@ -2120,6 +2349,7 @@ def snapshot(
     A snapshot without a config directory or an injected remote load reader omits remote load.
     """
     now_dt = _now_utc(now)
+    eff_config_dir = config_dir.strip() or None if isinstance(config_dir, str) else config_dir
     limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
     if not limits["valid"]:
         return _blocked_snapshot(now_dt, limits["reason"])
@@ -2132,29 +2362,33 @@ def snapshot(
     accounts: List[Dict[str, Any]] = []
     cap_fresh, taken_dt, key_allow = False, now_dt, []
     if include_accounts:
-        resolved_script, cap_err, source_kind = _resolve_capacity_source(capacity_script)
+        resolved_script, cap_err, source_kind = _resolve_capacity_source(capacity_script, config_dir=eff_config_dir)
         if cap_err is not None or (source_kind == "script" and resolved_script is None):
             return _blocked_snapshot(now_dt, cap_err or "capacity_source_missing")
         fresh_s = eff_freshness if limits_valid else 0
         if source_kind == "gateway":
             from . import gateway_snapshot
             probe_fn = (
-                (lambda: _probe_claude_usage_7d(runner=claude_usage_runner))
-                if limits_valid and _load_claude_usage_argv() is not None
+                (lambda: _probe_claude_usage_7d(config_dir=eff_config_dir, runner=claude_usage_runner))
+                if limits_valid and _load_claude_usage_argv(config_dir=eff_config_dir) is not None
                 else None
             )
-            claude_acct = _claude_gateway_account() if probe_fn is not None else None
+            claude_acct = _claude_gateway_account(config_dir=eff_config_dir) if probe_fn is not None else None
             accounts, generated_at, cap_fresh = _accounts_from_gateway_snapshot(
-                gateway_snapshot.fetch_snapshot(now=now_dt, runner=gateway_runner),
+                gateway_snapshot.fetch_snapshot(config_dir=eff_config_dir, now=now_dt, runner=gateway_runner),
                 readings_map, now_dt, fresh_s,
                 claude_7d_probe=probe_fn,
                 claude_account=claude_acct,
+                config_dir=eff_config_dir,
+                orca_oauth_runner=orca_oauth_runner,
             )
         else:
             accounts, generated_at, cap_fresh = _collect_accounts(
                 runner, now_dt=now_dt, freshness_s=fresh_s,
                 capacity_script=resolved_script, readings_map=readings_map,
                 claude_usage_runner=claude_usage_runner,
+                config_dir=eff_config_dir,
+                orca_oauth_runner=orca_oauth_runner,
             )
         if not limits_valid:
             cap_fresh = False
@@ -2175,11 +2409,9 @@ def snapshot(
         "accounts": accounts, "key_allow": key_allow, "local": local,
     }
     read_remote_load = include_accounts if include_remote_load is None else include_remote_load
-    if isinstance(config_dir, str):
-        config_dir = config_dir.strip() or None
-    if read_remote_load and (config_dir is not None or remote_load_reader is not None):
+    if read_remote_load and (eff_config_dir is not None or remote_load_reader is not None):
         remote_load = remote_load_reading(
-            now_dt, run_cmd=runner, reader=remote_load_reader, config_dir=config_dir,
+            now_dt, run_cmd=runner, reader=remote_load_reader, config_dir=eff_config_dir,
             cache_path=remote_load_cache_path, cache_s=eff_freshness,
         )
         if remote_load is not None:

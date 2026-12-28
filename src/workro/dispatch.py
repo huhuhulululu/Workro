@@ -299,10 +299,48 @@ def _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, ris
     lanes_doc, cfg_err = _policy_doc("lanes.json")
     if cfg_err is not None or not route._valid_lanes_config(lanes_doc): return "invalid_lanes_config"
     lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed["lane"]), None)
-    if lane is None or lane.get("agent") != consumed["agent"]: return mismatch
+    if lane is None or lane.get("agent") != consumed["agent"] or lane.get("key") == "oauth": return mismatch
     lane_launch = route._paid_lane_launch_model(lane, consumed["model"], disabled)
-    if lane_launch is None: return mismatch
+    if lane_launch is None or route.parse_qualified_launch_model(lane_launch) is None: return mismatch
     return None if consumed.get("launch_model") == lane_launch else mismatch
+
+
+def _non_paid_launch_error(ratings, consumed, node_type, risk) -> Optional[str]:
+    """Authorize a non-paid route's launch_model, scoped by group when present."""
+    group = consumed.get("group")
+    matches = _rating_matches(ratings, consumed, node_type, risk, group=group)
+    if consumed.get("agent") == "codex":
+        lanes_doc, cfg_err = _policy_doc("lanes.json")
+        if cfg_err is not None:
+            return "missing_lanes_config" if getattr(cfg_err, "kind", None) == "missing" else "invalid_lanes_config"
+        if not route._valid_lanes_config(lanes_doc):
+            return "invalid_lanes_config"
+        lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed.get("lane")), None)
+        if lane is None or lane.get("agent") != consumed.get("agent"):
+            return _rating_launch_error(matches, consumed)
+        if "launch_model" not in consumed:
+            if route._is_trusted_local_oauth_lane(lane):
+                if consumed.get("paid") is not False or not matches:
+                    return "route_launch_model_mismatch"
+                if any(route._rating_launch_unqualified(rating) for rating in matches):
+                    return "launch_model_unqualified"
+                return None
+            if lane.get("key") == "gateway":
+                return ("route_launch_model_mismatch" if any("launch_model" in rating for rating in matches)
+                        else "launch_model_unqualified")
+            if lane.get("key") == "oauth":
+                return "route_launch_model_mismatch"
+        else:
+            if lane.get("key") == "oauth":
+                return "route_launch_model_mismatch"
+            if lane.get("key") == "gateway":
+                err = _rating_launch_error(matches, consumed)
+                if err is not None:
+                    return err
+                if route.parse_qualified_launch_model(consumed["launch_model"]) is None:
+                    return "launch_model_unqualified"
+                return None
+    return _rating_launch_error(matches, consumed)
 
 
 def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal") -> Tuple[Optional[Dict[str, Tuple[str, ...]]], Optional[str]]:
@@ -316,7 +354,7 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
         paid_err = _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, risk)
         if paid_err is not None: return None, paid_err
     elif consumed is not None:
-        rating_err = _rating_launch_error(_rating_matches(ratings, consumed, node_type, risk), consumed)
+        rating_err = _non_paid_launch_error(ratings, consumed, node_type, risk)
         if rating_err is not None: return None, rating_err
     by_agent: Dict[str, set] = {}
     for rating in ratings:

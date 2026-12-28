@@ -196,7 +196,7 @@ class RestoredGateTests(unittest.TestCase):
             pos[1][2].update(state="unknown", windows={"5h": None, "7d": None})
             pos[1][3].update(state="unknown", windows={})
             pos[1][4].update(state="unknown", windows={"5h": None, "7d": None})
-            self.assertTrue(may_choose_paid(*pos))
+            self.assertFalse(may_choose_paid(*pos))
         add("openai subscription enough", may_choose_paid, paid_inputs,
             lambda a: a[1][0].update(state="enough", windows={"5h": 40, "7d": 30}))
         add("subscription missing group", may_choose_paid, paid_inputs, lambda a: a[1][0].pop("group"))

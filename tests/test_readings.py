@@ -2596,5 +2596,258 @@ class TestClaudeUsageDirectProbe(ReadingsFixtureTest):
                 self.assertEqual(sum(1 for r in snap["accounts"] if r["lane"] == "claude"), exp_claude_count)
 
 
+class OrcaOAuthAccountsProbeTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
+    FUTURE_5H_MS = int(datetime(2026, 12, 9, 21, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    FUTURE_7D_MS = int(datetime(2026, 12, 16, 17, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    PAST_5H_MS = int(datetime(2026, 12, 9, 16, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ORCA_ARGV = ["/opt/workro-example/bin/orca", "account", "list", "--json"]
+
+    def setUp(self):
+        self._tmp = config_test_dir()
+        self.cfg_dir = Path(os.path.realpath(self._tmp.name))
+        self.limits_path = self.cfg_dir / "limits.json"
+        self.limits_path.write_text(json.dumps({
+            "freshness_s": {"value": 600},
+            "local_workers": {"value": [2, 3]},
+            "external_procs": {"value": 12},
+        }), encoding="utf-8")
+        self.map_path = self.cfg_dir / "readings-map.json"
+        self.map_path.write_text(json.dumps({
+            "lanes": {
+                "codex": {"family": "openai", "group": "openai-synth", "required_windows": ["5h", "7d"]},
+                "grok": {"family": "xai", "group": "xai-synth", "required_windows": ["7d"]},
+            },
+            "providers": {},
+        }), encoding="utf-8")
+        self.gw_bin = self.cfg_dir / "gw-bin"
+        self.gw_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.gw_bin.chmod(0o755)
+        self.cap_script = self.cfg_dir / "cap.sh"
+        self.cap_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.cap_script.chmod(0o755)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_config(self, extra=None):
+        doc = {"gateway_cmd": str(self.gw_bin)}
+        if extra:
+            doc.update(extra)
+        (self.cfg_dir / "config.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _envelope(self, *, active_id="raw-codex-active-1", active_rl=None, inactive=None, accounts=None, ok=True):
+        from tests.synthetic_shapes import mail_address
+
+        acct_list = accounts if accounts is not None else [
+            {"id": active_id, "email": mail_address("active-user", "example.invalid")},
+            {"id": "raw-codex-inactive-2", "email": mail_address("inactive-user", "example.invalid")},
+        ]
+        default_active = {
+            "status": "ok",
+            "session": {"usedPercent": 20, "resetsAt": self.FUTURE_5H_MS},
+            "weekly": {"usedPercent": 35, "resetsAt": self.FUTURE_7D_MS},
+        }
+        default_inactive = [{
+            "accountId": "raw-codex-inactive-2",
+            "email": mail_address("inactive-user", "example.invalid"),
+            "rateLimits": {
+                "status": "ok",
+                "session": {"usedPercent": 100, "resetsAt": self.FUTURE_5H_MS},
+                "weekly": {"usedPercent": 40, "resetsAt": self.FUTURE_7D_MS},
+            },
+        }]
+        return json.dumps({
+            "ok": ok,
+            "result": {
+                "codex": {"activeAccountId": active_id, "accounts": acct_list},
+                "rateLimits": {
+                    "codex": default_active if active_rl is None else active_rl,
+                    "inactiveCodexAccounts": default_inactive if inactive is None else inactive,
+                },
+            },
+        })
+
+    def _gateway_snap(self, quota_json, oauth_runner, *, config_extra=None, quota_rc=0):
+        self._write_config(config_extra)
+
+        def gw_runner(argv, timeout_s, max_output_bytes, env):
+            if "quota" in argv:
+                return (quota_rc, quota_json, None)
+            return (1, "", "unused")
+
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CAPACITY_SCRIPT", None)
+        cleaned.pop("WORKRO_CONFIG_DIR", None)
+        local = forbid_bash(ps_runner(), "capacity script must not run in gateway path")
+        with patch.dict(os.environ, cleaned, clear=True):
+            return readings.snapshot(
+                limits_path=self.limits_path,
+                readings_map_path=self.map_path,
+                now=self.NOW,
+                run_cmd=local,
+                config_dir=self.cfg_dir,
+                gateway_runner=gw_runner,
+                orca_oauth_runner=oauth_runner,
+            )
+
+    def test_parses_active_and_inactive_accounts_merges_with_remote_and_anonymizes_handles(self):
+        from tests.synthetic_shapes import mail_address
+
+        remote_quota = json.dumps([{
+            "provider": "codex", "user": "remote-acct-1", "readAt": "2026-12-09T17:47:00Z",
+            "kind": "subscription",
+            "windows": [
+                {"name": "5 hours", "remaining": 90, "resetsAt": "2026-12-09T22:00:00Z"},
+                {"name": "7 days", "remaining": 70, "resetsAt": "2026-12-16T17:00:00Z"},
+            ],
+        }])
+        calls = []
+
+        def fake_oauth(argv, timeout_s, max_output_bytes, env):
+            calls.append({"argv": list(argv), "timeout_s": timeout_s, "max_bytes": max_output_bytes, "env": dict(env or {})})
+            return 0, self._envelope(), None
+
+        with patch.dict(os.environ, {"WORKRO_AMBIENT_SECRET_TEST": "must-not-leak"}):
+            snap = self._gateway_snap(
+                remote_quota, fake_oauth, config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], self.ORCA_ARGV)
+        self.assertLessEqual(calls[0]["timeout_s"], 30.0)
+        self.assertLessEqual(calls[0]["max_bytes"], 256 * 1024)
+        self.assertNotIn("WORKRO_AMBIENT_SECRET_TEST", calls[0]["env"])
+        self.assertTrue(snap["capacity_fresh"])
+
+        codex_rows = [r for r in snap["accounts"] if r["lane"] == "codex"]
+        self.assertEqual(len(codex_rows), 3)
+        oauth_rows = [r for r in codex_rows if r.get("account_source") == "orca_oauth"]
+        remote_rows = [r for r in codex_rows if "account_source" not in r]
+        self.assertEqual(len(remote_rows), 1)
+        self.assertEqual(len(oauth_rows), 2)
+
+        by_state = {r["state"]: r for r in oauth_rows}
+        self.assertIn("enough", by_state)
+        self.assertIn("exhausted", by_state)
+        enough_row = by_state["enough"]
+        self.assertEqual((enough_row["family"], enough_row["group"], enough_row["paid"]), ("openai", "openai-synth", False))
+        self.assertEqual(enough_row["windows"], {"5h": 80, "7d": 65})
+        self.assertEqual(enough_row["reset_at"], "2026-12-09T21:00:00Z")
+        self.assertNotIn("capacity_unavailable", enough_row)
+
+        exh_row = by_state["exhausted"]
+        self.assertEqual(exh_row["windows"], {"5h": 0, "7d": 60})
+        self.assertEqual(exh_row["reset_at"], "2026-12-09T21:00:00Z")
+        self.assertEqual(exh_row.get("capacity_unavailable"), "low_headroom")
+
+        # Zero raw email or accountId leakage anywhere in snapshot.
+        serialized = json.dumps(snap)
+        self.assertNotIn("raw-codex-active-1", serialized)
+        self.assertNotIn("raw-codex-inactive-2", serialized)
+        self.assertNotIn(mail_address("active-user", "example.invalid"), serialized)
+        self.assertNotIn(mail_address("inactive-user", "example.invalid"), serialized)
+
+    def test_passed_reset_and_bad_status_emit_unknown_and_empty_gateway_keeps_freshness(self):
+        payload = self._envelope(
+            active_rl={
+                "status": "ok",
+                "session": {"usedPercent": 100, "resetsAt": self.PAST_5H_MS},
+                "weekly": {"usedPercent": 20, "resetsAt": self.FUTURE_7D_MS},
+            },
+            inactive=[
+                {
+                    "accountId": "raw-codex-inactive-2",
+                    "rateLimits": {
+                        "status": "error",
+                        "session": {"usedPercent": 10, "resetsAt": self.FUTURE_5H_MS},
+                        "weekly": {"usedPercent": 10, "resetsAt": self.FUTURE_7D_MS},
+                    },
+                },
+                {
+                    "accountId": "raw-codex-ok-3",
+                    "rateLimits": {
+                        "status": "ok",
+                        "session": {"usedPercent": 10, "resetsAt": self.FUTURE_5H_MS},
+                        "weekly": {"usedPercent": 25, "resetsAt": self.FUTURE_7D_MS},
+                    },
+                },
+            ],
+        )
+        # Empty gateway quota ("[]") must stay fresh when probe returns valid rows.
+        snap = self._gateway_snap(
+            "[]",
+            lambda *a: (0, payload, None),
+            config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+        )
+        self.assertTrue(snap["capacity_fresh"])
+        self.assertEqual(len(snap["accounts"]), 3)
+        states = sorted(r["state"] for r in snap["accounts"])
+        self.assertEqual(states, ["enough", "unknown", "unknown"])
+
+    def test_probe_failure_preserves_existing_freshness_and_skips_when_primary_failed(self):
+        grok_quota = json.dumps([{
+            "provider": "grok", "user": "acct-g1", "readAt": "2026-12-09T17:47:00Z",
+            "kind": "subscription",
+            "windows": [{"name": "7 days", "remaining": 80, "resetsAt": "2026-12-16T17:00:00Z"}],
+        }])
+        for fail_res in ((None, "", "timeout"), (1, "", None), (0, "{not-json", None), (0, self._envelope(ok=False), None)):
+            with self.subTest(fail=fail_res[0]):
+                snap = self._gateway_snap(
+                    grok_quota,
+                    lambda *a, r=fail_res: r,
+                    config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+                )
+                self.assertTrue(snap["capacity_fresh"])
+                self.assertEqual(len(snap["accounts"]), 1)
+                self.assertEqual((snap["accounts"][0]["lane"], snap["accounts"][0]["state"]), ("grok", "enough"))
+
+        # Primary source failed -> probe must NOT be invoked.
+        calls = []
+        snap_fail = self._gateway_snap(
+            "[]",
+            lambda *a: (calls.append(a) or (0, self._envelope(), None)),
+            config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+            quota_rc=1,
+        )
+        self.assertEqual(calls, [])
+        self.assertFalse(snap_fail["capacity_fresh"])
+
+    def test_capacity_script_path_merges_without_duplicates_and_plumbs_config_dir(self):
+        self._write_config({"orca_oauth_accounts_argv": self.ORCA_ARGV})
+        active_handle = readings._normalize_account_handle("orca_oauth/raw-codex-active-1")
+        summary = (
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:00Z）\n"
+            "通道       账户      关键窗口剩余                     状态   重置/恢复      来源\n"
+            f"codex    {active_handle}  5 hours 50% · 7 days 50%         可用   12-09T21:00Z  实测/remote\n"
+        )
+        base_runner = ps_runner()
+
+        def cap_runner(argv, timeout=None, env=None):
+            if argv and argv[0] == "bash":
+                return 0, summary
+            return base_runner(argv, timeout, env)
+
+        cleaned = dict(os.environ)
+        cleaned.pop("WORKRO_CONFIG_DIR", None)
+        with patch.dict(os.environ, cleaned, clear=True):
+            snap = readings.snapshot(
+                limits_path=self.limits_path,
+                readings_map_path=self.map_path,
+                capacity_script=str(self.cap_script),
+                now=self.NOW,
+                run_cmd=cap_runner,
+                config_dir=self.cfg_dir,
+                orca_oauth_runner=lambda *a: (0, self._envelope(), None),
+            )
+        self.assertTrue(snap["capacity_fresh"])
+        # Active handle already present from summary -> skipped; inactive account appended.
+        codex_accounts = [r["account"] for r in snap["accounts"] if r["lane"] == "codex"]
+        self.assertEqual(len(codex_accounts), len(set(codex_accounts)))
+        self.assertEqual(len(codex_accounts), 2)
+        oauth_rows = [r for r in snap["accounts"] if r.get("account_source") == "orca_oauth"]
+        self.assertEqual(len(oauth_rows), 1)
+        self.assertEqual(oauth_rows[0]["state"], "exhausted")
+
+
 if __name__ == "__main__":
     unittest.main()

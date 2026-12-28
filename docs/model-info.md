@@ -20,9 +20,11 @@
 | 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据 |
 |---|---|---|---|---|---|
 | `gpt-6.3-astra` / `xhigh` | `current` | 高难逻辑校验与高推理审计档 | `review`, `diagnose`, `block_impl` | `bounded_fix`, `replay` | 智能 62，代码审查见第三节型号级 `gaps`。[AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) |
-| `gpt-6.3-astra` / `high` | `current` | 独立代码审查与对抗方案复核 | `review`, `review_std`, `diagnose` | `bounded_fix`, `replay` | 智能 61，代码审查见第三节型号级 `gaps`。[AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) |
+| `gpt-6.3-astra` / `high` | `current` | 高思考成块实现与独立代码审查档 | `block_impl`, `implement`, `review` | `bounded_fix`, `replay` | 智能 61，代码审查见第三节型号级 `gaps`。[AA 型号页](https://artificialanalysis.ai/models/gpt-6-3-astra) |
 | `gpt-6.2-sol` / `high` | `current` | 主力低误报 PR 审查门，精度与开销均衡 | `review`, `review_std`, `diagnose` | `block_impl`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 55；[MacroscopeBench](https://macroscope.com/benchmark) 81.7（P 91.6%/R 73.8%/信噪比 3.2） |
-| `gpt-6.2-sol` / `medium` | `current` | 较低思考深度的常规审查档，由 AA 智能 52 支撑；审查精度从 `high` 外推 | `review_std`, `review`, `diagnose` | `block_impl`, `implement` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 52（MacroscopeBench 仅列 `high` 档） |
+| `gpt-6.2-sol` / `medium` | `current` | 中等思考实现与常规审查档，由 AA 智能 52 支撑；实现与审查适配从 `high` 外推 | `implement`, `review_std`, `review` | `block_impl`, `replay` | [AA 型号页](https://artificialanalysis.ai/models/gpt-6-2-sol) 智能 52（MacroscopeBench 仅列 `high` 档） |
+| `gpt-6-luna` / `medium`, `low` | `unlisted` | 无保留公开榜证据的本机有界小改写手档；适配属运维外推 | `bounded_fix` | — | 无保留公开榜数值（见 `gaps`） |
+| `gpt-6.1-sol` / `medium`, `low` | `unlisted` | 无保留公开榜证据的本机有界小改写手档；适配属运维外推 | `bounded_fix` | — | 无保留公开榜数值（见 `gaps`） |
 | `gpt-6.1-sol` / `high` | `deprecated` | 被 `gpt-6.2-sol` 取代的前代低误报审查型号 | `review`, `review_std` | `block_impl`, `implement` | [CodeReviewBench](https://codereviewbench.com/leaderboard) F2 37.5 / P 92.8% / R 32.6%（AA 已标废弃） |
 
 ### 3. Google（`google`）
@@ -62,7 +64,7 @@
 
 ## 三、暂无公开证据或未覆盖的维度清单
 
-1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high` 与 `composer-2.5/high` 当前无保留公开榜数值。
+1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high`、`composer-2.5/high` 与 `gpt-6-luna` / `gpt-6.1-sol` 的 `low` / `medium` 档当前无保留公开榜数值。
 2. **DesignArena 迁移与失配**：`designarena.ai` 已重定向至 `intelligence.ai`，主榜不再展示 Elo，移动端榜单数值与旧录不符且未拆分思考档，`data-viz` 路径跳至 Website HTML 榜无数据可视化排名，原全部 Elo 已移入 `gaps`。
 3. **ARC-AGI 思考档与评测列说明**。历史条目在 `gaps` 中注明榜单的思考档缺口，并记录 ARC-AGI-3 的 **Standard** 列和 Provider adapter 列的区别。[ARC-AGI 榜单](https://arcprize.org/leaderboard)
 4. **CodeReviewBench 实盘榜与思考档缺口**。`gpt-6.3-astra` 的离线 harness 榜单行只给出型号级结果，分数记在目录 `gpt-6.3-astra/high` 条目的 `gaps` 中。前端通过 `/api/live.json` 加载的实盘采纳率（`applied`）同样是型号级指标。[CodeReviewBench 榜单](https://codereviewbench.com/leaderboard)

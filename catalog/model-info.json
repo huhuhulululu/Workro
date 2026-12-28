@@ -232,11 +232,11 @@
     "vendor": "OpenAI",
     "model": "gpt-6.3-astra",
     "effort": "high",
-    "positioning": "Independent code review and adversarial design review tier backed by the Artificial Analysis Intelligence Index",
+    "positioning": "High-effort implementation and independent code review tier backed by the Artificial Analysis Intelligence Index",
     "best_for": [
-      "review",
-      "review_std",
-      "diagnose"
+      "block_impl",
+      "implement",
+      "review"
     ],
     "avoid_for": [
       "bounded_fix",
@@ -252,7 +252,8 @@
       }
     ],
     "gaps": [
-      "CodeReviewBench (https://codereviewbench.com/leaderboard, checked 2026-12-13) lists a gpt-6.3-astra model-level result of F2 61.3, precision 74.2%, and recall 58.8% without an effort tier."
+      "CodeReviewBench (https://codereviewbench.com/leaderboard, checked 2026-12-13) lists a gpt-6.3-astra model-level result of F2 61.3, precision 74.2%, and recall 58.8% without an effort tier.",
+      "Routing high effort to block_impl, implement, and review is an extrapolation from AA Intelligence Index (61) and model-level review evidence."
     ],
     "status": "current"
   },
@@ -423,15 +424,15 @@
     "vendor": "OpenAI",
     "model": "gpt-6.2-sol",
     "effort": "medium",
-    "positioning": "Lower-effort routine review tier backed by AA Intelligence Index (52); review precision is extrapolated from high effort",
+    "positioning": "Mid-effort implementation and routine review tier backed by AA Intelligence Index (52); implementation and review fit is extrapolated from high effort",
     "best_for": [
+      "implement",
       "review_std",
-      "review",
-      "diagnose"
+      "review"
     ],
     "avoid_for": [
       "block_impl",
-      "implement"
+      "replay"
     ],
     "evidence": [
       {
@@ -447,9 +448,73 @@
       "Terminal-Bench 4.1 publishes max effort only for gpt-6.2-sol",
       "CodeReviewBench and Vectara Hallucination Leaderboard do not list gpt-6.2-sol",
       "AA-Omniscience exact non-hallucination percentage for medium not directly verified on public text",
-      "Routing medium effort to review_std, review, and diagnose is an extrapolation from AA Intelligence Index (52) and high-effort MacroscopeBench"
+      "Routing medium effort to implement, review_std, and review is an extrapolation from AA Intelligence Index (52) and high-effort MacroscopeBench"
     ],
     "status": "current"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6-luna",
+    "effort": "medium",
+    "positioning": "Unlisted local bounded-fix writer tier with no retained public benchmark evidence; suitability is an operational extrapolation",
+    "best_for": [
+      "bounded_fix"
+    ],
+    "avoid_for": [],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for gpt-6-luna medium; bounded_fix routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6-luna",
+    "effort": "low",
+    "positioning": "Unlisted local bounded-fix writer tier with no retained public benchmark evidence; suitability is an operational extrapolation",
+    "best_for": [
+      "bounded_fix"
+    ],
+    "avoid_for": [],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for gpt-6-luna low; bounded_fix routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.1-sol",
+    "effort": "medium",
+    "positioning": "Unlisted local bounded-fix writer tier with no retained public benchmark evidence; suitability is an operational extrapolation",
+    "best_for": [
+      "bounded_fix"
+    ],
+    "avoid_for": [],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for gpt-6.1-sol medium; bounded_fix routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
+  },
+  {
+    "family": "openai",
+    "vendor": "OpenAI",
+    "model": "gpt-6.1-sol",
+    "effort": "low",
+    "positioning": "Unlisted local bounded-fix writer tier with no retained public benchmark evidence; suitability is an operational extrapolation",
+    "best_for": [
+      "bounded_fix"
+    ],
+    "avoid_for": [],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for gpt-6.1-sol low; bounded_fix routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
   },
   {
     "family": "openai",
