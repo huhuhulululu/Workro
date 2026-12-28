@@ -144,16 +144,12 @@ class CommittedRoutingScenarios(unittest.TestCase):
         config, snapshot = self._inputs({"codex-local"})
         node = dict(_make_node(stage="build", risk="small"), est_lines=101, owned_files=["src/app.py"])
         result = route(node, config, snapshot, NOW)
-        self.assertEqual(result.get("reason"), "no_legal_candidate", result)
-        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, result["excluded"])
+        self.assertEqual(result.get("lane_id"), "codex-local", result)
+        self.assertEqual((result["agent"], result["model"], result["effort"]), ("codex", "gpt-6.2-sol", "medium"))
 
     def test_codex_writer_effort_tracks_risk(self):
         config, snapshot = self._inputs({"codex-remote", "codex-local"})
-        blocked_small = route(dict(_make_node(stage="build", risk="small"), est_lines=50,
-                                   owned_files=["src/a.py"]), config, snapshot, NOW)
-        self.assertIsNone(blocked_small["lane_id"])
-        self.assertIn({"cand": "codex-local/gpt-6.2-sol", "reason": "below_min_tier"}, blocked_small["excluded"])
-        for risk, effort, est_lines in (("normal", "high", 150), ("medium", "high", 50)):
+        for risk, effort, est_lines in (("small", "medium", 50), ("normal", "high", 150), ("medium", "high", 50)):
             with self.subTest(risk=risk):
                 node = dict(_make_node(stage="build", risk=risk), est_lines=est_lines, owned_files=["src/a.py"])
                 result = route(node, config, snapshot, NOW)

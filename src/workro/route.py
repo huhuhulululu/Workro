@@ -1707,22 +1707,40 @@ def _subscription_windows_without_nulls(windows, allowed_keys):
         kept[key] = value
     return kept
 
+_ORCA_OAUTH_ACCOUNT_SOURCE = "orca_oauth"
+
+def _is_trusted_local_oauth_lane(lane):
+    return (isinstance(lane, Mapping) and lane.get("agent") == "codex"
+            and lane.get("key") == "oauth" and lane.get("placement") == "local")
+
+def _is_invalid_oauth_lane(lane):
+    return isinstance(lane, Mapping) and lane.get("key") == "oauth" and not _is_trusted_local_oauth_lane(lane)
+
+def _account_source_matches_lane(trusted_oauth_lane, account):
+    is_oauth_row = isinstance(account, Mapping) and account.get("account_source") == _ORCA_OAUTH_ACCOUNT_SOURCE
+    return is_oauth_row if trusted_oauth_lane else not is_oauth_row
+
 def _schema_view(raw, routing, readings_map):
-    """Row as checked by the ACCOUNT schema: lane-allowed None windows are dropped, everything else as-is."""
-    if not isinstance(raw, dict) or raw.get("paid") is not False or not isinstance(raw.get("windows"), dict):
+    """Row as checked by the ACCOUNT schema: lane-allowed None windows and valid account_source are dropped, everything else as-is."""
+    if not isinstance(raw, dict):
         return raw
+    view = raw
+    if "account_source" in view and view["account_source"] == _ORCA_OAUTH_ACCOUNT_SOURCE:
+        view = {key: value for key, value in view.items() if key != "account_source"}
+    if view.get("paid") is not False or not isinstance(view.get("windows"), dict):
+        return view
     global_spec = _window_spec_for_account({"paid": False}, routing)
     if global_spec is None:
-        return raw
-    if raw.get("state") == "unknown":
-        droppable = _unknown_subscription_allowed_windows(raw, global_spec, readings_map)
+        return view
+    if view.get("state") == "unknown":
+        droppable = _unknown_subscription_allowed_windows(view, global_spec, readings_map)
     else:
-        lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map)
+        lane_spec = _lane_subscription_spec(view.get("lane"), global_spec, readings_map)
         if lane_spec is None:
-            return raw
+            return view
         droppable = lane_spec[1]
-    kept = {key: value for key, value in raw["windows"].items() if value is not None or key not in droppable}
-    return dict(raw, windows=kept)
+    kept = {key: value for key, value in view["windows"].items() if value is not None or key not in droppable}
+    return dict(view, windows=kept)
 
 def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
     if (not isinstance(raw_list, list) or not raw_list
@@ -1880,7 +1898,7 @@ def parse_node_egress(node, lanes):
         stage = node["stages"][0]["name"]
     return NodeEgressFacts(repo, stage, "normal", False, ())
 
-_PAID_UNKNOWN_FALLBACK_GROUPS = frozenset({"openai"})
+_PAID_UNKNOWN_FALLBACK_GROUPS = frozenset()
 
 def _unknown_subscription_reading(item):
     return item.paid is False and item.state == "unknown"
@@ -2079,6 +2097,8 @@ def _build_item(candidate, disabled_models=frozenset()):
     lane_launch = _paid_lane_launch_model(lane, norm_model, disabled_models) if paid else None
     if lane_launch is not None:
         launch, include_launch = lane_launch, True
+    elif _is_trusted_local_oauth_lane(lane) and account.get("paid") is False:
+        launch, include_launch = None, False
     else:
         launch = rating.get("launch_model") if "launch_model" in rating else None
         parsed = parse_qualified_launch_model(launch) if type(launch) is str else None
@@ -2627,7 +2647,17 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     accounts = snapshot.get("accounts") if isinstance(snapshot.get("accounts"), list) else []
     paid_register = parse_paid_register(routing)
     readings_valid, invalid_accounts = _route_reading_violations(accounts)
-    if not readings_valid:
+    raw_lanes = raw_lanes_cfg.get("lanes") if isinstance(raw_lanes_cfg, dict) and isinstance(raw_lanes_cfg.get("lanes"), list) else ()
+    oauth_paid_only_invalid = (
+        not readings_valid
+        and any(_is_trusted_local_oauth_lane(lane) for lane in raw_lanes)
+        and any(
+            isinstance(row, dict) and not _reading_identity_bad(row)
+            and type(row.get("group")) is str and not _is_exact_bool(row.get("paid"))
+            for row in accounts
+        )
+    )
+    if not readings_valid and not oauth_paid_only_invalid:
         return stop("readings_invalid")
 
     if bundle_assign:
@@ -2776,6 +2806,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lambda: "disabled_model" if norm_model is None or norm_effort is None else None,
                 lambda: "lane_paused" if _lane_paused(lane, now_dt) else None,
                 lambda: "lane_forbidden" if lane.get("status") == "forbidden" else None,
+                lambda: "oauth_lane_forbids_paid" if _is_invalid_oauth_lane(lane) else None,
                 lambda: "capability_unrated" if (
                     rating_id is None or not is_allowed_rating_source(rating_source, norm_model, source_effort)
                     or rating_group is None) else None,
@@ -2818,7 +2849,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             if not lane_accounts:
                 excluded.append(_row(label, "account_reading_missing"))
                 continue
-            skips_key_allow = lane.get("key") == "direct"
+            trusted_oauth_lane = _is_trusted_local_oauth_lane(lane)
+            skips_key_allow = lane.get("key") == "direct" or trusted_oauth_lane
             pair_survived = False
 
             for account in lane_accounts:
@@ -2843,8 +2875,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 paid_key = (account.get("lane"), account.get("account"), account.get("group"))
                 acct_reason = _or_reason(
                     lambda: "invalid_account" if (
-                        acct_name is None or acct_name in invalid_accounts or _reading_identity_bad(account)
+                        acct_name is None or _reading_identity_bad(account)
                         or acct_name == "unknown" or _family_unhashable(acct_family)) else None,
+                    lambda: "oauth_lane_forbids_paid" if (trusted_oauth_lane and paid_val is not False) else None,
+                    lambda: "invalid_account" if acct_name in invalid_accounts else None,
                     lambda: "sibling_account" if _last_resort and acct_name in _excluded_accounts else None,
                     lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
                     lambda: "excluded_writer_family" if (
@@ -2852,6 +2886,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "account_family_mismatch" if (
                         not _valid_family(acct_family) or acct_family != rating_family) else None,
                     lambda: lineage_reason,
+                    lambda: "oauth_account_source_mismatch" if not _account_source_matches_lane(trusted_oauth_lane, account) else None,
                     lambda: "payment_unknown" if not _is_exact_bool(paid_val) else None,
                     lambda: "capacity_" + state if state != "enough" else None,
                     lambda: _key_exclusion_reason(key_match) if not key_ok else None,
@@ -2881,7 +2916,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
             if not skips_key_allow and fresh and not pair_survived and lineage_reason is None:
                 permitted = [ a for a in lane_accounts
-                    if _valid_family(af := _account_family_for_model(a, norm_model, readings_map))
+                    if _account_source_matches_lane(trusted_oauth_lane, a)
+                    and not (trusted_oauth_lane and a.get("paid") is not False)
+                    and _valid_family(af := _account_family_for_model(a, norm_model, readings_map))
                     and af == rating_family and af not in forbidden
                     and _key_allowed(allowed, lane.get("key"), _norm_str(a.get("account")), norm_model) ]
                 if permitted and all(a.get("state") == "exhausted" and not _reading_reset_stale(a, now_dt) for a in permitted):

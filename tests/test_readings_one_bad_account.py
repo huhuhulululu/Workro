@@ -182,7 +182,7 @@ class PaidGateTests(unittest.TestCase):
         self.assert_refused(paid_env(other("acct-s1")))
 
     def test_present_unknown_rule_does_not_cover_an_unreadable_row(self):
-        self.assert_paid(paid_env(sub_state="unknown", group="openai"))
+        self.assert_refused(paid_env(sub_state="unknown", group="openai"))
         env = paid_env(group="openai")
         env[1]["accounts"][1].update(state="unknown", windows={"5h": -1})
         self.assert_refused(env)

@@ -203,6 +203,14 @@ def _lane_table(cfg: Any):
         rows.append((entry, ident))
     return rows
 
+def _is_trusted_local_oauth_lane(entry: Any) -> bool:
+    return (
+        type(entry) is dict
+        and entry.get("agent") == "codex"
+        and entry.get("key") == "oauth"
+        and entry.get("placement") == "local"
+    )
+
 def extract_lane_keys(lanes_cfg: Any):
     """Extract `account_lane -> (trusted_key, ...)` strictly from trusted `lanes` config."""
     rows = _lane_table(lanes_cfg)
@@ -212,6 +220,9 @@ def extract_lane_keys(lanes_cfg: Any):
         if status == "forbidden" or "key" not in entry: continue
         key_val = entry["key"]
         if not _is_strict_token(key_val): return None
+        if key_val == "oauth":
+            if _is_trusted_local_oauth_lane(entry): continue
+            return None
         if key_val != "none": _append_new(collected, acct_lane, key_val)
     return _freeze(collected)
 

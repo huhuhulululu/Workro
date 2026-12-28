@@ -1733,6 +1733,65 @@ class TestKeyAllowReadingsAndRouteIntegration(unittest.TestCase):
             )
 
 
+class TestTrustedOAuthLaneKeys(unittest.TestCase):
+    """Trusted local OAuth codex lanes are omitted from gateway keys; invalid OAuth rows fail closed."""
+
+    def _lane(self, lane_id, *, agent="codex", account_lane="codex", placement="local", key="oauth", status="live"):
+        return {
+            "id": lane_id,
+            "agent": agent,
+            "account_lane": account_lane,
+            "placement": placement,
+            "priority": 1,
+            "key": key,
+            "status": status,
+            "entry": "orca orchestration worker-start" if status != "forbidden" else None,
+            "submit_point": "dispatch accepted" if status != "forbidden" else None,
+            "reject_codes": [17] if status != "forbidden" else None,
+            "probe": "fixture probe" if status != "forbidden" else None,
+        }
+
+    def test_extract_lane_keys_omits_trusted_local_oauth_and_keeps_gateway_and_direct(self):
+        lanes_cfg = {
+            "lanes": [
+                self._lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", key="oauth"),
+                self._lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", key="gateway"),
+                self._lane("claude-direct", agent="claude", account_lane="claude", placement="local", key="direct"),
+            ]
+        }
+        extracted = keyallow.extract_lane_keys(lanes_cfg)
+        self.assertEqual(extracted, {"codex": ("gateway",), "claude": ("direct",)})
+
+        only_oauth = {"lanes": [self._lane("codex-oauth-local")]}
+        self.assertEqual(keyallow.extract_lane_keys(only_oauth), {})
+
+    def test_extract_lane_keys_fails_closed_on_illegal_non_forbidden_oauth_row(self):
+        illegal_cases = (
+            ("wrong_agent", self._lane("claude-oauth", agent="claude", account_lane="claude", placement="local", key="oauth")),
+            ("remote_placement", self._lane("codex-oauth-remote", agent="codex", account_lane="codex", placement="remote-a", key="oauth")),
+            ("vm_placement", self._lane("codex-oauth-vm", agent="codex", account_lane="codex", placement="vm_pro", key="oauth")),
+            ("missing_placement", {k: v for k, v in self._lane("codex-oauth-no-place").items() if k != "placement"}),
+        )
+        for label, bad_lane in illegal_cases:
+            with self.subTest(case=label):
+                lanes_cfg = {
+                    "lanes": [
+                        self._lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", key="gateway"),
+                        bad_lane,
+                    ]
+                }
+                self.assertIsNone(keyallow.extract_lane_keys(lanes_cfg))
+
+    def test_extract_lane_keys_skips_forbidden_oauth_row(self):
+        lanes_cfg = {
+            "lanes": [
+                self._lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", key="gateway"),
+                self._lane("forbidden-oauth-remote", agent="claude", account_lane="claude", placement="remote-a", key="oauth", status="forbidden"),
+            ]
+        }
+        self.assertEqual(keyallow.extract_lane_keys(lanes_cfg), {"codex": ("gateway",)})
+
+
 class TestKeyAllowPublicRepoHygiene(unittest.TestCase):
     """Ensure all W2-4 owned files satisfy public-repo boundary checks."""
 
