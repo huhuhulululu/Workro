@@ -1,0 +1,19 @@
+VERDICT: APPROVE
+NONCE: 469b2cb902fde2b13da891e2
+SHA: a2beac960c10e002c125ac9bd8c4380682c04cce
+No blocking findings.
+Task text compared with the original goal: same conditions, numbers, limits and order; no departure found.
+
+Checked by reading:
+- Proof (src/workro/dispatch.py): the extra question uses empty counts and leaves out full lanes with any applicable cap of 0 (total, plane, placement, lane, host total, host heavy). Only cap rows whose cand is exactly the lane ID or lane ID/model get legal_with_free_seat.
+- Stop (src/workro/rework_writer.py): only the refusal of the last peer question that was asked decides. The seat wait writes no state and exits 20 without the needs_human prefix. Other stops, capacity_exclusion_can_clear and its two uses are unchanged.
+- Only allowed files changed.
+
+Checks run (PYTHONPATH=src, nice -n 15), all OK:
+- All six Verify modules: test_s9_rework_writer_fallback (13), test_s9_rework_family (15), test_rework_claude_first (10), test_s9_host_occupancy (60), test_entry_sweep_outage (66), test_boundary (21).
+- Related modules: test_dispatch, test_s9_peer_writer, test_lane_caps, test_s9_slot_hold, test_local_load, test_local_disk, test_remote_dispatch, test_shadow_route_zero_drift, test_s9_remote_load_route, test_s9_unknown_seat, test_scheduler. test_remote_dispatch was cut off by a 100 s limit at first and passed in 101 s when run again.
+- Not run: the full suite, and the other test files that name the changed functions.
+
+NOTE 1 (src/workro/dispatch.py, implement branch of route_after_dispatch_failures): implement nodes no longer reach the old code that appends a bare lane cap row. Reproduced with a stub router and lane ID a/b: base returns rows a/b/m and a/b, this revision only a/b/m. The old extra row came from splitting the lane ID at the first slash. Reason and cap row stay, so waiting is the same. By reading route.py, the real router always gives a cap row for a lane refused only by a cap, so no lost wait was found.
+NOTE 2 (same place): the proof looks only at the one candidate the router ranks first. If that lane is blocked only by the counts of this run and is not full in the shared seats, another full legal lane is not marked and the run stops for a person. This follows WANTED 1 and 2 as written; not reproduced.
+NOTE 3 (tests/test_s9_host_occupancy.py): the three remote host load cases do not assert that a cap row is present. The router names the host load first there, so they do not separate this rule from one that trusts any cap row. The local cases do.
