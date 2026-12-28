@@ -17,9 +17,10 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
+from .model_lineage import infer_family_from_model
 from .policy import read_config_object
 from .vm_keyscan import MIN_KEY_BYTES
 
@@ -27,6 +28,31 @@ PathLikeStr = Union[str, os.PathLike]
 
 DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
 MAX_TARBALL_TIMEOUT_S: float = 300.0
+
+VM_WRITER_IDENTITY_MISSING: str = "vm_writer_identity_missing"
+VM_WRITER_IDENTITY_MISMATCH: str = "vm_writer_identity_mismatch"
+VM_WRITER_MODEL_NOT_ALLOWED: str = "vm_writer_model_not_allowed"
+
+_VALID_WRITER_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
+_FORBIDDEN_MODEL_ALIASES = frozenset({"auto", "fast", "default", "inherit"})
+_WRITER_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$")
+_VENDOR_PREFIX_TO_FAMILY: Dict[str, str] = {
+    "openai": "openai",
+    "codex": "openai",
+    "anthropic": "anthropic",
+    "claude": "anthropic",
+    "google": "google",
+    "gemini": "google",
+    "xai": "xai",
+    "x-ai": "xai",
+    "grok": "xai",
+    "cursor": "cursor",
+}
+_EXECUTION_EVENT_TYPES = frozenset({"assistant", "result", "response"})
+
+
+class _JsonPairs(list):
+    """Distinct list wrapper for JSON object key/value pairs preserving duplicate keys."""
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _MAX_SYMLINK_TARGET_BYTES = 65536
@@ -64,6 +90,74 @@ class VMWriterConfig(NamedTuple):
     image: str
 
 
+def normalize_vm_writer_family(family: Any) -> Optional[str]:
+    """Return canonical lowercase family name or None when invalid/unknown."""
+    if type(family) is not str:
+        return None
+    cleaned = family.strip().lower()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return None
+    return cleaned if cleaned in _VALID_WRITER_FAMILIES else None
+
+
+def _has_conflicting_vendor_prefix(model: Any) -> bool:
+    """Return True when a slash-prefixed model has a vendor segment conflicting with model family."""
+    if type(model) is not str:
+        return False
+    raw = model.strip()
+    if not raw or "/" not in raw or not _WRITER_MODEL_RE.fullmatch(raw):
+        return False
+    parts = raw.lower().split("/")
+    if any(not part for part in parts):
+        return False
+    vendor_families = [
+        _VENDOR_PREFIX_TO_FAMILY[part]
+        for part in parts[:-1]
+        if part in _VENDOR_PREFIX_TO_FAMILY
+    ]
+    if not vendor_families:
+        return False
+    if len(set(vendor_families)) > 1:
+        return True
+    tail_family = infer_family_from_model(parts[-1])
+    return tail_family is not None and tail_family != vendor_families[0]
+
+
+def normalize_vm_writer_model(model: Any) -> Optional[str]:
+    """Normalize a VM writer model ID with canonical single leading vendor-prefix stripping.
+
+    Rejects empty/control/whitespace tokens, forbidden aliases (auto/fast/default/inherit),
+    empty path segments, and conflicting vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``).
+    """
+    if type(model) is not str:
+        return None
+    raw = model.strip()
+    if not raw or not _WRITER_MODEL_RE.fullmatch(raw):
+        return None
+    lowered = raw.lower()
+    if lowered in _FORBIDDEN_MODEL_ALIASES:
+        return None
+    if "/" not in lowered:
+        return lowered
+    parts = lowered.split("/")
+    if any(not part for part in parts):
+        return None
+    if parts[-1] in _FORBIDDEN_MODEL_ALIASES:
+        return None
+    if _has_conflicting_vendor_prefix(lowered):
+        return None
+    if len(parts) == 2 and parts[0] in _VENDOR_PREFIX_TO_FAMILY:
+        prefix_family = _VENDOR_PREFIX_TO_FAMILY[parts[0]]
+        bare = parts[1]
+        if not _WRITER_MODEL_RE.fullmatch(bare):
+            return None
+        bare_family = infer_family_from_model(bare)
+        if bare_family is not None:
+            return bare if bare_family == prefix_family else None
+        return f"{prefix_family}/{bare}"
+    return lowered
+
+
 def _valid_writer_url(value: str) -> bool:
     url = urlsplit(value)
     if (url.scheme != "https" or not url.hostname or url.username is not None
@@ -76,27 +170,465 @@ def _valid_writer_url(value: str) -> bool:
                for label in url.hostname.split("."))
 
 
-def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
+def _read_allowed_models(cfg: VMWriterConfig, key_stat: os.stat_result) -> Optional[List[str]]:
     """Read the sibling cache as one model per line or a JSON list of names."""
     path = cfg.key_file + ".models"
     cache_stat = os.lstat(path)
     if not stat.S_ISREG(cache_stat.st_mode) or os.path.samestat(cache_stat, key_stat):
-        return False
+        return None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         if not os.path.samestat(os.fstat(fd), cache_stat):
-            return False
+            return None
         data = stream.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
-        return False
+        return None
     text = data.decode("utf-8")
     if text.lstrip().startswith(("[", "{")):
         models = json.loads(text)
-        return isinstance(models, list) and all(type(m) is str for m in models) and cfg.model in models
-    return cfg.model in text.splitlines()
+        if not (isinstance(models, list) and all(type(m) is str for m in models)):
+            return None
+        return list(models)
+    return text.splitlines()
 
 
-def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWriterConfig:
+def _resolve_config_model_in_allowlist(
+    cfg_model: str,
+    allowed_models: Sequence[str],
+) -> Optional[str]:
+    """Return the matching allowlist entry for cfg.model, or None if not allowed.
+
+    Rejects spoofed cross-family vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``)
+    even if present verbatim, prefers an exact allowlist match, and falls back to
+    canonical (model, family) equivalence for known gateway prefixes (e.g.
+    ``codex/gpt-6.3-astra`` vs ``gpt-6.3-astra``).
+    """
+    if type(cfg_model) is not str or not cfg_model or cfg_model != cfg_model.strip():
+        return None
+    if _has_conflicting_vendor_prefix(cfg_model):
+        return None
+    if cfg_model in allowed_models:
+        return cfg_model
+    norm_cfg = normalize_vm_writer_model(cfg_model)
+    cfg_family = infer_family_from_model(cfg_model)
+    if norm_cfg is None or cfg_family is None:
+        return None
+    for candidate in allowed_models:
+        if type(candidate) is not str or not candidate or candidate != candidate.strip():
+            continue
+        if not _WRITER_MODEL_RE.fullmatch(candidate):
+            continue
+        if normalize_vm_writer_model(candidate) == norm_cfg and infer_family_from_model(candidate) == cfg_family:
+            return candidate
+    return None
+
+
+def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
+    models = _read_allowed_models(cfg, key_stat)
+    return models is not None and _resolve_config_model_in_allowlist(cfg.model, models) is not None
+
+
+def resolve_vm_writer_model(
+    cfg: VMWriterConfig,
+    expected_model: Optional[str],
+    expected_family: Optional[str] = None,
+    *,
+    allowed_models: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve router-selected model/family against the `.models` allowlist.
+
+    Returns ``(launch_model, None)`` selecting the exact allowlisted model string
+    that canonically matches ``expected_model`` (preferring an exact string match),
+    or ``(None, reason_code)`` when the expected identity is missing, inconsistent,
+    or not servable by the configured allowlist.
+    """
+    if type(expected_model) is not str or not expected_model.strip():
+        return None, VM_WRITER_IDENTITY_MISSING
+    raw_expected = expected_model.strip()
+    norm_expected = normalize_vm_writer_model(raw_expected)
+    if norm_expected is None:
+        if _has_conflicting_vendor_prefix(raw_expected):
+            return None, VM_WRITER_IDENTITY_MISMATCH
+        return None, VM_WRITER_IDENTITY_MISSING
+    inferred_family = infer_family_from_model(raw_expected)
+    if inferred_family is None:
+        return None, VM_WRITER_IDENTITY_MISSING
+    if expected_family is not None:
+        norm_family = normalize_vm_writer_family(expected_family)
+        if norm_family is None:
+            return None, VM_WRITER_IDENTITY_MISSING
+        if norm_family != inferred_family:
+            return None, VM_WRITER_IDENTITY_MISMATCH
+    else:
+        norm_family = inferred_family
+
+    models: Optional[Sequence[str]] = allowed_models
+    if models is None:
+        try:
+            key_stat = os.lstat(cfg.key_file)
+            models = _read_allowed_models(cfg, key_stat)
+        except (ValueError, OSError, RecursionError):
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+    if models is None:
+        return None, VM_WRITER_MODEL_NOT_ALLOWED
+
+    canonical_match: Optional[str] = None
+    for candidate in models:
+        if type(candidate) is not str or not candidate or candidate != candidate.strip():
+            continue
+        if not _WRITER_MODEL_RE.fullmatch(candidate):
+            continue
+        if normalize_vm_writer_model(candidate) != norm_expected:
+            continue
+        if infer_family_from_model(candidate) != norm_family:
+            continue
+        if candidate == raw_expected:
+            return candidate, None
+        if canonical_match is None:
+            canonical_match = candidate
+    if canonical_match is not None:
+        return canonical_match, None
+    return None, VM_WRITER_MODEL_NOT_ALLOWED
+
+
+def build_vm_writer_launch_argv(
+    cli_path: str,
+    cfg: VMWriterConfig,
+    max_turns: str,
+    *,
+    json_output: bool = False,
+) -> List[str]:
+    """Build the VM writer CLI invocation argv using ``cfg.model``."""
+    argv = [
+        cli_path,
+        "-p",
+        "--model",
+        cfg.model,
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--max-turns",
+        str(max_turns),
+        "--permission-mode",
+        "acceptEdits",
+        "--no-session-persistence",
+    ]
+    if json_output:
+        argv.extend(["--output-format", "stream-json", "--verbose"])
+    return argv
+
+
+def verify_vm_writer_identity(
+    *,
+    expected_model: Any,
+    expected_family: Any,
+    actual_model: Any,
+    actual_family: Any,
+) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
+    """Strictly verify actual VM writer (model, family) against routed expectations.
+
+    Returns ``(ok, reason_code, canon_actual_model, canon_actual_family)``.
+    Never fabricates or falls back to expected values; fails closed with
+    ``vm_writer_identity_missing`` or ``vm_writer_identity_mismatch``.
+    """
+    if type(expected_model) is not str or not expected_model.strip():
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    if type(expected_family) is not str or not expected_family.strip():
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    exp_family = normalize_vm_writer_family(expected_family)
+    if exp_family is None:
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    exp_model = normalize_vm_writer_model(expected_model)
+    if exp_model is None:
+        if _has_conflicting_vendor_prefix(expected_model):
+            return False, VM_WRITER_IDENTITY_MISMATCH, None, None
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    exp_inferred = infer_family_from_model(expected_model)
+    if exp_inferred is None:
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    if exp_inferred != exp_family:
+        return False, VM_WRITER_IDENTITY_MISMATCH, None, None
+
+    if type(actual_model) is not str or not actual_model.strip():
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    if type(actual_family) is not str or not actual_family.strip():
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    act_family = normalize_vm_writer_family(actual_family)
+    act_model = normalize_vm_writer_model(actual_model)
+    if act_model is None:
+        if _has_conflicting_vendor_prefix(actual_model):
+            return False, VM_WRITER_IDENTITY_MISMATCH, None, act_family
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    act_inferred = infer_family_from_model(actual_model)
+    if act_family is None or act_inferred is None:
+        return False, VM_WRITER_IDENTITY_MISSING, None, None
+    if act_family != act_inferred:
+        return False, VM_WRITER_IDENTITY_MISMATCH, act_model, act_inferred
+    if act_model != exp_model or act_family != exp_family:
+        return False, VM_WRITER_IDENTITY_MISMATCH, act_model, act_family
+    return True, None, act_model, act_family
+
+
+def _record_receipt_field(
+    bucket: List[str],
+    value: Any,
+    cap_len: int,
+    overflow: List[bool],
+) -> None:
+    if type(value) is str:
+        cleaned = value.strip()
+        item = cleaned if len(cleaned) <= cap_len else ""
+    else:
+        item = ""
+    if item not in bucket:
+        if len(bucket) < 16:
+            bucket.append(item)
+        else:
+            overflow[0] = True
+
+
+def _extract_all_receipt_fields(
+    obj: _JsonPairs,
+    models: List[str],
+    families: List[str],
+    overflow: List[bool],
+    *,
+    include_top_model: bool,
+    event_type: Optional[str] = None,
+    allow_assistant: bool = False,
+    assistant_seen: Optional[List[bool]] = None,
+    conflict: Optional[List[bool]] = None,
+) -> None:
+    for k, v in obj:
+        if k == "message" and type(v) is _JsonPairs:
+            roles = [mv for mk, mv in v if mk == "role"]
+            has_non_assistant_role = any(r != "assistant" for r in roles)
+            msg_is_assistant = False
+            if allow_assistant:
+                if has_non_assistant_role:
+                    if (event_type == "assistant" or len(roles) > 1) and conflict is not None:
+                        conflict[0] = True
+                elif event_type == "assistant" or len(roles) > 0:
+                    msg_is_assistant = True
+            for mk, mv in v:
+                if mk in ("actual_model", "served_model", "model"):
+                    _record_receipt_field(models, mv, 256, overflow)
+                    if (
+                        mk == "model"
+                        and msg_is_assistant
+                        and assistant_seen is not None
+                        and type(mv) is str
+                        and 0 < len(mv.strip()) <= 256
+                    ):
+                        assistant_seen[0] = True
+                elif mk in ("actual_family", "family"):
+                    _record_receipt_field(families, mv, 64, overflow)
+        elif k == "modelUsage" and type(v) is _JsonPairs:
+            for uk, _uv in v:
+                _record_receipt_field(models, uk, 256, overflow)
+        elif k in ("actual_model", "served_model"):
+            _record_receipt_field(models, v, 256, overflow)
+        elif include_top_model and k == "model":
+            _record_receipt_field(models, v, 256, overflow)
+        elif k in ("actual_family", "family"):
+            _record_receipt_field(families, v, 64, overflow)
+
+
+def _extract_receipt_fields_from_pairs(
+    obj: Any,
+    models: List[str],
+    families: List[str],
+    overflow: List[bool],
+    conflict: List[bool],
+    assistant_seen: List[bool],
+) -> None:
+    """Extract execution-outcome identity fields from a parsed _JsonPairs object.
+
+    Preserves duplicate JSON keys, ignores pure system/init or non-execution events,
+    tracks whether at least one assistant event (type=="assistant" or message.role=="assistant")
+    carried a valid gateway message.model, extracts execution evidence even on
+    subtype-without-type objects (e.g. subtype="success") for conflict detection,
+    and marks duplicate/conflicting type keys as fail-closed conflicts rather than dropping them.
+    """
+    if type(obj) is not _JsonPairs:
+        return
+    types = [v for k, v in obj if k == "type"]
+    subtypes = [v for k, v in obj if k == "subtype"]
+    has_init = any(s == "init" for s in subtypes)
+    has_exec_field = any(
+        k in ("actual_model", "served_model")
+        or (k == "modelUsage" and type(v) is _JsonPairs and len(v) > 0)
+        or (
+            k == "message"
+            and type(v) is _JsonPairs
+            and any(mk in ("actual_model", "served_model", "model") for mk, _mv in v)
+        )
+        for k, v in obj
+    )
+    if types:
+        if len(types) == 1 and types[0] == "system" and not has_exec_field:
+            return
+        if len(types) > 1:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+            return
+        event_type = types[0]
+        if type(event_type) is str and event_type in _EXECUTION_EVENT_TYPES:
+            if has_init:
+                if has_exec_field:
+                    conflict[0] = True
+                    _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+                return
+            _extract_all_receipt_fields(
+                obj,
+                models,
+                families,
+                overflow,
+                include_top_model=event_type in ("result", "response"),
+                event_type=event_type,
+                allow_assistant=(event_type in ("assistant", "response")),
+                assistant_seen=assistant_seen,
+                conflict=conflict,
+            )
+            return
+        if has_exec_field:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+        return
+    if has_init:
+        if has_exec_field:
+            conflict[0] = True
+            _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
+        return
+    if not has_exec_field:
+        return
+    _extract_all_receipt_fields(
+        obj,
+        models,
+        families,
+        overflow,
+        include_top_model=False,
+        event_type=None,
+        allow_assistant=(not subtypes),
+        assistant_seen=assistant_seen,
+        conflict=conflict,
+    )
+
+
+def extract_vm_writer_receipt_identity(
+    raw_output: Union[str, bytes],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Extract raw observed execution model/family values from JSON or NDJSON writer output.
+
+    Uses ``object_pairs_hook`` so duplicate JSON keys are never silently overwritten,
+    ignores pure ``system``/``init`` and unstructured diagnostic text, requires at least
+    one assistant event (``type == "assistant"`` or ``message.role == "assistant"``) with
+    a valid gateway ``message.model`` before identity can pass (never accepting
+    ``result.modelUsage`` or top-level ``result.model``/``actual_model`` alone), preserves
+    conflict detection across assistant and result/subtype records, and fails closed if any
+    JSON object line is truncated/malformed, overflows, or contains conflicting duplicate keys.
+    """
+    if isinstance(raw_output, (bytes, bytearray)):
+        text = raw_output.decode("utf-8", errors="replace")
+    elif isinstance(raw_output, str):
+        text = raw_output
+    else:
+        return (), ()
+    models: List[str] = []
+    families: List[str] = []
+    overflow: List[bool] = [False]
+    conflict: List[bool] = [False]
+    assistant_seen: List[bool] = [False]
+    bad_json_line = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        if not line.endswith("}"):
+            bad_json_line = True
+            continue
+        try:
+            obj = json.loads(line, object_pairs_hook=_JsonPairs)
+        except (ValueError, RecursionError):
+            bad_json_line = True
+            continue
+        _extract_receipt_fields_from_pairs(obj, models, families, overflow, conflict, assistant_seen)
+    if bad_json_line:
+        stripped = text.strip()
+        parsed_single = False
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                doc = json.loads(stripped, object_pairs_hook=_JsonPairs)
+            except (ValueError, RecursionError):
+                doc = None
+            if type(doc) is _JsonPairs:
+                models.clear()
+                families.clear()
+                overflow[0] = False
+                conflict[0] = False
+                assistant_seen[0] = False
+                _extract_receipt_fields_from_pairs(doc, models, families, overflow, conflict, assistant_seen)
+                parsed_single = True
+        if not parsed_single:
+            return (), ()
+    if overflow[0]:
+        return (), ()
+    if conflict[0] or not assistant_seen[0]:
+        _, _, err = resolve_vm_writer_observed_identity(models, families)
+        if err is None:
+            return (), ()
+    return tuple(models), tuple(families)
+
+
+def resolve_vm_writer_observed_identity(
+    observed_models: Sequence[Any],
+    observed_families: Sequence[Any] = (),
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Collapse observed model/family receipt values into one verified pair or a fail-closed reason."""
+    if not observed_models:
+        return None, None, VM_WRITER_IDENTITY_MISSING
+    canon_models: List[str] = []
+    inferred_families: List[str] = []
+    for raw_model in observed_models:
+        if type(raw_model) is not str or not raw_model.strip():
+            return None, None, VM_WRITER_IDENTITY_MISSING
+        norm_model = normalize_vm_writer_model(raw_model)
+        if norm_model is None:
+            if _has_conflicting_vendor_prefix(raw_model):
+                return None, None, VM_WRITER_IDENTITY_MISMATCH
+            return None, None, VM_WRITER_IDENTITY_MISSING
+        inferred = infer_family_from_model(raw_model)
+        if inferred is None:
+            return None, None, VM_WRITER_IDENTITY_MISSING
+        if norm_model not in canon_models:
+            canon_models.append(norm_model)
+        if inferred not in inferred_families:
+            inferred_families.append(inferred)
+    if len(canon_models) != 1 or len(inferred_families) != 1:
+        return None, None, VM_WRITER_IDENTITY_MISMATCH
+    canon_model = canon_models[0]
+    inferred_family = inferred_families[0]
+
+    if observed_families:
+        for raw_family in observed_families:
+            if type(raw_family) is not str or not raw_family.strip():
+                return None, None, VM_WRITER_IDENTITY_MISSING
+            norm_family = normalize_vm_writer_family(raw_family)
+            if norm_family is None:
+                return None, None, VM_WRITER_IDENTITY_MISSING
+            if norm_family != inferred_family:
+                return canon_model, inferred_family, VM_WRITER_IDENTITY_MISMATCH
+    return canon_model, inferred_family, None
+
+
+def load_vm_writer_config(
+    config_dir: Path,
+    repo: Optional[str] = None,
+    *,
+    expected_model: Optional[str] = None,
+    expected_family: Optional[str] = None,
+    require_expected: bool = False,
+) -> VMWriterConfig:
     """Check operator policy and file metadata without opening the credential."""
     # The adapter imports this loader, so defer importing its image validator.
     from .vm_adapter import valid_vm_image
@@ -117,7 +649,7 @@ def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWri
             raise ValueError
         cfg = VMWriterConfig(**doc)
         if (not _valid_writer_url(cfg.gateway_base_url)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*", cfg.model)
+                or not _WRITER_MODEL_RE.fullmatch(cfg.model)
                 or not re.fullmatch(r"[0-9a-fA-F]{1,64}", cfg.claude_sha256_prefix)):
             raise ValueError
     except (ValueError, OSError, RuntimeError):
@@ -137,11 +669,30 @@ def load_vm_writer_config(config_dir: Path, repo: Optional[str] = None) -> VMWri
     except (ValueError, OSError, RuntimeError):
         raise ValueError("vm_writer_key_invalid") from None
     try:
-        if not _model_allowed(cfg, st):
+        allowed_models = _read_allowed_models(cfg, st)
+        resolved_cfg_model = (
+            _resolve_config_model_in_allowlist(cfg.model, allowed_models)
+            if allowed_models is not None
+            else None
+        )
+        if resolved_cfg_model is None:
             raise ValueError
     except (ValueError, OSError, RecursionError):
-        raise ValueError("vm_writer_model_not_allowed") from None
-    return cfg
+        raise ValueError(VM_WRITER_MODEL_NOT_ALLOWED) from None
+    if require_expected or expected_model is not None or expected_family is not None:
+        if require_expected and (type(expected_family) is not str or not expected_family.strip()):
+            raise ValueError(VM_WRITER_IDENTITY_MISSING)
+        launch_model, err = resolve_vm_writer_model(
+            cfg,
+            expected_model,
+            expected_family,
+            allowed_models=allowed_models,
+        )
+        if err is not None or launch_model is None:
+            raise ValueError(err or VM_WRITER_MODEL_NOT_ALLOWED)
+        return cfg._replace(model=launch_model)
+    return cfg._replace(model=resolved_cfg_model)
+
 
 
 def _heredoc_delim(index: int, cmd: str) -> str:

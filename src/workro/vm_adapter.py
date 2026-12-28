@@ -41,9 +41,17 @@ from .lane_contract import (
     validate_lease,
     validate_receipt,
 )
+from .model_lineage import infer_family_from_model
 from .policy import read_config_object, resolve_config_dir
 from .schema import unique_object
-from .vm_writer_cmd import load_vm_writer_config
+from .vm_writer_cmd import (
+    VM_WRITER_IDENTITY_MISMATCH,
+    VM_WRITER_IDENTITY_MISSING,
+    load_vm_writer_config,
+    normalize_vm_writer_family,
+    normalize_vm_writer_model,
+    verify_vm_writer_identity,
+)
 
 DEFAULT_LONG_RUNNING_RULES = MappingProxyType({
     "min_minutes": 15,
@@ -104,6 +112,8 @@ class RunResult:
     raw_rc: Optional[int] = None
     http_status: Optional[int] = None
     ambiguous: bool = False
+    actual_model: Optional[str] = None
+    actual_family: Optional[str] = None
 
 
 def _clean_token(v, allow_dash=False):
@@ -545,7 +555,8 @@ def _validate_run_output(doc):
     if any(doc.get(k) is not None and type(doc.get(k)) is not bool
            for k in ("timed_out", "oom_killed", "truncated", "invalid_utf8", "ambiguous")):
         return None
-    if any(doc.get(k) is not None and type(doc.get(k)) is not str for k in ("stdout", "stderr", "error", "reason")):
+    if any(doc.get(k) is not None and type(doc.get(k)) is not str
+           for k in ("stdout", "stderr", "error", "reason", "actual_model", "actual_family")):
         return None
     return doc
 
@@ -583,6 +594,8 @@ def _map_run_result(rc, doc, *, fail_reason=None):
         "raw_rc": doc.get("raw_rc") if doc.get("raw_rc") is not None else rc,
         "http_status": doc.get("http_status"),
         "ambiguous": bool(doc.get("ambiguous", False)),
+        "actual_model": doc.get("actual_model"),
+        "actual_family": doc.get("actual_family"),
     }
 
     def _build(status, **overrides):
@@ -884,6 +897,8 @@ class VMWriterResult:
     released: bool = False
     detail: str = ""
     review_output: Optional[str] = field(default=None, repr=False)
+    actual_model: Optional[str] = None
+    actual_family: Optional[str] = None
 
 
 class _VMSigtermInterrupt(BaseException):
@@ -1841,6 +1856,47 @@ def _extract_vm_patch_b64_from_stdout(stdout: str) -> Tuple[Optional[str], bool]
     return value, False
 
 
+def _models_canonically_agree(left: Any, right: Any) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
+    norm_l = normalize_vm_writer_model(left)
+    norm_r = normalize_vm_writer_model(right)
+    fam_l = infer_family_from_model(left)
+    fam_r = infer_family_from_model(right)
+    if norm_l is not None and norm_r is not None and fam_l is not None and fam_r is not None:
+        return norm_l == norm_r and fam_l == fam_r
+    return left == right
+
+
+def _families_canonically_agree(left: Any, right: Any) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
+    norm_l = normalize_vm_writer_family(left)
+    norm_r = normalize_vm_writer_family(right)
+    if norm_l is not None and norm_r is not None:
+        return norm_l == norm_r
+    return left.strip().lower() == right.strip().lower()
+
+
+def _extract_vm_writer_identity(
+    run_res: RunResult,
+    stdout_doc: Optional[Dict[str, Any]],
+) -> Tuple[Any, Any, bool]:
+    """Extract (raw_actual_model, raw_actual_family, conflict) strictly from run output."""
+    top_model = run_res.actual_model
+    top_family = run_res.actual_family
+    doc_model = stdout_doc.get("actual_model") if isinstance(stdout_doc, dict) else None
+    doc_family = stdout_doc.get("actual_family") if isinstance(stdout_doc, dict) else None
+    conflict = False
+    if top_model is not None and doc_model is not None and not _models_canonically_agree(top_model, doc_model):
+        conflict = True
+    if top_family is not None and doc_family is not None and not _families_canonically_agree(top_family, doc_family):
+        conflict = True
+    raw_model = top_model if top_model is not None else doc_model
+    raw_family = top_family if top_family is not None else doc_family
+    return raw_model, raw_family, conflict
+
+
 def vm_accept_sha(value):
     return (value.lower() if isinstance(value, str) and _HEX40_RE.fullmatch(value)
             and value.strip("0") else None)
@@ -1996,6 +2052,9 @@ class VMWriterAdapter:
         provider: Optional[str] = None,
         push_credential=None,
         credential_repo_roots: Sequence[str] = (),
+        expected_model: Optional[str] = None,
+        expected_family: Optional[str] = None,
+        require_identity: bool = False,
     ) -> VMWriterResult:
         attempt_err = validate_attempt(attempt)
         if attempt_err is not None:
@@ -2016,6 +2075,7 @@ class VMWriterAdapter:
         stage = None
         released = False
         kind = task.get("type") if isinstance(task, Mapping) else None
+        enforce_identity = bool(require_identity or expected_model is not None or expected_family is not None)
 
         def _make_res(status: str, reason: str, **kw: Any) -> VMWriterResult:
             return VMWriterResult(
@@ -2083,12 +2143,31 @@ class VMWriterAdapter:
                 return _make_res("refused", runtime_err, fallthrough=True)
 
             common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
-            acquire_args = list(common_args)
+            eff_expected_family = expected_family
             if kind != "review":
                 try:
-                    load_vm_writer_config(self.lease_adapter.config_dir, self.lease_adapter._child_env.get("PROVIDER_REPO"))
+                    load_vm_writer_config(
+                        self.lease_adapter.config_dir,
+                        self.lease_adapter._child_env.get("PROVIDER_REPO"),
+                        expected_model=expected_model,
+                        expected_family=expected_family,
+                        require_expected=enforce_identity,
+                    )
                 except ValueError as exc:
                     return _make_res("refused", str(exc), fallthrough=True)
+            if enforce_identity:
+                if type(expected_model) is not str or not expected_model.strip():
+                    return _make_res("refused", VM_WRITER_IDENTITY_MISSING, fallthrough=True)
+                if eff_expected_family is None:
+                    eff_expected_family = infer_family_from_model(expected_model)
+                if type(eff_expected_family) is not str or not eff_expected_family.strip():
+                    return _make_res("refused", VM_WRITER_IDENTITY_MISSING, fallthrough=True)
+                common_args.extend([
+                    "--expected-model", expected_model.strip(),
+                    "--expected-family", eff_expected_family.strip().lower(),
+                ])
+            acquire_args = list(common_args)
+            if kind != "review":
                 acquire_args.append("--vm-writer")
             if max_runtime_s is not None:
                 acquire_args.extend(["--max-runtime-s", str(max_runtime_s)])
@@ -2150,7 +2229,12 @@ class VMWriterAdapter:
                 return _make_res("timeout", run_res.error or "deadline_exceeded", fallthrough=True)
             if run_res.status != "exited" or run_res.exit_code != 0:
                 _release_lease_bounded()
-                return _make_res("failed", run_res.error or f"writer_exit_{run_res.exit_code}")
+                return _make_res(
+                    "failed",
+                    run_res.error or f"writer_exit_{run_res.exit_code}",
+                    actual_model=run_res.actual_model,
+                    actual_family=run_res.actual_family,
+                )
 
             if self.breaker is not None:
                 self.breaker.record_provider_rc(0, now=int(now_fn()))
@@ -2160,15 +2244,25 @@ class VMWriterAdapter:
                 return _make_res("reviewed", "ok", review_output=run_res.stdout)
             scanned_tree = None
             out_bundle = out_patch = out_patch_b64 = None
+            stdout_doc: Optional[Dict[str, Any]] = None
             if kind == "implement":
                 proof = _decode_json_object(run_res.stdout.encode("utf-8"))
-                if (not proof or set(proof) != {"scanned_tree"} or not vm_accept_sha(proof["scanned_tree"])
+                allowed_proof_keys = {"scanned_tree", "actual_model", "actual_family"}
+                if (not proof or "scanned_tree" not in proof or not set(proof).issubset(allowed_proof_keys)
+                        or not vm_accept_sha(proof["scanned_tree"])
                         or run_res.stderr or run_res.truncated or run_res.invalid_utf8
                         or run_res.raw_rc not in (None, 0) or run_res.signal is not None):
                     _release_lease_bounded()
                     return _make_res("failed", "vm_writer_scan_unconfirmed")
+                if not enforce_identity:
+                    for id_key in ("actual_model", "actual_family"):
+                        if id_key in proof and proof[id_key] is not None and type(proof[id_key]) is not str:
+                            _release_lease_bounded()
+                            return _make_res("failed", "vm_writer_scan_unconfirmed")
+                stdout_doc = proof
                 scanned_tree = (stage, proof["scanned_tree"])
             else:
+                stdout_doc = _decode_json_object(run_res.stdout.encode("utf-8")) if run_res.stdout else None
                 out_bundle, out_patch = _extract_vm_artifact_from_stdout(run_res.stdout)
                 out_patch_b64, out_malformed = _extract_vm_patch_b64_from_stdout(run_res.stdout)
                 if out_malformed:
@@ -2177,10 +2271,46 @@ class VMWriterAdapter:
                 if on_submit is not None and out_bundle is not None:
                     _release_lease_bounded()
                     return _make_res("failed", "vm_bundle_path_forbidden")
+
+            raw_actual_model, raw_actual_family, identity_conflict = _extract_vm_writer_identity(run_res, stdout_doc)
+            verified_model: Optional[str] = None
+            verified_family: Optional[str] = None
+            if enforce_identity:
+                if identity_conflict:
+                    _release_lease_bounded()
+                    return _make_res(
+                        "failed",
+                        VM_WRITER_IDENTITY_MISMATCH,
+                        actual_model=raw_actual_model if type(raw_actual_model) is str else None,
+                        actual_family=raw_actual_family if type(raw_actual_family) is str else None,
+                    )
+                id_ok, id_reason, verified_model, verified_family = verify_vm_writer_identity(
+                    expected_model=expected_model,
+                    expected_family=eff_expected_family,
+                    actual_model=raw_actual_model,
+                    actual_family=raw_actual_family,
+                )
+                if not id_ok:
+                    _release_lease_bounded()
+                    return _make_res(
+                        "failed",
+                        id_reason or VM_WRITER_IDENTITY_MISSING,
+                        actual_model=verified_model,
+                        actual_family=verified_family,
+                    )
+            elif not identity_conflict:
+                if type(raw_actual_model) is str and raw_actual_model.strip():
+                    verified_model = raw_actual_model.strip()
+                if type(raw_actual_family) is str and raw_actual_family.strip():
+                    verified_family = raw_actual_family.strip()
+
             rem = attempt.deadline - float(now_fn())
             if rem <= 0:
                 _release_lease_bounded()
-                return _make_res("timeout", "deadline_exceeded", fallthrough=True)
+                return _make_res(
+                    "timeout", "deadline_exceeded", fallthrough=True,
+                    actual_model=verified_model, actual_family=verified_family,
+                )
 
             delivery = export_and_push_vm_commit(
                 base_repo=base_repo, base_sha=attempt.base_sha, branch_out=branch_out, push_url=push_url,
@@ -2195,7 +2325,10 @@ class VMWriterAdapter:
             finished_at = float(now_fn())
             if finished_at > attempt.deadline:
                 _release_lease_bounded()
-                return _make_res("timeout", "deadline_exceeded", fallthrough=True, delivery=delivery)
+                return _make_res(
+                    "timeout", "deadline_exceeded", fallthrough=True, delivery=delivery,
+                    actual_model=verified_model, actual_family=verified_family,
+                )
             clamped_finish = max(attempt.started_at, finished_at)
             if not delivery.ok or not delivery.sha:
                 fail_sha = delivery.sha if (delivery.sha and _HEX40_RE.fullmatch(delivery.sha)) else attempt.base_sha
@@ -2205,7 +2338,10 @@ class VMWriterAdapter:
                     branch=branch_out, sha=fail_sha,
                 )
                 _release_lease_bounded()
-                return _make_res("failed", delivery.reason, receipt=fail_receipt, delivery=delivery)
+                return _make_res(
+                    "failed", delivery.reason, receipt=fail_receipt, delivery=delivery,
+                    actual_model=verified_model, actual_family=verified_family,
+                )
 
             receipt = VMWriteReceipt(
                 attempt_token=attempt.attempt_token, kind="write", outcome="succeeded",
@@ -2215,8 +2351,14 @@ class VMWriterAdapter:
             rec_err = validate_receipt(receipt, attempt)
             _release_lease_bounded()
             if rec_err is not None:
-                return _make_res("failed", "invalid_receipt", detail=rec_err, delivery=delivery)
-            return _make_res("succeeded", "ok", receipt=receipt, delivery=delivery)
+                return _make_res(
+                    "failed", "invalid_receipt", detail=rec_err, delivery=delivery,
+                    actual_model=verified_model, actual_family=verified_family,
+                )
+            return _make_res(
+                "succeeded", "ok", receipt=receipt, delivery=delivery,
+                actual_model=verified_model, actual_family=verified_family,
+            )
         except _VMSigtermInterrupt:
             _release_lease_bounded()
             return _make_res("terminated", "sigterm_cleanup", fallthrough=True)
