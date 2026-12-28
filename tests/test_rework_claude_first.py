@@ -20,7 +20,7 @@ CODEX = "gpt-6.2-astra"
 GROK = "grok-4.7"
 COMPOSER = "composer-2"
 EXCLUDE = rework_writer.EXCLUDE_WRITER_FAMILY
-CLAUDE_FLAGS = [flag for family in ("cursor", "google", "openai", "xai") for flag in (EXCLUDE, family)]
+CLAUDE_FLAGS = [flag for family in ("cursor", "deepseek", "google", "openai", "xai") for flag in (EXCLUDE, family)]
 
 
 def _round_events(node, attempt, fence, family, model, *, effort="high", rejected=True, omit_family=False):

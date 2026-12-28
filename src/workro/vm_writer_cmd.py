@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from .model_lineage import infer_family_from_model
 from .policy import read_config_object
+from .types import VALID_FAMILIES
 from .vm_keyscan import MIN_KEY_BYTES
 
 PathLikeStr = Union[str, os.PathLike]
@@ -33,7 +34,7 @@ VM_WRITER_IDENTITY_MISSING: str = "vm_writer_identity_missing"
 VM_WRITER_IDENTITY_MISMATCH: str = "vm_writer_identity_mismatch"
 VM_WRITER_MODEL_NOT_ALLOWED: str = "vm_writer_model_not_allowed"
 
-_VALID_WRITER_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
+_VALID_WRITER_FAMILIES = VALID_FAMILIES
 _FORBIDDEN_MODEL_ALIASES = frozenset({"auto", "fast", "default", "inherit"})
 _WRITER_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$")
 _VENDOR_PREFIX_TO_FAMILY: Dict[str, str] = {
@@ -47,6 +48,10 @@ _VENDOR_PREFIX_TO_FAMILY: Dict[str, str] = {
     "x-ai": "xai",
     "grok": "xai",
     "cursor": "cursor",
+    "deepseek": "deepseek",
+}
+_CANONICAL_MODEL_ALIASES: Dict[Tuple[str, str], str] = {
+    ("xai", "grok-4.7-build"): "grok-4.7",
 }
 _EXECUTION_EVENT_TYPES = frozenset({"assistant", "result", "response"})
 
@@ -123,12 +128,8 @@ def _has_conflicting_vendor_prefix(model: Any) -> bool:
     return tail_family is not None and tail_family != vendor_families[0]
 
 
-def normalize_vm_writer_model(model: Any) -> Optional[str]:
-    """Normalize a VM writer model ID with canonical single leading vendor-prefix stripping.
-
-    Rejects empty/control/whitespace tokens, forbidden aliases (auto/fast/default/inherit),
-    empty path segments, and conflicting vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``).
-    """
+def _strip_vm_writer_model(model: Any) -> Optional[str]:
+    """Normalize a VM writer model ID with vendor-prefix stripping, before controlled aliases."""
     if type(model) is not str:
         return None
     raw = model.strip()
@@ -156,6 +157,26 @@ def normalize_vm_writer_model(model: Any) -> Optional[str]:
             return bare if bare_family == prefix_family else None
         return f"{prefix_family}/{bare}"
     return lowered
+
+
+def _canonicalize_vm_writer_model(stripped: str, inferred_family: Optional[str]) -> str:
+    if inferred_family is not None:
+        return _CANONICAL_MODEL_ALIASES.get((inferred_family, stripped), stripped)
+    return stripped
+
+
+def normalize_vm_writer_model(model: Any) -> Optional[str]:
+    """Normalize a VM writer model ID with canonical single leading vendor-prefix stripping
+    and closed controlled alias mapping.
+
+    Rejects empty/control/whitespace tokens, forbidden aliases (auto/fast/default/inherit),
+    empty path segments, and conflicting vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``).
+    """
+    stripped = _strip_vm_writer_model(model)
+    if stripped is None:
+        return None
+    inferred_family = infer_family_from_model(stripped)
+    return _canonicalize_vm_writer_model(stripped, inferred_family)
 
 
 def _valid_writer_url(value: str) -> bool:
@@ -192,6 +213,42 @@ def _read_allowed_models(cfg: VMWriterConfig, key_stat: os.stat_result) -> Optio
     return text.splitlines()
 
 
+def _match_model_in_allowlist(
+    raw_model: str,
+    norm_model: str,
+    norm_family: str,
+    allowed_models: Sequence[str],
+) -> Optional[str]:
+    """Deterministically resolve a model against allowlist: exact > non-aliased > controlled alias."""
+    non_aliased_matches: List[str] = []
+    aliased_matches: List[str] = []
+    for candidate in allowed_models:
+        if type(candidate) is not str or not candidate or candidate != candidate.strip():
+            continue
+        if not _WRITER_MODEL_RE.fullmatch(candidate):
+            continue
+        stripped = _strip_vm_writer_model(candidate)
+        if stripped is None:
+            continue
+        cand_family = infer_family_from_model(candidate)
+        if cand_family != norm_family:
+            continue
+        cand_canon = _canonicalize_vm_writer_model(stripped, cand_family)
+        if cand_canon != norm_model:
+            continue
+        if candidate == raw_model:
+            return candidate
+        if stripped == cand_canon:
+            non_aliased_matches.append(candidate)
+        else:
+            aliased_matches.append(candidate)
+    if non_aliased_matches:
+        return min(non_aliased_matches, key=lambda c: ("/" in c, c))
+    if aliased_matches:
+        return min(aliased_matches, key=lambda c: ("/" in c, c))
+    return None
+
+
 def _resolve_config_model_in_allowlist(
     cfg_model: str,
     allowed_models: Sequence[str],
@@ -199,9 +256,8 @@ def _resolve_config_model_in_allowlist(
     """Return the matching allowlist entry for cfg.model, or None if not allowed.
 
     Rejects spoofed cross-family vendor prefixes (e.g. ``anthropic/gpt-6.3-astra``)
-    even if present verbatim, prefers an exact allowlist match, and falls back to
-    canonical (model, family) equivalence for known gateway prefixes (e.g.
-    ``codex/gpt-6.3-astra`` vs ``gpt-6.3-astra``).
+    even if present verbatim, prefers an exact allowlist match, then non-aliased
+    canonical matches, and finally controlled alias matches.
     """
     if type(cfg_model) is not str or not cfg_model or cfg_model != cfg_model.strip():
         return None
@@ -213,14 +269,7 @@ def _resolve_config_model_in_allowlist(
     cfg_family = infer_family_from_model(cfg_model)
     if norm_cfg is None or cfg_family is None:
         return None
-    for candidate in allowed_models:
-        if type(candidate) is not str or not candidate or candidate != candidate.strip():
-            continue
-        if not _WRITER_MODEL_RE.fullmatch(candidate):
-            continue
-        if normalize_vm_writer_model(candidate) == norm_cfg and infer_family_from_model(candidate) == cfg_family:
-            return candidate
-    return None
+    return _match_model_in_allowlist(cfg_model, norm_cfg, cfg_family, allowed_models)
 
 
 def _model_allowed(cfg: VMWriterConfig, key_stat: os.stat_result) -> bool:
@@ -272,22 +321,9 @@ def resolve_vm_writer_model(
     if models is None:
         return None, VM_WRITER_MODEL_NOT_ALLOWED
 
-    canonical_match: Optional[str] = None
-    for candidate in models:
-        if type(candidate) is not str or not candidate or candidate != candidate.strip():
-            continue
-        if not _WRITER_MODEL_RE.fullmatch(candidate):
-            continue
-        if normalize_vm_writer_model(candidate) != norm_expected:
-            continue
-        if infer_family_from_model(candidate) != norm_family:
-            continue
-        if candidate == raw_expected:
-            return candidate, None
-        if canonical_match is None:
-            canonical_match = candidate
-    if canonical_match is not None:
-        return canonical_match, None
+    matched = _match_model_in_allowlist(raw_expected, norm_expected, norm_family, models)
+    if matched is not None:
+        return matched, None
     return None, VM_WRITER_MODEL_NOT_ALLOWED
 
 

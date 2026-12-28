@@ -206,6 +206,17 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
         self.assertEqual(normalize_vm_writer_model("google/gemini-9-pulse"), "gemini-9-pulse")
         self.assertEqual(normalize_vm_writer_model("gemini/gemini-9-pulse"), "gemini-9-pulse")
         self.assertEqual(normalize_vm_writer_model("cursor/composer-2.5"), "composer-2.5")
+        self.assertEqual(normalize_vm_writer_model("deepseek-v4.1-flash-sg"), "deepseek-v4.1-flash-sg")
+        self.assertEqual(normalize_vm_writer_model("deepseek/deepseek-v4.1-flash-sg"), "deepseek-v4.1-flash-sg")
+        self.assertEqual(normalize_vm_writer_model("grok-4.7-build"), "grok-4.7")
+        self.assertEqual(normalize_vm_writer_model("grok/grok-4.7-build"), "grok-4.7")
+        self.assertEqual(normalize_vm_writer_model("xai/grok-4.7-build"), "grok-4.7")
+        self.assertEqual(normalize_vm_writer_model("x-ai/grok-4.7-build"), "grok-4.7")
+        # Controlled alias applies only after vendor-prefix stripping, never for unknown gateways or non-aliased variants.
+        self.assertEqual(normalize_vm_writer_model("provider-gw/grok-4.7-build"), "provider-gw/grok-4.7-build")
+        self.assertEqual(normalize_vm_writer_model("grok-4.7-fast"), "grok-4.7-fast")
+        self.assertEqual(normalize_vm_writer_model("grok-4.7-mini"), "grok-4.7-mini")
+        self.assertEqual(normalize_vm_writer_model("grok-4.6"), "grok-4.6")
 
         for bad_model in (
             None,
@@ -224,6 +235,9 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
             "grok/gpt-6.3-astra",
             "gemini/gpt-6.3-astra",
             "cursor/gpt-6.3-astra",
+            "deepseek/gpt-6.3-astra",
+            "openai/deepseek-v4.1-flash-sg",
+            "openai/grok-4.7-build",
             "openai//gpt-6.3-astra",
             "gpt-6.3\nastra",
             "gpt-6.3\x00astra",
@@ -232,7 +246,7 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
             with self.subTest(bad_model=bad_model):
                 self.assertIsNone(normalize_vm_writer_model(bad_model))
 
-        for fam in ("openai", "ANTHROPIC", " Google ", "xai", "cursor"):
+        for fam in ("openai", "ANTHROPIC", " Google ", "xai", "cursor", "deepseek"):
             with self.subTest(fam=fam):
                 self.assertEqual(normalize_vm_writer_family(fam), fam.strip().lower())
         for bad_fam in (None, "", "   ", "unknown", "meta", "open\nai", "open\x00ai", 42):
@@ -255,6 +269,10 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
             ("x-ai/grok-7-nova", "xai", "grok-7-nova", "xai", "grok-7-nova", "xai"),
             ("gemini-9-pulse", "google", "google/gemini-9-pulse", "google", "gemini-9-pulse", "google"),
             ("google/gemini-9-pulse", "google", "gemini-9-pulse", "google", "gemini-9-pulse", "google"),
+            ("grok-4.7", "xai", "grok-4.7-build", "xai", "grok-4.7", "xai"),
+            ("grok-4.7", "xai", "grok/grok-4.7-build", "xai", "grok-4.7", "xai"),
+            ("grok-4.7", "xai", "xai/grok-4.7-build", "xai", "grok-4.7", "xai"),
+            ("deepseek-v4.1-flash-sg", "deepseek", "deepseek/deepseek-v4.1-flash-sg", "deepseek", "deepseek-v4.1-flash-sg", "deepseek"),
         )
         for em, ef, am, af, cm, cf in match_cases:
             with self.subTest(expected=(em, ef), actual=(am, af)):
@@ -306,6 +324,29 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
                 ok, reason, _, _ = verify_vm_writer_identity(
                     expected_model="gpt-6.3-astra",
                     expected_family="openai",
+                    actual_model=am,
+                    actual_family=af,
+                )
+                self.assertFalse(ok)
+                self.assertEqual(reason, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Controlled alias negative checks against expected_model="grok-4.7":
+        # reject grok-4.7-fast, grok-4.7-mini, grok-4.6, wrong family, and unknown gateway prefix.
+        for am, af in (
+            ("grok-4.7-fast", "xai"),
+            ("grok/grok-4.7-fast", "xai"),
+            ("grok-4.7-mini", "xai"),
+            ("grok/grok-4.7-mini", "xai"),
+            ("grok-4.6", "xai"),
+            ("grok/grok-4.6", "xai"),
+            ("grok/grok-4.7-build", "openai"),
+            ("openai/grok-4.7-build", "xai"),
+            ("provider-gw/grok-4.7-build", "xai"),
+        ):
+            with self.subTest(grok_mismatch=(am, af)):
+                ok, reason, _, _ = verify_vm_writer_identity(
+                    expected_model="grok-4.7",
+                    expected_family="xai",
                     actual_model=am,
                     actual_family=af,
                 )
@@ -386,9 +427,9 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
         _, _, err = resolve_vm_writer_observed_identity(models, fams)
         self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
 
-        # Real-CLI gateway substitution: assistant message.model returns unknown-family
-        # deepseek-v4.1-flash while result.modelUsage echoes gpt-6.3-astra -> MUST fail closed.
-        sub_unknown = (
+        # Real-CLI gateway substitution: assistant message.model returns deepseek-v4.1-flash
+        # (known canonical family deepseek) while result.modelUsage echoes gpt-6.3-astra -> mismatch.
+        sub_deepseek = (
             json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
             + json.dumps({
                 "type": "assistant",
@@ -400,10 +441,51 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
                 "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
             }) + "\n"
         )
-        models, fams = extract_vm_writer_receipt_identity(sub_unknown)
+        models, fams = extract_vm_writer_receipt_identity(sub_deepseek)
         self.assertEqual(models, ("deepseek-v4.1-flash", "gpt-6.3-astra"))
         _, _, err = resolve_vm_writer_observed_identity(models, fams)
-        self.assertIn(err, (VM_WRITER_IDENTITY_MISSING, VM_WRITER_IDENTITY_MISMATCH))
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Truly unknown family while result.modelUsage echoes requested -> missing.
+        sub_unknown = (
+            json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "mystery-v4.1-flash"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+            }) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(sub_unknown)
+        self.assertEqual(models, ("mystery-v4.1-flash", "gpt-6.3-astra"))
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISSING)
+
+        # Controlled grok-4.7-build alias resolves to ("grok-4.7", "xai") only with assistant_model_seen.
+        grok_alias_stream = (
+            json.dumps({"type": "system", "subtype": "init", "model": "grok/grok-4.7-build"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "model": "grok-4.7-build"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"grok/grok-4.7-build": {"inputTokens": 10, "outputTokens": 5}},
+            }) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(grok_alias_stream)
+        self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("grok-4.7", "xai", None))
+        # Result-only grok/grok-4.7-build without assistant event still fails closed as missing.
+        grok_result_only = json.dumps({
+            "type": "result", "subtype": "success",
+            "modelUsage": {"grok/grok-4.7-build": {"inputTokens": 10}},
+        }) + "\n"
+        models, fams = extract_vm_writer_receipt_identity(grok_result_only)
+        self.assertEqual(resolve_vm_writer_observed_identity(models, fams), (None, None, VM_WRITER_IDENTITY_MISSING))
 
         # Conflicting models in one run must still fail closed with mismatch.
         conflict = json.dumps(
@@ -605,6 +687,54 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
                 ),
                 ("codex/gpt-6.3-astra", None),
             )
+            # Deterministic allowlist precedence: exact > non-aliased > controlled alias.
+            self.assertEqual(
+                resolve_vm_writer_model(
+                    base_cfg,
+                    "grok-4.7",
+                    "xai",
+                    allowed_models=("grok/grok-4.7-build", "xai/grok-4.7", "grok-4.7"),
+                ),
+                ("grok-4.7", None),
+            )
+            for order in (("grok/grok-4.7-build", "xai/grok-4.7"), ("xai/grok-4.7", "grok/grok-4.7-build")):
+                self.assertEqual(
+                    resolve_vm_writer_model(base_cfg, "grok-4.7", "xai", allowed_models=order),
+                    ("xai/grok-4.7", None),
+                )
+            self.assertEqual(
+                resolve_vm_writer_model(
+                    base_cfg,
+                    "grok-4.7",
+                    "xai",
+                    allowed_models=("claude-fable-5-2", "grok/grok-4.7-build"),
+                ),
+                ("grok/grok-4.7-build", None),
+            )
+            for alias_order in (("grok/grok-4.7-build", "grok-4.7-build"), ("grok-4.7-build", "grok/grok-4.7-build")):
+                self.assertEqual(
+                    resolve_vm_writer_model(base_cfg, "grok-4.7", "xai", allowed_models=alias_order),
+                    ("grok-4.7-build", None),
+                )
+            # Non-aliased variants must NOT resolve for grok-4.7.
+            self.assertEqual(
+                resolve_vm_writer_model(
+                    base_cfg,
+                    "grok-4.7",
+                    "xai",
+                    allowed_models=("grok-4.7-fast", "grok-4.7-mini", "grok-4.6"),
+                ),
+                (None, VM_WRITER_MODEL_NOT_ALLOWED),
+            )
+            self.assertEqual(
+                resolve_vm_writer_model(
+                    base_cfg,
+                    "deepseek-v4.1-flash-sg",
+                    "deepseek",
+                    allowed_models=("claude-fable-5-2", "deepseek/deepseek-v4.1-flash-sg"),
+                ),
+                ("deepseek/deepseek-v4.1-flash-sg", None),
+            )
 
             # Gateway-prefixed codex/gpt-6.3-astra in vm-writer.json matches bare allowlist ["gpt-6.3-astra"].
             _write_synthetic_writer_config(
@@ -727,6 +857,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         *,
         model: str = "gpt-6.3-astra",
         family: str = "openai",
+        agent: str = "codex",
         repo: str | None = None,
         attempt_id: int = 1,
     ) -> exec_local.DispatchRecord:
@@ -735,7 +866,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
             task_id="task-1",
             attempt_id=attempt_id,
             lane="instabox-vm",
-            agent="codex",
+            agent=agent,
             model=model,
             effort="high",
             account_handle="acct-a1",
@@ -754,18 +885,26 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         *,
         model: str = "gpt-6.3-astra",
         family: str = "openai",
+        agent: str = "codex",
+        attempt_id: int = 1,
+        ledger: Ledger | None = None,
         cli_behavior: dict | None = None,
         repo: str | None = None,
         verify: list[str] | None = None,
     ):
-        ledger = self._new_ledger()
+        if ledger is None:
+            ledger = self._new_ledger()
+        else:
+            self._reset_bare_refs()
+            (self.provider_state / "calls.jsonl").unlink(missing_ok=True)
+            (self.bin / "cli_observed.json").unlink(missing_ok=True)
         (self.bin / "cli_behavior.json").write_text(
             json.dumps(cli_behavior if cli_behavior is not None else {}),
             encoding="utf-8",
         )
         self.provider_cfg.write_text(json.dumps(self.scenario_doc), encoding="utf-8")
         out_buf, err_buf = io.StringIO(), io.StringIO()
-        rec = self._make_record(model=model, family=family, repo=repo)
+        rec = self._make_record(model=model, family=family, agent=agent, repo=repo, attempt_id=attempt_id)
         handover = {
             "node": rec.node_id,
             "data_level": "normal",
@@ -878,6 +1017,23 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 ),
                 "gpt-6.3-astra",
                 "openai",
+            ),
+            (
+                "grok_controlled_alias_grok_4_7_build_receipt",
+                "grok-4.7",
+                "xai",
+                ("claude-fable-5-2", "grok/grok-4.7-build"),
+                "grok/grok-4.7-build",
+                (
+                    json.dumps({"type": "system", "subtype": "init", "model": "grok/grok-4.7-build"}) + "\n"
+                    + json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "model": "grok/grok-4.7-build"},
+                    }) + "\n"
+                    + json.dumps({"type": "result", "subtype": "success", "modelUsage": {"grok-4.7-build": {"inputTokens": 8}}}) + "\n"
+                ),
+                "grok-4.7",
+                "xai",
             ),
         )
         for label, req_model, req_family, allowlist, expected_cli_model, stdout_text, exp_canon_m, exp_canon_f in cases:
@@ -1030,7 +1186,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 json.dumps({"actual_model": "gpt-6.3-astra", "actual_family": "openai"}) + "\n",
             ),
             (
-                "assistant_unknown_family_deepseek_while_result_echoes_requested",
+                "assistant_unknown_family_mystery_while_result_echoes_requested",
                 json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
                 + json.dumps({
                     "type": "assistant",
@@ -1038,7 +1194,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                         "id": "msg_1",
                         "type": "message",
                         "role": "assistant",
-                        "model": "deepseek-v4.1-flash",
+                        "model": "mystery-v4.1-flash",
                     },
                 }) + "\n"
                 + json.dumps({
@@ -1181,6 +1337,25 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 + '{"type":"assistant","type":"result","modelUsage":{"claude-fable-5-2":{"inputTokens":1}}}\n',
             ),
             (
+                "assistant_known_family_deepseek_while_result_echoes_requested",
+                json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+                + json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "deepseek-v4.1-flash",
+                    },
+                }) + "\n"
+                + json.dumps({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+                }) + "\n",
+            ),
+            (
                 "duplicate_type_keys_same_model_fails_closed",
                 '{"type":"assistant","type":"result","modelUsage":{"gpt-6.3-astra":{"inputTokens":1}}}\n',
             ),
@@ -1241,6 +1416,140 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         self.assertNotIn(key_str, json.dumps(ledger.read_events()))
         for row in rows:
             self.assertNotIn("ANTHROPIC_API_KEY", row["env_keys"])
+
+    def test_grok_4_7_rejects_fast_mini_and_4_6_end_to_end(self) -> None:
+        _write_synthetic_writer_config(
+            self.config_dir,
+            default_model="claude-fable-5-2",
+            allowed_models=("claude-fable-5-2", "grok/grok-4.7-build"),
+            prefix=self.cli_prefix,
+        )
+        for bad_served in ("grok-4.7-fast", "grok-4.7-mini", "grok-4.6"):
+            with self.subTest(bad_served=bad_served):
+                stdout_text = (
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "model": bad_served}}) + "\n"
+                )
+                result, ledger, _, actions, cli_obs, _, _ = self._run_e2e(
+                    model="grok-4.7",
+                    family="xai",
+                    agent="grok",
+                    cli_behavior={"stdout_text": stdout_text},
+                )
+                self.assertIsNotNone(cli_obs)
+                self.assertEqual((result.status, result.reason), ("failed", VM_WRITER_IDENTITY_MISMATCH), result)
+                self.assertEqual(actions[-1], "delete")
+                self._assert_no_push_and_no_completed_receipt(ledger)
+
+    def test_deepseek_agent_vm_on_vm_free_completion_failure_settlement_and_attempt2_retry(self) -> None:
+        from workro import exec_local_config
+
+        self.assertIsNone(remote_dispatch._vm_receipt_writer_agent("deepseek"))
+        _write_synthetic_writer_config(
+            self.config_dir,
+            default_model="claude-fable-5-2",
+            allowed_models=("claude-fable-5-2", "deepseek/deepseek-v4.1-flash-sg"),
+            prefix=self.cli_prefix,
+        )
+        ok_stdout = (
+            json.dumps({"type": "system", "subtype": "init", "model": "deepseek/deepseek-v4.1-flash-sg"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "model": "deepseek/deepseek-v4.1-flash-sg"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"deepseek-v4.1-flash-sg": {"inputTokens": 11, "outputTokens": 4}},
+            }) + "\n"
+        )
+
+        # 1. Completion with agent="vm" on lane="instabox-vm", placement="vm_free":
+        #    receipt keeps agent="vm" and settles cleanly so _count_ledger_submitted_unsettled == 0.
+        res_ok, ledger_ok, _, actions_ok, cli_obs_ok, _, _ = self._run_e2e(
+            model="deepseek-v4.1-flash-sg",
+            family="deepseek",
+            agent="vm",
+            attempt_id=1,
+            cli_behavior={"stdout_text": ok_stdout},
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.reason), ("completed", True, None), res_ok)
+        self.assertIsNotNone(cli_obs_ok)
+        assert cli_obs_ok is not None
+        self.assertEqual(cli_obs_ok["argv"][cli_obs_ok["argv"].index("--model") + 1], "deepseek/deepseek-v4.1-flash-sg")
+        self.assertEqual(actions_ok[-1], "delete")
+        events_ok = ledger_ok.read_events()
+        for ev in events_ok:
+            self.assertEqual(validate_event(ev), ev)
+        submit_ok = next(e for e in events_ok if e["type"] == "submit")
+        receipt_ok = next(e for e in events_ok if e["type"] == "receipt")
+        self.assertEqual((submit_ok["agent"], submit_ok["lane"], submit_ok["placement"], submit_ok["family"]),
+                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+        self.assertEqual((receipt_ok["agent"], receipt_ok["lane"], receipt_ok["placement"], receipt_ok["family"]),
+                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+        pending_ok = {
+            "node": submit_ok["node"], "attempt": submit_ok["attempt"], "lane": submit_ok["placement"],
+            "dispatch_id": submit_ok["sample_ref"], "node_type": submit_ok["node_type"],
+            "fence": submit_ok.get("fence"), "repo": submit_ok.get("repo"), "sha": submit_ok.get("sha"),
+        }
+        self.assertTrue(exec_local_config._is_bound_terminal_receipt(receipt_ok, pending_ok, "task-1"))
+        # Strict guard: agent="vm" on wrong lane or non-VM placement must still be rejected.
+        self.assertFalse(exec_local_config._is_bound_terminal_receipt({**receipt_ok, "lane": "other-vm"}, pending_ok, "task-1"))
+        self.assertFalse(exec_local_config._is_bound_terminal_receipt({**receipt_ok, "placement": "local"}, {**pending_ok, "lane": "local"}, "task-1"))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
+        self.assertEqual(count_inflight_dispatches(events_ok), 0)
+
+        # Attempt-2 retry after settled attempt-1 completion must NOT block with prior_attempt_pending_submit.
+        attempt2_after_ok = self._make_record(model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm", attempt_id=2)
+        self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger_ok, attempt2_after_ok))
+        res_ok2, _, _, actions_ok2, _, _, _ = self._run_e2e(
+            model="deepseek-v4.1-flash-sg",
+            family="deepseek",
+            agent="vm",
+            attempt_id=2,
+            ledger=ledger_ok,
+            cli_behavior={"stdout_text": ok_stdout},
+        )
+        self.assertEqual((res_ok2.status, res_ok2.submitted, res_ok2.reason), ("completed", True, None), res_ok2)
+        self.assertEqual(actions_ok2[-1], "delete")
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
+
+        # 2. Failure with agent="vm" on lane="instabox-vm", placement="vm_free":
+        #    failed receipt settles cleanly (_count_ledger_submitted_unsettled == 0) and attempt-2 retry succeeds.
+        res_fail, ledger_fail, _, actions_fail, _, _, _ = self._run_e2e(
+            model="deepseek-v4.1-flash-sg",
+            family="deepseek",
+            agent="vm",
+            attempt_id=1,
+            cli_behavior={"stdout_text": ok_stdout, "exit_code": 1},
+        )
+        self.assertEqual((res_fail.status, res_fail.reason), ("failed", "vm_writer_failed"), res_fail)
+        self.assertEqual(actions_fail[-1], "delete")
+        events_fail = ledger_fail.read_events()
+        for ev in events_fail:
+            self.assertEqual(validate_event(ev), ev)
+        submit_fail = next(e for e in events_fail if e["type"] == "submit")
+        fail_receipt = next(e for e in events_fail if e["type"] == "receipt" and e["status"] == "failed")
+        self.assertEqual((submit_fail["agent"], submit_fail["lane"], submit_fail["placement"], submit_fail["family"]),
+                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+        self.assertEqual((fail_receipt["agent"], fail_receipt["lane"], fail_receipt["placement"], fail_receipt["family"]),
+                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+        self.assertIn(("worker_release", "released"), [(e["type"], e.get("status")) for e in events_fail])
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_fail), 0)
+        self.assertEqual(count_inflight_dispatches(events_fail), 0)
+
+        attempt2_after_fail = self._make_record(model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm", attempt_id=2)
+        self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger_fail, attempt2_after_fail))
+        res_retry, _, _, actions_retry, _, _, _ = self._run_e2e(
+            model="deepseek-v4.1-flash-sg",
+            family="deepseek",
+            agent="vm",
+            attempt_id=2,
+            ledger=ledger_fail,
+            cli_behavior={"stdout_text": ok_stdout},
+        )
+        self.assertEqual((res_retry.status, res_retry.submitted, res_retry.reason), ("completed", True, None), res_retry)
+        self.assertEqual(actions_retry[-1], "delete")
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_fail), 0)
 
 
 class VMAdapterAndDispatchDefenseInDepthTests(CliFlowMixin, unittest.TestCase):

@@ -883,5 +883,45 @@
       "Routing composer-2.5 high to bounded_fix and implement is an operational extrapolation without retained public benchmark evidence"
     ],
     "status": "unlisted"
+  },
+  {
+    "family": "deepseek",
+    "vendor": "DeepSeek",
+    "model": "deepseek-v4.1-flash-sg",
+    "effort": "high",
+    "positioning": "Unlisted DeepSeek tier with no retained public benchmark evidence; bounded-fix and light diagnosis fit is an operational extrapolation",
+    "best_for": [
+      "bounded_fix",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "review"
+    ],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for deepseek-v4.1-flash-sg high; bounded_fix and diagnose routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
+  },
+  {
+    "family": "deepseek",
+    "vendor": "DeepSeek",
+    "model": "deepseek-v4.1-flash-sg",
+    "effort": "medium",
+    "positioning": "Unlisted mid-effort DeepSeek tier with no retained public benchmark evidence; bounded-fix and light diagnosis fit is an operational extrapolation",
+    "best_for": [
+      "bounded_fix",
+      "diagnose"
+    ],
+    "avoid_for": [
+      "block_impl",
+      "review"
+    ],
+    "evidence": [],
+    "gaps": [
+      "No retained public benchmark evidence for deepseek-v4.1-flash-sg medium; bounded_fix and diagnose routing is an operational extrapolation"
+    ],
+    "status": "unlisted"
   }
 ]

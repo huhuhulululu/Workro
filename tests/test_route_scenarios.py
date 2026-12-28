@@ -27,7 +27,7 @@ NOW = "2026-12-09T12:00:00Z"
 NOW_DT = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
 
 # Bind canonical family tokens from VALID_FAMILIES so no vendor strings are hardcoded.
-FAM_A, FAM_B, FAM_C, FAM_D, FAM_E = sorted(VALID_FAMILIES)
+FAM_A, FAM_B, _FAM_DS, FAM_C, FAM_D, FAM_E = sorted(VALID_FAMILIES)
 
 
 from tests._helpers_route import (

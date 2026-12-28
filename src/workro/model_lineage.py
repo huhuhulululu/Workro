@@ -16,10 +16,11 @@ _FAMILY_ALIASES: Dict[str, str] = {
     "xai": "xai",
     "grok": "xai",
     "cursor": "cursor",
+    "deepseek": "deepseek",
 }
 
 _VENDOR_PATH_SEGMENTS: frozenset[str] = frozenset(
-    {"anthropic", "openai", "google", "xai", "x-ai"},
+    {"anthropic", "openai", "google", "xai", "x-ai", "deepseek"},
 )
 
 PREFIX_TO_FAMILY: Tuple[Tuple[str, str], ...] = (
@@ -40,6 +41,9 @@ PREFIX_TO_FAMILY: Tuple[Tuple[str, str], ...] = (
     ("cursor/", "cursor"),
     ("cursor-", "cursor"),
     ("composer", "cursor"),
+    ("deepseek/", "deepseek"),
+    ("deepseek-", "deepseek"),
+    ("deepseek_", "deepseek"),
 )
 
 

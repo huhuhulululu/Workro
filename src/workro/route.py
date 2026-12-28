@@ -503,6 +503,37 @@ def _weekly_band(account, readings_map=None):
 def _weekly_behind(account):
     return _weekly_band(account)[0]
 
+def _expiring_first_key(account, now_dt, readings_map, weekly_low_or_unk):
+    """Order healthy subscription pools by expiry cadence, then nearest future reset_at.
+
+    Returns ``(cadence_rank, reset_horizon_s)`` where:
+    - ``cadence_rank`` is 0 for healthy subscriptions (``paid is False`` and
+      ``not weekly_low_or_unk``) with a valid non-negative ``7d`` window,
+    - 1 for healthy subscriptions without ``7d`` that carry a valid non-negative
+      ``cursor_models`` or ``30d`` window,
+    - 2 otherwise.
+    - ``reset_horizon_s`` is ``(reset_dt - now_dt).total_seconds()`` when ``reset_at``
+      is strictly in the future relative to ``now_dt``, else ``math.inf``.
+    """
+    if not isinstance(account, dict) or account.get("paid") is not False or weekly_low_or_unk:
+        return (2, math.inf)
+    windows = account.get("windows")
+    if not isinstance(windows, dict):
+        return (2, math.inf)
+    if _is_nonneg_finite_number(_window_value(account, windows, "7d")):
+        cadence_rank = 0
+    elif (_is_nonneg_finite_number(_window_value(account, windows, "cursor_models"))
+          or _is_nonneg_finite_number(_window_value(account, windows, "30d"))):
+        cadence_rank = 1
+    else:
+        cadence_rank = 2
+    reset_dt = _time(account.get("reset_at"))
+    if reset_dt is not None and now_dt is not None:
+        horizon_s = (reset_dt - now_dt).total_seconds()
+        if horizon_s > 0:
+            return (cadence_rank, horizon_s)
+    return (cadence_rank, math.inf)
+
 _CATALOG_TIER_CACHE = {}
 
 def _parse_tier(value):
@@ -3082,6 +3113,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             # 7. lane load ratio
             # 8. rating priority
             # 9. rating priority of the lane
+            # 10. expiring/weekly-first cadence (7d > cursor_models/30d > other) then nearest future reset_at
             # then the existing tiebreakers: unknown_in_band, neg_rem, lane id, account, rating id
             return (
                 account.get("paid") is True,
@@ -3094,6 +3126,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 _lane_load_ratio(lid, plane, placement=placement),
                 _priority(rating),
                 _priority(lane),
+                _expiring_first_key(account, now_dt, readings_map, weekly_low_or_unk),
                 unknown_in_band,
                 neg_rem,
                 lid,

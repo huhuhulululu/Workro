@@ -14,10 +14,9 @@ from workro.ledger import (
     _is_strict_int,
 )
 from workro.model_lineage import infer_family_from_model
+from workro.types import VALID_FAMILIES
 READONLY_NODE_TYPES = NODE_TYPES - {"implement"}
-DEFAULT_CANDIDATE_FAMILIES = frozenset(
-    {"openai", "anthropic", "google", "xai", "cursor"}
-)
+DEFAULT_CANDIDATE_FAMILIES = VALID_FAMILIES
 _SHARED_RESOURCE_ALIASES = {
     "lockfile": "lockfile",
     "lockfiles": "lockfile",

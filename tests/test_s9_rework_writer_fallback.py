@@ -199,7 +199,7 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
                 self.assertEqual(self._choose(("google", "anthropic"), [self.REFUSED, refusal]), (None, [codex, both]))
 
     def test_openai_rejected_first_goes_to_a_peer(self):
-        claude = [flag for family in ("cursor", "google", "openai", "xai")
+        claude = [flag for family in ("cursor", "deepseek", "google", "openai", "xai")
                   for flag in (rework_writer.EXCLUDE_WRITER_FAMILY, family)], 0
         both, last = self._exclude("openai", "google"), self._exclude("google")
         self.assertEqual(self._choose(("openai", "google"), [self.REFUSED, "xai"]), ("xai", [claude, both]))

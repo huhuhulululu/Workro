@@ -2,7 +2,7 @@
 
 import re
 
-VALID_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor"})
+VALID_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "cursor", "deepseek"})
 _ACCOUNT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 STANDARD_ACCOUNT_WINDOW_KEYS = frozenset({"5h", "7d", "30d", "cursor_models", "balance"})
 
