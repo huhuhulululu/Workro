@@ -9,17 +9,18 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from typing import Any, Dict, Iterator, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import config_test_dir
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_dispatch import VMAcceptFixtureMixin
 from tests.test_s9_claude_cloud_review_backup import _NOW_ISO, _backup_review_env
-from workro import cli, dispatch, host_reservations, route, slot_hold, slots
+from workro import cli, dispatch, host_reservations, local_disk, rework_writer, route, slot_hold, slots
 from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
@@ -1128,7 +1129,145 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(result["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
         stuck = self._helper_route(lambda *args, **kwargs: {"placement": "local", "lane_id": "local_orca_worker"})
         self.assertEqual((stuck["placement"], stuck["reason"]), (None, "no_legal_candidate"))
-        self.assertEqual(stuck["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
+        self.assertEqual(stuck["excluded"], [
+            {"cand": "local_orca_worker", "reason": "lane_inflight_cap", "legal_with_free_seat": True}])
+
+    def _peer_stop(self, node, snapshot=None):
+        """Let the driver's rework route end on the real router. Return the last refusal and the saved review state."""
+        rejected = dict(node="fixture-rework", attempt=1, fence=1, family="google", model="gemini-4-neon", effort="high",
+                        sample_ref="ctx_rejected", placement="local")
+        events = [dict(rejected, type="claim"), dict(rejected, type="submit", state="submitted", status="submitted"),
+                  dict(rejected, type="receipt", state="completed", status="completed", exit_code=0),
+                  dict(rejected, type="reject", reason="review_rework")]
+        answers = []
+
+        def run_json(cmd, env, config_dir, step, status_cmd, **kwargs):
+            with patch("sys.argv", cmd), patch("workro.cli.readings.snapshot", return_value=snapshot or self.fresh_snapshot()):
+                code, rows, _ = self.invoke(*cmd[3:])
+            self.assertEqual(code, 1, rows)
+            answers.append((cmd, rows[0]))
+            rework_writer.check_route_failure(cmd, config_dir, rows[0], rows[0]["reason"])
+
+        base = ["workro", "--state-dir", self.state]
+        with self.assertRaises(rework_writer.StrongerWriterUnavailable) as stop:
+            rework_writer.writer_decision(
+                {}, [*base], node, None, True, {}, str(self.config_dir), [], run_json=run_json,
+                capacity_wait=lambda: 0, wait_lock=None,
+                events=[dict(event, node=node) for event in events], step="route")
+        self.assertEqual(answers[-1][0][-2:], [rework_writer.EXCLUDE_WRITER_FAMILY, "google"])
+        state = {"escalation": "escalated", "started": time.time()}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td, "review-state.json")
+            path.write_text(json.dumps(state))
+            rework_writer.stop_review(path, dict(state), stop.exception, "status", Mock())
+            return answers[-1][1], state, json.loads(path.read_text())
+
+    def _assert_peer_stop(self, node, seat_wait, snapshot=None):
+        answer, before, saved = self._peer_stop(node, snapshot)
+        self.assertEqual(answer["reason"], "no_legal_candidate")
+        caps = [row for row in answer["excluded"] if row["reason"] == "lane_inflight_cap"]
+        self.assertTrue(caps, answer)  # A cap row alone never decides.
+        self.assertEqual([row.get("legal_with_free_seat") for row in caps], [True if seat_wait else None] * len(caps))
+        if seat_wait:
+            self.assertEqual(saved, before)
+        else:
+            self.assertEqual((saved["status"], saved["escalation"]), ("needs_human", "needs_human"))
+
+    def _one_writer_lane(self):
+        self._edit("lanes.json", lambda doc: doc.update(lanes=[row for row in doc["lanes"] if row["id"] != "writer_b"]))
+        return self.intake_plan_claim()["node"]
+
+    def test_a_full_seat_is_a_seat_wait_only_if_nothing_else_is_wrong(self):
+        node = self._one_writer_lane()
+        self._cap_lanes("local_orca_worker")
+        self._other_run("local_orca_worker")
+        self._assert_peer_stop(node, True)
+
+        no_account, exhausted = self.fresh_snapshot(), self.fresh_snapshot()
+        no_account["accounts"] = [row for row in no_account["accounts"] if row["lane"] != "codex"]
+        next(row for row in exhausted["accounts"] if row["lane"] == "codex").update(
+            state="exhausted", windows={"5h": 0, "7d": 0})
+        for name, readings in (("no account", no_account), ("every account exhausted", exhausted)):
+            with self.subTest(case=name):
+                self._assert_peer_stop(node, False, readings)
+        for free in (None, 0):
+            with self.subTest(case="local_disk_low", free=free), patch.object(local_disk, "local_free_bytes", return_value=free):
+                self._assert_peer_stop(node, False)
+        self._limit(local_host_load_max={"value": {"writer": 2.5, "review": 6}, "source": "synthetic"})
+        with patch.object(route, "_local_memory_pressure", return_value=False) as memory:
+            with patch.object(os, "getloadavg", return_value=(1, 0, 0), create=True):
+                self._assert_peer_stop(node, True)
+                memory.return_value = True
+                with self.subTest(case="local_host_memory"):
+                    self._assert_peer_stop(node, False)
+                memory.return_value = False
+            for load in (dict(side_effect=OSError), dict(return_value=(10, 0, 0))):
+                with self.subTest(case="local_host_load", load=load), patch.object(os, "getloadavg", create=True, **load):
+                    self._assert_peer_stop(node, False)
+
+    def test_a_full_seat_on_a_lane_below_the_tier_is_no_seat_wait(self):
+        node = self._one_writer_lane()
+        self._cap_lanes("local_orca_worker")
+        self._other_run("local_orca_worker")
+        self._edit("routing.json", lambda doc: doc.update(model_tiers={"gpt-5.4": "S"}, state_machine_paths=["src/app.py"]))
+        self._assert_peer_stop(node, False)
+        self._edit("routing.json", lambda doc: doc.update(model_tiers={"gpt-5.4": "L"}))
+        self._assert_peer_stop(node, True)
+
+    def test_a_seat_that_can_never_become_free_is_no_seat_wait(self):
+        node = self._one_writer_lane()
+        self._limit(hosts=_host(total=3, heavy=0, placements=("local",)))
+        self._assert_peer_stop(node, False)
+        self._cap_lanes("local_orca_worker")
+        self._other_run("local_orca_worker", kind="light")
+        # The lane cap refuses first, and the host still has no heavy seat.
+        self.assertEqual(slots.probe("fixture-probe", {"local_orca_worker": "local"}, kind="heavy",
+                                     config_dir=self.config_dir)["local_orca_worker"].code, "lane_cap_reached")
+        self._assert_peer_stop(node, False)
+        self._limit(hosts=_host(total=3, heavy=1, placements=("local",)))
+        self._assert_peer_stop(node, True)
+
+    def test_a_lane_that_can_never_run_does_not_hide_a_seat_wait(self):
+        self._limit(max_inflight_dispatches_by_lane={"local_orca_worker": 0, "writer_b": 1})
+        self._other_run("writer_b")
+        answer, before, saved = self._peer_stop(self.intake_plan_claim()["node"])
+        self.assertEqual([row["cand"].split("/")[0] for row in answer["excluded"] if row.get("legal_with_free_seat")], ["writer_b"])
+        self.assertEqual(saved, before)
+
+    def test_every_cap_of_zero_means_that_the_seat_never_becomes_free(self):
+        full = dict(total=4, placement={"local": 2}, lane={"lane-a": 2}, plane={"local": 2})
+        host = {HOST: slots.HostCap(("local",), 2, 1)}
+        self.assertTrue(dispatch._seat_can_free("lane-a", "local", slots.SlotCaps(**full, hosts=host)))
+        self.assertTrue(dispatch._seat_can_free("lane-a", "local", slots.SlotCaps(total=1)))
+        for change in (dict(total=0), dict(placement={"local": 0}), dict(lane={"lane-a": 0}), dict(plane={"local": 0}),
+                       dict(hosts={HOST: slots.HostCap(("local",), 0, 0)}), dict(hosts={HOST: slots.HostCap(("local",), 2, 0)})):
+            with self.subTest(change=change):
+                self.assertFalse(dispatch._seat_can_free("lane-a", "local", slots.SlotCaps(**{**full, "hosts": host, **change})))
+        other = {HOST: slots.HostCap((REMOTE,), 1, 0)}
+        self.assertTrue(dispatch._seat_can_free("lane-a", "local", slots.SlotCaps(**dict(full, lane={"lane-b": 0}), hosts=other)))
+
+    def test_the_proof_marks_exactly_the_candidate_it_names(self):
+        self._edit("lanes.json", lambda doc: doc.update(lanes=[
+            dict(doc["lanes"][0], id=lane) for lane in ("a", "a/b")]))
+        self._cap_lanes("a", "a/b")
+        for lane in ("a", "a/b"):
+            self._other_run(lane)
+        config = {name: json.loads((self.config_dir / f"{name}.json").read_text()) for name in ("lanes", "limits")}
+        rows = [{"cand": cand, "reason": "lane_inflight_cap"} for cand in ("a", "a/m", "a/n", "a/b/m", "a/b/n")]
+        rows.append({"cand": "a/m", "reason": "below_min_tier"})
+        for lane, added, marked in (("a", [], ["a", "a/m"]),
+                                    ("a/b", [{"cand": "a/b", "reason": "lane_inflight_cap"}], ["a/b/m", "a/b"])):
+            def router(*args, inflight_by_lane, **kwargs):
+                if inflight_by_lane:
+                    return {"placement": None, "reason": "no_legal_candidate", "excluded": rows}
+                return {"placement": "local", "lane_id": lane, "model": "m"}
+
+            with self.subTest(lane=lane):
+                result = dispatch.route_after_dispatch_failures(
+                    router, {"id": "fixture-node", "type": "implement"}, config, {}, "now", events=[], fence=1, attempt=1)
+                self.assertEqual([row["cand"] for row in result["excluded"] if "legal_with_free_seat" in row], marked)
+                self.assertEqual([{"cand": row["cand"], "reason": row["reason"]} for row in result["excluded"]], rows + added)
+                self.assertEqual(result["reason"], "no_legal_candidate")
 
     def _finish_high_risk_writer(self):
         """Set up two reviewer families for a completed high-risk writer."""

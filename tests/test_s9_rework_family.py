@@ -11,7 +11,7 @@ from tests import test_s9_rework_writer_fallback as prior_rework
 from tests._helpers_cli_run import git_identity_env
 from tests.test_rework_claude_first import CLAUDE_FLAGS
 from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger
+from workro import ledger, slots
 
 CLAUDE = peer.CLAUDE
 GEMINI = peer.GEMINI
@@ -393,6 +393,50 @@ raise SystemExit(process.returncode)
         history = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertFalse(any(event["type"] == "submit" and event["node"] == "r-impl" and event.get("attempt") == 3
                              for event in history))
+
+    def _limit_peer_lane(self, cap):
+        """Leave one legal peer lane, and give it a shared seat with this cap."""
+        lanes = read_json(self.cfg_dir / "lanes.json")
+        lanes["lanes"] = [lane for lane in lanes["lanes"] if lane["id"] != "local-google"]
+        write_json(self.cfg_dir / "lanes.json", lanes)
+        path = self.cfg_dir / "limits.json"
+        limits = read_json(path)
+        limits["hosts"] = {"host-a": {"placements": ["remote-a"], "max_total": 4, "max_heavy": 4}}
+        limits[LANE_CAP_KEY] = {"value": {"fixture-writer": cap}}
+        write_json(path, limits)
+
+    def _review_state(self):
+        return read_json(self.state_dir / "runs" / "r" / "review-state.json")
+
+    def test_seat_wait_timeout_stays_open_and_the_same_command_goes_on(self):
+        self.configure_family(writer="openai")
+        self._limit_peer_lane(1)
+        with slots.take("other-run", placement="remote-a", lane="fixture-writer", config_dir=self.cfg_dir):
+            first = self._run_rework(None, "--timeout", "10")
+        self.assertEqual(first.returncode, 20, first.stderr)
+        self.assertIn("no_legal_candidate", first.stderr)
+        self.assertNotIn("needs_human", first.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
+        state = self._review_state()
+        self.assertEqual((state.get("status"), state["escalation"]), (None, "escalated"))
+        self.assertIn("started", state)
+        self.assertNotIn("stronger_writer_placement", state)
+        asked = self.route_args()
+
+        second = self._run_rework(None, "--timeout", "10")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.submits(), [(1, "openai"), (2, "google")])
+        self.assertEqual(self.route_args()[len(asked):], [CLAUDE_FLAGS, [EXCLUDE, "openai"]])
+
+    def test_a_peer_lane_with_a_cap_of_zero_stops_for_a_person(self):
+        self.configure_family(writer="openai")
+        self._limit_peer_lane(0)
+        proc = self._run_rework(None, "--timeout", "10")
+        self.assertEqual(proc.returncode, 20, proc.stderr)
+        self.assertIn("lane_inflight_cap", proc.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
+        state = self._review_state()
+        self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
 
 
 if __name__ == "__main__":

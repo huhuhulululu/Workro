@@ -211,7 +211,7 @@ def run_task(a, raw_argv, batch=False):
         return _run_task(a, raw_argv, batch)
     except ReviewNeedsHuman as exc:
         _task.hook = None; _task.early and _task.early.stop()
-        rework_writer.stop_review(_task.review_state_path, _task.review_state, exc, _task.review_status_cmd, fail)
+        rework_writer.stop_review(_task.review_state_path, _task.review_state, exc, _task.review_status_cmd, fail, _task.review_deadline)
     except accept.ReviewRejected as exc:
         fail(str(exc), _task.review_status_cmd)
     finally:

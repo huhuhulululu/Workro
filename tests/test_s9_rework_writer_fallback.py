@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
 from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger, rework_writer
+from workro import accept_policy, ledger, rework_writer
 
 
 class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
@@ -143,9 +147,13 @@ class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
 class RejectedFamilyChoiceTests(unittest.TestCase):
     """Ask for the round-three writer after two rejections, with synthetic route answers."""
 
-    MODELS = {"openai": "gpt-6.2-astra", "google": "gemini-4-neon", "anthropic": "claude-fable-5-2"}
+    MODELS = {"openai": "gpt-6.2-astra", "google": "gemini-4-neon", "anthropic": "claude-fable-5-2",
+              "unknown": "mystery-model"}
     REFUSED = {"routed": False, "reason": "no_legal_candidate", "excluded": []}
     CAPPED = dict(REFUSED, excluded=[{"cand": "fixture-writer/model", "reason": "lane_inflight_cap"}])
+    SEAT_WAIT = dict(REFUSED, excluded=[
+        {"cand": "fixture-writer/model", "reason": "lane_inflight_cap", "legal_with_free_seat": True}])
+    OPEN = {"escalation": "escalated", "started": 1_800_000_000.0, "writer_attempt": 1}
 
     def _choose(self, families, answers, *, omit_first_family=False):
         """Return the chosen family and the flags of each route call; a refusal is what the wait ended with."""
@@ -177,7 +185,8 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
                 decision = rework_writer.writer_decision(
                     {}, ["workro"], "r-impl", None, True, {}, config_dir, [], run_json=run_json,
                     capacity_wait=lambda: 30.0, wait_lock=None, events=history.read_events(), step="route r-impl")
-            except rework_writer.StrongerWriterUnavailable:
+            except rework_writer.StrongerWriterUnavailable as stopped:
+                self.stopped = stopped
                 return None, calls
         return decision["family"], calls
 
@@ -215,3 +224,106 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
                 self.assertEqual(calls[-1], self._exclude(*rejected))
                 if "openai" in rejected:
                     self.assertTrue(all("--codex-rewrite" not in flags for flags, _ in calls))
+
+    def _stop(self, families, answers, *, deadline=None, **kwargs):
+        """Let the driver stop on the refusal. Return the saved state and what it prints."""
+        self.assertIsNone(self._choose(families, answers, **kwargs)[0])
+        with tempfile.TemporaryDirectory() as td:
+            path, fail = Path(td, "review-state.json"), mock.Mock()
+            path.write_text(json.dumps(self.OPEN))
+            rework_writer.stop_review(path, dict(self.OPEN), self.stopped, "status", fail, deadline)
+            fail.assert_called_once_with(mock.ANY, "status", rc=20)
+            return json.loads(path.read_text()), fail.call_args.args[0]
+
+    def _assert_open(self, *args, **kwargs):
+        state, printed = self._stop(*args, **kwargs)
+        self.assertEqual(state, self.OPEN)
+        self.assertIn("no_legal_candidate", printed)
+        self.assertNotIn("needs_human", printed)
+
+    def _assert_person(self, *args, **kwargs):
+        state, printed = self._stop(*args, **kwargs)
+        self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))
+        self.assertIn("stronger_writer_placement", state)
+        self.assertTrue(printed.startswith("needs_human: "), printed)
+
+    def test_only_the_last_peer_answer_keeps_the_review_open(self):
+        refused, wait = self.REFUSED, self.SEAT_WAIT
+        self._assert_open(("anthropic",), [refused, wait])
+        self._assert_open(("anthropic",), [wait, wait])
+        # The Claude question does not wait, and codex has no legal writer.
+        self._assert_open(("google",), [wait, refused, wait])
+        # No family is left without a rejection, and the second choice waits for a seat.
+        self._assert_open(("google", "anthropic"), [refused, refused, wait])
+        self._assert_person(("anthropic",), [wait, refused])
+        self._assert_person(("anthropic",), [wait, self.CAPPED])
+        self._assert_person(("google",), [wait, wait, refused])
+
+    def test_every_other_peer_failure_stops_for_a_person(self):
+        row = self.SEAT_WAIT["excluded"][0]
+        answers = {
+            "no legal writer": self.REFUSED,
+            "cap row alone": self.CAPPED,
+            "unreadable seats": dict(self.REFUSED, reason="seats_unreadable"),
+            "other reason": dict(self.SEAT_WAIT, reason="all_lanes_failed"),
+            "other failure": {"reason": "already_submitted"},
+            "field is not true": dict(self.REFUSED, excluded=[dict(row, legal_with_free_seat=1)]),
+            "pin": dict(self.REFUSED, excluded=[{"cand": "fixture-writer/model", "reason": "placement_constraint"}]),
+            "invalid peer route": "anthropic",
+            **{reason: dict(self.REFUSED, excluded=[{"cand": "fixture-writer/model", "reason": reason}, *self.CAPPED["excluded"]])
+               for reason in ("local_host_load", "local_disk_low", "local_host_memory", "remote_host_load")},
+        }
+        for name, answer in answers.items():
+            with self.subTest(case=name):
+                self._assert_person(("anthropic",), [self.SEAT_WAIT, answer])
+
+    def test_unknown_rejected_writer_stops_for_a_person_with_a_full_seat(self):
+        self._assert_person(("unknown",), [self.SEAT_WAIT], omit_first_family=True)
+
+    def test_exhausted_review_clock_stops_for_a_person(self):
+        now = accept_policy.time.monotonic()
+        for deadline in (now - 1, (now - 1, accept_policy.REWORK_WRITER_EXPIRED)):
+            self._assert_person(("anthropic",), [self.REFUSED, self.SEAT_WAIT], deadline=deadline)
+        self._assert_open(("anthropic",), [self.REFUSED, self.SEAT_WAIT], deadline=now + 600)
+
+    def _drive_seat_wait(self, budget, *, wall_step=0.0):
+        """Wait 30 virtual seconds for the peer seat in the real driver loop, and return the saved state."""
+        clock = SimpleNamespace(now=0.0, wall=self.OPEN["started"])
+        fake = mock.Mock(wraps=accept_policy.time)
+        fake.monotonic.side_effect = lambda: clock.now
+        fake.time.side_effect = lambda: clock.wall + clock.now
+        fake.sleep.side_effect = lambda seconds: setattr(clock, "now", clock.now + seconds)
+        driver = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "workro-run"))
+        scope, task = driver["run_task"].__globals__, driver["_task"]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(accept_policy, "time", fake):
+            path = Path(td, "review-state.json")
+            path.write_text(json.dumps(self.OPEN))
+
+            def work(*_):
+                task.review_state_path, task.review_state, task.review_status_cmd = path, dict(self.OPEN), "status"
+                task.review_deadline = accept_policy.resume_review(task.review_state, budget)
+                clock.wall += wall_step
+                scope["run_json"](["workro", "route", "r-impl", rework_writer.EXCLUDE_WRITER_FAMILY, "anthropic"],
+                                  {}, td, "route r-impl", ["status"], capacity_wait=30.0)
+
+            def refuse(cmd, env):
+                return subprocess.CompletedProcess(cmd, 1, json.dumps(self.SEAT_WAIT), "")
+
+            def peer_stop(*args):
+                try:
+                    work()
+                except rework_writer._PeerRouteRefused as peer:
+                    raise rework_writer.StrongerWriterUnavailable(str(peer), None, seat_wait=peer.seat_wait) from peer
+
+            with mock.patch.dict(scope, time=fake, sh=refuse, _run_task=peer_stop), \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as end:
+                scope["run_task"](None, [])
+            self.assertEqual((end.exception.code, clock.now), (20, 30.0))
+            return json.loads(path.read_text())
+
+    def test_review_clock_that_ends_in_the_last_pause_stops_for_a_person(self):
+        self.assertEqual(self._drive_seat_wait(30.5), self.OPEN)
+        for wall_step in (0.0, -1.0):
+            with self.subTest(wall_step=wall_step):
+                state = self._drive_seat_wait(30.0, wall_step=wall_step)
+                self.assertEqual((state["status"], state["escalation"]), ("needs_human", "needs_human"))

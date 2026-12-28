@@ -228,6 +228,25 @@ class GuardTests(OutageFixture):
                 work.assert_not_called()
                 self.assertFalse(self.record.exists())
 
+    def test_seat_wait_of_a_rework_writer_is_resumed(self):
+        for seat_wait, result in ((True, "resume"), (False, "needs_human")):
+            with self.subTest(seat_wait=seat_wait):
+                self.fresh()
+                path = self.directory / "engine" / "runs" / "task-1" / "review-state.json"
+                path.parent.mkdir(parents=True)
+                state = dict(escalation="escalated", started=1.0)
+                entry._write_json(path, state)
+                error = rework_writer.StrongerWriterUnavailable(
+                    "no peer writer available: no_legal_candidate (writer/model: lane_inflight_cap)", None, seat_wait=seat_wait)
+                fail = mock.Mock()
+                rework_writer.stop_review(path, state, error, "", fail)
+                self.put(phase="drive", reason=fail.call_args.args[0])
+                journal = json.loads(self.journal.read_text())
+                self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], result)
+                self.launch.reset_mock()
+                self.assertEqual(self.sweep(), result)
+                self.assertEqual(self.launch.called, seat_wait)
+
     def test_locks_win(self):
         for parent in ("", "engine/batch-locks/example", "engine/runs/task-1"):
             with self.subTest(lock=parent), cli._GoRunLock(self.directory / parent, create=True):

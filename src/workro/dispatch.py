@@ -822,6 +822,25 @@ def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed)
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
 
+def _seat_can_free(lane: str, placement: str, caps: slots.SlotCaps) -> bool:
+    """Whether no cap that applies to a writer on the lane is 0, whichever cap refuses first."""
+    host = caps.hosts.get(slots.host_of(caps, placement))
+    return 0 not in (
+        caps.total, caps.plane.get(route._plane_of(placement)), caps.placement.get(placement), caps.lane.get(lane),
+        *((host.total, host.heavy) if host is not None else ()),
+    )
+
+
+def _mark_free_seat_proof(result: Mapping[str, Any], lane: str, model: Any) -> Dict[str, Any]:
+    """Mark the cap rows of the one candidate that is legal as soon as its shared seat is free."""
+    # Compare whole labels, because a lane ID can itself contain a slash.
+    cands = (lane, f"{lane}/{model}")
+    return {**result, "excluded": [
+        {**row, "legal_with_free_seat": True} if row.get("reason") in _SEAT_CAP_REASONS and row.get("cand") in cands else row
+        for row in result.get("excluded") or ()
+    ]}
+
+
 defer_shadow_routes = shadow_route.defer_shadow_routes
 flush_deferred_shadow_routes = shadow_route.flush_deferred_shadow_routes
 deferred_shadow_after_lock = shadow_route.deferred_shadow_after_lock
@@ -875,13 +894,13 @@ def route_after_dispatch_failures(
     now_dt = remote_dispatch.parse_quota_time(now)
     quota_lanes = set() if now_dt is None else set(remote_dispatch.read_quota_holds(None, now_dt.timestamp()))
 
-    def ask(cfg, lane_counts, plane_counts, required):
+    def ask(cfg, lane_counts, plane_counts, required, left_out=frozenset()):
         return router(
             node, cfg, snapshot, now,
             inflight_by_lane=lane_counts,
             inflight_by_plane=plane_counts,
             review_excluded_families=review_excluded_families,
-            excluded_lanes=excluded | refused_again | quota_lanes,
+            excluded_lanes=excluded | refused_again | quota_lanes | left_out,
             required_reviewer_families=required,
             **extra,
         )
@@ -895,6 +914,7 @@ def route_after_dispatch_failures(
     extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
     shadow_lanes: Dict[str, str] = {}
+    with_free_seat: Mapping[str, Any] = {}
     if caps is None:
         result = ask(config, by_lane, by_plane, required_reviewer_families)
     else:
@@ -938,9 +958,15 @@ def route_after_dispatch_failures(
                                    and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
                             rows.append({"cand": lane, "reason": full[lane]})
                         result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
+                if node.get("type") == "implement" and not result.get("placement"):
+                    # The router names a full seat before its other checks, so ask whether only the seat is missing.
+                    never_free = {lane for lane in full if not _seat_can_free(lane, lanes[lane], caps)}
+                    with_free_seat = ask(config, {}, {}, required_reviewer_families, never_free)
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded | quota_lanes)
+        if with_free_seat.get("placement") and with_free_seat.get("lane_id") in full:
+            result = _mark_free_seat_proof(result, with_free_seat["lane_id"], with_free_seat.get("model"))
     if quota_lanes: result = _name_full_lanes(result, dict.fromkeys(quota_lanes, "remote_dispatch_quota_low"), excluded)
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]
