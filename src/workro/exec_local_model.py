@@ -193,6 +193,7 @@ class LaneConfig:
     orca_agent: Optional[str] = None
     timeout_s: Optional[float] = None
     account_lane: Optional[str] = None
+    key: Optional[str] = None
 
 
 @dataclass(frozen=True)

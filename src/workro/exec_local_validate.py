@@ -495,6 +495,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             raw in VALID_AGENTS or (raw == "vm" and lane_id == "instabox-vm" and placement in _VM_PLACEMENTS)))
         lane_account_lane = _lane_opt("account_lane", _is_canonical_str)
         lane_orca_agent = _lane_opt("orca_agent", orca_probe.is_valid_orca_agent)
+        lane_key = _lane_opt("key", _is_canonical_str)
         raw_timeout_s = _lane_opt("timeout_s", _is_valid_timeout_s)
         lane_timeout_s = None if raw_timeout_s is None else float(raw_timeout_s)
 
@@ -509,6 +510,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             orca_agent=lane_orca_agent,
             timeout_s=lane_timeout_s,
             account_lane=lane_account_lane,
+            key=lane_key,
         )
     return result
 

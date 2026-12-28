@@ -314,7 +314,7 @@ def without_pre_submit_receipts(events, node_id):
 # Failures of the host, the vendor or the operator. They say nothing about the strength of the writer.
 _INFRA_FAILURE_REASONS = frozenset({
     "before_submit_point", "pool_cap_reached", "workro_inflight_cap", "vm_plane_breaker_open", "timeout",
-    "operator_stopped", "operator_settled", "claude_cloud_no_delivery", "rate_limit",
+    "operator_stopped", "operator_settled", "claude_cloud_no_delivery", "claude_cloud_stale_attempt", "rate_limit",
 })
 _INFRA_FAILURE_PREFIXES = ("vm_acquire_", "vm_writer_identity_", "remote_stall", "claude_cloud_no_delivery")
 _INFRA_FAILURE_SUFFIXES = ("_timeout", "_rate_limit")

@@ -140,7 +140,7 @@ class _LocalWriterFixture:
                     created_worktrees.append(wt)
                     return CommandResult(
                         returncode=0,
-                        stdout=f"dispatchId={dispatch_id} workspace={wt} terminal=term_m1_1\n",
+                        stdout=f"dispatchId={dispatch_id} state=ready workspace={wt} terminal=term_m1_1\n",
                     )
                 if subcmd == "worker-release":
                     return CommandResult(returncode=release_rc, stdout="" if release_rc == 0 else "", stderr="" if release_rc == 0 else "release_err")

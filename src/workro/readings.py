@@ -1411,6 +1411,9 @@ def _build_orca_oauth_row(
     return row
 
 
+_ORCA_OAUTH_EXCLUDED_IDS = frozenset({"codex-system-default", "system"})
+
+
 def _parse_orca_oauth_accounts(
     raw_stdout: str,
     now_dt: datetime,
@@ -1439,8 +1442,10 @@ def _parse_orca_oauth_accounts(
         if not isinstance(entry, dict):
             continue
         aid = entry.get("id") if type(entry.get("id")) is str else entry.get("accountId")
-        if type(aid) is str and aid.strip():
-            managed_ids.add(aid.strip())
+        if type(aid) is str:
+            cleaned = aid.strip()
+            if cleaned and cleaned.lower() not in _ORCA_OAUTH_EXCLUDED_IDS:
+                managed_ids.add(cleaned)
     rows: List[Dict[str, Any]] = []
     seen_handles = set()
 
@@ -1463,8 +1468,10 @@ def _parse_orca_oauth_accounts(
             if not isinstance(entry, dict):
                 continue
             aid = entry.get("accountId") if type(entry.get("accountId")) is str else entry.get("id")
+            if type(aid) is not str or aid.strip() not in managed_ids:
+                continue
             rl = entry.get("rateLimits") if isinstance(entry.get("rateLimits"), dict) else entry
-            _add_entry(aid, rl)
+            _add_entry(aid.strip(), rl)
     return rows
 
 
