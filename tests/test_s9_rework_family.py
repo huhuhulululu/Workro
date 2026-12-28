@@ -11,7 +11,7 @@ from tests import test_s9_rework_writer_fallback as prior_rework
 from tests._helpers_cli_run import git_identity_env
 from tests.test_rework_claude_first import CLAUDE_FLAGS
 from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger
+from workro import ledger, slots
 
 CLAUDE = peer.CLAUDE
 GEMINI = peer.GEMINI
@@ -393,6 +393,50 @@ raise SystemExit(process.returncode)
         history = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertFalse(any(event["type"] == "submit" and event["node"] == "r-impl" and event.get("attempt") == 3
                              for event in history))
+
+    def _configure_single_peer_lane_cap(self, lane_cap):
+        self.configure_family(writer="openai", google=True)
+        lanes_path = self.cfg_dir / "lanes.json"
+        lanes = read_json(lanes_path)
+        lanes["lanes"] = [lane for lane in lanes["lanes"] if lane["id"] != "local-google"]
+        write_json(lanes_path, lanes)
+        limits_path = self.cfg_dir / "limits.json"
+        limits = read_json(limits_path)
+        limits["hosts"] = {"host-peer": {"placements": ["remote-a"], "max_total": 4, "max_heavy": 4}}
+        limits[LANE_CAP_KEY] = {"value": {"fixture-writer": lane_cap}}
+        write_json(limits_path, limits)
+
+    def test_peer_seat_wait_keeps_review_open_and_resumes_when_free(self):
+        self._configure_single_peer_lane_cap(1)
+        args = ("--timeout", "1", "--poll-interval", "0.05")
+        with slots.take("other-run:peer", placement="remote-a", lane="fixture-writer", config_dir=self.cfg_dir):
+            first = self._run_rework(None, *args)
+        self.assertEqual(first.returncode, 20, first.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
+        self.assertIn("no_legal_candidate", first.stderr)
+        self.assertNotIn("needs_human:", first.stderr)
+        state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertNotEqual(state.get("status"), "needs_human")
+        self.assertEqual(state.get("escalation"), "escalated")
+        self.assertNotIn("stronger_writer_placement", state)
+        self.assertIn("started", state)
+        last_peer = json.loads(self.route_calls("r-impl")[-1]["body"])
+        self.assertTrue(any(row.get("legal_with_free_seat") is True for row in last_peer.get("excluded", [])), last_peer)
+
+        resumed = self._run_rework(None, *args)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.submits(), [(1, "openai"), (2, "google")])
+
+    def test_peer_zero_cap_stops_with_needs_human(self):
+        self._configure_single_peer_lane_cap(0)
+        args = ("--timeout", "1", "--poll-interval", "0.05")
+        first = self._run_rework(None, *args)
+        self.assertEqual(first.returncode, 20, first.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
+        self.assertIn("needs_human:", first.stderr)
+        state = read_json(self.state_dir / "runs" / "r" / "review-state.json")
+        self.assertEqual((state.get("status"), state.get("escalation")), ("needs_human", "needs_human"))
+        self.assertIn("stronger_writer_placement", state)
 
 
 if __name__ == "__main__":

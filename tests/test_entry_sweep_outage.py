@@ -260,6 +260,68 @@ class GuardTests(OutageFixture):
                 self.put(**state)
                 self.assertEqual(self.sweep(), "resume")
 
+    def test_rework_seat_wait_open_state_resumes_and_needs_human_does_not(self):
+        review_path = self.directory / "engine" / "runs" / "task-1" / "review-state.json"
+        review_path.parent.mkdir(parents=True)
+        open_state = dict(escalation="escalated", started=self.start - 60)
+        entry._write_json(review_path, open_state)
+
+        seat_wait_doc = {
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [{"cand": "fixture-writer/gemini-4-neon", "reason": "lane_inflight_cap",
+                          "legal_with_free_seat": True}],
+        }
+        cmd = ["workro", "route", "task-1-impl", "--exclude-writer-family", "openai"]
+        detail = "no_legal_candidate (fixture-writer/gemini-4-neon: lane_inflight_cap)"
+        events = [
+            {"type": "claim", "node": "task-1-impl", "attempt": 1, "fence": 1},
+            {"type": "route", "node": "task-1-impl", "attempt": 1, "fence": 1, "family": "openai",
+             "model": "gpt-6.2-astra", "effort": "xhigh", "placement": "local"},
+            {"type": "submit", "node": "task-1-impl", "attempt": 1, "fence": 1, "family": "openai",
+             "model": "gpt-6.2-astra", "effort": "xhigh", "placement": "local",
+             "status": "submitted", "state": "submitted", "sample_ref": "ctx_1"},
+            {"type": "receipt", "node": "task-1-impl", "attempt": 1, "fence": 1,
+             "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": "ctx_1"},
+            {"type": "reject", "node": "task-1-impl", "attempt": 1, "fence": 1, "reason": "review_rework"},
+        ]
+        rejected = {"family": "openai", "model": "gpt-6.2-astra", "effort": "xhigh"}
+
+        def stop_for(doc):
+            recorded = []
+            with self.assertRaises(rework_writer.ReviewNeedsHuman) as exc:
+                rework_writer._peer_decision(
+                    lambda *_flags: rework_writer.check_route_failure(cmd, str(self.root), doc, detail),
+                    events, "task-1-impl", rejected, None, None,
+                )
+            rework_writer.stop_review(review_path, dict(open_state), exc.exception, "",
+                                      lambda reason, _status, rc=1: recorded.append((reason, rc)))
+            return recorded[0]
+
+        wait_reason, wait_rc = stop_for(seat_wait_doc)
+        self.assertEqual(wait_rc, 20)
+        self.assertEqual(json.loads(review_path.read_text()), open_state)
+        self.put(phase="drive", status="refused", reason=wait_reason, next_command=RESUME)
+        self.assertEqual(entry_sweep._decision(self.directory, json.loads(self.journal.read_text()), REPO)[0], "resume")
+        self.assertTrue(self.will_retry())
+        self.assertEqual(self.sweep(), "resume")
+
+        hard_stop_doc = {
+            "routed": False, "reason": "no_legal_candidate",
+            "excluded": [{"cand": "fixture-writer/gemini-4-neon", "reason": "below_min_tier"}],
+        }
+        stop_reason, stop_rc = stop_for(hard_stop_doc)
+        self.assertEqual(stop_rc, 20)
+        self.assertEqual(json.loads(review_path.read_text())["status"], "needs_human")
+        for journal_reason in (stop_reason, wait_reason):
+            with self.subTest(journal_reason=journal_reason):
+                self.put(phase="drive", status="refused", reason=journal_reason, next_command=RESUME)
+                self.assertEqual(
+                    entry_sweep._decision(self.directory, json.loads(self.journal.read_text()), REPO)[0],
+                    "needs_human",
+                )
+                self.assertFalse(self.will_retry())
+                self.assert_left("needs_human")
+
 
 class WillRetryTests(OutageFixture):
     def test_writes_nothing_and_is_false_for_other_ends(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import unittest
 
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
 from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger, rework_writer
+from workro import accept_policy, ledger, rework_writer
 
 
 class ReworkWriterFallbackTests(_WorkroRunRealEndToEndBase, unittest.TestCase):
@@ -215,3 +216,164 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
                 self.assertEqual(calls[-1], self._exclude(*rejected))
                 if "openai" in rejected:
                     self.assertTrue(all("--codex-rewrite" not in flags for flags, _ in calls))
+
+
+class ReworkSeatWaitUnitTests(unittest.TestCase):
+    """Decision and stop_review rules for seat waits vs stops that must still ask a person."""
+
+    MODELS = RejectedFamilyChoiceTests.MODELS
+    REFUSED = {"routed": False, "reason": "no_legal_candidate", "excluded": []}
+    SEAT_WAIT = {
+        "routed": False, "reason": "no_legal_candidate",
+        "excluded": [{"cand": "fixture-claude/claude-fable-5-2", "reason": "lane_inflight_cap",
+                      "legal_with_free_seat": True}],
+    }
+    HOST_LOAD = {
+        "routed": False, "reason": "no_legal_candidate",
+        "excluded": [{"cand": "fixture-claude/claude-fable-5-2", "reason": "local_host_load"}],
+    }
+
+    def _events(self, families, *, unknown=False):
+        events = []
+        for number, family in enumerate(families, 1):
+            row = dict(node="r-impl", attempt=number, fence=number)
+            writer = dict(row, family=family, model=self.MODELS[family], effort="high", placement="local")
+            submit = dict(writer, type="submit", state="submitted", status="submitted", sample_ref=f"ctx_{number}")
+            if unknown:
+                submit.pop("family")
+                submit["model"] = "mystery-model"
+            events += [dict(row, type="claim"), dict(writer, type="route"), submit,
+                       dict(row, type="receipt", state="completed", status="completed", exit_code=0,
+                            sample_ref=f"ctx_{number}"),
+                       dict(row, type="reject", reason="review_rework")]
+        return events
+
+    def _run_stop(self, families, answers, *, placement=None, unknown=False, initial_state=None):
+        calls, it = [], iter(answers)
+
+        def run_json(cmd, env, config_dir, step, status_cmd, *, capacity_wait, wait_lock):
+            calls.append((cmd[3:], capacity_wait))
+            answer = next(it)
+            if isinstance(answer, dict) and answer.get("routed") is False:
+                rework_writer.check_route_failure(cmd, config_dir, answer, answer.get("reason", "failed"))
+                raise AssertionError(f"unexpected unhandled failure: {answer}")
+            return {"decision": answer}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg = root / "cfg"
+            cfg.mkdir()
+            (cfg / "lanes.json").write_text(json.dumps({"lanes": [
+                {"id": "fixture-writer", "agent": "agy", "placement": "local", "status": "live"},
+                {"id": "fixture-rewrite", "agent": "codex", "placement": "local", "status": "live"},
+            ]}))
+            (cfg / "routing.json").write_text(json.dumps({"ratings": [
+                {"task_type": "implement", "agent": "codex", "family": "openai", "model": self.MODELS["openai"]},
+            ]}))
+            (cfg / "limits.json").write_text(json.dumps({}))
+            history = ledger.Ledger(str(root / "state"))
+            history.append_many(self._events(families, unknown=unknown))
+            state_path = root / "review-state.json"
+            state = dict(initial_state or {"escalation": "escalated", "started": 50.0})
+            accept_policy.write_json(state_path, state)
+            failed = []
+
+            def fake_fail(reason, status_cmd, rc=1):
+                failed.append((reason, rc))
+
+            with self.assertRaises(accept_policy.ReviewNeedsHuman) as ctx:
+                rework_writer.writer_decision(
+                    {}, ["workro"], "r-impl", placement, True, {}, str(cfg), [], run_json=run_json,
+                    capacity_wait=lambda: 30.0, wait_lock=None, events=history.read_events(), step="route r-impl",
+                )
+            rework_writer.stop_review(state_path, dict(state), ctx.exception, "workro status", fake_fail)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(failed), 1)
+        return saved, failed[0], calls
+
+    def test_claude_first_full_codex_none_peer_seat_wait_keeps_review_open(self):
+        saved, (reason, rc), calls = self._run_stop(("google",), [self.SEAT_WAIT, self.REFUSED, self.SEAT_WAIT])
+        self.assertEqual(rc, 20)
+        self.assertEqual(saved, {"escalation": "escalated", "started": 50.0})
+        self.assertIn("no_legal_candidate", reason)
+        self.assertFalse(reason.startswith("needs_human"), reason)
+        self.assertEqual([wait for _, wait in calls], [0, 30.0, 30.0])
+
+    def test_codex_rewrite_seat_wait_does_not_decide_when_peer_has_none(self):
+        cases = (
+            ("plain_no_legal", self.REFUSED),
+            ("unreadable_seats", {"routed": False, "reason": "seats_unreadable", "excluded": []}),
+            ("all_lanes_failed", {"routed": False, "reason": "all_lanes_failed",
+                                  "excluded": [{"cand": "a/m", "reason": "lane_inflight_cap", "legal_with_free_seat": True}]}),
+            ("non_bool_flag", {"routed": False, "reason": "no_legal_candidate",
+                               "excluded": [{"cand": "a/m", "reason": "lane_inflight_cap", "legal_with_free_seat": "true"}]}),
+            ("false_flag", {"routed": False, "reason": "no_legal_candidate",
+                            "excluded": [{"cand": "a/m", "reason": "lane_inflight_cap", "legal_with_free_seat": False}]}),
+            ("host_load", self.HOST_LOAD),
+        )
+        for name, peer_answer in cases:
+            with self.subTest(case=name):
+                saved, (reason, rc), _ = self._run_stop(("google",), [self.SEAT_WAIT, self.SEAT_WAIT, peer_answer])
+                self.assertEqual(rc, 20)
+                self.assertEqual((saved.get("status"), saved.get("escalation")), ("needs_human", "needs_human"))
+                self.assertIn("stronger_writer_placement", saved)
+                self.assertTrue(reason.startswith("needs_human: "), reason)
+
+    def test_must_still_stop_cases_save_needs_human(self):
+        with self.subTest(case="pin_excludes_rewrite"):
+            saved, (reason, rc), _ = self._run_stop(
+                ("google",), [self.REFUSED, self.REFUSED, self.REFUSED], placement="lane:fixture-writer",
+            )
+            self.assertEqual((rc, saved.get("status"), saved.get("stronger_writer_placement")),
+                             (20, "needs_human", "lane:fixture-writer"))
+            self.assertTrue(reason.startswith("needs_human: "), reason)
+
+        with self.subTest(case="unknown_rejected_writer_even_with_codex_seat_wait"):
+            saved, (reason, rc), _ = self._run_stop(("google",), [self.SEAT_WAIT], unknown=True)
+            self.assertEqual((rc, saved.get("status")), (20, "needs_human"))
+            self.assertIn("rejected writer identity unavailable", reason)
+            self.assertTrue(reason.startswith("needs_human: "), reason)
+
+        with self.subTest(case="invalid_peer_route_rejected_family"):
+            bad_route = {"placement": "local", "family": "google", "agent": "agy"}
+            saved, (reason, rc), _ = self._run_stop(("google",), [self.REFUSED, self.REFUSED, bad_route])
+            self.assertEqual((rc, saved.get("status")), (20, "needs_human"))
+            self.assertIn("invalid peer route", reason)
+
+        with self.subTest(case="invalid_peer_route_missing_placement"):
+            saved, (reason, rc), _ = self._run_stop(("google",), [self.REFUSED, self.REFUSED, {"family": "xai"}])
+            self.assertEqual((rc, saved.get("status")), (20, "needs_human"))
+            self.assertIn("invalid peer route", reason)
+
+        with self.subTest(case="non_last_peer_host_load_does_not_fall_through_and_stops"):
+            saved, (reason, rc), calls = self._run_stop(("google", "anthropic"), [self.REFUSED, self.HOST_LOAD])
+            self.assertEqual((rc, saved.get("status")), (20, "needs_human"))
+            self.assertEqual(len(calls), 2)
+
+        with self.subTest(case="three_revisions_or_clock_stop_and_existing_needs_human_not_reopened"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(os.path.realpath(td))
+                state_path = root / "review-state.json"
+                for err_msg in ("three reviewed revisions exhausted", accept_policy.REVIEW_STOP_LOSS):
+                    initial = {"escalation": "escalated", "started": 50.0}
+                    accept_policy.write_json(state_path, initial)
+                    failed = []
+                    rework_writer.stop_review(state_path, dict(initial), accept_policy.ReviewNeedsHuman(err_msg),
+                                              "workro status", lambda r, _s, rc=1: failed.append((r, rc)))
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual((saved["status"], saved["escalation"], failed[0][1]), ("needs_human", "needs_human", 20))
+                    self.assertTrue(failed[0][0].startswith("needs_human: "))
+
+                for existing in (
+                    {"status": "needs_human", "escalation": "needs_human", "reason": "prior stop",
+                     "stronger_writer_placement": None},
+                    {"status": "needs_human", "escalation": "needs_human", "reason": "prior clock stop"},
+                ):
+                    accept_policy.write_json(state_path, existing)
+                    with self.assertRaises(accept_policy.ReviewNeedsHuman) as replay:
+                        rework_writer.review_deadline(state_path, dict(existing), 3600, str(root), "r-impl", None)
+                    failed = []
+                    rework_writer.stop_review(state_path, dict(existing), replay.exception, "workro status",
+                                              lambda r, _s, rc=1: failed.append((r, rc)))
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), existing)
+                    self.assertTrue(failed[0][0].startswith("needs_human: "))

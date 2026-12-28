@@ -822,6 +822,33 @@ def _name_full_lanes(result: Mapping[str, Any], full: Mapping[str, str], failed)
     return {**result, "excluded": [named(row) for row in result.get("excluded") or ()]}
 
 
+def _writer_seat_never_free(lane: str, placement: Optional[str], caps: slots.SlotCaps) -> bool:
+    """True when any cap applying to a writer on this lane is 0."""
+    if caps.total == 0 or caps.lane.get(lane) == 0:
+        return True
+    if placement is None:
+        return False
+    if caps.placement.get(placement) == 0 or caps.plane.get(route._plane_of(placement)) == 0:
+        return True
+    label = slots.host_of(caps, placement)
+    if label is None:
+        return False
+    host = caps.hosts[label]
+    return host.total == 0 or host.heavy == 0
+
+
+def _mark_legal_with_free_seat(result: Mapping[str, Any], lane: str, model: Optional[str]) -> Dict[str, Any]:
+    """Add legal_with_free_seat to cap rows of exactly the proven (lane, model) candidate."""
+    targets = {lane, f"{lane}/{model}"} if isinstance(model, str) and model else {lane}
+
+    def marked(row):
+        if isinstance(row, Mapping) and row.get("reason") in _SEAT_CAP_REASONS and row.get("cand") in targets:
+            return {**row, "legal_with_free_seat": True}
+        return row
+
+    return {**result, "excluded": [marked(row) for row in result.get("excluded") or ()]}
+
+
 defer_shadow_routes = shadow_route.defer_shadow_routes
 flush_deferred_shadow_routes = shadow_route.flush_deferred_shadow_routes
 deferred_shadow_after_lock = shadow_route.deferred_shadow_after_lock
@@ -875,13 +902,13 @@ def route_after_dispatch_failures(
     now_dt = remote_dispatch.parse_quota_time(now)
     quota_lanes = set() if now_dt is None else set(remote_dispatch.read_quota_holds(None, now_dt.timestamp()))
 
-    def ask(cfg, lane_counts, plane_counts, required):
+    def ask(cfg, lane_counts, plane_counts, required, *, extra_excluded=()):
         return router(
             node, cfg, snapshot, now,
             inflight_by_lane=lane_counts,
             inflight_by_plane=plane_counts,
             review_excluded_families=review_excluded_families,
-            excluded_lanes=excluded | refused_again | quota_lanes,
+            excluded_lanes=excluded | refused_again | quota_lanes | set(extra_excluded),
             required_reviewer_families=required,
             **extra,
         )
@@ -920,27 +947,38 @@ def route_after_dispatch_failures(
                 full.update(now_full)
                 refused_again.add(lane)
 
+        proof_candidate: Optional[Tuple[str, Optional[str]]] = None
         try:
             full.update(_full_lane_reasons(key, lanes, kind, caps))
             result = ask_free(required_reviewer_families)
             if full and not result.get("placement"):
                 refused_again.clear()
-                without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
-                if without_shared_caps.get("placement"):
-                    if result.get("reason") == "two_reviewer_families_unavailable":
-                        # Both families are legal. Seat this reviewer in a free family if possible.
-                        result = ask_free(1)
-                    lane = without_shared_caps.get("lane_id")
-                    if not result.get("placement") and isinstance(lane, str) and lane in full:
-                        rows = list(result.get("excluded") or ())
-                        # The router can omit the cap row when its last-resort retry fails.
-                        if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
-                                   and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
-                            rows.append({"cand": lane, "reason": full[lane]})
-                        result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
+                if node.get("type") == "implement":
+                    never_free = {lane for lane in full if _writer_seat_never_free(lane, lanes.get(lane), caps)}
+                    proof = ask(config, {}, {}, required_reviewer_families, extra_excluded=never_free)
+                    lane = proof.get("lane_id")
+                    if (proof.get("placement") and isinstance(lane, str) and lane in full
+                            and lane not in never_free and lane not in excluded and lane not in quota_lanes):
+                        model = proof.get("model")
+                        proof_candidate = (lane, model if isinstance(model, str) and model else None)
+                else:
+                    without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
+                    if without_shared_caps.get("placement"):
+                        if result.get("reason") == "two_reviewer_families_unavailable":
+                            # Both families are legal. Seat this reviewer in a free family if possible.
+                            result = ask_free(1)
+                        lane = without_shared_caps.get("lane_id")
+                        if not result.get("placement") and isinstance(lane, str) and lane in full:
+                            rows = list(result.get("excluded") or ())
+                            # The router can omit the cap row when its last-resort retry fails.
+                            if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
+                                       and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
+                                rows.append({"cand": lane, "reason": full[lane]})
+                            result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded | quota_lanes)
+        if proof_candidate is not None: result = _mark_legal_with_free_seat(result, *proof_candidate)
     if quota_lanes: result = _name_full_lanes(result, dict.fromkeys(quota_lanes, "remote_dispatch_quota_low"), excluded)
     if excluded:
         prior = [item for item in (result.get("excluded") or ()) if item.get("reason") != "previous_attempt_failed"]

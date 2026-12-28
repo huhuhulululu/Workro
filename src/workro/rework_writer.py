@@ -33,10 +33,15 @@ class _ReplayWriterStop(ReviewNeedsHuman):
     pass
 
 
+class _ReworkSeatWait(ReviewNeedsHuman):
+    pass
+
+
 class _PeerRouteRefused(ReviewNeedsHuman):
-    def __init__(self, reason, *, no_writer=False):
+    def __init__(self, reason, *, no_writer=False, seat_wait=False):
         super().__init__(reason)
         self.no_writer = no_writer  # No writer is legal, and no cap that can clear hides one.
+        self.seat_wait = seat_wait
 
 
 def _remote_load_can_clear(candidates, config_dir):
@@ -106,12 +111,19 @@ def _unavailable(placement, config_dir, detail=None):
     return StrongerWriterUnavailable(reason, placement)
 
 
+def _has_legal_free_seat(doc):
+    excluded = doc.get("excluded")
+    return (doc.get("reason") == "no_legal_candidate" and isinstance(excluded, list)
+            and any(isinstance(row, dict) and row.get("legal_with_free_seat") is True for row in excluded))
+
+
 def check_route_failure(cmd, config_dir, doc, detail):
     if EXCLUDE_WRITER_FAMILY in cmd:
         reason, excluded = doc.get("reason"), doc.get("excluded")
         no_writer = (isinstance(reason, str) and reason in _NO_LEGAL_WRITER
                      and not capacity_exclusion_can_clear(excluded if isinstance(excluded, list) else (), config_dir))
-        raise _PeerRouteRefused(f"no peer writer available: {detail}", no_writer=no_writer)
+        raise _PeerRouteRefused(f"no peer writer available: {detail}", no_writer=no_writer,
+                                seat_wait=_has_legal_free_seat(doc))
     if "--codex-rewrite" not in cmd:
         return
     reason = doc.get("reason")
@@ -292,10 +304,15 @@ def _peer_decision(request, events, node, rejected, placement, stronger):
         scope = (f"round {round_number} rewrite excluding writer family "
                  f"{', '.join(excluded) if excluded else '(unknown)'}")
         reason = f"{peer} ({scope})" if stronger is None else f"{stronger}. {peer} ({scope})"
+        if peer.seat_wait:
+            raise _ReworkSeatWait(reason) from peer
         raise StrongerWriterUnavailable(reason, placement) from peer
 
 
 def stop_review(path, state, error, status_cmd, fail):
+    if isinstance(error, _ReworkSeatWait):
+        fail(str(error), status_cmd, rc=20)
+        return
     if not isinstance(error, _ReplayWriterStop):
         stopped = {**state, "status": "needs_human", "escalation": "needs_human", "reason": str(error)}
         if isinstance(error, StrongerWriterUnavailable):

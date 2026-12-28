@@ -19,7 +19,7 @@ from tests import config_test_dir
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_dispatch import VMAcceptFixtureMixin
 from tests.test_s9_claude_cloud_review_backup import _NOW_ISO, _backup_review_env
-from workro import cli, dispatch, host_reservations, route, slot_hold, slots
+from workro import accept_policy, cli, dispatch, host_reservations, local_disk, rework_writer, route, slot_hold, slots
 from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
@@ -1128,7 +1128,248 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(result["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
         stuck = self._helper_route(lambda *args, **kwargs: {"placement": "local", "lane_id": "local_orca_worker"})
         self.assertEqual((stuck["placement"], stuck["reason"]), (None, "no_legal_candidate"))
-        self.assertEqual(stuck["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
+        self.assertEqual(
+            stuck["excluded"],
+            [{"cand": "local_orca_worker", "reason": "lane_inflight_cap", "legal_with_free_seat": True}],
+        )
+
+    def _check_peer_stop(self, doc, *, expect_seat_wait):
+        cmd = ["workro", "route", "impl-1", "--exclude-writer-family", "anthropic"]
+        detail = dispatch.format_failure_detail(doc, SimpleNamespace(returncode=1, stdout="", stderr=""))
+        with self.assertRaises(rework_writer._PeerRouteRefused) as refused:
+            rework_writer.check_route_failure(cmd, str(self.config_dir), doc, detail)
+        self.assertIs(refused.exception.seat_wait, expect_seat_wait, doc)
+
+        events = [
+            {"type": "claim", "node": "impl-1", "attempt": 1, "fence": 1},
+            {"type": "route", "node": "impl-1", "attempt": 1, "fence": 1, "family": "anthropic",
+             "model": "claude-sonnet-4-6", "effort": "high", "placement": "local"},
+            {"type": "submit", "node": "impl-1", "attempt": 1, "fence": 1, "family": "anthropic",
+             "model": "claude-sonnet-4-6", "effort": "high", "placement": "local",
+             "status": "submitted", "state": "submitted", "sample_ref": "ctx_1"},
+            {"type": "receipt", "node": "impl-1", "attempt": 1, "fence": 1,
+             "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": "ctx_1"},
+            {"type": "reject", "node": "impl-1", "attempt": 1, "fence": 1, "reason": "review_rework"},
+        ]
+
+        def fail_request(*_flags):
+            rework_writer.check_route_failure(cmd, str(self.config_dir), doc, detail)
+
+        rejected = {"family": "anthropic", "model": "claude-sonnet-4-6", "effort": "high"}
+        state_path = self.root / "review-state.json"
+        initial = {"escalation": "escalated", "started": 100.0}
+        accept_policy.write_json(state_path, initial)
+        failed = []
+
+        def fake_fail(reason, status_cmd, rc=1):
+            failed.append((reason, rc))
+
+        with self.assertRaises(accept_policy.ReviewNeedsHuman) as stopped:
+            rework_writer._peer_decision(fail_request, events, "impl-1", rejected, None, None)
+        rework_writer.stop_review(state_path, dict(initial), stopped.exception, "workro status", fake_fail)
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(failed), 1)
+        reason, rc = failed[0]
+        self.assertEqual(rc, 20)
+        if expect_seat_wait:
+            self.assertEqual(saved, initial)
+            self.assertIn("no_legal_candidate", reason)
+            self.assertFalse(reason.startswith("needs_human"), reason)
+        else:
+            self.assertEqual((saved.get("status"), saved.get("escalation")), ("needs_human", "needs_human"))
+            self.assertIn("stronger_writer_placement", saved)
+            self.assertTrue(reason.startswith("needs_human: "), reason)
+
+    def _refused_peer(self, node, snap):
+        with patch("sys.argv", ["workro", "--state-dir", self.state, "route", node,
+                                "--exclude-writer-family", "anthropic"]), \
+                patch("workro.cli.readings.snapshot", return_value=snap):
+            code, rows, _ = self.invoke("route", node, "--exclude-writer-family", "anthropic")
+        self.assertEqual((code, rows[0]["routed"]), (1, False), rows)
+        return rows[0]
+
+    def test_rework_seat_wait_proof_combined_cases_on_real_router(self):
+        # Leave one local writer lane so every test exercises the same full seat on the real router.
+        self._edit("lanes.json", lambda doc: doc.__setitem__(
+            "lanes", [row for row in doc["lanes"] if row["id"] != "writer_b"]))
+        self._limit(local_host_load_max={"value": {"writer": 4.0, "review": 8.0}, "source": "synthetic"})
+        node = self.intake_plan_claim()["node"]
+        base_routing = (self.config_dir / "routing.json").read_text(encoding="utf-8")
+        base_limits = (self.config_dir / "limits.json").read_text(encoding="utf-8")
+
+        def reset_cfg():
+            (self.config_dir / "routing.json").write_text(base_routing, encoding="utf-8")
+            (self.config_dir / "limits.json").write_text(base_limits, encoding="utf-8")
+
+        with patch.object(local_disk, "local_free_bytes", return_value=local_disk.MIN_LOCAL_FREE_BYTES + 1024) as disk_mock, \
+                patch.object(os, "getloadavg", return_value=(1.0, 0.0, 0.0), create=True) as load_mock, \
+                patch.object(route, "_local_memory_pressure", return_value=False) as mem_mock:
+            # 1. Seat full and nothing else is wrong -> seat wait.
+            self._cap_lanes("local_orca_worker")
+            with take("other-run:full", placement="local", lane="local_orca_worker", config_dir=self.config_dir):
+                doc = self._refused_peer(node, self.fresh_snapshot())
+                self.assertEqual(doc["reason"], "no_legal_candidate")
+                cap_rows = [r for r in doc["excluded"] if r.get("reason") == "lane_inflight_cap"]
+                self.assertTrue(cap_rows and all(r.get("legal_with_free_seat") is True for r in cap_rows), doc)
+                self._check_peer_stop(doc, expect_seat_wait=True)
+
+            # 2-9. Seat full combined with another blocker: cap row still appears, so any-cap-row would fail.
+            def make_below_tier():
+                self._edit("routing.json", lambda d: d["ratings"][0].update(tier="S"))
+                self._edit("routing.json", lambda d: d.__setitem__("state_machine_paths", ["src/app.py"]))
+                return self.fresh_snapshot()
+
+            def make_no_account():
+                snap = self.fresh_snapshot()
+                snap["accounts"] = []
+                return snap
+
+            def make_exhausted():
+                snap = self.fresh_snapshot()
+                for acct in snap["accounts"]:
+                    acct["state"] = "exhausted"
+                    acct["windows"] = {"5h": 0, "7d": 0}
+                return snap
+
+            combined = (
+                ("below_tier", make_below_tier, {}),
+                ("no_account", make_no_account, {}),
+                ("all_exhausted", make_exhausted, {}),
+                ("disk_unreadable", self.fresh_snapshot, {"disk": None}),
+                ("disk_low", self.fresh_snapshot, {"disk": local_disk.MIN_LOCAL_FREE_BYTES - 1}),
+                ("load_unreadable", self.fresh_snapshot, {"load": OSError("unreadable")}),
+                ("load_high", self.fresh_snapshot, {"load": (10.0, 0.0, 0.0)}),
+                ("memory_pressure", self.fresh_snapshot, {"mem": True}),
+            )
+            for label, snap_fn, env_overrides in combined:
+                with self.subTest(case=label):
+                    reset_cfg()
+                    self._cap_lanes("local_orca_worker")
+                    disk_mock.return_value = env_overrides.get("disk", local_disk.MIN_LOCAL_FREE_BYTES + 1024)
+                    load_override = env_overrides.get("load", (1.0, 0.0, 0.0))
+                    if isinstance(load_override, Exception):
+                        load_mock.side_effect = load_override
+                    else:
+                        load_mock.side_effect = None
+                        load_mock.return_value = load_override
+                    mem_mock.return_value = env_overrides.get("mem", False)
+                    snap = snap_fn()
+                    with take(f"other-run:{label}", placement="local", lane="local_orca_worker", config_dir=self.config_dir):
+                        doc = self._refused_peer(node, snap)
+                    self.assertEqual(doc["reason"], "no_legal_candidate", doc)
+                    # Negative control: a cap row is present, so checking only for a cap row would misclassify this.
+                    self.assertTrue(any(r.get("reason") in dispatch._SEAT_CAP_REASONS for r in doc["excluded"]), doc)
+                    self.assertFalse(any("legal_with_free_seat" in r for r in doc["excluded"]), doc)
+                    self._check_peer_stop(doc, expect_seat_wait=False)
+
+            disk_mock.return_value = local_disk.MIN_LOCAL_FREE_BYTES + 1024
+            load_mock.side_effect = None
+            load_mock.return_value = (1.0, 0.0, 0.0)
+            mem_mock.return_value = False
+
+            # 10. max_heavy 0 alone -> no seat wait.
+            with self.subTest(case="max_heavy_zero_alone"):
+                reset_cfg()
+                self._limit(hosts=_host(total=2, heavy=0, placements=("local",)))
+                doc = self._refused_peer(node, self.fresh_snapshot())
+                self.assertEqual(doc["reason"], "no_legal_candidate", doc)
+                self.assertTrue(any(r.get("reason") in dispatch._SEAT_CAP_REASONS for r in doc["excluded"]), doc)
+                self.assertFalse(any("legal_with_free_seat" in r for r in doc["excluded"]), doc)
+                self._check_peer_stop(doc, expect_seat_wait=False)
+
+            # 11. max_heavy 0 behind a full lane with a positive cap -> first refusal has cap=1, still no seat wait.
+            with self.subTest(case="max_heavy_zero_behind_positive_lane_cap"):
+                reset_cfg()
+                self._limit(
+                    max_inflight_dispatches_by_lane={"local_orca_worker": 1},
+                    hosts=_host(total=2, heavy=0, placements=("local",)),
+                )
+                with take("other-run:light", placement="local", lane="local_orca_worker", kind="light", config_dir=self.config_dir):
+                    first_refusal = slots.probe("probe-key", {"local_orca_worker": "local"}, kind="heavy",
+                                                config_dir=self.config_dir)["local_orca_worker"]
+                    self.assertEqual((first_refusal.cap_kind, first_refusal.cap), ("lane", 1))
+                    doc = self._refused_peer(node, self.fresh_snapshot())
+                self.assertEqual(doc["reason"], "no_legal_candidate", doc)
+                self.assertTrue(any(r.get("reason") in dispatch._SEAT_CAP_REASONS for r in doc["excluded"]), doc)
+                self.assertFalse(any("legal_with_free_seat" in r for r in doc["excluded"]), doc)
+                self._check_peer_stop(doc, expect_seat_wait=False)
+
+            # 12. Remote host load (missing, invalid, high) with a full remote seat -> no seat wait.
+            write_synthetic_repo_policy(self.config_dir, self.REPO)
+            self._edit("lanes.json", lambda d: d["lanes"][0].update(placement=REMOTE))
+            for label, remote_load in (
+                ("remote_load_missing", None),
+                ("remote_load_invalid", {"state": "error", "host": REMOTE}),
+                ("remote_load_high", {"state": "ok", "host": REMOTE, "load_1m": 99.0, "taken_at": self.fresh_snapshot()["taken_at"]}),
+            ):
+                with self.subTest(case=label):
+                    reset_cfg()
+                    self._limit(
+                        hosts=_host(total=4, heavy=4, placements=(REMOTE,)),
+                        max_inflight_dispatches_by_lane={"local_orca_worker": 1},
+                    )
+                    snap = self.fresh_snapshot()
+                    if remote_load is None:
+                        snap.pop("remote_load", None)
+                    else:
+                        snap["remote_load"] = remote_load
+                    with take(f"other-run:{label}", placement=REMOTE, lane="local_orca_worker", config_dir=self.config_dir):
+                        doc = self._refused_peer(node, snap)
+                    self.assertEqual(doc["reason"], "no_legal_candidate", doc)
+                    self.assertFalse(any("legal_with_free_seat" in r for r in doc["excluded"]), doc)
+                    self._check_peer_stop(doc, expect_seat_wait=False)
+
+            # 13. All six zero-cap kinds make a writer seat permanently unreachable.
+            for cap_kind, caps in (
+                ("total", slots.SlotCaps(total=0)),
+                ("plane", slots.SlotCaps(plane={"local": 0})),
+                ("placement", slots.SlotCaps(placement={"local": 0})),
+                ("lane", slots.SlotCaps(lane={"local_orca_worker": 0})),
+                ("host_total", slots.SlotCaps(hosts={HOST: slots.HostCap(("local",), total=0, heavy=1)})),
+                ("host_heavy", slots.SlotCaps(hosts={HOST: slots.HostCap(("local",), total=2, heavy=0)})),
+            ):
+                with self.subTest(zero_cap=cap_kind):
+                    self.assertTrue(dispatch._writer_seat_never_free("local_orca_worker", "local", caps))
+            self.assertFalse(dispatch._writer_seat_never_free(
+                "local_orca_worker", "local",
+                slots.SlotCaps(total=2, plane={"local": 2}, placement={"local": 2}, lane={"local_orca_worker": 1},
+                               hosts={HOST: slots.HostCap(("local",), total=2, heavy=1)}),
+            ))
+
+    def test_proof_marks_exact_candidate_rows_with_slash_in_lane_id(self):
+        lanes_cfg = {"lanes": [
+            {"id": "a", "placement": "local", "status": "live"},
+            {"id": "a/b", "placement": "local", "status": "live"},
+        ]}
+        self._limit(max_inflight_dispatches_by_lane={"a": 1, "a/b": 1})
+        with take("other-run:a", placement="local", lane="a", config_dir=self.config_dir), \
+                take("other-run:ab", placement="local", lane="a/b", config_dir=self.config_dir):
+            def router(node, config, snap, now, *, inflight_by_lane, excluded_lanes, **kwargs):
+                if inflight_by_lane:
+                    return {
+                        "placement": None, "reason": "no_legal_candidate",
+                        "excluded": [
+                            {"cand": "a", "reason": "lane_inflight_cap"},
+                            {"cand": "a/m", "reason": "lane_inflight_cap"},
+                            {"cand": "a/b/m", "reason": "lane_inflight_cap"},
+                            {"cand": "a/n", "reason": "lane_inflight_cap"},
+                            {"cand": "a/m", "reason": "below_min_tier"},
+                        ],
+                    }
+                return {"placement": "local", "lane_id": "a", "model": "m"}
+
+            result = dispatch.route_after_dispatch_failures(
+                router, {"id": "fixture-node", "type": "implement"},
+                {"lanes": lanes_cfg, "limits": json.loads((self.config_dir / "limits.json").read_text())},
+                {}, "now", events=[], fence=1, attempt=1,
+            )
+        self.assertEqual(result["excluded"], [
+            {"cand": "a", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+            {"cand": "a/m", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+            {"cand": "a/b/m", "reason": "lane_inflight_cap"},
+            {"cand": "a/n", "reason": "lane_inflight_cap"},
+            {"cand": "a/m", "reason": "below_min_tier"},
+        ])
 
     def _finish_high_risk_writer(self):
         """Set up two reviewer families for a completed high-risk writer."""
