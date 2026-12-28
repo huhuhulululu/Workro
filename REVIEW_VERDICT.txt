@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 7a1563dd1f51b5b93bade3b7
+SHA: 5b68e6ae90969103e4d1b7089c4bc735d1c65d7e
+No blocking findings. The task text and the original goal state the same requirements; no departure found.
+
+Checked by reading: the free-seat proof and its zero-cap exclusion, exact candidate marking, the before-submit facts against drive_attempt, the seat-wait decision on the last peer answer, stop_review with the active deadline, and the sweep decision. bin/workro-run changes one argument on one line and has 379 lines.
+Checked by running (PYTHONPATH=src): all seven Verify modules pass: test_s9_rework_writer_fallback 10, test_s9_rework_family 13 (156 s), test_rework_seat_wait 8, test_rework_claude_first 10, test_s9_host_occupancy 62, test_entry_sweep_outage 66, test_boundary 21. Also passing: test_lane_caps, test_local_load, test_local_disk, test_shadow_route_zero_drift, test_s9_remote_load_route, test_denied_placements. The three new end-to-end tests passed four more times, two of them with the CPU overloaded.
+Not run: the full suite, and a comparison run of the new tests on main.
+
+NOTE tests/test_s9_host_occupancy.py test_remote_host_load_blocks_full_remote_seat_from_seat_wait: the fixture does not isolate the remote load gate. With that gate removed and only the seat full, the lane is still refused as remote_a_orca_unconfigured, so the test would pass without the gate. Behaviour is right: the router checks remote load in the proof question too. A control case that gives a seat wait would make the test meaningful.
+NOTE src/workro/rework_writer.py stop_review: already_stopped also skips the rewrite for errors other than a seat wait when the state already holds needs_human in both fields. This fits "not reopened or repaired"; the saved reason then stays the first one.
