@@ -19,7 +19,7 @@ from tests import config_test_dir
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_dispatch import VMAcceptFixtureMixin
 from tests.test_s9_claude_cloud_review_backup import _NOW_ISO, _backup_review_env
-from workro import cli, dispatch, host_reservations, route, slot_hold, slots
+from workro import cli, dispatch, host_reservations, local_disk, rework_writer, route, slot_hold, slots
 from workro.ledger import Ledger
 from workro.slots import SlotError, SlotRefused, load_caps, snapshot, take
 
@@ -1128,7 +1128,7 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
         self.assertEqual(result["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
         stuck = self._helper_route(lambda *args, **kwargs: {"placement": "local", "lane_id": "local_orca_worker"})
         self.assertEqual((stuck["placement"], stuck["reason"]), (None, "no_legal_candidate"))
-        self.assertEqual(stuck["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap"}])
+        self.assertEqual(stuck["excluded"], [{"cand": "local_orca_worker", "reason": "lane_inflight_cap", "legal_with_free_seat": True}])
 
     def _finish_high_risk_writer(self):
         """Set up two reviewer families for a completed high-risk writer."""
@@ -1352,6 +1352,272 @@ class VMHostDispatchTest(VMAcceptFixtureMixin, unittest.TestCase):
             self.assertEqual((code, result["dispatched"]), (0, True), result)
             execute.assert_called_once()
         self.assertEqual(slots.probe("second-run", {"lane": "vm_pro"}, kind="heavy"), {})
+
+
+class SeatWaitProofTest(CliFlowMixin, unittest.TestCase):
+    """Real-router proof of legal_with_free_seat through check_route_failure and stop_review."""
+
+    LANE = "local_orca_worker"
+    MODEL = "gpt-5.4"
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = Ledger(self.state)
+        self._edit("lanes.json", lambda doc: doc["lanes"].__setitem__(
+            slice(None), [row for row in doc["lanes"] if row["id"] == self.LANE],
+        ))
+        self._edit("limits.json", lambda doc: doc.update(
+            max_inflight_dispatches_by_lane={self.LANE: 1},
+            local_host_load_max={"value": {"writer": 4.0, "review": 8.0}, "source": "synthetic"},
+        ))
+        self._disk = patch.object(
+            local_disk.os, "statvfs", return_value=SimpleNamespace(f_bavail=10**8, f_frsize=4096, f_bsize=4096),
+        ).start()
+        self._load = patch.object(os, "getloadavg", return_value=(0.5, 0.5, 0.5), create=True).start()
+        self._mem = patch.object(route, "_local_memory_pressure", return_value=False).start()
+        self.addCleanup(patch.stopall)
+
+    def _edit(self, name, change):
+        path = self.config_dir / name
+        doc = json.loads(path.read_text())
+        change(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _route_peer(self, snapshot=None, *, min_tier=None, exclude_family="anthropic"):
+        config = route.load_config(config_dir=self.config_dir, enforce_launch_qualification=False)
+        node = {
+            "id": "impl-1",
+            "type": "implement",
+            "repo": self.REPO,
+            "risk": "normal",
+            "owned_files": ["src/app.py"],
+            "est_lines": 120,
+            "data_level": "normal",
+            "data": {"repo_class": "normal", "task_local_only": False, "no_model_read": []},
+            "stages": [{"name": "build"}],
+            "excluded_writer_families": [exclude_family],
+        }
+        if min_tier is not None:
+            node["min_tier"] = min_tier
+        snap = snapshot if snapshot is not None else self.fresh_snapshot()
+        return dispatch.route_after_dispatch_failures(
+            route.route, node, config, snap, snap["taken_at"],
+            events=[], fence=1, attempt=2, node_id="impl-1",
+        )
+
+    def _check_and_stop(self, doc, *, expect_seat_wait):
+        cmd = ["workro", "--state-dir", self.state, "route", "impl-1",
+               rework_writer.EXCLUDE_WRITER_FAMILY, "anthropic"]
+        detail = dispatch.format_failure_detail(doc, SimpleNamespace(returncode=1, stdout="", stderr=""))
+        with self.assertRaises(rework_writer._PeerRouteRefused) as raised:
+            rework_writer.check_route_failure(cmd, str(self.config_dir), doc, detail)
+        self.assertIs(raised.exception.seat_wait, expect_seat_wait, doc)
+        state_path = self.root / "review-state.json"
+        initial = {"writer_attempt": 1, "escalation": "escalated", "started": 1_800_000_000.0}
+        state_path.write_text(json.dumps(initial), encoding="utf-8")
+        recorded = {}
+
+        def fake_fail(reason, next_cmd=None, rc=1):
+            recorded.update(reason=reason, rc=rc)
+
+        err = rework_writer.StrongerWriterUnavailable(
+            f"{raised.exception} (round 2 rewrite excluding writer family anthropic)",
+            None, seat_wait=raised.exception.seat_wait,
+        )
+        rework_writer.stop_review(state_path, dict(initial), err, "workro status", fake_fail)
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(recorded["rc"], 20)
+        if expect_seat_wait:
+            self.assertEqual(saved, initial)
+            self.assertIn("no_legal_candidate", recorded["reason"])
+            self.assertFalse(recorded["reason"].startswith("needs_human"))
+        else:
+            self.assertEqual((saved.get("status"), saved.get("escalation")), ("needs_human", "needs_human"))
+            self.assertTrue(recorded["reason"].startswith("needs_human:"))
+
+    def _has_cap_row(self, doc):
+        return any(row.get("reason") in ("lane_inflight_cap", "plane_inflight_cap")
+                   for row in doc.get("excluded") or ())
+
+    def test_seat_full_alone_proves_seat_wait_while_combined_blockers_stop(self):
+        with take("other-run:full", placement="local", lane=self.LANE, config_dir=self.config_dir):
+            ok = self._route_peer()
+            self.assertEqual(ok["reason"], "no_legal_candidate")
+            self.assertTrue(any(row.get("legal_with_free_seat") is True for row in ok["excluded"]), ok)
+            self._check_and_stop(ok, expect_seat_wait=True)
+
+            # Tier too low behind the full seat (cap row is still present, so any-cap-row logic would fail).
+            self._edit("routing.json", lambda doc: doc["ratings"][0].update(tier="S"))
+            below_tier = self._route_peer(min_tier="L")
+            self.assertTrue(self._has_cap_row(below_tier), below_tier)
+            self._check_and_stop(below_tier, expect_seat_wait=False)
+            self._edit("routing.json", lambda doc: doc["ratings"][0].pop("tier", None))
+
+            # No account reading behind the full seat.
+            no_acct_snap = self.fresh_snapshot()
+            no_acct_snap["accounts"] = [a for a in no_acct_snap["accounts"] if a.get("lane") != "codex"]
+            no_acct = self._route_peer(no_acct_snap)
+            self.assertTrue(self._has_cap_row(no_acct), no_acct)
+            self._check_and_stop(no_acct, expect_seat_wait=False)
+
+            # Every account exhausted behind the full seat.
+            exhausted_snap = self.fresh_snapshot()
+            for a in exhausted_snap["accounts"]:
+                if a.get("lane") == "codex":
+                    a.update(state="exhausted", windows={"5h": 0, "7d": 0})
+            exhausted = self._route_peer(exhausted_snap)
+            self.assertTrue(self._has_cap_row(exhausted), exhausted)
+            self._check_and_stop(exhausted, expect_seat_wait=False)
+
+            # local_disk_low (unreadable and low value) behind the full seat.
+            for label, patch_kw in (
+                ("unreadable", {"side_effect": OSError(5, "disk unreadable")}),
+                ("low", {"return_value": SimpleNamespace(f_bavail=100, f_frsize=4096, f_bsize=4096)}),
+            ):
+                with self.subTest(local_disk_low=label), patch.object(local_disk.os, "statvfs", **patch_kw):
+                    doc = self._route_peer()
+                    self.assertTrue(self._has_cap_row(doc), doc)
+                    self._check_and_stop(doc, expect_seat_wait=False)
+
+            # local_host_load (unreadable and high value) behind the full seat.
+            for label, patch_kw in (
+                ("unreadable", {"side_effect": OSError("load unreadable")}),
+                ("high", {"return_value": (9.5, 9.5, 9.5)}),
+            ):
+                with self.subTest(local_host_load=label), patch.object(os, "getloadavg", create=True, **patch_kw):
+                    doc = self._route_peer()
+                    self.assertTrue(self._has_cap_row(doc), doc)
+                    self._check_and_stop(doc, expect_seat_wait=False)
+
+            # local_host_memory behind the full seat.
+            with patch.object(route, "_local_memory_pressure", return_value=True):
+                doc = self._route_peer()
+                self.assertTrue(self._has_cap_row(doc), doc)
+                self._check_and_stop(doc, expect_seat_wait=False)
+
+    def test_remote_host_load_blocks_full_remote_seat_from_seat_wait(self):
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._edit("lanes.json", lambda doc: doc["lanes"][0].update(placement=REMOTE))
+        self._edit("limits.json", lambda doc: doc.update(
+            hosts=_host(total=4, heavy=4, placements=(REMOTE,)),
+            max_inflight_dispatches_by_lane={self.LANE: 1},
+            placement_exec_hosts={"value": {REMOTE: "remote_host"}, "source": "synthetic"},
+            remote_host_load_max={"value": {"writer": 4.0, "review": 8.0}, "source": "synthetic"},
+        ))
+        with take("other-run:remote-seat", placement=REMOTE, lane=self.LANE, config_dir=self.config_dir):
+            for label, reading in (
+                ("missing", None),
+                ("invalid", {"state": "error", "host": "remote_host"}),
+                ("high", {"state": "ok", "host": "remote_host", "load_1m": 9.0, "taken_at": "2026-12-09T10:00:00Z"}),
+            ):
+                with self.subTest(remote_host_load=label):
+                    snap = self.fresh_snapshot()
+                    if reading is None:
+                        snap.pop("remote_load", None)
+                    else:
+                        snap["remote_load"] = reading
+                    doc = self._route_peer(snap)
+                    self._check_and_stop(doc, expect_seat_wait=False)
+
+    def test_zero_caps_including_max_heavy_behind_positive_lane_cap_never_prove_seat_wait(self):
+        # max_heavy 0 alone.
+        self._edit("limits.json", lambda doc: doc.update(
+            hosts=_host(total=2, heavy=0, placements=("local",)),
+        ))
+        self._edit("limits.json", lambda doc: doc.pop("max_inflight_dispatches_by_lane", None))
+        alone = self._route_peer()
+        self.assertTrue(self._has_cap_row(alone), alone)
+        self._check_and_stop(alone, expect_seat_wait=False)
+
+        # max_heavy 0 behind a full lane with a positive cap (1): probe refuses lane_cap_reached (cap=1) first!
+        self._edit("limits.json", lambda doc: doc.update(
+            max_inflight_dispatches_by_lane={self.LANE: 1},
+            hosts=_host(total=2, heavy=0, placements=("local",)),
+        ))
+        with take("other-run:light-holder", placement="local", lane=self.LANE, kind="light", config_dir=self.config_dir):
+            probed = slots.probe("impl-probe", {self.LANE: "local"}, kind="heavy", config_dir=self.config_dir)
+            self.assertEqual((probed[self.LANE].code, probed[self.LANE].cap), ("lane_cap_reached", 1))
+            behind = self._route_peer()
+            self.assertTrue(self._has_cap_row(behind), behind)
+            self._check_and_stop(behind, expect_seat_wait=False)
+
+        # lane cap 0 directly.
+        self._edit("limits.json", lambda doc: doc.pop("hosts", None))
+        self._edit("limits.json", lambda doc: doc.update(max_inflight_dispatches_by_lane={self.LANE: 0}))
+        zero_lane = self._route_peer()
+        self.assertTrue(self._has_cap_row(zero_lane), zero_lane)
+        self._check_and_stop(zero_lane, expect_seat_wait=False)
+
+        # Every cap kind at 0 (total, plane, placement, lane, host total, host heavy) counts as permanent.
+        for label, caps in (
+            ("total", slots.SlotCaps(total=0, plane={"local": 4}, lane={self.LANE: 1})),
+            ("plane", slots.SlotCaps(total=4, plane={"local": 0}, lane={self.LANE: 1})),
+            ("placement", slots.SlotCaps(total=4, plane={"local": 4}, placement={"local": 0}, lane={self.LANE: 1})),
+            ("lane", slots.SlotCaps(total=4, plane={"local": 4}, lane={self.LANE: 0})),
+            ("host_total", slots.SlotCaps(total=4, plane={"local": 4}, lane={self.LANE: 1},
+                                          hosts={HOST: slots.HostCap(("local",), total=0, heavy=0)})),
+            ("host_heavy", slots.SlotCaps(total=4, plane={"local": 4}, lane={self.LANE: 1},
+                                          hosts={HOST: slots.HostCap(("local",), total=2, heavy=0)})),
+        ):
+            with self.subTest(zero_cap=label):
+                self.assertTrue(dispatch._writer_cap_is_zero(self.LANE, "local", caps))
+        positive = slots.SlotCaps(total=4, plane={"local": 4}, placement={"local": 2}, lane={self.LANE: 1},
+                                  hosts={HOST: slots.HostCap(("local",), total=2, heavy=1)})
+        self.assertFalse(dispatch._writer_cap_is_zero(self.LANE, "local", positive))
+
+    def test_slash_lane_ids_mark_only_exact_lane_and_chosen_model(self):
+        self._edit("limits.json", lambda doc: doc.update(
+            max_inflight_dispatches_by_lane={"a": 1, "a/b": 1},
+        ))
+        lanes_cfg = {"lanes": [
+            {"id": "a", "placement": "local", "status": "live"},
+            {"id": "a/b", "placement": "local", "status": "live"},
+        ]}
+        node = {"id": "impl-slash", "type": "implement"}
+        excluded_rows = [
+            {"cand": "a", "reason": "lane_inflight_cap"},
+            {"cand": "a/m", "reason": "lane_inflight_cap"},
+            {"cand": "a/b/m", "reason": "lane_inflight_cap"},
+            {"cand": "a/n", "reason": "lane_inflight_cap"},
+        ]
+
+        def fake_router(_node, _cfg, _snap, _now, *, inflight_by_lane, **_kw):
+            if not inflight_by_lane:
+                return {"placement": "local", "lane_id": "a", "model": "m", "excluded": []}
+            return {"placement": None, "reason": "no_legal_candidate", "excluded": list(excluded_rows)}
+
+        with take("other-a", placement="local", lane="a", config_dir=self.config_dir), \
+                take("other-ab", placement="local", lane="a/b", config_dir=self.config_dir):
+            out = dispatch.route_after_dispatch_failures(
+                fake_router, node, {"lanes": lanes_cfg, "limits": _limits(include_hosts=False)}, {}, "2026-12-17T12:00:00Z",
+                events=[], fence=1, attempt=1,
+            )
+        self.assertEqual(out["excluded"], [
+            {"cand": "a", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+            {"cand": "a/m", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+            {"cand": "a/b/m", "reason": "lane_inflight_cap"},
+            {"cand": "a/n", "reason": "lane_inflight_cap"},
+        ])
+
+        # Also verify proof for "a/b" keeps main's bare row "a/b" and marks only "a/b" and "a/b/m".
+        def fake_router_ab(_node, _cfg, _snap, _now, *, inflight_by_lane, **_kw):
+            if not inflight_by_lane:
+                return {"placement": "local", "lane_id": "a/b", "model": "m", "excluded": []}
+            return {"placement": None, "reason": "no_legal_candidate", "excluded": list(excluded_rows)}
+
+        with take("other-a", placement="local", lane="a", config_dir=self.config_dir), \
+                take("other-ab", placement="local", lane="a/b", config_dir=self.config_dir):
+            out_ab = dispatch.route_after_dispatch_failures(
+                fake_router_ab, node, {"lanes": lanes_cfg, "limits": _limits(include_hosts=False)}, {}, "2026-12-17T12:00:00Z",
+                events=[], fence=1, attempt=1,
+            )
+        self.assertEqual(out_ab["excluded"], [
+            {"cand": "a", "reason": "lane_inflight_cap"},
+            {"cand": "a/m", "reason": "lane_inflight_cap"},
+            {"cand": "a/b/m", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+            {"cand": "a/n", "reason": "lane_inflight_cap"},
+            {"cand": "a/b", "reason": "lane_inflight_cap", "legal_with_free_seat": True},
+        ])
 
 
 if __name__ == "__main__":

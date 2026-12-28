@@ -260,6 +260,31 @@ class GuardTests(OutageFixture):
                 self.put(**state)
                 self.assertEqual(self.sweep(), "resume")
 
+    def test_rework_seat_wait_open_state_resumes_and_needs_human_stops(self):
+        review_state_path = self.directory / "engine" / "runs" / "task-1" / "review-state.json"
+        review_state_path.parent.mkdir(parents=True)
+        open_state = dict(writer_attempt=1, escalation="escalated", started=self.start - 60)
+        entry._write_json(review_state_path, open_state)
+        seat_wait_reason = (
+            "no peer writer available: no_legal_candidate (fixture-writer/gemini-4-neon: lane_inflight_cap) "
+            "(round 2 rewrite excluding writer family openai)"
+        )
+        self.put(phase="drive", status="refused", reason=seat_wait_reason, next_command=RESUME)
+        journal = json.loads(self.journal.read_text())
+        self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], "resume")
+        self.assertTrue(self.will_retry())
+        self.assertEqual(self.sweep(), "resume")
+
+        # When review-state.json holds needs_human, the sweep must not resume it.
+        rework_writer.stop_review(
+            review_state_path, dict(open_state),
+            rework_writer.StrongerWriterUnavailable(seat_wait_reason, None, seat_wait=False),
+            "", mock.Mock(),
+        )
+        self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], "needs_human")
+        self.assertFalse(self.will_retry())
+        self.assert_left("needs_human")
+
 
 class WillRetryTests(OutageFixture):
     def test_writes_nothing_and_is_false_for_other_ends(self):
