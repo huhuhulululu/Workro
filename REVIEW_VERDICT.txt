@@ -1,0 +1,23 @@
+VERDICT: REJECT
+NONCE: 998c176adb0822b1b1d3c8d0
+SHA: 50054b55c4abf04ff9f7e8a4fc0883694d7d5c8d
+BLOCK 1 - the run stays open, but no resume with the same arguments ever asks for a writer again
+Location: src/workro/rework_writer.py:116 (seat_wait in check_route_failure), used by _keeps_review_open and stop_review.
+Invariant (goal, WANTED 5): "A later resume with the same arguments asks for a writer again, in the same round". Also GOAL: "the next resume or sweep asks for a writer of the same round again", and only when "a seat, and nothing else, was missing".
+Cause: seat_wait looks only for legal_with_free_seat. It ignores that the same answer also has a lane_excluded:<lane>:dispatch_failed row for the current claim. After such a pre-submit failure, drive_attempt in src/workro/slot_hold.py stops at "failed before submit" before any route is asked, unless --retry-failed is given. first_reroute does not apply, because round one has a submit; replacement_reroute does not apply, because last_reason is empty.
+Reproducer (run end to end with the ReworkFamilyTests fixture):
+1. configure_family(writer="openai"); lane cap local-google = 1, and another run holds that seat through slots.take.
+2. The round-two dispatch on the other peer lane, fixture-writer, exits 64 before submit, with no remote branch (a normal pre-submit refusal).
+3. The driver asks again. The last peer answer is no_legal_candidate with the rows local-google/gemini-4-neon: lane_inflight_cap, legal_with_free_seat true, and fixture-writer: lane_excluded:fixture-writer:dispatch_failed.
+4. Run one exits 20 without needs_human; review-state.json stays open (escalation escalated).
+5. Free the seat, let the dispatch script work again, and run the same command twice. Both runs exit 1 with "r-impl failed before submit", zero new route calls, and submits still [(1, openai)].
+On the base commit the same setup saves needs_human, so a person is told at once. In this revision the state promises an automatic retry that cannot happen; nothing in the entry or sweep code passes --retry-failed.
+Within the allowed files, one possible correction is not to treat this answer as a seat wait, so that it still saves needs_human. No test covers this case.
+
+NOTES (not reasons to reject)
+- The task text and the original goal are the same; no departure found there.
+- All six Verify commands pass here with PYTHONPATH=src: 17, 15, 10, 64, 66 and 21 tests. tests.test_s9_rework_family took 197 s in this container, close to the 200 s limit.
+- The plain seat wait (no earlier dispatch failure in the claim) works end to end: exit 20, open state, then submits (1, openai) and (2, google).
+- By reading only, not run: a pool-cap refusal at dispatch is covered on resume by retryable_backpressure.
+- The proof question, the check for caps of 0, the exact row marking, the use of the active driver deadline and the unchanged saved needs_human state match the goal by reading and by the present tests.
+- bin/workro-run changes only the one ordered argument. Changed files are all in the allowed list.
