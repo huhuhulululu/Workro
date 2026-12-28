@@ -1,0 +1,7 @@
+VERDICT: REJECT
+NONCE: 0deea1106011b00a784a279d
+SHA: 0dffead8a4b418a232f93fafb5cf91008284e1a3
+bin/workro-run:273-276 changes more than the one allowed argument. Invariant: "DO NOT CHANGE ... anything in bin/workro-run other than that one argument". Reproducer: this revision adds seat_wait_recovery(...) and sets a.retry_failed = True; the allowed edit was only handing _task.review_deadline to stop_review.
+Note: the task text and the original goal match.
+Note: a real peer seat-wait run records supervisor_message reason lane_inflight_cap, not *:peer_seat_wait, because route_after_dispatch_failures keys that suffix on review_excluded_families and the implement route command leaves that set empty. The ordered timeout still resumes, because no peer route was stored.
+Note: src/workro/dispatch.py proof, legal_with_free_seat marking, last-peer-answer seat wait, open review state, and person stops for cap 0 / host readings / last-pause clock expiry matched the ordered cases in the targeted tests that were run.
