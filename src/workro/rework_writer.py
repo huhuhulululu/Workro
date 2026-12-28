@@ -1,7 +1,7 @@
 """Route a stronger writer and reopen that round after a placement change."""
 from pathlib import Path
 import sys
-import threading
+from threading import local
 
 from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
@@ -23,7 +23,7 @@ _CLAUDE_EXCLUDE_FLAGS = tuple(
     for flag in (EXCLUDE_WRITER_FAMILY, family)
 )
 _REVIEW_BUDGET_S = 24 * 60 * 60
-_review_clock = threading.local()  # The driver names its review budget once per run, on the thread that also stops it.
+_review_clock = local()  # The driver names its review budget once per run, on the thread that also stops it.
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
