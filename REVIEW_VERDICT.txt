@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: e63a899ae0942d194200ac6a
+SHA: 50054b55c4abf04ff9f7e8a4fc0883694d7d5c8d
+The task text matches the original goal. No requirement, limit, or order differs.
+The revision stays inside the allowed files. A rework writer that waited only for a full shared seat now leaves review-state.json open, exits 20 without needs_human, and a later resume or sweep asks again. Person stops remain for a cap of 0, a host reading, a low tier, a missing account, an expired review clock, and a state that already holds needs_human.
+Note: tests.test_s9_rework_family took about 378 seconds here; every Verify command passed.
+Note: the combined remote_host_load plus full-seat case is covered by a synthetic last peer answer, not by the real router.
+Note: occupancy stop_review calls omit the driver deadline; the clock cases are covered in tests.test_s9_rework_writer_fallback.
