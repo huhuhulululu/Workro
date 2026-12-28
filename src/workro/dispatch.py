@@ -851,6 +851,60 @@ def _extract_shadow_run_id(
     return None
 
 
+def _writer_cap_is_zero(lane: str, placement: Optional[str], caps: slots.SlotCaps) -> bool:
+    """True when any cap that applies to a writer on ``lane`` is 0, so the seat can never clear."""
+    if placement is None:
+        return True
+    plane = route._plane_of(placement)
+    if (caps.total == 0 or caps.plane.get(plane) == 0
+            or caps.placement.get(placement) == 0 or caps.lane.get(lane) == 0):
+        return True
+    label = slots.host_of(caps, placement)
+    if label is not None:
+        host = caps.hosts[label]
+        return host.total == 0 or host.heavy == 0
+    return False
+
+
+def _claim_blocked_before_submit(
+    events: Sequence[Mapping[str, Any]],
+    node_id: Optional[str],
+    attempt: int,
+    fence: int,
+    claim_idx: int,
+) -> bool:
+    """True when the present claim failed before submit and cannot resume without --retry-failed."""
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    tail = events[claim_idx + 1:] if claim_idx >= 0 else events
+    for ev in tail:
+        if (ev.get("node") != node_id
+                or type(ev.get("attempt")) is not int or ev.get("attempt") != attempt
+                or ev.get("fence") not in (None, fence)):
+            continue
+        etype = ev.get("type")
+        if etype == "dispatch_failed":
+            return True
+        if etype == "receipt" and ev.get("state") == "before_submit_point":
+            if not accept.is_unsubmitted_backpressure(events, ev, node=node_id, attempt=attempt, fence=fence):
+                return True
+    return False
+
+
+def _mark_legal_with_free_seat(result: Mapping[str, Any], lane: str, model: Any) -> Dict[str, Any]:
+    """Add ``legal_with_free_seat: True`` to the cap rows of ``lane`` or ``lane/model``."""
+    targets = {lane}
+    if isinstance(model, str) and model:
+        targets.add(f"{lane}/{model}")
+    rows = [
+        {**row, "legal_with_free_seat": True}
+        if isinstance(row, Mapping) and row.get("reason") in _SEAT_CAP_REASONS and row.get("cand") in targets
+        else row
+        for row in result.get("excluded") or ()
+    ]
+    return {**result, "excluded": rows}
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -875,13 +929,13 @@ def route_after_dispatch_failures(
     now_dt = remote_dispatch.parse_quota_time(now)
     quota_lanes = set() if now_dt is None else set(remote_dispatch.read_quota_holds(None, now_dt.timestamp()))
 
-    def ask(cfg, lane_counts, plane_counts, required):
+    def ask(cfg, lane_counts, plane_counts, required, extra_excluded=()):
         return router(
             node, cfg, snapshot, now,
             inflight_by_lane=lane_counts,
             inflight_by_plane=plane_counts,
             review_excluded_families=review_excluded_families,
-            excluded_lanes=excluded | refused_again | quota_lanes,
+            excluded_lanes=excluded | refused_again | quota_lanes | set(extra_excluded),
             required_reviewer_families=required,
             **extra,
         )
@@ -895,6 +949,7 @@ def route_after_dispatch_failures(
     extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
     shadow_lanes: Dict[str, str] = {}
+    free_seat_proof: Optional[Tuple[str, Any]] = None
     if caps is None:
         result = ask(config, by_lane, by_plane, required_reviewer_families)
     else:
@@ -938,6 +993,15 @@ def route_after_dispatch_failures(
                                    and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
                             rows.append({"cand": lane, "reason": full[lane]})
                         result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
+                if (not result.get("placement") and node.get("type") == "implement"
+                        and not _claim_blocked_before_submit(events, target_id, attempt, fence, claim_idx)):
+                    permanent_full = {lane for lane in full if _writer_cap_is_zero(lane, lanes.get(lane), caps)}
+                    proved = ask(config, {}, {}, required_reviewer_families, extra_excluded=permanent_full)
+                    proved_lane = proved.get("lane_id")
+                    if (proved.get("placement") and isinstance(proved_lane, str)
+                            and proved_lane in full and proved_lane not in permanent_full
+                            and proved_lane not in excluded and proved_lane not in quota_lanes):
+                        free_seat_proof = (proved_lane, proved.get("model"))
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded | quota_lanes)
@@ -957,6 +1021,8 @@ def route_after_dispatch_failures(
         if (not result.get("placement") and result.get("reason") in _LANE_EXCLUSION_REASONS
                 and not any(item.get("reason") in cap for item in prior)):
             result["reason"] = "all_lanes_failed"
+    if free_seat_proof is not None and not result.get("placement"):
+        result = _mark_legal_with_free_seat(result, *free_seat_proof)
     if not result.get("placement") and result.get("reason") in _CAP_WAIT_REASONS and isinstance(target_id, str):
         cap_reason = next((row.get("reason") for row in result.get("excluded") or () if row.get("reason") in _SEAT_CAP_REASONS), None)
         if cap_reason: _record_cap_wait(events, state_dir, target_id, attempt, fence, cap_reason)
