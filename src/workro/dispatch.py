@@ -311,11 +311,13 @@ def _non_paid_launch_error(ratings, consumed, node_type, risk) -> Optional[str]:
     matches = _rating_matches(ratings, consumed, node_type, risk, group=group)
     if consumed.get("agent") == "codex":
         lanes_doc, cfg_err = _policy_doc("lanes.json")
-        if cfg_err is not None or not route._valid_lanes_config(lanes_doc):
+        if cfg_err is not None:
+            return "missing_lanes_config" if getattr(cfg_err, "kind", None) == "missing" else "invalid_lanes_config"
+        if not route._valid_lanes_config(lanes_doc):
             return "invalid_lanes_config"
         lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed.get("lane")), None)
         if lane is None or lane.get("agent") != consumed.get("agent"):
-            return "route_launch_model_mismatch"
+            return _rating_launch_error(matches, consumed)
         if "launch_model" not in consumed:
             if route._is_trusted_local_oauth_lane(lane):
                 if consumed.get("paid") is not False or not matches:

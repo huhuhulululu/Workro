@@ -1353,7 +1353,7 @@ def _parse_orca_oauth_window(raw_win: Any) -> Tuple[Optional[Any], Optional[date
     rem: Any = int(rem_f) if rem_f.is_integer() else rem_f
     raw_reset = raw_win.get("resetsAt")
     if raw_reset is None:
-        return rem, None, False
+        return None, None, True
     reset_dt = _parse_epoch_ms(raw_reset)
     if reset_dt is None:
         return None, None, True
