@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from workro import dispatch, doctor, host_reservations, ledger as _ledger, plan_check, route, slots
 from workro.route import (
@@ -390,7 +390,8 @@ class RouteUncappedCloudRatioTests(unittest.TestCase):
             # Uncapped vendor dispatches on another placement do not load a capped or a mapped lane.
             ("idle_lane_cap", [("cloud-a", *composer), remote], lane_caps(cloud_a=5),
              {"claude-cloud": 12, "codex-remote": 1}, "cloud-a"),
-            ("idle_agy", [agy, remote], None, {"claude-cloud": 12, "codex-remote": 1}, "agy-cloud"),
+            # A mapped agy_cloud lane keeps its real cloud load and loses to 1/3 remote headroom.
+            ("idle_agy", [agy, remote], None, {"claude-cloud": 12, "codex-remote": 1}, "codex-remote"),
             # A placement cap counts every lane of the placement: 2/4 loses to 1/3.
             ("placement_cap", [*two_lanes, remote], placement_cap(4), {"cloud-b": 2, "codex-remote": 1}, "codex-remote"),
             # With both caps the tighter one decides: 1/5 of the lane, but 3/4 of the placement.
@@ -408,6 +409,42 @@ class RouteUncappedCloudRatioTests(unittest.TestCase):
                         res = route.route(node, config, snapshot, NOW,
                                           **{f"{source}_by_lane": by_lane, f"{source}_by_plane": planes})
                         self.assertEqual(res.get("lane_id"), winner, res)
+
+    def test_writer_ranks_cloud_by_load_across_all_lanes_of_a_capped_placement(self) -> None:
+        vendor = ("cursor_cloud", "cursor", "openai", "composer-2", 0)
+        lanes = [
+            ("cloud-a", *vendor), ("cloud-b", *vendor),
+            ("peer", "remote-a", "codex", "openai", "gpt-6.2-sol", 0),
+        ]
+        # Against a remote load of 1/3, 1/4 wins and 2/4 loses regardless of how the jobs are split.
+        cases = (
+            (("cloud-b",), 4, {}, "cloud-a"),
+            (("cloud-b", "cloud-b"), 4, {}, "peer"),
+            (("cloud-a", "cloud-b"), 4, {}, "peer"),
+            (("cloud-a", "cloud-b"), 4, {"cloud-a": 5, "cloud-b": 5}, "peer"),
+            (("cloud-a", "cloud-b"), 8, {"cloud-a": 2, "cloud-b": 2}, "peer"),
+        )
+        with config_test_dir() as td, patch.dict(os.environ, {"WORKRO_CONFIG_DIR": os.path.realpath(td)}):
+            limits_path = Path(os.path.realpath(td)) / "limits.json"
+            for active, cap, lane_caps, expected in cases:
+                with self.subTest(active=active, cap=cap, lane_caps=lane_caps):
+                    node, config, snapshot = self._env(lanes, cloud=None, extra_limits={
+                        dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"cursor_cloud": cap},
+                        dispatch.LANE_INFLIGHT_CAP_KEY: lane_caps,
+                    })
+                    limits_path.write_text(json.dumps(config["limits"]), encoding="utf-8")
+                    events = [_submit_event("remote", "remote-a", "peer")]
+                    events.extend(_submit_event(f"c{i}", "cursor_cloud", lane) for i, lane in enumerate(active))
+                    result = dispatch.route_after_dispatch_failures(
+                        route.route, node, config, snapshot, NOW, events=events, fence=1, attempt=1,
+                    )
+                    self.assertEqual(result.get("lane_id"), expected, result)
+                    other_runs = route.route(
+                        node, config, snapshot, NOW,
+                        load_by_lane=dispatch.count_inflight_dispatches_by_lane(events),
+                        load_by_plane=dispatch.count_inflight_dispatches_by_plane(events),
+                    )
+                    self.assertEqual(other_runs.get("lane_id"), expected, other_runs)
 
     def test_integer_cloud_cap_preserves_legacy_plane_cap_and_ratio(self) -> None:
         node, config, snapshot = self._env(
@@ -796,6 +833,26 @@ class DispatchUncappedCloudTests(unittest.TestCase):
 
 
 class VMPlaneNamedCapTests(VMAcceptFixtureMixin, unittest.TestCase):
+    def test_disabling_a_vendor_lane_keeps_its_pending_submissions_out_of_the_vm_total(self) -> None:
+        self._claim_accept()
+        self.ledger.append_many([_submit_event(f"c{i}", "cursor_cloud", "vendor") for i in range(12)])
+        self._update("limits.json", **_base_limits(cloud=None, extra={
+            "max_inflight_dispatches": {"value": 4},
+            dispatch.LANE_INFLIGHT_CAP_KEY: {"vendor": 15},
+        }))
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "workro_inflight_cap")
+        self.assertFalse(self.calls.exists())
+
+        self._update("limits.json", max_inflight_dispatches_by_lane={"vendor": 0})
+        total, planes, placements, lanes, mapped, err = dispatch._load_inflight_cap_bundle()
+        self.assertIsNone(err)
+        self.assertTrue(dispatch._inflight_cap_exceeded(
+            [], "cursor_cloud", total, placements, "vendor", lanes, plane_caps=planes, host_mapped_placements=mapped,
+        ))
+        code, result = self._dispatch_accept()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.calls.read_text().splitlines(), ["acquire", "run", "release"])
+
     def test_vm_named_placement_cap_refuses_before_acquire(self) -> None:
         self._claim_accept()
         self._update("limits.json", max_inflight_dispatches_by_placement={"vm": 1})
@@ -896,6 +953,40 @@ class BatchWorkerCapAndPlanCheckTests(unittest.TestCase):
             cfg_legacy = self._setup_batch_dir(root / "legacy", cloud=3)
             _, cap_legacy = dispatch.prepare_batch(cloud15_specs, REPO_KEY, levels, str(cfg_legacy), data_level="normal")
             self.assertEqual(cap_legacy, 10)  # 2 + 3 + 2 + 3
+
+    def test_bare_vendor_name_resolving_to_a_vm_lane_does_not_expand_the_batch(self) -> None:
+        levels = ("normal", "local_only", "phi")
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg = self._setup_batch_dir(root, cloud=None)
+            lanes = [
+                make_lane("cursor_cloud", agent="codex", placement="vm_free"),
+                make_lane("vendor", agent="claude", placement="claude_cloud"),
+            ]
+            stages = [{"name": "build", "placement_constraint": "any"}]
+            (cfg / "lanes.json").write_text(json.dumps({"lanes": lanes, "stages": stages}), encoding="utf-8")
+            self.assertIsNone(route.preflight_lanes_config(
+                cfg, repo=REPO_KEY, data_level="normal", placement_constraint="cursor_cloud"))
+            specs = self._write_specs(root, 100, placement_constraint="cursor_cloud")
+            _, cap = dispatch.prepare_batch(specs, REPO_KEY, levels, str(cfg), data_level="normal")
+            pool_factory = MagicMock()
+            pool_factory.return_value.__enter__.return_value.map.return_value = [True] * len(specs)
+            args = argparse.Namespace(
+                run_id="batch", config_dir=str(cfg), state_dir=str(root / "state"), repo=REPO_KEY,
+                task_spec=specs, data_level="normal", risk="normal", implement_placement=None,
+            )
+            self.assertTrue(plan_check.run_task_specs(
+                args, ["--task-spec"], levels, root / "bin" / "workro-run",
+                None, pool_factory, None,
+            ))
+            self.assertEqual(cap, 7)
+            pool_factory.assert_called_once_with(max_workers=7)
+
+            specs = self._write_specs(root, 15)
+            for constraint, expected in (("lane:cursor_cloud", 7), ("vendor", 22), ("claude_cloud", 22)):
+                with self.subTest(constraint=constraint):
+                    _, cap = dispatch.prepare_batch(specs, REPO_KEY, levels, str(cfg), default_placement=constraint)
+                    self.assertEqual(cap, expected)
 
     def test_stage_constraint_limits_cloud_eligible_specs(self) -> None:
         stage = lambda value, name="build": [{"name": name, "placement_constraint": value}]

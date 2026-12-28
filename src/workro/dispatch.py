@@ -1108,8 +1108,9 @@ def _spec_is_cloud_eligible(
     *,
     cli_data_level: Optional[str],
     default_placement: Optional[str],
-    lane_placements: Mapping[str, str],
-    allowed_cloud_placements: FrozenSet[str],
+    lanes: Optional[Sequence[Mapping[str, Any]]] = None,
+    allowed_cloud_placements: FrozenSet[str] = frozenset(),
+    lane_placements: Optional[Mapping[str, str]] = None,
 ) -> bool:
     if not allowed_cloud_placements or spec.get("type") == "vm_accept":
         return False
@@ -1131,15 +1132,22 @@ def _spec_is_cloud_eligible(
     kind, val = parsed
     if kind == "any":
         return True
-    if kind == "placement":
-        return val in allowed_cloud_placements
+    resolved_lanes = lanes
+    if resolved_lanes is None and isinstance(lane_placements, Mapping):
+        resolved_lanes = [
+            {"id": lane, "placement": placement}
+            for lane, placement in lane_placements.items()
+        ]
+    if isinstance(resolved_lanes, Sequence) and not isinstance(resolved_lanes, (str, bytes)) and resolved_lanes:
+        # A bare vendor name may identify a lane on a different placement. Resolve it as preflight does.
+        err, matched = route._resolve_run_constraint_lanes(parsed, resolved_lanes)
+        return err is None and any(
+            route._norm_str(row.get("placement")) in allowed_cloud_placements for row in matched
+        )
+    # Without a lane register only a placement named by the constraint can be counted.
     if kind == "agent_placement":
         return val[1] in allowed_cloud_placements
-    if kind == "lane":
-        return lane_placements.get(val) in allowed_cloud_placements
-    if kind == "auto":
-        return val in allowed_cloud_placements or lane_placements.get(val) in allowed_cloud_placements
-    return False
+    return kind in ("placement", "auto") and val in allowed_cloud_placements
 
 
 def count_cloud_eligible_specs(
@@ -1179,7 +1187,6 @@ def count_cloud_eligible_specs(
     if host_err is not None or host_mapped is None:
         return 0
     allowed_cloud = allowed_cloud - host_mapped
-    lane_placements: Dict[str, str] = {}
     try:
         lanes_doc = policy.load_json_config(
             "lanes.json",
@@ -1199,19 +1206,16 @@ def count_cloud_eligible_specs(
             return 0
         if stage_constraint.startswith("host:"):
             allowed_cloud = allowed_cloud & {stage_constraint[len("host:"):]}
-    if not allowed_cloud:
+    lanes = lanes_doc.get("lanes", []) if isinstance(lanes_doc, Mapping) else []
+    if not allowed_cloud or not isinstance(lanes, list):
         return 0
-    if isinstance(lanes_doc, Mapping) and isinstance(lanes_doc.get("lanes"), list):
-        for row in lanes_doc["lanes"]:
-            if isinstance(row, Mapping) and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str):
-                lane_placements[row["id"]] = row["placement"]
     return sum(
         1 for index, _, spec in specs
         if _spec_is_cloud_eligible(
             spec,
             cli_data_level=(effective_levels or {}).get(index, data_level),
             default_placement=default_placement,
-            lane_placements=lane_placements,
+            lanes=lanes,
             allowed_cloud_placements=allowed_cloud,
         )
     )

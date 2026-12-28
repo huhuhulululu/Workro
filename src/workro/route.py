@@ -130,7 +130,7 @@ def _is_uncapped_pure_vendor_cloud(
     lane=None,
     lane_caps=None,
 ):
-    """True iff placement is pure vendor cloud, cloud plane is uncapped, not host-mapped, and has no explicit cap."""
+    """Whether a vendor submission is exempt from the shared total and cloud load penalty."""
     if not isinstance(plane_caps, Mapping) or "cloud" in plane_caps:
         return False
     if placement not in PURE_VENDOR_CLOUD_PLACEMENTS:
@@ -139,11 +139,12 @@ def _is_uncapped_pure_vendor_cloud(
         return False
     if isinstance(placement_caps, Mapping):
         pl_cap = placement_caps.get(placement)
-        if type(pl_cap) is int and pl_cap >= 0:
+        if type(pl_cap) is int and pl_cap > 0:
             return False
     if lane is not None and isinstance(lane_caps, Mapping):
+        # Zero closes the lane to new work without charging existing submissions to the shared total.
         ln_cap = lane_caps.get(lane)
-        if type(ln_cap) is int and ln_cap >= 0:
+        if type(ln_cap) is int and ln_cap > 0:
             return False
     return True
 
@@ -2933,9 +2934,13 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
     def _uncapped_cloud_count(lane_ids):
         """Load of these cloud lanes; a source without any lane count falls back to its plane count."""
+        def source_count(by_lane, by_plane):
+            if lane_ids and by_lane:
+                return sum(_positive_count(by_lane, lane_id) for lane_id in lane_ids)
+            return _positive_count(by_plane, "cloud")
+
         return max(
-            sum(_positive_count(by_lane, lane_id) for lane_id in lane_ids) if by_lane
-            else _positive_count(by_plane, "cloud")
+            source_count(by_lane, by_plane)
             for by_lane, by_plane in ((lane_inflight, plane_loads), (load_by_lane, load_by_plane))
         )
 
@@ -2945,6 +2950,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         raw = plane_loads.get(plane, 0)
         if type(raw) is not int or raw < 0:
             return math.inf
+        raw = max(raw, _positive_count(load_by_plane, plane))
         if _is_uncapped_pure_vendor_cloud(
             placement, plane_caps,
             host_mapped_placements=host_mapped_placements,
@@ -2961,12 +2967,13 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 if lane_caps[lid] < 1:
                     return math.inf
                 ratios.append(_uncapped_cloud_count({lid}) / lane_caps[lid])
-            if placement in placement_caps or not ratios:
+            if placement in placement_caps:
                 peers = {row.get("id") for row in lane_list
                          if isinstance(row, dict) and row.get("placement") == placement}
-                ratios.append(_uncapped_cloud_count(peers) / placement_caps.get(placement, 1))
+                ratios.append(_uncapped_cloud_count(peers) / placement_caps[placement])
+            if not ratios:
+                return raw / 1
             return max(ratios)
-        raw = max(raw, _positive_count(load_by_plane, plane))
         if cap is None:
             return raw / 1
         return raw / cap if type(cap) is int and cap > 0 else math.inf
@@ -2975,6 +2982,9 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         return max(_positive_count(lane_inflight, lid), _positive_count(load_by_lane, lid))
 
     def _lane_load_ratio(lid, plane, placement=None):
+        if plane == "cloud" and plane not in plane_caps and placement in placement_caps:
+            # Writers and reviewers share the placement's load, even when a lane also has its own cap.
+            return _plane_ratio(plane, placement=placement, lid=lid)
         if _is_uncapped_pure_vendor_cloud(
             placement, plane_caps,
             host_mapped_placements=host_mapped_placements,
