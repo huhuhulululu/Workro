@@ -314,7 +314,7 @@ def build_vm_writer_launch_argv(
         "--no-session-persistence",
     ]
     if json_output:
-        argv.extend(["--output-format", "json"])
+        argv.extend(["--output-format", "stream-json", "--verbose"])
     return argv
 
 
@@ -394,12 +394,33 @@ def _extract_all_receipt_fields(
     overflow: List[bool],
     *,
     include_top_model: bool,
+    event_type: Optional[str] = None,
+    allow_assistant: bool = False,
+    assistant_seen: Optional[List[bool]] = None,
+    conflict: Optional[List[bool]] = None,
 ) -> None:
     for k, v in obj:
         if k == "message" and type(v) is _JsonPairs:
+            roles = [mv for mk, mv in v if mk == "role"]
+            has_non_assistant_role = any(r != "assistant" for r in roles)
+            msg_is_assistant = False
+            if allow_assistant:
+                if has_non_assistant_role:
+                    if (event_type == "assistant" or len(roles) > 1) and conflict is not None:
+                        conflict[0] = True
+                elif event_type == "assistant" or len(roles) > 0:
+                    msg_is_assistant = True
             for mk, mv in v:
                 if mk in ("actual_model", "served_model", "model"):
                     _record_receipt_field(models, mv, 256, overflow)
+                    if (
+                        mk == "model"
+                        and msg_is_assistant
+                        and assistant_seen is not None
+                        and type(mv) is str
+                        and 0 < len(mv.strip()) <= 256
+                    ):
+                        assistant_seen[0] = True
                 elif mk in ("actual_family", "family"):
                     _record_receipt_field(families, mv, 64, overflow)
         elif k == "modelUsage" and type(v) is _JsonPairs:
@@ -419,11 +440,14 @@ def _extract_receipt_fields_from_pairs(
     families: List[str],
     overflow: List[bool],
     conflict: List[bool],
+    assistant_seen: List[bool],
 ) -> None:
     """Extract execution-outcome identity fields from a parsed _JsonPairs object.
 
     Preserves duplicate JSON keys, ignores pure system/init or non-execution events,
-    extracts execution evidence even on subtype-without-type objects (e.g. subtype="success"),
+    tracks whether at least one assistant event (type=="assistant" or message.role=="assistant")
+    carried a valid gateway message.model, extracts execution evidence even on
+    subtype-without-type objects (e.g. subtype="success") for conflict detection,
     and marks duplicate/conflicting type keys as fail-closed conflicts rather than dropping them.
     """
     if type(obj) is not _JsonPairs:
@@ -456,7 +480,15 @@ def _extract_receipt_fields_from_pairs(
                     _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=True)
                 return
             _extract_all_receipt_fields(
-                obj, models, families, overflow, include_top_model=event_type in ("result", "response")
+                obj,
+                models,
+                families,
+                overflow,
+                include_top_model=event_type in ("result", "response"),
+                event_type=event_type,
+                allow_assistant=(event_type in ("assistant", "response")),
+                assistant_seen=assistant_seen,
+                conflict=conflict,
             )
             return
         if has_exec_field:
@@ -470,7 +502,17 @@ def _extract_receipt_fields_from_pairs(
         return
     if not has_exec_field:
         return
-    _extract_all_receipt_fields(obj, models, families, overflow, include_top_model=False)
+    _extract_all_receipt_fields(
+        obj,
+        models,
+        families,
+        overflow,
+        include_top_model=False,
+        event_type=None,
+        allow_assistant=(not subtypes),
+        assistant_seen=assistant_seen,
+        conflict=conflict,
+    )
 
 
 def extract_vm_writer_receipt_identity(
@@ -479,9 +521,12 @@ def extract_vm_writer_receipt_identity(
     """Extract raw observed execution model/family values from JSON or NDJSON writer output.
 
     Uses ``object_pairs_hook`` so duplicate JSON keys are never silently overwritten,
-    ignores pure ``system``/``init`` and unstructured diagnostic text, extracts
-    execution evidence from subtype-without-type records, and fails closed if any JSON
-    object line is truncated/malformed, overflows, or contains conflicting duplicate type keys.
+    ignores pure ``system``/``init`` and unstructured diagnostic text, requires at least
+    one assistant event (``type == "assistant"`` or ``message.role == "assistant"``) with
+    a valid gateway ``message.model`` before identity can pass (never accepting
+    ``result.modelUsage`` or top-level ``result.model``/``actual_model`` alone), preserves
+    conflict detection across assistant and result/subtype records, and fails closed if any
+    JSON object line is truncated/malformed, overflows, or contains conflicting duplicate keys.
     """
     if isinstance(raw_output, (bytes, bytearray)):
         text = raw_output.decode("utf-8", errors="replace")
@@ -493,6 +538,7 @@ def extract_vm_writer_receipt_identity(
     families: List[str] = []
     overflow: List[bool] = [False]
     conflict: List[bool] = [False]
+    assistant_seen: List[bool] = [False]
     bad_json_line = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -506,7 +552,7 @@ def extract_vm_writer_receipt_identity(
         except (ValueError, RecursionError):
             bad_json_line = True
             continue
-        _extract_receipt_fields_from_pairs(obj, models, families, overflow, conflict)
+        _extract_receipt_fields_from_pairs(obj, models, families, overflow, conflict, assistant_seen)
     if bad_json_line:
         stripped = text.strip()
         parsed_single = False
@@ -520,13 +566,14 @@ def extract_vm_writer_receipt_identity(
                 families.clear()
                 overflow[0] = False
                 conflict[0] = False
-                _extract_receipt_fields_from_pairs(doc, models, families, overflow, conflict)
+                assistant_seen[0] = False
+                _extract_receipt_fields_from_pairs(doc, models, families, overflow, conflict, assistant_seen)
                 parsed_single = True
         if not parsed_single:
             return (), ()
     if overflow[0]:
         return (), ()
-    if conflict[0]:
+    if conflict[0] or not assistant_seen[0]:
         _, _, err = resolve_vm_writer_observed_identity(models, families)
         if err is None:
             return (), ()

@@ -589,6 +589,7 @@ _REMOTE_WRITER_RUN_PY = (
     "read_complete = []\n"
     "obs_models = []\n"
     "obs_families = []\n"
+    "obs_assistant = []\n"
     "obs_truncated = []\n"
     "obs_conflict = []\n"
     "bad_json_line = []\n"
@@ -602,11 +603,22 @@ _REMOTE_WRITER_RUN_PY = (
     "    if item not in bucket:\n"
     "        if len(bucket) < 16: bucket.append(item)\n"
     "        else: obs_truncated.append(True)\n"
-    "def _obs_extract_all(obj, include_top_model):\n"
+    "def _obs_extract_all(obj, include_top_model, ev_type=None, allow_assistant=False):\n"
     "    for k, v in obj:\n"
     "        if k == 'message' and type(v) is _JPairs:\n"
+    "            roles = [mv for mk, mv in v if mk == 'role']\n"
+    "            bad_role = any(r != 'assistant' for r in roles)\n"
+    "            msg_asst = False\n"
+    "            if allow_assistant:\n"
+    "                if bad_role:\n"
+    "                    if ev_type == 'assistant' or len(roles) > 1: obs_conflict.append(True)\n"
+    "                elif ev_type == 'assistant' or len(roles) > 0:\n"
+    "                    msg_asst = True\n"
     "            for mk, mv in v:\n"
-    "                if mk in ('actual_model', 'served_model', 'model'): _rec_obs(obs_models, mv, 256)\n"
+    "                if mk in ('actual_model', 'served_model', 'model'):\n"
+    "                    _rec_obs(obs_models, mv, 256)\n"
+    "                    if mk == 'model' and msg_asst and type(mv) is str and 0 < len(mv.strip()) <= 256:\n"
+    "                        obs_assistant.append(True)\n"
     "                elif mk in ('actual_family', 'family'): _rec_obs(obs_families, mv, 64)\n"
     "        elif k == 'modelUsage' and type(v) is _JPairs:\n"
     "            for uk, _uv in v: _rec_obs(obs_models, uk, 256)\n"
@@ -637,7 +649,7 @@ _REMOTE_WRITER_RUN_PY = (
     "                    obs_conflict.append(True)\n"
     "                    _obs_extract_all(obj, True)\n"
     "                return\n"
-    "            _obs_extract_all(obj, ev_type in ('result', 'response'))\n"
+    "            _obs_extract_all(obj, ev_type in ('result', 'response'), ev_type, ev_type in ('assistant', 'response'))\n"
     "            return\n"
     "        if has_exec:\n"
     "            obs_conflict.append(True)\n"
@@ -649,7 +661,7 @@ _REMOTE_WRITER_RUN_PY = (
     "            _obs_extract_all(obj, True)\n"
     "        return\n"
     "    if not has_exec: return\n"
-    "    _obs_extract_all(obj, False)\n"
+    "    _obs_extract_all(obj, False, None, not subtypes)\n"
     "def _obs_json(raw_b, record_bad=True):\n"
     "    s = raw_b.strip()\n"
     "    if not s or not s.startswith(b'{'): return False\n"
@@ -765,6 +777,7 @@ _REMOTE_WRITER_RUN_PY = (
     "                    else:\n"
     "                        obs_models.clear()\n"
     "                        obs_families.clear()\n"
+    "                        obs_assistant.clear()\n"
     "                        obs_conflict.clear()\n"
     "                        if not _obs_json(bytes(doc_buf), record_bad=False):\n"
     "                            obs_truncated.append(True)\n"
@@ -780,6 +793,7 @@ _REMOTE_WRITER_RUN_PY = (
     "                key_hit.append(True)\n"
     "                obs_models.clear()\n"
     "                obs_families.clear()\n"
+    "                obs_assistant.clear()\n"
     "                obs_truncated.clear()\n"
     "                obs_conflict.clear()\n"
     "                bad_json_line.clear()\n"
@@ -845,6 +859,7 @@ _REMOTE_WRITER_RUN_PY = (
     "    if not key_hit:\n"
     "        if obs_models: st['observed_models'] = obs_models\n"
     "        if obs_families: st['observed_families'] = obs_families\n"
+    "        if obs_assistant: st['assistant_model_seen'] = True\n"
     "        if obs_truncated: st['identity_truncated'] = True\n"
     "        if obs_conflict: st['identity_conflict'] = True\n"
     "tmp_status = status_path + '.tmp'\n"
@@ -911,6 +926,8 @@ _REMOTE_WRITER_FINISH_PY = (
     "                report['observed_models'] = wstat['observed_models']\n"
     "            if type(wstat.get('observed_families')) is list:\n"
     "                report['observed_families'] = wstat['observed_families']\n"
+    "            if wstat.get('assistant_model_seen') is True:\n"
+    "                report['assistant_model_seen'] = True\n"
     "            if wstat.get('identity_truncated') is True:\n"
     "                report['identity_truncated'] = True\n"
     "            if wstat.get('identity_conflict') is True:\n"
@@ -2492,7 +2509,7 @@ def _format_writer_failure_reason(result: Dict[str, Any]) -> str:
 _REQUIRED_WRITER_REPORT_KEYS = frozenset({"writer_status_read", "key_hit", "output_b64", "patch_b64"})
 _OPTIONAL_WRITER_REPORT_KEYS = frozenset({
     "observed_models", "observed_families", "actual_model", "actual_family",
-    "identity_truncated", "identity_conflict",
+    "assistant_model_seen", "identity_truncated", "identity_conflict",
 })
 
 
@@ -2534,6 +2551,8 @@ def _scan_writer_return(
                     return None, failed
                 if active_matcher.matches(val.encode("utf-8")):
                     return None, "vm_writer_key_hit_rotate_key"
+        if "assistant_model_seen" in report and type(report["assistant_model_seen"]) is not bool:
+            return None, failed
         if "identity_truncated" in report and type(report["identity_truncated"]) is not bool:
             return None, failed
         if "identity_conflict" in report and type(report["identity_conflict"]) is not bool:
@@ -2581,7 +2600,10 @@ def _scan_writer_return(
 def _resolve_report_identity(report: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Extract and validate observed writer (model, family) strictly from unclipped VM report fields.
 
-    Never falls back to reparsing clipped diagnostic log tails (output_b64).
+    Requires at least one assistant event with a valid gateway message.model
+    (``assistant_model_seen`` is True) before identity can pass while preserving
+    conflict detection across observed models/families. Never falls back to
+    reparsing clipped diagnostic log tails (output_b64).
     """
     if report.get("identity_conflict") is True:
         return None, None, VM_WRITER_IDENTITY_MISMATCH
@@ -2601,7 +2623,12 @@ def _resolve_report_identity(report: Dict[str, Any]) -> Tuple[Optional[str], Opt
         for item in report["observed_families"]:
             if type(item) is str and item not in families:
                 families.append(item)
-    return resolve_vm_writer_observed_identity(models, families)
+    canon_model, canon_family, err = resolve_vm_writer_observed_identity(models, families)
+    if err is not None:
+        return canon_model, canon_family, err
+    if report.get("assistant_model_seen") is not True:
+        return None, None, VM_WRITER_IDENTITY_MISSING
+    return canon_model, canon_family, None
 
 
 def _run_writer_mode(

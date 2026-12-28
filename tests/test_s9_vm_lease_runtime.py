@@ -89,9 +89,10 @@ elif len(args) >= 2 and args[1] == "exec-json":
         report = {"writer_status_read": True, "key_hit": False, "output_b64": ["", ""],
                   "patch_b64": base64.b64encode(patch).decode()}
         if "actual_model" in doc:
-            report["actual_model"] = doc["actual_model"]
+            report["observed_models"] = [doc["actual_model"]]
+            report["assistant_model_seen"] = True
         if "actual_family" in doc:
-            report["actual_family"] = doc["actual_family"]
+            report["observed_families"] = [doc["actual_family"]]
         stdout_text = json.dumps(report)
     elif "workro-run-" in args[-1]:
         stdout_text = json.dumps({"root": str(root / "workro-run-fixture")})

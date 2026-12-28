@@ -313,13 +313,25 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
                 self.assertEqual(reason, VM_WRITER_IDENTITY_MISMATCH)
 
     def test_extract_and_resolve_receipt_identity(self) -> None:
-        models, fams = extract_vm_writer_receipt_identity(
-            json.dumps({"actual_model": "openai/gpt-6.3-astra", "actual_family": "openai"})
+        # Real stream-json assistant event with message.model + matching result.modelUsage succeeds.
+        stream_ok = (
+            json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "openai/gpt-6.3-astra"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"gpt-6.3-astra": {"inputTokens": 42, "outputTokens": 12}},
+            }) + "\n"
         )
+        models, fams = extract_vm_writer_receipt_identity(stream_ok)
         self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("gpt-6.3-astra", "openai", None))
 
+        # Assistant event identified by message.role=="assistant" without top-level type succeeds.
         models, fams = extract_vm_writer_receipt_identity(
-            json.dumps({"modelUsage": {"anthropic/claude-fable-5-2": {"inputTokens": 42}}})
+            json.dumps({"message": {"role": "assistant", "model": "anthropic/claude-fable-5-2"}}) + "\n"
         )
         self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("claude-fable-5-2", "anthropic", None))
 
@@ -330,11 +342,83 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
         models, fams = extract_vm_writer_receipt_identity(ndjson)
         self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("gpt-6.3-astra", "openai", None))
 
-        # Conflicting models in one run must fail closed with mismatch.
+        # Result-only modelUsage, top-level result.model, and top-level actual_model without an
+        # assistant message.model MUST fail closed as missing (never pass).
+        for no_assistant in (
+            json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "done",
+                "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+            }) + "\n",
+            json.dumps({"modelUsage": {"anthropic/claude-fable-5-2": {"inputTokens": 42}}}) + "\n",
+            json.dumps({"type": "result", "model": "openai/gpt-6.3-astra"}) + "\n",
+            json.dumps({"actual_model": "openai/gpt-6.3-astra", "actual_family": "openai"}) + "\n",
+            json.dumps({"message": {"role": "user", "model": "gpt-6.3-astra"}}) + "\n",
+            json.dumps({"type": "assistant", "message": {"role": "user", "model": "gpt-6.3-astra"}}) + "\n",
+            json.dumps({"type": "result", "modelUsage": {"codex/gpt-6.3-astra": {"inputTokens": 7}}}, indent=2),
+        ):
+            with self.subTest(no_assistant=no_assistant):
+                models, fams = extract_vm_writer_receipt_identity(no_assistant)
+                self.assertEqual((models, fams), ((), ()))
+                self.assertEqual(
+                    resolve_vm_writer_observed_identity(models, fams),
+                    (None, None, VM_WRITER_IDENTITY_MISSING),
+                )
+
+        # Real-CLI gateway substitution: assistant message.model returns claude-fable-5-2 while
+        # result.modelUsage still echoes requested gpt-6.3-astra -> MUST fail closed as mismatch.
+        sub_claude = (
+            json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-fable-5-2"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+            }) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(sub_claude)
+        self.assertEqual(models, ("claude-fable-5-2", "gpt-6.3-astra"))
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Real-CLI gateway substitution: assistant message.model returns unknown-family
+        # deepseek-v4.1-flash while result.modelUsage echoes gpt-6.3-astra -> MUST fail closed.
+        sub_unknown = (
+            json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+            + json.dumps({
+                "type": "assistant",
+                "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "deepseek-v4.1-flash"},
+            }) + "\n"
+            + json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+            }) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(sub_unknown)
+        self.assertEqual(models, ("deepseek-v4.1-flash", "gpt-6.3-astra"))
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertIn(err, (VM_WRITER_IDENTITY_MISSING, VM_WRITER_IDENTITY_MISMATCH))
+
+        # Conflicting models in one run must still fail closed with mismatch.
         conflict = json.dumps(
             {"modelUsage": {"gpt-6.3-astra": {"inputTokens": 1}, "claude-fable-5-2": {"inputTokens": 1}}}
         )
         models, fams = extract_vm_writer_receipt_identity(conflict)
+        _, _, err = resolve_vm_writer_observed_identity(models, fams)
+        self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
+
+        # Multiple assistant messages disagreeing on model fail closed with mismatch.
+        multi_asst = (
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "gpt-6.3-astra"}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "claude-fable-5-2"}}) + "\n"
+        )
+        models, fams = extract_vm_writer_receipt_identity(multi_asst)
         _, _, err = resolve_vm_writer_observed_identity(models, fams)
         self.assertEqual(err, VM_WRITER_IDENTITY_MISMATCH)
 
@@ -384,9 +468,12 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
             (None, None, VM_WRITER_IDENTITY_MISSING),
         )
 
-        # Pretty-printed single JSON result document succeeds cleanly.
-        pretty = json.dumps({"type": "result", "modelUsage": {"codex/gpt-6.3-astra": {"inputTokens": 7}}}, indent=2)
-        models, fams = extract_vm_writer_receipt_identity(pretty)
+        # Pretty-printed single JSON assistant document succeeds cleanly.
+        pretty_asst = json.dumps(
+            {"type": "assistant", "message": {"role": "assistant", "model": "codex/gpt-6.3-astra"}},
+            indent=2,
+        )
+        models, fams = extract_vm_writer_receipt_identity(pretty_asst)
         self.assertEqual(resolve_vm_writer_observed_identity(models, fams), ("gpt-6.3-astra", "openai", None))
 
         # Repro 1A: subtype-without-type execution record carrying conflicting model must NOT be dropped.
@@ -444,7 +531,11 @@ class VMWriterIdentityHelperTests(unittest.TestCase):
             self.assertEqual(cfg.model, "openai/gpt-6.3-astra")
             argv = build_vm_writer_launch_argv("/usr/local/bin/claude", cfg, "40", json_output=True)
             self.assertEqual(argv[argv.index("--model") + 1], "openai/gpt-6.3-astra")
-            self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+            self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+            self.assertIn("--verbose", argv)
+            argv_plain = build_vm_writer_launch_argv("/usr/local/bin/claude", cfg, "40", json_output=False)
+            self.assertNotIn("--output-format", argv_plain)
+            self.assertNotIn("--verbose", argv_plain)
 
             # Unservable model refused pre-launch.
             with self.assertRaises(ValueError) as ctx_unservable:
@@ -708,32 +799,53 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
     def test_routed_model_propagates_end_to_end_and_matching_receipt_commits(self) -> None:
         cases = (
             (
-                "openai_prefix_receipt",
+                "openai_prefix_stream_json_receipt",
                 "gpt-6.3-astra",
                 "openai",
                 ("claude-fable-5-2", "gpt-6.3-astra"),
                 "gpt-6.3-astra",
-                json.dumps({"type": "result", "model": "openai/gpt-6.3-astra"}) + "\n",
+                (
+                    json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+                    + json.dumps({
+                        "type": "assistant",
+                        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "openai/gpt-6.3-astra"},
+                    }) + "\n"
+                    + json.dumps({
+                        "type": "result",
+                        "subtype": "success",
+                        "modelUsage": {"gpt-6.3-astra": {"inputTokens": 12, "outputTokens": 4}},
+                    }) + "\n"
+                ),
                 "gpt-6.3-astra",
                 "openai",
             ),
             (
-                "codex_prefix_route_bare_allowlist_and_bare_receipt",
+                "codex_prefix_route_bare_allowlist_and_bare_stream_json",
                 "codex/gpt-6.3-astra",
                 "openai",
                 ("gpt-6.3-astra",),
                 "gpt-6.3-astra",
-                json.dumps({"type": "result", "modelUsage": {"gpt-6.3-astra": {"inputTokens": 9}}}) + "\n",
+                (
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "model": "gpt-6.3-astra"},
+                    }) + "\n"
+                    + json.dumps({
+                        "type": "result",
+                        "subtype": "success",
+                        "modelUsage": {"gpt-6.3-astra": {"inputTokens": 9}},
+                    }) + "\n"
+                ),
                 "gpt-6.3-astra",
                 "openai",
             ),
             (
-                "anthropic_bare_receipt_for_prefixed_route",
+                "anthropic_bare_message_role_assistant_for_prefixed_route",
                 "anthropic/claude-fable-5-2",
                 "anthropic",
                 ("gpt-6.3-astra", "claude-fable-5-2"),
                 "claude-fable-5-2",
-                json.dumps({"actual_model": "claude-fable-5-2", "actual_family": "anthropic"}) + "\n",
+                json.dumps({"message": {"role": "assistant", "model": "claude-fable-5-2"}}) + "\n",
                 "claude-fable-5-2",
                 "anthropic",
             ),
@@ -751,12 +863,19 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 "openai",
             ),
             (
-                "model_usage_receipt",
+                "stream_json_assistant_and_model_usage_receipt",
                 "gpt-6.3-astra",
                 "openai",
                 ("claude-fable-5-2", "gpt-6.3-astra"),
                 "gpt-6.3-astra",
-                json.dumps({"type": "result", "modelUsage": {"gpt-6.3-astra": {"inputTokens": 12}}}) + "\n",
+                (
+                    json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+                    + json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "model": "gpt-6.3-astra"},
+                    }) + "\n"
+                    + json.dumps({"type": "result", "subtype": "success", "modelUsage": {"gpt-6.3-astra": {"inputTokens": 12}}}) + "\n"
+                ),
                 "gpt-6.3-astra",
                 "openai",
             ),
@@ -779,7 +898,8 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 assert cli_obs is not None
                 argv = cli_obs["argv"]
                 self.assertEqual(argv[argv.index("--model") + 1], expected_cli_model)
-                self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+                self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+                self.assertIn("--verbose", argv)
                 self.assertIsNotNone(result.receipt)
                 assert result.receipt is not None
                 self.assertEqual(result.receipt["actual_model"], exp_canon_m)
@@ -891,10 +1011,51 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
                 "Requested " + '{"type":"result","model":"gpt-6.3-astra"}\n'.rjust(8192),
             ),
             ("bare_model_object_no_type", json.dumps({"model": "gpt-6.3-astra"}) + "\n"),
+            (
+                "real_json_result_only_model_usage_without_assistant",
+                json.dumps({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "edited src/app.py",
+                    "modelUsage": {"gpt-6.3-astra": {"inputTokens": 120, "outputTokens": 35}},
+                }) + "\n",
+            ),
+            (
+                "result_only_top_level_model_without_assistant",
+                json.dumps({"type": "result", "subtype": "success", "model": "gpt-6.3-astra"}) + "\n",
+            ),
+            (
+                "top_level_actual_model_without_assistant",
+                json.dumps({"actual_model": "gpt-6.3-astra", "actual_family": "openai"}) + "\n",
+            ),
+            (
+                "assistant_unknown_family_deepseek_while_result_echoes_requested",
+                json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+                + json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "deepseek-v4.1-flash",
+                    },
+                }) + "\n"
+                + json.dumps({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+                }) + "\n",
+            ),
+            (
+                "message_role_user_without_assistant",
+                json.dumps({"message": {"role": "user", "model": "gpt-6.3-astra"}}) + "\n",
+            ),
             ("empty_actual_model", json.dumps({"actual_model": "", "actual_family": "openai"}) + "\n"),
-            ("unknown_model_name", json.dumps({"type": "result", "model": "mystery-model-99"}) + "\n"),
-            ("forbidden_alias_auto", json.dumps({"actual_model": "auto", "actual_family": "openai"}) + "\n"),
-            ("unknown_actual_family", json.dumps({"actual_model": "gpt-6.3-astra", "actual_family": "unknown_fam"}) + "\n"),
+            ("unknown_model_name", json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "mystery-model-99"}}) + "\n"),
+            ("forbidden_alias_auto", json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "auto"}}) + "\n"),
+            ("unknown_actual_family", json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "gpt-6.3-astra", "actual_family": "unknown_fam"}}) + "\n"),
             (
                 "truncated_trailing_json_line",
                 json.dumps({"type": "assistant", "message": {"model": "gpt-6.3-astra"}}) + "\n"
@@ -929,24 +1090,63 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
     def test_mismatched_receipt_identity_fails_closed_and_releases_vm(self) -> None:
         cases = (
             (
+                "gateway_substitution_assistant_claude_while_result_echoes_gpt",
+                json.dumps({"type": "system", "subtype": "init", "model": "gpt-6.3-astra"}) + "\n"
+                + json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-fable-5-2",
+                    },
+                }) + "\n"
+                + json.dumps({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "modelUsage": {"gpt-6.3-astra": {"inputTokens": 100, "outputTokens": 20}},
+                }) + "\n",
+            ),
+            (
                 "wrong_family_claude_for_gpt",
-                json.dumps({"actual_model": "claude-fable-5-2", "actual_family": "anthropic"}) + "\n",
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "model": "claude-fable-5-2"},
+                }) + "\n",
             ),
             (
                 "wrong_family_prefixed_claude_for_gpt",
-                json.dumps({"type": "result", "model": "anthropic/claude-fable-5-2"}) + "\n",
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "model": "anthropic/claude-fable-5-2"},
+                }) + "\n",
             ),
             (
                 "wrong_model_same_family_gpt_sol_for_astra",
-                json.dumps({"actual_model": "gpt-6.2-sol", "actual_family": "openai"}) + "\n",
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "model": "gpt-6.2-sol"},
+                }) + "\n",
             ),
             (
                 "wrong_model_same_family_prefixed_gpt_sol",
-                json.dumps({"type": "result", "model": "openai/gpt-6.2-sol"}) + "\n",
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "model": "openai/gpt-6.2-sol"},
+                }) + "\n",
             ),
             (
                 "unknown_gateway_prefix_provider_gw",
-                json.dumps({"actual_model": "provider-gw/gpt-6.3-astra", "actual_family": "openai"}) + "\n",
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "model": "provider-gw/gpt-6.3-astra"},
+                }) + "\n",
+            ),
+            (
+                "multiple_assistant_messages_disagreeing_models",
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "gpt-6.3-astra"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "claude-fable-5-2"}}) + "\n",
             ),
             (
                 "mixed_model_usage_multiple_models",
@@ -1017,6 +1217,8 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         self.assertIn("--model", job_cmd)
         self.assertIn("gpt-6.3-astra", job_cmd)
         self.assertIn("--output-format", job_cmd)
+        self.assertIn("stream-json", job_cmd)
+        self.assertIn("--verbose", job_cmd)
 
         # Forbidden SSH / legacy key env vars remain refused by VMLeaseAdapter.
         for forbidden in ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "WORKRO_VM_SSH_KEY", "VM_SSH_KEY"):
@@ -1175,13 +1377,30 @@ class VMAdapterAndDispatchDefenseInDepthTests(CliFlowMixin, unittest.TestCase):
                 )
                 self.assertTrue(conflict)
 
-        # Direct check: keyless_entry._resolve_report_identity never reparses clipped output_b64 tail.
+        # Direct check: keyless_entry._resolve_report_identity never reparses clipped output_b64 tail
+        # and requires assistant_model_seen=True before identity can pass.
         ke = _load_keyless_entry_module()
         import base64
         clipped_b64 = base64.b64encode(b'{"type":"result","model":"gpt-6.3-astra"}\n').decode("ascii")
         self.assertEqual(
             ke._resolve_report_identity({"output_b64": [clipped_b64, ""]}),
             (None, None, VM_WRITER_IDENTITY_MISSING),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra"]}),
+            (None, None, VM_WRITER_IDENTITY_MISSING),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"actual_model": "gpt-6.3-astra", "actual_family": "openai"}),
+            (None, None, VM_WRITER_IDENTITY_MISSING),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra"], "assistant_model_seen": True}),
+            ("gpt-6.3-astra", "openai", None),
+        )
+        self.assertEqual(
+            ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra", "claude-fable-5-2"]}),
+            (None, None, VM_WRITER_IDENTITY_MISMATCH),
         )
         self.assertEqual(
             ke._resolve_report_identity({"observed_models": ["gpt-6.3-astra"], "identity_conflict": True}),

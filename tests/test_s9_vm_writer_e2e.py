@@ -83,9 +83,13 @@ elif case == "spec":
     if "stdout_b64" in spec:
         sys.stdout.buffer.write(base64.b64decode(spec["stdout_b64"]))
     else:
-        sys.stdout.write(json.dumps({"actual_model": "gpt-5.4", "actual_family": "openai"}) + "\n")
+        sys.stdout.write(
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "gpt-5.4"}}) + "\n"
+        )
 else:
-    sys.stdout.write(json.dumps({"actual_model": "gpt-5.4", "actual_family": "openai"}) + "\n")
+    sys.stdout.write(
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "gpt-5.4"}}) + "\n"
+    )
 '''
 
 
