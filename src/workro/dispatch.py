@@ -690,7 +690,8 @@ def _inflight_cap_exceeded(
         if plane:
             folded = sum(n for pl, n in counts.items() if route._plane_of(pl) == plane and type(n) is int and n > 0)
             plane_cap = eff_plane_caps.get(plane)
-            if type(plane_cap) is int and folded >= plane_cap: return True
+            # A placement cap named like a plane tightens a configured plane cap; it never creates one.
+            if type(plane_cap) is int and folded >= min(plane_cap, placement_caps.get(plane, plane_cap)): return True
     if lane is not None and lane_caps is not None and lane_caps.get(lane) is not None and lane_counts.get(lane, 0) >= lane_caps[lane]: return True
     return False
 
@@ -1149,8 +1150,13 @@ def count_cloud_eligible_specs(
     example_dir: Optional[Path] = None,
     data_level: Optional[str] = None,
     default_placement: Optional[str] = None,
+    effective_levels: Optional[Mapping[int, str]] = None,
 ) -> int:
-    """Count specs in a batch eligible for uncapped pure vendor cloud execution."""
+    """Count specs in a batch eligible for uncapped pure vendor cloud execution.
+
+    ``effective_levels`` maps a spec index to its decided run level, which can be stricter than ``data_level``
+    because of an existing handover. Configuration that cannot be read or parsed makes no spec eligible.
+    """
     resolved_cfg = os.path.realpath(str(policy.resolve_config_dir(config_dir)))
     merged, err_reason, _ = policy.load_repo_policy_checked(config_dir=resolved_cfg)
     if merged is None or err_reason is not None:
@@ -1165,16 +1171,14 @@ def count_cloud_eligible_specs(
             config_dir=resolved_cfg,
             example_dir=example_dir,
             fallback_to_example=example_dir is not None,
-            required=False,
+            required=True,
         )
     except policy.ConfigFileError:
-        limits_doc = None
-    if isinstance(limits_doc, Mapping):
-        host_mapped, host_err = route._parse_host_mapped_placements(limits_doc)
-        if host_err is None and host_mapped is not None:
-            allowed_cloud = allowed_cloud - host_mapped
-    if not allowed_cloud:
         return 0
+    host_mapped, host_err = route._parse_host_mapped_placements(limits_doc)
+    if host_err is not None or host_mapped is None:
+        return 0
+    allowed_cloud = allowed_cloud - host_mapped
     lane_placements: Dict[str, str] = {}
     try:
         lanes_doc = policy.load_json_config(
@@ -1182,19 +1186,30 @@ def count_cloud_eligible_specs(
             config_dir=resolved_cfg,
             example_dir=example_dir,
             fallback_to_example=example_dir is not None,
-            required=False,
+            required=True,
         )
-    except policy.ConfigFileError:
+    except policy.ConfigFileError as exc:
+        if exc.kind != "missing":
+            return 0
         lanes_doc = None
+    if isinstance(lanes_doc, Mapping) and "stages" in lanes_doc:
+        # The writer of every batch task runs in the build stage, so that stage binds each spec.
+        stage_err, stage_constraint = route._resolve_stage_constraint({"stage": "build"}, lanes_doc)
+        if stage_err is not None or stage_constraint is None or stage_constraint == "local_only":
+            return 0
+        if stage_constraint.startswith("host:"):
+            allowed_cloud = allowed_cloud & {stage_constraint[len("host:"):]}
+    if not allowed_cloud:
+        return 0
     if isinstance(lanes_doc, Mapping) and isinstance(lanes_doc.get("lanes"), list):
         for row in lanes_doc["lanes"]:
             if isinstance(row, Mapping) and isinstance(row.get("id"), str) and isinstance(row.get("placement"), str):
                 lane_placements[row["id"]] = row["placement"]
     return sum(
-        1 for _, _, spec in specs
+        1 for index, _, spec in specs
         if _spec_is_cloud_eligible(
             spec,
-            cli_data_level=data_level,
+            cli_data_level=(effective_levels or {}).get(index, data_level),
             default_placement=default_placement,
             lane_placements=lane_placements,
             allowed_cloud_placements=allowed_cloud,

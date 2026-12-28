@@ -34,6 +34,7 @@ from tests._helpers_route import (
     verified_writer,
 )
 from tests.cli_harness import write_synthetic_repo_policy
+from tests.test_dispatch import VMAcceptFixtureMixin
 
 NOW = "2026-12-09T12:00:00Z"
 REPO_KEY = "org-a/repo-open"
@@ -374,6 +375,40 @@ class RouteUncappedCloudRatioTests(unittest.TestCase):
         self.assertIsNone(res_bad.get("placement"))
         self.assertIn("hosts", res_bad.get("reason", ""))
 
+    def test_review_ranks_capped_cloud_lanes_by_their_own_load(self) -> None:
+        composer = ("cursor_cloud", "cursor", "openai", "gpt-6.2-sol", 0)
+        lane_caps = lambda **caps: {"max_inflight_dispatches_by_lane": {
+            "value": {lane.replace("_", "-"): cap for lane, cap in caps.items()}}}
+        placement_cap = lambda cap: {"max_inflight_dispatches_by_placement": {"value": {"cursor_cloud": cap}}}
+        remote = ("codex-remote", "remote-a", "codex", "openai", "gpt-6.2-sol", 0)
+        agy = ("agy-cloud", "agy_cloud", "agy", "google", "gemini-4-neon", 0)
+        two_lanes = [("cloud-a", *composer), ("cloud-b", *composer)]
+        cases = (
+            # 1/3 beats 4/5, whichever lane sorts first.
+            ("two_lanes", two_lanes, lane_caps(cloud_a=3, cloud_b=5), {"cloud-a": 1, "cloud-b": 4}, "cloud-a"),
+            ("two_lanes_swapped", two_lanes, lane_caps(cloud_a=5, cloud_b=3), {"cloud-a": 4, "cloud-b": 1}, "cloud-b"),
+            # Uncapped vendor dispatches on another placement do not load a capped or a mapped lane.
+            ("idle_lane_cap", [("cloud-a", *composer), remote], lane_caps(cloud_a=5),
+             {"claude-cloud": 12, "codex-remote": 1}, "cloud-a"),
+            ("idle_agy", [agy, remote], None, {"claude-cloud": 12, "codex-remote": 1}, "agy-cloud"),
+            # A placement cap counts every lane of the placement: 2/4 loses to 1/3.
+            ("placement_cap", [*two_lanes, remote], placement_cap(4), {"cloud-b": 2, "codex-remote": 1}, "codex-remote"),
+            # With both caps the tighter one decides: 1/5 of the lane, but 3/4 of the placement.
+            ("both_caps", [*two_lanes, remote], {**lane_caps(cloud_a=5, cloud_b=2), **placement_cap(4)},
+             {"cloud-a": 1, "cloud-b": 2, "codex-remote": 1}, "codex-remote"),
+        )
+        for cloud_val in ("OMIT", None):
+            for label, lanes, extra, by_lane, winner in cases:
+                planes = {"remote": by_lane.get("codex-remote", 0)}
+                planes["cloud"] = sum(by_lane.values()) - planes["remote"]
+                for source in ("inflight", "load"):
+                    with self.subTest(cloud=cloud_val, case=label, source=source):
+                        node, config, snapshot = self._env(
+                            lanes, task_type="review", cloud=cloud_val, extra_limits=extra, cursor_envs={})
+                        res = route.route(node, config, snapshot, NOW,
+                                          **{f"{source}_by_lane": by_lane, f"{source}_by_plane": planes})
+                        self.assertEqual(res.get("lane_id"), winner, res)
+
     def test_integer_cloud_cap_preserves_legacy_plane_cap_and_ratio(self) -> None:
         node, config, snapshot = self._env(
             [
@@ -558,6 +593,36 @@ class DispatchUncappedCloudTests(unittest.TestCase):
                 plane_caps=plane_caps, host_mapped_placements=host_mapped,
             ))
 
+    def test_placement_cap_named_like_a_plane_tightens_a_configured_plane(self) -> None:
+        cases = (("cloud", "cursor_cloud"), ("cloud", "agy_cloud"), ("remote", "remote-a"), ("vm", "vm_pro"))
+        for key, placement in cases:
+            for cloud_val, plane_named_cap in ((3, 1), (3, 9), (None, 1)):
+                with self.subTest(key=key, placement=placement, cloud=cloud_val, cap=plane_named_cap), \
+                        config_test_dir() as td:
+                    limits = _base_limits(cloud=cloud_val, extra={
+                        "max_inflight_dispatches": {"value": 50},
+                        dispatch.PLACEMENT_INFLIGHT_CAP_KEY: {"value": {key: plane_named_cap}},
+                    })
+                    limits["plane_caps"]["value"]["vm"] = 3
+                    (Path(os.path.realpath(td)) / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+                    with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": os.path.realpath(td)}):
+                        total, planes, placements, lanes, mapped, err = dispatch._load_inflight_cap_bundle()
+                    self.assertIsNone(err)
+
+                    def refused(count):
+                        events = [_submit_event(f"n{i}", placement, "lane-x") for i in range(count)]
+                        return dispatch._inflight_cap_exceeded(
+                            events, placement, total, placements, "lane-x", lanes,
+                            plane_caps=planes, host_mapped_placements=mapped)
+
+                    if key == "cloud" and cloud_val is None:
+                        # The key must not create a plane cap when the cloud plane has none.
+                        self.assertFalse(refused(12))
+                        continue
+                    limit = min(3, plane_named_cap)
+                    self.assertFalse(refused(limit - 1))
+                    self.assertTrue(refused(limit))
+
     def test_present_full_lanes_does_not_keyerror_when_cloud_plane_uncapped(self) -> None:
         for cloud_val in ("OMIT", None):
             with self.subTest(cloud=cloud_val):
@@ -730,6 +795,15 @@ class DispatchUncappedCloudTests(unittest.TestCase):
             self.assertEqual((rc, out["dispatched"], out["reason"]), (1, False, "workro_inflight_cap"), out)
 
 
+class VMPlaneNamedCapTests(VMAcceptFixtureMixin, unittest.TestCase):
+    def test_vm_named_placement_cap_refuses_before_acquire(self) -> None:
+        self._claim_accept()
+        self._update("limits.json", max_inflight_dispatches_by_placement={"vm": 1})
+        self.ledger.append(_submit_event("other", "vm_pro", "instabox-vm"))
+        self.assertEqual(self._dispatch_accept()[1]["reason"], "workro_inflight_cap")
+        self.assertFalse(self.calls.exists())
+
+
 class BatchWorkerCapAndPlanCheckTests(unittest.TestCase):
     def _setup_batch_dir(self, root: Path, *, cloud="OMIT", repo_entry=None, lanes=None):
         cfg = root / "cfg"
@@ -822,6 +896,86 @@ class BatchWorkerCapAndPlanCheckTests(unittest.TestCase):
             cfg_legacy = self._setup_batch_dir(root / "legacy", cloud=3)
             _, cap_legacy = dispatch.prepare_batch(cloud15_specs, REPO_KEY, levels, str(cfg_legacy), data_level="normal")
             self.assertEqual(cap_legacy, 10)  # 2 + 3 + 2 + 3
+
+    def test_stage_constraint_limits_cloud_eligible_specs(self) -> None:
+        stage = lambda value, name="build": [{"name": name, "placement_constraint": value}]
+        cases = (
+            ("any", stage("any"), 22),
+            ("local_only", stage("local_only"), 7),
+            ("host_local", stage("host:local"), 7),
+            ("host_remote", stage("host:remote-a"), 7),
+            ("host_cloud", stage("host:cursor_cloud"), 22),
+            ("build_unregistered", stage("any", "review"), 7),
+            ("malformed", stage("bad value"), 7),
+            ("not_a_list", {}, 7),
+        )
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg = self._setup_batch_dir(root, cloud=None)
+            specs = self._write_specs(root, 15)
+            worker_cap = lambda: dispatch.prepare_batch(
+                specs, REPO_KEY, ("normal", "local_only", "phi"), str(cfg), data_level="normal")[1]
+            for label, stages, expected in cases:
+                with self.subTest(stages=label):
+                    (cfg / "lanes.json").write_text(json.dumps({"lanes": [], "stages": stages}), encoding="utf-8")
+                    self.assertEqual(worker_cap(), expected)
+            with self.subTest(stages="unreadable"):
+                (cfg / "lanes.json").write_text("{", encoding="utf-8")
+                self.assertEqual(worker_cap(), 7)
+
+    def test_malformed_host_mapping_never_expands_worker_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg = self._setup_batch_dir(root, cloud=None)
+            specs = self._write_specs(root, 15)
+            for extra in ({"hosts": []}, {"placement_exec_host": []}):
+                with self.subTest(extra=extra):
+                    (cfg / "limits.json").write_text(
+                        json.dumps(_base_limits(cloud=None, extra=extra)), encoding="utf-8")
+                    _, cap = dispatch.prepare_batch(
+                        specs, REPO_KEY, ("normal", "local_only", "phi"), str(cfg), data_level="normal")
+                    self.assertEqual(cap, 7)
+
+    def test_resumed_local_only_handovers_do_not_expand_worker_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg = self._setup_batch_dir(root, cloud=None)
+            specs = self._write_specs(root, 15)
+            for bound, expected in ((0, 15), (12, 10), (15, 7)):
+                with self.subTest(local_only_handovers=bound):
+                    state_dir = root / f"state-{bound}"
+                    state_dir.mkdir(mode=0o700)
+                    hist = _ledger.Ledger(str(state_dir))
+                    for i in range(1, bound + 1):
+                        hist.append({
+                            "type": "handover", "node": f"batch-{i}-impl", "repo": REPO_KEY,
+                            "data_level": "local_only", "risk": "normal", "timestamp": 1700000000.0 + i,
+                        })
+                    seen_workers = []
+
+                    class DummyPool:
+                        def __init__(self, max_workers):
+                            seen_workers.append(max_workers)
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *exc):
+                            return False
+
+                        def map(self, _worker, entries):
+                            return [True for _ in entries]
+
+                    ns = argparse.Namespace(
+                        run_id="batch", config_dir=str(cfg), state_dir=str(state_dir), repo=REPO_KEY,
+                        task_spec=specs, data_level="normal", risk="normal", implement_placement=None,
+                    )
+                    self.assertTrue(plan_check.run_task_specs(
+                        ns, ["--task-spec"], ("normal", "local_only", "phi"), root / "bin" / "workro-run",
+                        lambda *a, **k: "a" * 40, DummyPool, lambda *a, **k: {},
+                    ))
+                    # The pool gets min(worker cap, 15 specs): 7 + the specs that may still leave the machine.
+                    self.assertEqual(seen_workers, [expected])
 
     def test_plan_check_run_task_specs_dag_expands_for_cloud_and_caps_local(self) -> None:
         levels = ("normal", "local_only", "phi")

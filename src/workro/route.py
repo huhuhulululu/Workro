@@ -2931,6 +2931,14 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         plane_cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
         return not (type(plane_cap) is int and _positive_count(plane_loads, plane) >= plane_cap)
 
+    def _uncapped_cloud_count(lane_ids):
+        """Load of these cloud lanes; a source without any lane count falls back to its plane count."""
+        return max(
+            sum(_positive_count(by_lane, lane_id) for lane_id in lane_ids) if by_lane
+            else _positive_count(by_plane, "cloud")
+            for by_lane, by_plane in ((lane_inflight, plane_loads), (load_by_lane, load_by_plane))
+        )
+
     def _plane_ratio(plane, placement=None, lid=None):
         if not plane or not isinstance(plane_loads, Mapping):
             return math.inf
@@ -2945,15 +2953,22 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             lane_caps=lane_caps,
         ):
             return 0.0
-        raw = max(raw, _positive_count(load_by_plane, plane))
         cap = plane_caps.get(plane) if isinstance(plane_caps, Mapping) else None
+        if cap is None and plane == "cloud":
+            # No cap covers the whole plane, so compare each explicit cap with the load it limits.
+            ratios = []
+            if lid in lane_caps:
+                if lane_caps[lid] < 1:
+                    return math.inf
+                ratios.append(_uncapped_cloud_count({lid}) / lane_caps[lid])
+            if placement in placement_caps or not ratios:
+                peers = {row.get("id") for row in lane_list
+                         if isinstance(row, dict) and row.get("placement") == placement}
+                ratios.append(_uncapped_cloud_count(peers) / placement_caps.get(placement, 1))
+            return max(ratios)
+        raw = max(raw, _positive_count(load_by_plane, plane))
         if cap is None:
-            if lid is not None and lid in lane_caps:
-                cap = lane_caps[lid]
-            elif placement is not None and placement in placement_caps:
-                cap = placement_caps[placement]
-            else:
-                return raw / 1
+            return raw / 1
         return raw / cap if type(cap) is int and cap > 0 else math.inf
 
     def _ranked_lane_count(lid):

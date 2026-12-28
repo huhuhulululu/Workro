@@ -824,8 +824,12 @@ def preflight_batch_data_levels(
     cfg_dir: str,
     repo: str,
     cli_data_level: str,
+    effective_levels: Optional[Dict[int, str]] = None,
 ) -> Tuple[Dict[int, str], Dict[str, Any]]:
-    """Decide data levels for every batch entry before any state directory is created or task launched."""
+    """Decide data levels for every batch entry before any state directory is created or task launched.
+
+    When given, ``effective_levels`` is filled with the decided level of each entry, existing handovers included.
+    """
     from workro import cli, policy
 
     merged, err_reason, err_msg = policy.load_repo_policy_checked(config_dir=cfg_dir)
@@ -849,10 +853,12 @@ def preflight_batch_data_levels(
             if (batch and resolved_sd is not None and events)
             else None
         )
-        _decide_entry_data_level(
+        effective = _decide_entry_data_level(
             pdec.policy_level, spec_cli, existing,
             repo=repo, run_id=rid, label=filename, vm_accept=is_vm,
         )
+        if effective_levels is not None:
+            effective_levels[index] = effective
         spec_cli_levels[index] = spec_cli
     return spec_cli_levels, merged
 
@@ -881,16 +887,9 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
     if dag:
         entries, deps = dag
         specs = list(entries.values())
-        cloud_eligible = dispatch.count_cloud_eligible_specs(
-            specs, a.repo, a.config_dir,
-            example_dir=example_dir, data_level=a.data_level,
-            default_placement=getattr(a, "implement_placement", None),
-        )
-        worker_cap = dispatch.batch_worker_cap(
-            a.config_dir, example_dir=example_dir, cloud_eligible_specs=cloud_eligible,
-        )
+        dispatch.batch_worker_cap(a.config_dir, example_dir=example_dir)  # Refuse invalid limits first.
     else:
-        specs, worker_cap = dispatch.prepare_batch(
+        specs, _ = dispatch.prepare_batch(
             a.task_spec, a.repo, levels, a.config_dir,
             example_dir=example_dir, data_level=a.data_level,
             default_placement=getattr(a, "implement_placement", None),
@@ -904,8 +903,18 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
             _validate_observed_est_lines(spec["observed_est_lines"], filename)
         if "risk" in spec:
             _validate_risk(spec["risk"], _spec_error_label(filename, spec))
+    effective_levels: Dict[int, str] = {}
     spec_cli_levels, _ = preflight_batch_data_levels(
         specs, batch=a.run_id, state_dir_path=sd, cfg_dir=str(cfg_dir), repo=a.repo, cli_data_level=a.data_level,
+        effective_levels=effective_levels,
+    )
+    # A resumed run can be bound to a stricter level by its handover, so size the pool only now.
+    cloud_eligible = dispatch.count_cloud_eligible_specs(
+        specs, a.repo, a.config_dir, example_dir=example_dir, data_level=a.data_level,
+        default_placement=getattr(a, "implement_placement", None), effective_levels=effective_levels,
+    )
+    worker_cap = dispatch.batch_worker_cap(
+        a.config_dir, example_dir=example_dir, cloud_eligible_specs=cloud_eligible,
     )
     exec_local._validate_identifier(batch, "run_id")
     try:
