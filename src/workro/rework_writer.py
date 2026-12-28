@@ -1,6 +1,7 @@
 """Route a stronger writer and reopen that round after a placement change."""
 from pathlib import Path
 import sys
+import threading
 
 from . import accept_policy, dispatch, ledger, policy, readings, route
 from .accept_policy import ReviewNeedsHuman
@@ -21,6 +22,8 @@ _CLAUDE_EXCLUDE_FLAGS = tuple(
     flag for family in sorted(route.VALID_FAMILIES - {_CLAUDE_FAMILY})
     for flag in (EXCLUDE_WRITER_FAMILY, family)
 )
+_REVIEW_BUDGET_S = 24 * 60 * 60
+_review_clock = threading.local()  # The driver names its review budget once per run, on the thread that also stops it.
 
 
 class StrongerWriterUnavailable(ReviewNeedsHuman):
@@ -311,8 +314,15 @@ def _peer_decision(request, events, node, rejected, placement, stronger):
 
 def stop_review(path, state, error, status_cmd, fail):
     if isinstance(error, _ReworkSeatWait):
-        fail(str(error), status_cmd, rc=20)
-        return
+        # The last pause of the wait can outlast the review clock, and an expired clock is a stop for a person.
+        try:
+            accept_policy.review_time_remaining(
+                accept_policy.resume_review(state, getattr(_review_clock, "budget", _REVIEW_BUDGET_S)))
+        except ReviewNeedsHuman as expired:
+            error = expired
+        else:
+            fail(str(error), status_cmd, rc=20)
+            return
     if not isinstance(error, _ReplayWriterStop):
         stopped = {**state, "status": "needs_human", "escalation": "needs_human", "reason": str(error)}
         if isinstance(error, StrongerWriterUnavailable):
@@ -370,6 +380,7 @@ def _review_deadline(path, state, budget, journal, writer):
 
 
 def review_deadline(path, state, budget, state_dir, writer, placement):
+    _review_clock.budget = budget
     if _changed_placement(state, placement):
         # Defer clearing the latch until preflight accepts the replacement placement.
         return None

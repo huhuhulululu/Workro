@@ -221,6 +221,7 @@ class RejectedFamilyChoiceTests(unittest.TestCase):
 class ReworkSeatWaitUnitTests(unittest.TestCase):
     """Decision and stop_review rules for seat waits vs stops that must still ask a person."""
 
+    STARTED = accept_policy.time.time() - 50.0
     MODELS = RejectedFamilyChoiceTests.MODELS
     REFUSED = {"routed": False, "reason": "no_legal_candidate", "excluded": []}
     SEAT_WAIT = {
@@ -274,7 +275,7 @@ class ReworkSeatWaitUnitTests(unittest.TestCase):
             history = ledger.Ledger(str(root / "state"))
             history.append_many(self._events(families, unknown=unknown))
             state_path = root / "review-state.json"
-            state = dict(initial_state or {"escalation": "escalated", "started": 50.0})
+            state = dict(initial_state or {"escalation": "escalated", "started": self.STARTED})
             accept_policy.write_json(state_path, state)
             failed = []
 
@@ -294,10 +295,23 @@ class ReworkSeatWaitUnitTests(unittest.TestCase):
     def test_claude_first_full_codex_none_peer_seat_wait_keeps_review_open(self):
         saved, (reason, rc), calls = self._run_stop(("google",), [self.SEAT_WAIT, self.REFUSED, self.SEAT_WAIT])
         self.assertEqual(rc, 20)
-        self.assertEqual(saved, {"escalation": "escalated", "started": 50.0})
+        self.assertEqual(saved, {"escalation": "escalated", "started": self.STARTED})
         self.assertIn("no_legal_candidate", reason)
         self.assertFalse(reason.startswith("needs_human"), reason)
         self.assertEqual([wait for _, wait in calls], [0, 30.0, 30.0])
+
+    def test_peer_seat_wait_after_the_review_clock_ran_out_saves_needs_human(self):
+        now, day = accept_policy.time.time(), 24 * 60 * 60
+        for case, clock in (("started", {"started": now - day - 3}),
+                            ("spent", {"started": now - 60, "spent": day - 30.0})):
+            with self.subTest(case=case):
+                saved, (reason, rc), _ = self._run_stop(
+                    ("openai",), [self.REFUSED, self.SEAT_WAIT], initial_state={"escalation": "escalated", **clock})
+                self.assertEqual(rc, 20)
+                self.assertEqual((saved["status"], saved["escalation"], saved["reason"]),
+                                 ("needs_human", "needs_human", accept_policy.REVIEW_STOP_LOSS))
+                self.assertNotIn("stronger_writer_placement", saved)
+                self.assertEqual(reason, f"needs_human: {accept_policy.REVIEW_STOP_LOSS}")
 
     def test_codex_rewrite_seat_wait_does_not_decide_when_peer_has_none(self):
         cases = (

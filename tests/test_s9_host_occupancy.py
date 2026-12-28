@@ -1157,7 +1157,7 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
 
         rejected = {"family": "anthropic", "model": "claude-sonnet-4-6", "effort": "high"}
         state_path = self.root / "review-state.json"
-        initial = {"escalation": "escalated", "started": 100.0}
+        initial = {"escalation": "escalated", "started": accept_policy.time.time() - 100.0}
         accept_policy.write_json(state_path, initial)
         failed = []
 
@@ -1335,6 +1335,26 @@ class SharedSeatRouteTest(CliFlowMixin, unittest.TestCase):
                 slots.SlotCaps(total=2, plane={"local": 2}, placement={"local": 2}, lane={"local_orca_worker": 1},
                                hosts={HOST: slots.HostCap(("local",), total=2, heavy=1)}),
             ))
+
+    def test_free_seat_proof_only_adds_the_field_for_a_lane_id_with_a_slash(self):
+        def one_slash_writer(doc):
+            doc["lanes"] = [row for row in doc["lanes"] if row["id"] != "writer_b"]
+            next(row for row in doc["lanes"] if row["id"] == "local_orca_worker")["id"] = "a/b"
+
+        self._edit("lanes.json", one_slash_writer)
+        self._cap_lanes("a/b")
+        node = self.intake_plan_claim()["node"]
+        snap = self.fresh_snapshot()
+        with take("other-run:full", placement="local", lane="a/b", config_dir=self.config_dir):
+            with patch.object(dispatch, "_mark_legal_with_free_seat", side_effect=lambda result, *_: result):
+                plain = self._refused_peer(node, snap)
+            marked = self._refused_peer(node, snap)
+        cap_rows = [row for row in plain["excluded"] if row["reason"] == "lane_inflight_cap"]
+        self.assertEqual([row["cand"] for row in cap_rows], ["a/b/gpt-5.4", "a/b"], plain)
+        self.assertEqual(marked["excluded"], [
+            dict(row, legal_with_free_seat=True) if row in cap_rows else row for row in plain["excluded"]])
+        self.assertEqual({**marked, "excluded": None}, {**plain, "excluded": None})
+        self._check_peer_stop(marked, expect_seat_wait=True)
 
     def test_proof_marks_exact_candidate_rows_with_slash_in_lane_id(self):
         lanes_cfg = {"lanes": [

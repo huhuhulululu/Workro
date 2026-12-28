@@ -953,6 +953,19 @@ def route_after_dispatch_failures(
             result = ask_free(required_reviewer_families)
             if full and not result.get("placement"):
                 refused_again.clear()
+                without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
+                if without_shared_caps.get("placement"):
+                    if result.get("reason") == "two_reviewer_families_unavailable":
+                        # Both families are legal. Seat this reviewer in a free family if possible.
+                        result = ask_free(1)
+                    lane = without_shared_caps.get("lane_id")
+                    if not result.get("placement") and isinstance(lane, str) and lane in full:
+                        rows = list(result.get("excluded") or ())
+                        # The router can omit the cap row when its last-resort retry fails.
+                        if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
+                                   and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
+                            rows.append({"cand": lane, "reason": full[lane]})
+                        result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
                 if node.get("type") == "implement":
                     never_free = {lane for lane in full if _writer_seat_never_free(lane, lanes.get(lane), caps)}
                     proof = ask(config, {}, {}, required_reviewer_families, extra_excluded=never_free)
@@ -961,20 +974,6 @@ def route_after_dispatch_failures(
                             and lane not in never_free and lane not in excluded and lane not in quota_lanes):
                         model = proof.get("model")
                         proof_candidate = (lane, model if isinstance(model, str) and model else None)
-                else:
-                    without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
-                    if without_shared_caps.get("placement"):
-                        if result.get("reason") == "two_reviewer_families_unavailable":
-                            # Both families are legal. Seat this reviewer in a free family if possible.
-                            result = ask_free(1)
-                        lane = without_shared_caps.get("lane_id")
-                        if not result.get("placement") and isinstance(lane, str) and lane in full:
-                            rows = list(result.get("excluded") or ())
-                            # The router can omit the cap row when its last-resort retry fails.
-                            if not any(row.get("reason") in (*_SEAT_CAP_REASONS, "previous_attempt_failed")
-                                       and str(row.get("cand", "")).split("/")[0] == lane for row in rows):
-                                rows.append({"cand": lane, "reason": full[lane]})
-                            result = blocked("no_legal_candidate", rows, result.get("readings_at"), result.get("task_id"))
         except slots.SlotError:
             return blocked("seats_unreadable", task_id=target_id)
         if full: result = _name_full_lanes(result, full, excluded | quota_lanes)

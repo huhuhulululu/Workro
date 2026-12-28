@@ -10,8 +10,9 @@ from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
 from tests._helpers_cli_run import git_identity_env
 from tests.test_rework_claude_first import CLAUDE_FLAGS
-from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
-from workro import ledger, slots
+from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
+from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
+from workro import accept_policy, ledger, slots
 
 CLAUDE = peer.CLAUDE
 GEMINI = peer.GEMINI
@@ -426,6 +427,29 @@ raise SystemExit(process.returncode)
         resumed = self._run_rework(None, *args)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(self.submits(), [(1, "openai"), (2, "google")])
+
+    def test_peer_seat_wait_that_outlasts_the_review_clock_saves_needs_human(self):
+        self._configure_single_peer_lane_cap(1)
+        state_path = self.state_dir / "runs" / "r" / "review-state.json"
+        with slots.take("other-run:peer", placement="remote-a", lane="fixture-writer", config_dir=self.cfg_dir):
+            first = self._run_rework(None, "--timeout", "1", "--poll-interval", "0.05")
+            self.assertEqual(first.returncode, 20, first.stderr)
+            # The virtual wall clock starts at 1800000000, so the wait and the review end after the same 5 seconds.
+            write_json(state_path, dict(read_json(state_path), started=1_800_000_000 - 24 * 60 * 60 + 5))
+            sleep_log = self.tmp / "sleeps.jsonl"
+            second = subprocess.run(
+                [sys.executable, "-B", "-c", _VIRTUAL_CLOCK_WRAPPER, str(self.driver), str(sleep_log),
+                 "--task-file", str(self.task_file), "--repo", REPO_KEY, "--allowed-file", "note.txt",
+                 "--verify", "python3 -c 'print(1)'", "--data-level", "normal", "--title", "Synthetic update",
+                 "--state-dir", str(self.state_dir), "--run-id", "r", "--poll-interval", "0.05", "--timeout", "5"],
+                env=dict(self._e2e_env(), FAKE_WAIT_COMMIT=self.first_tip), capture_output=True, text=True, timeout=60)
+        self.assertEqual(second.returncode, 20, second.stderr)
+        self.assertEqual([json.loads(line)["now"] for line in sleep_log.read_text().splitlines()], [5.0])
+        state = read_json(state_path)
+        self.assertEqual((state.get("status"), state["escalation"], state.get("reason")),
+                         ("needs_human", "needs_human", accept_policy.REVIEW_STOP_LOSS))
+        self.assertIn(f"needs_human: {accept_policy.REVIEW_STOP_LOSS}", second.stderr)
+        self.assertEqual(self.submits(), [(1, "openai")])
 
     def test_peer_zero_cap_stops_with_needs_human(self):
         self._configure_single_peer_lane_cap(0)
