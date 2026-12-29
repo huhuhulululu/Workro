@@ -1,0 +1,15 @@
+VERDICT: APPROVE
+NONCE: 107feceff3b7c8202c265d1e
+SHA: 8544b6d40aa47b01c3315212898745bbd091c065
+Task text vs original goal: compared section by section; no added, omitted, or changed requirement, number, limit, or order found.
+Scope: the diff 6f04eea..8544b6d touches exactly the 7 allowed files; modes are 0644 for config/capacity.example.json and 0755 for scripts/fleet/capacity.sh and capacity.py; tests/test_config_boundary.py only gains the capacity.example.json sha256 line. The commit message is a Chinese summary, names the updated test, has no URL or trailer.
+Checks run (targeted, Python 3.13): tests.test_capacity_cli 18 OK (13s); tests.test_config_boundary + tests.test_boundary 35 OK; tests.test_readings + tests.test_s9_capacity_script_config + tests.test_s9_remote_load_route 119 OK; scripts/leak_scan.py exit 0.
+Direct probes of scripts/fleet/capacity.py (evaluate_account, is_model_denied, format_threshold, _model_family_and_version) matched the goal truth table: codex extra low window -> low, codex/claude missing required window -> unknown, stale or past-reset reading -> unknown, cursor Total at threshold blocks, cursor unknown family -> unknown with Total veto, agy family matching and default model (None for review, claude otherwise), fixed-point thresholds (0.00001, 10.50 -> 10.5), @context/:effort stripping in the deny matcher, unversioned aliases dropped.
+No blocking findings.
+Notes (not reasons to reject):
+1. scripts/fleet/capacity.py:108 _ABS_HOME_SCRUB_RE redacts the two per-user home roots (the macOS and Linux ones) and tilde paths, but not the superuser home directory; scrub_text leaves such a path as is. The goal wording "absolute user/system home paths" does not name that directory, so this is a hardening suggestion.
+2. src/workro/readings.py:2424 passes the derived parent dir as config_dir into _collect_accounts, so in the derived case (config_dir omitted, WORKRO_CONFIG_DIR unset, explicit limits_path/readings_map_path) the claude-usage and oauth probes inside _collect_accounts now also read from that parent dir instead of the default config dir. This follows from the goal wording (pass the parent dir to _collect_accounts) and existing readings tests pass; mentioned for awareness.
+3. scripts/fleet/capacity.py:821 cursor evaluation treats a missing Total row as no veto and decides on Cursor Models alone; the goal does not state that Total is required, so this is left as is.
+4. scripts/fleet/capacity.py:265 _ensure_secure_dir creates missing ancestors of cache_dir (mode 0700) and _prepare_cache_root chmods an existing owned cache_dir to 0700; consistent with "dirs 0700" but operators should point cache_dir at a dedicated directory.
+5. scripts/fleet/capacity.py:722 uses executor.shutdown(wait=False); process exit still joins worker threads, which is bounded only because lock wait and _run_bounded honor the shared deadline (covered by the deadline test, about 2s wall clock).
+6. tests/test_capacity_cli.py is about 1290 lines and the whole change about 3600 lines against the "about 950 lines" size estimate; size only, no rule violated.
