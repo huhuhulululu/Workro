@@ -1,0 +1,14 @@
+VERDICT: APPROVE
+NONCE: 43d8ef4a9d5e95a5ff99efac
+SHA: 0e741b09086709847de6fbf16b28d361bbc73103
+Task text vs original goal: identical, no departure.
+Scope: 12 changed files, all in the allowed list; no forbidden file touched; bin/workro-run is 380 lines.
+Checked: Gate A helper and wiring (strict_verify default off, preflight_checkout verify, bin/workro-run:274 with check_missing_targets=(upstream_tip is None)); Gate B eight checks, hook clearing via on_reject, redacted refusal message, non-git local return, git argv hardening in preflight_gate and cursor_cloud._fetch_scratch_bare; Gate C block text and injection on local/remote/cursor/claude implement prompts only; ci.yml plan output and test-macos condition; leak rules compared line by line with scripts/leak_scan.py (same patterns, entropy rule, allowlist and denylist parsing).
+Targeted runs: tests.test_preflight_gate, tests.test_split_verify_commands, tests.test_ci_select, tests.test_orca_remote and the 380-line budget test: 72 tests OK. check_writer_revision on this revision (base 0d827ba..tip) passes. Ad hoc Gate A probes gave the codes the task names. The other Verify lines were not rerun here (left to hosted CI).
+Notes (not reasons to reject):
+- NOTE src/workro/plan_check.py _extract_pytest_targets: pytest "-p <plugin>" is not in the value-option set, so "python3 -m pytest -p no:cacheprovider tests" is refused with verify_target_missing naming 'no:cacheprovider'. The task's option list does not include -p, so this is outside the stated inputs.
+- NOTE src/workro/plan_check.py validate_verify_commands_for_checkout: a command whose program is not python/bash/sh by basename (for example "env PYTHONPATH=src python3 -m unittest ...") is skipped by both checks; consistent with "plain Verify commands".
+- NOTE src/workro/preflight_gate.py check_writer_revision: a failed diff read is reported with an extra code git_error, and a failed remote fetch with fetch_failed; both are fail-closed additions beyond the eight named codes.
+- NOTE src/workro/preflight_gate.py: for local worktrees git diff --check reads .gitattributes from the writer worktree, so a whitespace attribute there can override the -c core.whitespace setting (false refusal on trailing whitespace, or a hidden marker). Review and accept still run afterwards.
+- NOTE src/workro/preflight_gate.py: a changed gitlink (submodule) path cannot be read with cat-file -p and is refused as leak_detected; fixed 60 s timeout applies to the scratch fetch of large repositories.
+- NOTE bin/workro-run:326: checked_policy() is evaluated on every loop pass, also for tier high and non-git local stubs; it only re-reads the pinned policy.
