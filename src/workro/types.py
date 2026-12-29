@@ -34,10 +34,31 @@ def parse_qualified_launch_model(value):
     return parts[0], parts[1], parts[2]
 
 
-def valid_launch_model(value, model):
+def is_group_launch_model(value):
+    return bool(
+        type(value) is str
+        and value not in _FORBIDDEN_LAUNCH_TOKENS
+        and "fast" not in value
+        and _GROUP_LAUNCH_RE.fullmatch(value)
+    )
+
+
+def group_launch_model_matches(value, trusted_group):
+    return (
+        is_group_launch_model(value)
+        and is_group_launch_model(trusted_group)
+        and value == trusted_group
+    )
+
+
+def valid_launch_model(value, model, *, allowed_groups=None):
     if type(value) is not str or type(model) is not str or not model or value in _FORBIDDEN_LAUNCH_TOKENS or "fast" in value:
         return False
     if _GROUP_LAUNCH_RE.fullmatch(value):
+        if allowed_groups is not None:
+            if isinstance(allowed_groups, (str, bytes)):
+                return False
+            return value in allowed_groups
         return True
     if "/" in value:
         if model in _FORBIDDEN_LAUNCH_TOKENS:

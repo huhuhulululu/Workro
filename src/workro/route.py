@@ -22,7 +22,8 @@ from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, HOSTS_ABSENT, 
                      policy_repo_is_phi, read_config_object, read_optional_config_object, resolve_config_dir,
                      validate_routing_catalog)
 from .scheduler import _resolve_claimed_and_model
-from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
+from .types import (STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, group_launch_model_matches,
+                    is_group_launch_model, parse_qualified_launch_model, strict_reading_token, valid_launch_model)
 from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_local_load_limits,
                        parse_placement_exec_hosts, parse_remote_load_limits, restrict_lane_accounts)
 from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, NATIVE_CLOUD_LOCAL_BAN, WORK_KINDS,
@@ -315,8 +316,10 @@ DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "cl
 # Backup review placement: chosen only when every higher-priority review candidate is gone.
 REVIEW_BACKUP_PLACEMENT = "claude_cloud"
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
-DEFAULT_ACCOUNT_WINDOWS = { "subscription": {"required": ("5h", "7d"), "optional": ("30d",)},
-    "paid": {"required": (), "optional": ("5h", "7d", "30d")}, }
+DEFAULT_ACCOUNT_WINDOWS = {
+    "subscription": {"required": ("5h", "7d"), "optional": ("30d", "total_credits", "credits", "extra_credits")},
+    "paid": {"required": (), "optional": ("5h", "7d", "30d")},
+}
 ROUTE_ITEM_KEYS = ( "placement", "agent", "family", "model", "effort", "account", "lane_id", "entry", "submit_point",
     "reject_codes", "decided_by", )
 
@@ -567,7 +570,7 @@ def _weekly_band(account, readings_map=None):
         from .readings import subscription_required_windows
 
         values = [_window_value(account, windows, key)
-                  for key in subscription_required_windows(account.get("lane"), readings_map) or ()]
+                  for key in subscription_required_windows(account.get("lane"), readings_map, windows=windows) or ()]
         if values and all(_is_nonneg_finite_number(value) for value in values):
             weekly = min(values)
     if not _is_nonneg_finite_number(weekly):
@@ -596,8 +599,10 @@ def _expiring_first_key(account, now_dt, readings_map, weekly_low_or_unk):
         return (2, math.inf)
     if _is_nonneg_finite_number(_window_value(account, windows, "7d")):
         cadence_rank = 0
-    elif (_is_nonneg_finite_number(_window_value(account, windows, "cursor_models"))
-          or _is_nonneg_finite_number(_window_value(account, windows, "30d"))):
+    elif any(
+        _is_nonneg_finite_number(_window_value(account, windows, key))
+        for key in ("cursor_models", "30d", "total_credits", "credits")
+    ):
         cadence_rank = 1
     else:
         cadence_rank = 2
@@ -795,7 +800,7 @@ def _tiers_from_catalog_entries(entries):
         by_effort[effort] = (tier, avoided_kinds, frozenset(entry.get("best_for") or ()))
     return tiers
 
-def _load_catalog_model_tiers(catalog_path=None):
+def _load_catalog_data(catalog_path=None):
     path = Path(catalog_path) if catalog_path is not None else default_catalog_path()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -820,9 +825,114 @@ def _load_catalog_model_tiers(catalog_path=None):
     tiers = _tiers_from_catalog_entries(data)
     if tiers is None:
         return None
+    pair = (tiers, data)
     _CATALOG_TIER_CACHE.clear()
-    _CATALOG_TIER_CACHE[cache_key] = tiers
-    return tiers
+    _CATALOG_TIER_CACHE[cache_key] = pair
+    return pair
+
+def _load_catalog_model_tiers(catalog_path=None):
+    loaded = _load_catalog_data(catalog_path)
+    return None if loaded is None else loaded[0]
+
+def _resolve_catalog_entries(config, catalog_path=None):
+    if isinstance(config, Mapping) and "catalog" in config:
+        raw = config.get("catalog")
+        return raw if isinstance(raw, list) else None
+    loaded = _load_catalog_data(catalog_path)
+    return None if loaded is None else loaded[1]
+
+def _evidence_has_1214(entry):
+    evidence = entry.get("evidence")
+    if not isinstance(evidence, list):
+        return False
+    for ev in evidence:
+        if (
+            isinstance(ev, Mapping)
+            and ev.get("checkpoint") == "1214"
+            and _norm_str(ev.get("benchmark")) is not None
+            and _norm_str(ev.get("metric")) is not None
+            and _is_finite_number(ev.get("value"))
+            and _norm_str(ev.get("url")) is not None
+            and _norm_str(ev.get("checked")) is not None
+        ):
+            return True
+    return False
+
+def deepseek_1214_version_evidence_ok(catalog_entries, model, effort=None):
+    """Verify DeepSeek model has current 1214 catalog entry and 1214 evidence (rejects 1017)."""
+    norm_model = _norm_str(model)
+    if norm_model is None or "1017" in norm_model.lower():
+        return False
+    if infer_family_from_model(norm_model) != "deepseek":
+        return False
+    if effort is not None and not validate(effort, EFFORT):
+        return False
+    if not isinstance(catalog_entries, (list, tuple)) or not catalog_entries:
+        return False
+    target_matched = False
+    evidence_matched = False
+    for entry in catalog_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if _norm_str(entry.get("model")) != norm_model:
+            continue
+        entry_effort = entry.get("effort")
+        if not validate(entry_effort, EFFORT) or not is_allowed_rating_source(
+                f"{CATALOG_RATING_SOURCE_PREFIX}{norm_model}/{entry_effort}", norm_model, entry_effort):
+            continue
+        entry_checkpoint = entry.get("checkpoint")
+        if type(entry_checkpoint) is str and "1017" in entry_checkpoint:
+            return False
+        is_current_1214 = (
+            entry.get("family") == "deepseek"
+            and entry.get("status") == "current"
+            and entry_checkpoint == "1214"
+        )
+        if effort is not None:
+            if entry_effort == effort:
+                if not is_current_1214:
+                    return False
+                target_matched = True
+        else:
+            if entry.get("status") == "current" and not is_current_1214:
+                return False
+            if is_current_1214:
+                target_matched = True
+        if is_current_1214 and _evidence_has_1214(entry):
+            evidence_matched = True
+    return target_matched and evidence_matched
+
+def _deepseek_group_launch_ok(lane, rating, norm_model, disabled_models):
+    if not isinstance(lane, Mapping) or not isinstance(rating, Mapping):
+        return False
+    if "launch_model" not in lane or "launch_model" not in rating:
+        return False
+    lane_lm = lane.get("launch_model")
+    rating_lm = rating.get("launch_model")
+    if not is_group_launch_model(lane_lm) or _launch_model_banned(lane_lm, disabled_models):
+        return False
+    return (
+        valid_launch_model(rating_lm, norm_model, allowed_groups=frozenset({lane_lm}))
+        and group_launch_model_matches(rating_lm, lane_lm)
+    )
+
+def _deepseek_in_paid_accounts(routing, rating_group, acct_name=None):
+    if not isinstance(routing, Mapping) or "paid_accounts" not in routing:
+        return False
+    raw = routing.get("paid_accounts")
+    if raw is None:
+        return False
+    if not isinstance(raw, Mapping):
+        return True
+    if rating_group in raw:
+        return True
+    if acct_name is not None:
+        for members in raw.values():
+            if not isinstance(members, (list, tuple, set, frozenset)):
+                return True
+            if acct_name in members:
+                return True
+    return False
 
 def _resolve_model_tiers_map(config, catalog_path=None):
     if isinstance(config, Mapping) and "catalog" in config:
@@ -869,7 +979,7 @@ _TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*.test.*", "*.spec.*")
 _SMALL_FIX_MIN_WINDOW = 20
 # Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
 _SMALL_FIX_RISKS = frozenset({"small", "normal"})
-_SMALL_FIX_HEALTH_WINDOWS = ("7d", "cursor_models")
+_SMALL_FIX_HEALTH_WINDOWS = ("7d", "cursor_models", "30d", "total_credits", "credits")
 
 def _small_fix_account_healthy(account):
     """True when the weekly (7d) window or the model window (cursor_models) is at or above 20%."""
@@ -1600,13 +1710,32 @@ def _routing_window_spec(routing, acct_type):
     default = DEFAULT_ACCOUNT_WINDOWS[acct_type]
     return default["required"], default["optional"]
 
+_WINDOW_STORAGE_ALIASES = {
+    "5h": "5h",
+    "5 hour": "5h",
+    "5 hours": "5h",
+    "7d": "7d",
+    "7 day": "7d",
+    "7 days": "7d",
+    "weekly": "7d",
+    "30d": "30d",
+    "30 day": "30d",
+    "30 days": "30d",
+    "cursor_models": "cursor_models",
+    "cursor models": "cursor_models",
+    "total_credits": "total_credits",
+    "total credits": "total_credits",
+    "credits": "credits",
+    "extra_credits": "extra_credits",
+    "extra credits": "extra_credits",
+    "balance": "balance",
+}
+
 def _window_storage_key(req_key: str) -> str:
-    if req_key == "weekly":
-        return "7d"
-    if req_key in ("5 hours", "5h"):
-        return "5h"
-    if req_key in ("7 days", "7d"):
-        return "7d"
+    if type(req_key) is str:
+        mapped = _WINDOW_STORAGE_ALIASES.get(req_key.strip().lower())
+        if mapped is not None:
+            return mapped
     return req_key
 
 def _agy_window_value(account, windows, req_key: str):
@@ -1649,6 +1778,8 @@ def _account_family_for_model(account, model, readings_map):
                 return mf[model]
     return account.get("family")
 
+_EXTENDED_SUBSCRIPTION_WINDOWS = frozenset({"30d", "total_credits", "credits", "extra_credits"})
+
 def _window_spec_for_account(account, routing, readings_map=None):
     paid = account.get("paid")
     if paid is False:
@@ -1659,16 +1790,22 @@ def _window_spec_for_account(account, routing, readings_map=None):
             return None
         from .readings import subscription_required_windows
 
-        req = subscription_required_windows(lane, readings_map=readings_map)
-        if not req:
+        global_spec = _routing_window_spec(routing, "subscription")
+        if global_spec is None:
             return None
-        opt_spec = _routing_window_spec(routing, "subscription")
-        if opt_spec is None:
-            return None
-        return req, opt_spec[1]
+        windows = account.get("windows")
+        req = subscription_required_windows(lane, readings_map=readings_map, windows=windows)
+        if (isinstance(routing, dict) and "account_windows" in routing
+                and (lane == "deepseek"
+                     or (req and any(_window_storage_key(key) in _EXTENDED_SUBSCRIPTION_WINDOWS for key in req)))):
+            spec = _lane_subscription_spec(lane, global_spec, readings_map, windows)
+            if spec is None or not isinstance(windows, dict) or not windows.keys() <= set(spec[0] + spec[1]):
+                return None
+            return spec
+        return (req, global_spec[1]) if req else None
     return _routing_window_spec(routing, "paid") if paid is True else None
 
-def _lane_subscription_spec(lane, global_spec, readings_map):
+def _lane_subscription_spec(lane, global_spec, readings_map, windows=None):
     """Per-lane subscription window spec, or None to fall back to the global spec.
 
     The lane's required windows must be a non-empty subset of the keys the global subscription spec
@@ -1679,7 +1816,7 @@ def _lane_subscription_spec(lane, global_spec, readings_map):
         return None
     from .readings import subscription_required_windows
 
-    req = subscription_required_windows(lane, readings_map)
+    req = subscription_required_windows(lane, readings_map, windows=windows)
     g_req, g_opt = global_spec
     if (type(req) is not tuple or not req or any(_norm_str(key) is None for key in req)
             or type(g_req) is not tuple or type(g_opt) is not tuple
@@ -1718,6 +1855,8 @@ def _exhausted_empty_paid(raw, windows, required):
 
 def _remaining_window(account, routing=None, readings_map=None, *, recovering_from_bad_identity=False):
     """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
+    if account.get("state") == "unknown":
+        return None
     windows = account.get("windows")
     spec = _window_spec_for_account(account, routing, readings_map=readings_map)
     if not isinstance(windows, dict) or not windows or spec is None:
@@ -1739,6 +1878,8 @@ def _remaining_window(account, routing=None, readings_map=None, *, recovering_fr
             continue
         if not _is_nonneg_finite_number(val):
             return None
+        if not required_key and _window_storage_key(key) == "extra_credits":
+            continue
         found.append(val)
     return min(found) if found else None
 
@@ -1815,7 +1956,7 @@ def parse_windows_spec(routing):
     return tuple(result)
 
 def _unknown_subscription_allowed_windows(raw, global_spec, readings_map):
-    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map)
+    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map, windows=raw.get("windows"))
     if lane_spec is not None:
         return lane_spec[0] + lane_spec[1]
     return tuple(dict.fromkeys(_window_storage_key(key) for key in global_spec[0] + global_spec[1]))
@@ -1863,7 +2004,7 @@ def _schema_view(raw, routing, readings_map):
     if view.get("state") == "unknown":
         droppable = _unknown_subscription_allowed_windows(view, global_spec, readings_map)
     else:
-        lane_spec = _lane_subscription_spec(view.get("lane"), global_spec, readings_map)
+        lane_spec = _lane_subscription_spec(view.get("lane"), global_spec, readings_map, windows=view.get("windows"))
         if lane_spec is None:
             return view
         droppable = lane_spec[1]
@@ -1895,7 +2036,7 @@ def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=Non
     for raw in raw_list:
         windows = raw.get("windows") if isinstance(raw, dict) else None
         required, optional = specs[raw["paid"]] if isinstance(raw, dict) and _is_exact_bool(raw.get("paid")) else ((), ())
-        lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map)
+        lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map, windows=windows)
                      if isinstance(raw, dict) and raw.get("paid") is False else None)
         if (not validate(_schema_view(raw, routing, readings_map), ACCOUNT) or _reading_identity_bad(raw)
                 or raw["lane"] not in account_lanes or raw.get("family") not in groups.get(raw["group"], ())
@@ -2065,12 +2206,17 @@ def may_choose_paid(account, accounts, members, paid_register, windows_spec, gro
            or any(type(part) is not tuple or any(_norm_str(name) is None for name in part)
                   for part in spec) for spec in windows_spec):
         return False
+    if account.lane == "deepseek" or account.family == "deepseek":
+        return False
     if _lane_requires_balance(account.lane, readings_map) and "balance" not in dict(account.windows):
         return False
     for item in accounts:
         if not item.windows or item.group != account.group or (item.paid and item != account):
             continue
-        lane_spec = _lane_subscription_spec(item.lane, windows_spec[False], readings_map) if item.paid is False else None
+        lane_spec = (
+            _lane_subscription_spec(item.lane, windows_spec[False], readings_map, windows=dict(item.windows))
+            if item.paid is False else None
+        )
         required, optional = lane_spec if lane_spec is not None else windows_spec[item.paid]
         names = tuple(name for name, _ in item.windows)
         if (len(set(names)) != len(names)
@@ -2268,6 +2414,8 @@ def _paid_allow_matches(family, model, quota_group, paid_allow):
     model_str = _norm_str(model)
     quota = _norm_str(quota_group)
     if model_str is None or quota is None or not _valid_family(family):
+        return False
+    if family == "deepseek" or infer_family_from_model(model_str) == "deepseek":
         return False
     for entry in paid_allow:
         if not isinstance(entry, dict):
@@ -2467,6 +2615,13 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             continue
         agent = _norm_str(rating.get("agent"))
         matching = [lane for lane in lanes_list if _norm_str(lane.get("agent")) == agent] if agent else []
+        if rating.get("family") == "deepseek":
+            matching = [lane for lane in matching if lane.get("account_lane", agent) == "deepseek"]
+            # The public pool has neither registered accounts nor a dedicated lane.
+            if (not matching and routing_doc.get("group_members") == {}
+                    and is_group_launch_model(rating.get("launch_model"))
+                    and infer_family_from_model(rating.get("model")) == "deepseek"):
+                continue
         live_matching = [lane for lane in matching if lane.get("status") == "live"]
         if not live_matching:
             if matching:
@@ -2720,6 +2875,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     model_tiers_map, configured_tiers, explicit_model_tiers = _resolve_model_tiers_map(config)
     if model_tiers_map is None:
         return stop("invalid_routing_config")
+    catalog_entries = _resolve_catalog_entries(config)
 
     stick_err, writer_excluded, stickiness_min_tier = _resolve_node_writer_stickiness(node, writer_stickiness)
     if stick_err is not None:
@@ -2730,6 +2886,12 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         base_min_tier = COMPLEXITY_ORDER[base_class]
         effective_min_tier = base_min_tier if stickiness_min_tier is None else max(base_min_tier, stickiness_min_tier)
         enforce_writer_tier = True
+    elif node_type == "diagnose" and risk == "high":
+        base_class = "M"
+        base_min_tier = COMPLEXITY_ORDER["M"]
+        effective_min_tier = base_min_tier if stickiness_min_tier is None else max(base_min_tier, stickiness_min_tier)
+        enforce_writer_tier = True
+        writer_excluded = frozenset()
     else:
         effective_min_tier = stickiness_min_tier
         enforce_writer_tier = stickiness_min_tier is not None
@@ -2940,13 +3102,15 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         norm_effort, source_effort = _resolve_rating_effort(rating.get("effort"), risk)
         rating_id, rating_source = _norm_str(rating.get("id")), rating.get("source")
         rating_family, rating_group = rating.get("family"), _norm_str(rating.get("group"))
+        inferred_model_family = infer_family_from_model(norm_model) if norm_model is not None else None
+        deepseek_rating = rating_family == "deepseek" or inferred_model_family == "deepseek"
         lineage_reason = derived_family = None
         if node_type == "review" and not bundle_assign and norm_model is not None:
-            derived_family = infer_family_from_model(norm_model)
+            derived_family = inferred_model_family
             lineage_reason = ("unknown_model" if derived_family is None else
                               "family_mismatch" if derived_family != rating_family else None)
         writer_inferred_family = (
-            infer_family_from_model(norm_model)
+            inferred_model_family
             if node_type == "implement" and writer_excluded and norm_model is not None else None
         )
         bundle_reviewer_only = bundle_assign and "writer" not in (rating.get("roles") or ())
@@ -2956,7 +3120,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         )
         rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         tier_excess = 0
-        below_min_tier = avoided
+        below_min_tier = avoided or (deepseek_rating and node_type == "review")
         if not avoided and enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
             if rating_model_tier is not None:
                 if rating_model_tier < effective_min_tier:
@@ -2994,6 +3158,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             ) or _placement_rule_reason(lane, **rule_args) or _vm_verify_exclusion(
                 lane, node, node_type) or _placement_load_exclusion(
                 lane["placement"], placement_hosts, remote_host_blocked)
+            expected_account_lane = _norm_str(lane.get("account_lane")) if "account_lane" in lane else rating_agent
+            is_deepseek_pair = deepseek_rating or expected_account_lane == "deepseek"
             if reason is None:
                 plane = _plane_of(lane.get("placement"))
                 lane_capped = lane_id_str in lane_caps and lane_inflight.get(lane_id_str, 0) >= lane_caps[lane_id_str]
@@ -3005,13 +3171,26 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 reason = ((None if _capped_only else cap_reason)
                           or remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg)
                           or ("below_min_tier" if below_min_tier else None))
+            if reason is None and is_deepseek_pair:
+                reason = _or_reason(
+                    lambda: "deepseek_requires_gateway" if lane.get("key") != "gateway" else None,
+                    lambda: "deepseek_invalid_group_launch_model" if not _deepseek_group_launch_ok(
+                        lane, rating, norm_model, disabled_models) else None,
+                    lambda: "deepseek_account_lane_mismatch" if expected_account_lane != "deepseek" else None,
+                    lambda: "deepseek_family_mismatch" if (
+                        rating_family != "deepseek" or inferred_model_family != "deepseek") else None,
+                    lambda: "deepseek_forbids_paid" if (
+                        rating.get("metered") is True or _deepseek_in_paid_accounts(routing, rating_group)) else None,
+                    lambda: "deepseek_untrusted_member" if _trusted_group_members(routing, rating_group) is None else None,
+                    lambda: "deepseek_1214_evidence_required" if not deepseek_1214_version_evidence_ok(
+                        catalog_entries, norm_model, norm_effort) else None,
+                )
             if reason:
                 excluded.append(_row(label, reason))
                 continue
 
             group_accounts = [a for a in accounts if isinstance(a, dict) and a.get("group") == rating_group]
 
-            expected_account_lane = _norm_str(lane.get("account_lane")) if "account_lane" in lane else rating_agent
             lane_accounts = ( [a for a in group_accounts if _norm_str(a.get("lane")) == expected_account_lane]
                 if expected_account_lane is not None else [] )
             lane_accounts, availability = restrict_lane_accounts(
@@ -3023,13 +3202,19 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 excluded.append(_row(label, "account_reading_missing"))
                 continue
             trusted_oauth_lane = _is_trusted_local_oauth_lane(lane)
-            skips_key_allow = lane.get("key") == "direct" or trusted_oauth_lane
+            skips_key_allow = (lane.get("key") == "direct" or trusted_oauth_lane) and not is_deepseek_pair
             pair_survived = False
 
             for account in lane_accounts:
                 acct_name = _norm_str(account.get("account"))
                 entry_label = label + "/" + str(account.get("account"))
                 acct_family, paid_val = _account_family_for_model(account, norm_model, readings_map), account.get("paid")
+                is_deepseek_cand = (
+                    is_deepseek_pair
+                    or _norm_str(account.get("lane")) == "deepseek"
+                    or acct_family == "deepseek"
+                )
+                acct_skips_key_allow = skips_key_allow and not is_deepseek_cand
                 raw_state = account.get("state")
                 if not fresh or _reading_reset_stale(account, now_dt):
                     state, remaining = "unknown", None
@@ -3042,10 +3227,12 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 else:
                     state, remaining = "unknown", None
 
-                key_match = None if skips_key_allow else _key_allow_match(allowed, lane.get("key"), acct_name, norm_model)
-                key_ok = skips_key_allow or (key_match is not None and key_match.get("allowed") is True)
+                key_match = None if acct_skips_key_allow else _key_allow_match(
+                    allowed, "gateway" if is_deepseek_cand else lane.get("key"), acct_name, norm_model)
+                key_ok = acct_skips_key_allow or (key_match is not None and key_match.get("allowed") is True)
                 in_cooldown = _unparsed_or(account.get("cooldown_until"), now_dt, lambda instant, now: instant > now)
                 paid_key = (account.get("lane"), account.get("account"), account.get("group"))
+                ds_members = _trusted_group_members(routing, rating_group) if is_deepseek_cand else None
                 acct_reason = _or_reason(
                     lambda: "invalid_account" if (
                         acct_name is None or _reading_identity_bad(account)
@@ -3059,6 +3246,19 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "account_family_mismatch" if (
                         not _valid_family(acct_family) or acct_family != rating_family) else None,
                     lambda: lineage_reason,
+                    lambda: "deepseek_requires_gateway" if is_deepseek_cand and lane.get("key") != "gateway" else None,
+                    lambda: "deepseek_invalid_group_launch_model" if is_deepseek_cand and not _deepseek_group_launch_ok(
+                        lane, rating, norm_model, disabled_models) else None,
+                    lambda: "deepseek_account_lane_mismatch" if is_deepseek_cand and (
+                        expected_account_lane != "deepseek" or _norm_str(account.get("lane")) != "deepseek") else None,
+                    lambda: "deepseek_family_mismatch" if is_deepseek_cand and (
+                        rating_family != "deepseek" or inferred_model_family != "deepseek") else None,
+                    lambda: "deepseek_forbids_paid" if is_deepseek_cand and (
+                        paid_val is not False or _deepseek_in_paid_accounts(routing, rating_group, acct_name)) else None,
+                    lambda: "deepseek_untrusted_member" if is_deepseek_cand and (
+                        ds_members is None or acct_name not in ds_members) else None,
+                    lambda: "deepseek_1214_evidence_required" if is_deepseek_cand and not deepseek_1214_version_evidence_ok(
+                        catalog_entries, norm_model, norm_effort) else None,
                     lambda: "oauth_account_source_mismatch" if not _account_source_matches_lane(trusted_oauth_lane, account) else None,
                     lambda: "payment_unknown" if not _is_exact_bool(paid_val) else None,
                     lambda: "capacity_" + state if state != "enough" else None,
@@ -3487,6 +3687,9 @@ def _bundle_filter_role_tier(legal_candidates, tier, role):
     excluded, kept = [], []
     for raw in legal_candidates:
         if not _bundle_list_has(raw, "roles", role):
+            continue
+        if role == "reviewer" and raw.get("family") == "deepseek":
+            excluded.append(_row(_bundle_cand_id(raw), "below_min_tier"))
             continue
         if not _bundle_list_has(raw, "tiers", tier):
             excluded.append(_row(_bundle_cand_id(raw), "tier_mismatch"))
