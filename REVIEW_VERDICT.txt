@@ -1,0 +1,25 @@
+VERDICT: APPROVE
+NONCE: 0486a0e55f90cd7becb9a725
+SHA: 4b936350afbfdaeee865d0b38b764fd4861fbe58
+Task text vs original goal: read side by side, no added, omitted, or changed requirement, number, limit, or order found.
+
+Scope: the revision is one commit on base 0d827ba2 touching only the 12 allowed files; bin/workro-run is 380 lines; none of the forbidden files are touched. Commit message names the updated existing tests and holds no URL, Co-Authored-By, or private name.
+
+Checked by reading and by targeted runs (not the full suite):
+- tests.test_preflight_gate, tests.test_split_verify_commands, tests.test_ci_select, tests.test_orca_remote: 70 tests OK.
+- The line-budget test, the four changed tests in tests/test_workro_run.py, and tests.test_entry_sweep.SweepKillTests: 9 tests OK.
+- python3 scripts/leak_scan.py: rc 0. git diff --check with the Gate B whitespace settings on base..tip: rc 0 (the revision passes its own gate checks 6 and 8).
+- Gate A probe against this checkout: the task's own Verify lines pass; missing PYTHONPATH=src, missing unittest module, missing script are refused with the required codes; discover, -k/-s/-p values, ::nodeid, bash -euo flags are skipped correctly.
+- Gate B: every git call carries core.hooksPath=/dev/null and protocol.ext.allow=never in a clean env; blobs are read with cat-file and parsed with ast only; .leakscan-allow is read from the base only; the leak patterns, entropy rule, allowlist parser and denylist loader match scripts/leak_scan.py; on_reject clears _task.hook before ReviewRejected is raised; no ledger rows or review-state writes. cursor_cloud._fetch_scratch_bare init and run() both carry the two -c options.
+- Gate C: block text is the exact five lines; injected once for local (writer_prompt_builder), remote (_compose_remote_prompt), cursor_cloud and claude_cloud implement prompts, absent on review prompts.
+- ci.yml: plan exports main_changed_24h with the fail-safe to true; test-macos has needs: plan and the exact required if expression; plan job has no "macos".
+
+Notes (none is a reason to reject):
+1. src/workro/plan_check.py _extract_pytest_targets: a pytest option that takes a separate value and is not in _PYTEST_VALUE_OPTS has its value read as a target. Reproduced: "PYTHONPATH=src python3 -m pytest -p no:cacheprovider tests/test_boundary.py" and "... --timeout 30 tests/test_boundary.py" are refused with verify_target_missing. The goal lists a fixed set of value options and the code covers a superset, so this is outside the stated inputs; the "--opt=value" form passes.
+2. src/workro/plan_check.py unittest targets: a dotted target that lives outside the checkout (stdlib or installed package, for example unittest.test.test_case) is refused as missing. Follows the goal's candidate rule.
+3. src/workro/preflight_gate.py:536-562: a failed or timed-out fetch of the remote branch (single try, 60 s default) is reported as "fetch_failed" with the same "start a fresh run" text, although a plain resume would retry it. Codes git_error and fetch_failed are additions beyond the eight named codes; they fail closed.
+4. src/workro/preflight_gate.py:512-525: a changed path that cat-file cannot read as a blob (for example a gitlink) is reported as leak_detected; the code name is misleading but the refusal is fail-closed, as scripts/leak_scan.py also refuses such entries.
+5. Gate B applies to every repository the driver runs on, as the goal states. In a product repository this means a changed lock file with integrity hashes, a changed file holding an email address, or Python newer than the engine host's interpreter is refused (leak_detected / syntax_error) unless the base already carries a matching .leakscan-allow. This follows the goal text; worth knowing before the first product-repo run.
+6. For a local writer the git plumbing runs inside the writer worktree, so the repository-local config and worktree .gitattributes are honored (for example conflict-marker-size could hide a marker from check 6). No command execution path was found (--no-ext-diff, no textconv in --check/--name-only, cat-file without filters), and the baseline accept code reads local worktrees the same way.
+7. plan_check.preflight_checkout passes Path(real_cfg) as checkout; real_cfg is the resolved configured repository checkout, so the behavior is right, only the name reads oddly. bin/workro-run preflight() does not forward verify to it; the driver validates at line 274 as the goal requires.
+8. The reviewed commit message carries no attempt trailer line; form only.
