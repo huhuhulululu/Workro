@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from .model_lineage import infer_family_from_model
 from .policy import read_config_object
-from .types import VALID_FAMILIES
+from .types import VALID_FAMILIES, is_group_launch_model, valid_launch_model
 from .vm_keyscan import MIN_KEY_BYTES
 
 PathLikeStr = Union[str, os.PathLike]
@@ -283,6 +283,8 @@ def resolve_vm_writer_model(
     expected_family: Optional[str] = None,
     *,
     allowed_models: Optional[Sequence[str]] = None,
+    launch_model: Optional[str] = None,
+    expected_launch_group: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Resolve router-selected model/family against the `.models` allowlist.
 
@@ -319,6 +321,40 @@ def resolve_vm_writer_model(
         except (ValueError, OSError, RecursionError):
             return None, VM_WRITER_MODEL_NOT_ALLOWED
     if models is None:
+        return None, VM_WRITER_MODEL_NOT_ALLOWED
+
+    if expected_launch_group is not None:
+        if (
+            not is_group_launch_model(expected_launch_group)
+            or launch_model is None
+            or type(launch_model) is not str
+            or launch_model != expected_launch_group
+        ):
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+
+    if launch_model is not None:
+        if (
+            type(launch_model) is not str
+            or not launch_model
+            or launch_model != launch_model.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in launch_model)
+        ):
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+        allowed_groups = frozenset({expected_launch_group}) if expected_launch_group is not None else None
+        if not valid_launch_model(launch_model, raw_expected, allowed_groups=allowed_groups):
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+        if launch_model.startswith("group/"):
+            if is_group_launch_model(launch_model) and any(type(m) is str and m == launch_model for m in models):
+                return launch_model, None
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+        if _has_conflicting_vendor_prefix(launch_model):
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+        norm_launch = normalize_vm_writer_model(launch_model)
+        launch_family = infer_family_from_model(launch_model)
+        if norm_launch != norm_expected or launch_family != norm_family:
+            return None, VM_WRITER_MODEL_NOT_ALLOWED
+        if any(type(m) is str and m == launch_model for m in models):
+            return launch_model, None
         return None, VM_WRITER_MODEL_NOT_ALLOWED
 
     matched = _match_model_in_allowlist(raw_expected, norm_expected, norm_family, models)
@@ -410,9 +446,11 @@ def _record_receipt_field(
     value: Any,
     cap_len: int,
     overflow: List[bool],
+    *,
+    strip: bool = True,
 ) -> None:
     if type(value) is str:
-        cleaned = value.strip()
+        cleaned = value.strip() if strip else value
         item = cleaned if len(cleaned) <= cap_len else ""
     else:
         item = ""
@@ -434,6 +472,7 @@ def _extract_all_receipt_fields(
     allow_assistant: bool = False,
     assistant_seen: Optional[List[bool]] = None,
     conflict: Optional[List[bool]] = None,
+    result_usage_models: Optional[List[str]] = None,
 ) -> None:
     for k, v in obj:
         if k == "message" and type(v) is _JsonPairs:
@@ -461,7 +500,10 @@ def _extract_all_receipt_fields(
                     _record_receipt_field(families, mv, 64, overflow)
         elif k == "modelUsage" and type(v) is _JsonPairs:
             for uk, _uv in v:
-                _record_receipt_field(models, uk, 256, overflow)
+                if result_usage_models is not None:
+                    _record_receipt_field(result_usage_models, uk, 256, overflow, strip=False)
+                else:
+                    _record_receipt_field(models, uk, 256, overflow)
         elif k in ("actual_model", "served_model"):
             _record_receipt_field(models, v, 256, overflow)
         elif include_top_model and k == "model":
@@ -477,6 +519,7 @@ def _extract_receipt_fields_from_pairs(
     overflow: List[bool],
     conflict: List[bool],
     assistant_seen: List[bool],
+    result_usage_models: Optional[List[str]] = None,
 ) -> None:
     """Extract execution-outcome identity fields from a parsed _JsonPairs object.
 
@@ -525,6 +568,7 @@ def _extract_receipt_fields_from_pairs(
                 allow_assistant=(event_type in ("assistant", "response")),
                 assistant_seen=assistant_seen,
                 conflict=conflict,
+                result_usage_models=result_usage_models if event_type == "result" else None,
             )
             return
         if has_exec_field:
@@ -553,6 +597,8 @@ def _extract_receipt_fields_from_pairs(
 
 def extract_vm_writer_receipt_identity(
     raw_output: Union[str, bytes],
+    *,
+    expected_launch_model: Optional[str] = None,
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     """Extract raw observed execution model/family values from JSON or NDJSON writer output.
 
@@ -571,6 +617,7 @@ def extract_vm_writer_receipt_identity(
     else:
         return (), ()
     models: List[str] = []
+    result_usage_models: List[str] = []
     families: List[str] = []
     overflow: List[bool] = [False]
     conflict: List[bool] = [False]
@@ -588,7 +635,9 @@ def extract_vm_writer_receipt_identity(
         except (ValueError, RecursionError):
             bad_json_line = True
             continue
-        _extract_receipt_fields_from_pairs(obj, models, families, overflow, conflict, assistant_seen)
+        _extract_receipt_fields_from_pairs(
+            obj, models, families, overflow, conflict, assistant_seen, result_usage_models,
+        )
     if bad_json_line:
         stripped = text.strip()
         parsed_single = False
@@ -599,21 +648,39 @@ def extract_vm_writer_receipt_identity(
                 doc = None
             if type(doc) is _JsonPairs:
                 models.clear()
+                result_usage_models.clear()
                 families.clear()
                 overflow[0] = False
                 conflict[0] = False
                 assistant_seen[0] = False
-                _extract_receipt_fields_from_pairs(doc, models, families, overflow, conflict, assistant_seen)
+                _extract_receipt_fields_from_pairs(
+                    doc, models, families, overflow, conflict, assistant_seen, result_usage_models,
+                )
                 parsed_single = True
         if not parsed_single:
             return (), ()
+    can_exempt = (
+        not conflict[0]
+        and not overflow[0]
+        and assistant_seen[0]
+        and bool(models)
+        and is_group_launch_model(expected_launch_model)
+    )
+    combined_models: List[str] = list(models)
+    for raw_uk in result_usage_models:
+        if can_exempt and type(raw_uk) is str and raw_uk == expected_launch_model:
+            continue
+        if raw_uk not in combined_models:
+            combined_models.append(raw_uk)
+    if len(combined_models) > 16:
+        return (), ()
     if overflow[0]:
         return (), ()
     if conflict[0] or not assistant_seen[0]:
-        _, _, err = resolve_vm_writer_observed_identity(models, families)
+        _, _, err = resolve_vm_writer_observed_identity(combined_models, families)
         if err is None:
             return (), ()
-    return tuple(models), tuple(families)
+    return tuple(combined_models), tuple(families)
 
 
 def resolve_vm_writer_observed_identity(
@@ -664,6 +731,8 @@ def load_vm_writer_config(
     expected_model: Optional[str] = None,
     expected_family: Optional[str] = None,
     require_expected: bool = False,
+    launch_model: Optional[str] = None,
+    expected_launch_group: Optional[str] = None,
 ) -> VMWriterConfig:
     """Check operator policy and file metadata without opening the credential."""
     # The adapter imports this loader, so defer importing its image validator.
@@ -715,18 +784,26 @@ def load_vm_writer_config(
             raise ValueError
     except (ValueError, OSError, RecursionError):
         raise ValueError(VM_WRITER_MODEL_NOT_ALLOWED) from None
-    if require_expected or expected_model is not None or expected_family is not None:
+    if (
+        require_expected
+        or expected_model is not None
+        or expected_family is not None
+        or launch_model is not None
+        or expected_launch_group is not None
+    ):
         if require_expected and (type(expected_family) is not str or not expected_family.strip()):
             raise ValueError(VM_WRITER_IDENTITY_MISSING)
-        launch_model, err = resolve_vm_writer_model(
+        resolved_launch, err = resolve_vm_writer_model(
             cfg,
             expected_model,
             expected_family,
             allowed_models=allowed_models,
+            launch_model=launch_model,
+            expected_launch_group=expected_launch_group,
         )
-        if err is not None or launch_model is None:
+        if err is not None or resolved_launch is None:
             raise ValueError(err or VM_WRITER_MODEL_NOT_ALLOWED)
-        return cfg._replace(model=launch_model)
+        return cfg._replace(model=resolved_launch)
     return cfg._replace(model=resolved_cfg_model)
 
 

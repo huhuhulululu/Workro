@@ -20,7 +20,7 @@ from . import route
 from .policy import (
     ConfigFileError, default_example_dir, load_json_config, load_repo_policy, read_config_object, resolve_config_dir,
 )
-from .types import parse_qualified_launch_model, valid_launch_model
+from .types import is_group_launch_model, parse_qualified_launch_model, valid_launch_model
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
 
@@ -541,6 +541,12 @@ def _check_paid_config(
         if "launch_model" not in lane:
             continue
         value = lane["launch_model"]
+        if (
+            lane.get("account_lane") == "deepseek"
+            and lane.get("key") == "gateway"
+            and is_group_launch_model(value)
+        ):
+            continue
         parts = parse_qualified_launch_model(value)
         if parts is None or not all(parts) or not valid_launch_model(value, parts[2]):
             lane_id = lane.get("id") if isinstance(lane.get("id"), str) else f"#{index}"
