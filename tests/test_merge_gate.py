@@ -727,7 +727,46 @@ def workflow_job(name):
     return yaml_mapping(yaml_children(yaml_children(lines, "jobs"), name))
 
 
+def job_lines(workflow, name):
+    jobs = yaml_children(_prepare_yaml_lines(workflow.read_text(encoding="utf-8")), "jobs")
+    return [value for _, value in yaml_children(jobs, name)]
+
+
+def job_depths(workflow, name):
+    return [value for value in job_lines(workflow, name) if value.startswith("fetch-depth:")]
+
+
+PIP_INSTALL = "run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0"
+CACHE_SETTING = r"(?m)^\s*(?:- )?cache\S*:"
+
+
 class MergeGateWorkflowTests(unittest.TestCase):
+    def test_every_job_merges_on_full_history_and_only_the_test_jobs_install_pytest(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("actions/cache", text)
+        self.assertNotRegex(text, CACHE_SETTING)
+        for name in ("plan", "part", "join"):
+            with self.subTest(job=name):
+                lines = job_lines(WORKFLOW, name)
+                # The merge of the heads needs their merge bases.
+                self.assertEqual(job_depths(WORKFLOW, name), ["fetch-depth: 0"])
+                self.assertEqual(lines.count('python-version: "3.12"'), 1)
+                # The join reads the part results with the standard library only.
+                self.assertEqual([line for line in lines if "pip" in line], [] if name == "join" else [PIP_INSTALL])
+
+    def test_the_weight_table_names_each_existing_file_once(self):
+        table = GATE.read_text(encoding="utf-8").split("# gate-weights: start\n", 1)[1].split("# gate-weights: end\n", 1)[0]
+        entries = [re.fullmatch(r"# weight (tests/\S+\.py)((?:::\S+)?) ([1-9][0-9]*)", line) for line in table.splitlines()]
+        self.assertTrue(entries and all(entries))
+        self.assertEqual(len({entry[1] + entry[2] for entry in entries}), len(entries))
+        for entry in entries:
+            self.assertTrue((ROOT / entry[1]).is_file(), entry[1])
+            self.assertEqual(bool(entry[2]), entry[1] in ("tests/test_s1b_go.py", SERIAL_FILE), entry[0])
+        whole = {entry[1]: int(entry[3]) for entry in entries if not entry[2]}
+        self.assertEqual(whole["tests/test_vm_writer_identity.py"], 57)
+        # A whole file is listed from 50 measured seconds on.
+        self.assertGreaterEqual(min(whole.values()), 50)
+
     def test_i_workflow_boundary(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(text)
@@ -1452,6 +1491,28 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             with self.subTest(case=label):
                 res = subprocess.run(["bash", "-c", script], env={"PATH": os.defpath, **env}, capture_output=True, text=True)
                 self.assertEqual(res.returncode, expected_rc, res.stderr)
+
+    def test_only_the_planning_jobs_fetch_history_and_no_job_caches_pip(self):
+        text = CI_WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("actions/cache", text)
+        self.assertNotRegex(text, CACHE_SETTING)
+        on_pull_request = "fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}"
+        for name, depth, installs in (
+            ("plan", "fetch-depth: 2", 0),
+            ("plan-py39", on_pull_request, 1),
+            ("part-py39", "fetch-depth: 1", 1),
+            ("test", "fetch-depth: 1", 0),
+            ("test-macos", "fetch-depth: 1", 1),
+        ):
+            with self.subTest(job=name):
+                lines = job_lines(CI_WORKFLOW, name)
+                self.assertEqual(job_depths(CI_WORKFLOW, name), [depth])
+                self.assertEqual([line for line in lines if "pip" in line], [PIP_INSTALL] * installs)
+        # Python 3.12 runs the steps of Python 3.9.
+        for stage in ("plan", "part"):
+            self.assertIn(f"steps: &ubuntu-{stage}-steps", job_lines(CI_WORKFLOW, f"{stage}-py39"))
+            self.assertEqual(job_lines(CI_WORKFLOW, f"{stage}-py312")[-1], f"steps: *ubuntu-{stage}-steps")
+            self.assertEqual(job_depths(CI_WORKFLOW, f"{stage}-py312"), [])
 
     def test_f_closed_pr_workflow_and_concurrency_groups(self):
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
