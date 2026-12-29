@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 88f4c81401eefaac81358933
+SHA: e4c21e6ebc05e550cee5cb9cf3f13197baccbeb6
+Task text matches the original goal; no added, omitted, or altered requirement.
+Gate A, Gate B, Gate C, and the on-demand macOS schedule are implemented on the allowed files, with bin/workro-run at 380 lines and the preserved emit/split/exec_local tests unmodified.
+NOTE: the revision is larger than the "about 450 lines including tests" estimate; that estimate is not a hard cap.
+NOTE: Gate A treats an in-checkout symlink that resolves inside the checkout as an existing target; a symlink that escapes the checkout is refused.
+NOTE: preflight_gate home-path regex source differs slightly from scripts/leak_scan.py; typical /Users and /home paths still match.
+NOTE: bash flag clusters ending in o consume the next token, and the tested "bash -euo pipefail scripts/..." form still finds the script.
+NOTE: Gate B leak scanning copies leak_scan.py PATTERNS and skips the optional WORKRO_LEAK_WORDS_FILE denylist.
+NOTE: commit-message form, including a missing Workro-Attempt-UUID on the first two commits, is a note only.
