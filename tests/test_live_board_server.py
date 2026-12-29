@@ -1167,7 +1167,7 @@ else:
             self.assertFalse((self.state_dir / "server.pid").exists())
 
     def test_ephemeral_smoke_passes_without_the_page_file(self):
-        self.assertFalse((BOARD_DIR / "index.html").exists())
+        self.assertTrue((BOARD_DIR / "index.html").is_file())
         scratch = self.root / "scratch"
         scratch.mkdir()
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith("LIVE_BOARD_")}
@@ -1204,7 +1204,8 @@ else:
         self.assertIn("already running", self.ctl("start").stdout)
         self.port = self.free_port
         self.assertEqual(self.get_json("/api/health")[1]["routing_config_api"], False)
-        self.assertEqual(self.get_json("/")[0], 404)
+        page_status, page_response, _ = self.call("GET", "/")
+        self.assertEqual((page_status, page_response.getheader("Content-Type")), (200, "text/html; charset=utf-8"))
         self.assertEqual(self.ctl("smoke").returncode, 0)
         stopped = self.ctl("stop")
         self.assertEqual((stopped.returncode, stopped.stdout.strip()), (0, "stopped"))
