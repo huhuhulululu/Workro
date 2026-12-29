@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "remote": {
+    "ssh_bin": "/usr/bin/ssh",
+    "host": "gateway-host",
+    "runtime": "/usr/bin/docker",
+    "container": "gateway-box",
+    "cli": "/opt/workro-example/bin/gateway-cli"
+  },
+  "local_argv": [
+    "/opt/workro-example/bin/gateway-cli"
+  ],
+  "agy_argv": [
+    "/opt/workro-example/bin/agy-cli"
+  ],
+  "claude_argv": [
+    "/opt/workro-example/bin/claude-cli"
+  ],
+  "gateways": [
+    "gateway-primary",
+    "gateway-legacy"
+  ],
+  "not_providers": [
+    "group",
+    "auto"
+  ],
+  "subscription_providers": [
+    "codex",
+    "cursor",
+    "grok",
+    "devin"
+  ],
+  "channel_of": {
+    "google": "gemini"
+  },
+  "provider_of": {
+    "gemini": "google",
+    "vm-slot": "partner-provider"
+  },
+  "denied_model_fragments": [
+    "glm",
+    "zhipu",
+    "kimi",
+    "moonshot",
+    "minimax",
+    "gemma",
+    "lyria",
+    "imagen",
+    "veo",
+    "tts",
+    "embed",
+    "audio",
+    "image",
+    "search",
+    "realtime"
+  ],
+  "cache_dir": "/opt/workro-example/state/capacity",
+  "timeout_s": 30,
+  "max_output_bytes": 4194304
+}
