@@ -434,7 +434,16 @@ def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, b
         if acceptance
         else ""
     )
-    goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}" if (ask_route and dispatch.node_type == "implement") else goal
+    if ask_route and dispatch.node_type == "implement":
+        # Keep acceptance adjacent to the goal. Without commands, keep the
+        # goal, question instructions and trailer together below the sample.
+        if preflight_gate.WRITER_SELF_CHECK_BLOCK not in goal:
+            if not acceptance and goal.startswith(SAMPLE_PREFIX):
+                header, _, body = goal.partition("\n")
+                goal = preflight_gate.append_writer_self_check(header) + "\n" + body.lstrip("\n")
+            else:
+                goal = preflight_gate.append_writer_self_check(goal).rstrip("\n")
+        goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}"
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
     if acceptance:
@@ -1900,7 +1909,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                     prompt_text = f"{prompt_text}\n{task_section}{review_goal_block}{_CLOUD_REVIEW_GOAL_REJECT_SENTENCE}"
             else:
                 prompt_text = _compose_prompt(dispatch, handover, node, events)
-                if dispatch.node_type == "implement":
+                if not claude and dispatch.node_type == "implement":
                     prompt_text = preflight_gate.append_writer_self_check(prompt_text)
             if claude:
                 if review_spec is not None:

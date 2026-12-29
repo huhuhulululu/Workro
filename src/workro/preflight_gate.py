@@ -494,8 +494,18 @@ def _check_repo_revision(
         timeout_s=timeout_s,
         git_runner=git_runner,
     )
-    if err or res is None or res.returncode != 0:
-        return
+    if err or res is None:
+        _refuse(impl_id, "leak_detected", on_reject)
+    if res.returncode != 0:
+        # cat-file cannot distinguish a missing path from a broken object.
+        # Only a successful, empty tree lookup proves the scanner is absent.
+        tree, err = _run_git_text(
+            git_cmd, repo_dir, ("ls-tree", "-z", norm_base, "--", "scripts/leak_scan.py"),
+            cwd=cwd, env=env, timeout_s=timeout_s, git_runner=git_runner,
+        )
+        if not err and tree is not None and tree.returncode == 0 and not tree.stdout:
+            return
+        _refuse(impl_id, "leak_detected", on_reject)
     try:
         allowed_rules = _load_base_allowlist(
             git_cmd,

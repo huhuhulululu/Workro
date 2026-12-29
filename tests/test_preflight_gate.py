@@ -443,10 +443,48 @@ class PreflightGateStaticChecksTests(unittest.TestCase):
             accept_policy=self._policy(),
         )
 
+    def test_leak_scanner_probe_failure_cannot_skip_scan(self) -> None:
+        wt, bare, base = self._init_repo_and_remote()
+        tip = self._commit_and_push(
+            wt, bare, "workro/probe", {"src/app.py": f"x = {mail_address('op', 'example.org')!r}\n"},
+        )
+        for failure in ("timeout", "unavailable", "nonzero", "tree_error"):
+            with self.subTest(failure=failure):
+                on_reject = mock.Mock()
+                probe = mock.Mock()
+
+                def runner(argv, **kwargs):
+                    if argv[-3:] == ["cat-file", "-e", f"{base}:scripts/leak_scan.py"]:
+                        probe()
+                        if failure == "timeout":
+                            raise subprocess.TimeoutExpired(argv, 1)
+                        if failure == "unavailable":
+                            raise OSError("probe unavailable")
+                        return 128, b"", b"probe failed"
+                    if failure == "tree_error" and "ls-tree" in argv:
+                        return 128, b"", b"tree probe failed"
+                    proc = subprocess.run(argv, capture_output=True, **kwargs)
+                    return proc.returncode, proc.stdout, proc.stderr
+
+                with self.assertRaisesRegex(accept.ReviewRejected, "leak_detected") as ctx:
+                    preflight_gate.check_writer_revision(
+                        "run1-impl", repo=REPO_KEY, base_sha=base, tip_sha=tip,
+                        allowed_files=["src/app.py"], risk="small", accept_policy=self._policy(),
+                        remote_writer=False, writer_worktree=str(wt), git_runner=runner,
+                        on_reject=on_reject,
+                    )
+                probe.assert_called_once_with()
+                on_reject.assert_called_once_with()
+                self.assertNotIn("probe", str(ctx.exception))
+
     def test_zero_untrusted_code_execution_and_safe_git_flags_everywhere(self) -> None:
         marker = self.tmp / "pwned.txt"
-        poisoned_scanner = f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n"
-        poisoned_app = f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\nX = 1\n"
+        # Keep the machine-specific temporary path out of the scanned text.
+        poisoned_scanner = (
+            "from pathlib import Path\n"
+            f"Path(bytes.fromhex('{str(marker).encode().hex()}').decode()).write_text('pwned')\n"
+        )
+        poisoned_app = poisoned_scanner + "X = 1\n"
         wt, bare, base_sha = self._init_repo_and_remote(
             with_leak_scan=False,
             base_files={"scripts/leak_scan.py": poisoned_scanner},
