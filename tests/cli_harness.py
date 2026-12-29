@@ -190,6 +190,8 @@ class CliFlowMixin:
         readings_map = {
             key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
         }
+        if isinstance(routing, dict) and "native_cloud_local_ban" not in routing:
+            routing = {**routing, "native_cloud_local_ban": {"cursor": ["replay"]}}
         for name, doc in (
             ("routing.json", routing),
             ("lanes.json", lanes),

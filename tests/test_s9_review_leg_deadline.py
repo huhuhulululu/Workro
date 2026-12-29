@@ -1238,6 +1238,8 @@ class ReviewLegDeadlineUnitTests(unittest.TestCase):
                 },
                 "providers": {},
             }
+            if isinstance(routing, dict) and "native_cloud_local_ban" not in routing:
+                routing = {**routing, "native_cloud_local_ban": {"cursor": ["replay"]}}
             for name, doc in (
                 ("routing.json", routing),
                 ("lanes.json", lanes),

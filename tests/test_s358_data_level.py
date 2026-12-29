@@ -194,6 +194,8 @@ class _S358Harness(unittest.TestCase):
             },
         }
         readings_map = {k: v for k, v in REPLAY_READINGS_MAP.items() if k != "valid"}
+        if isinstance(routing, dict) and "native_cloud_local_ban" not in routing:
+            routing = {**routing, "native_cloud_local_ban": {"cursor": ["replay"]}}
         for name, doc in (
             ("routing.json", routing),
             ("lanes.json", lanes),
@@ -617,6 +619,32 @@ class S358DataLevelTests(_S358Harness):
         rc, out, _ = self._run_workro(["dispatch", "m4run-impl", "--spec-file", str(spec)], state_dir=sd)
         self.assertEqual((rc, out["dispatched"], out["reason"]), (1, False, "data_level_local_only"))
         self.assertEqual(self._launches(), 0)
+
+    def test_retry_does_not_promote_defensive_handover_after_legacy_repair(self) -> None:
+        routing_path = self.cfg_dir / "routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing.pop("native_cloud_local_ban")
+        claude = next(r for r in routing["ratings"] if r["agent"] == "claude")
+        routing["ratings"] = [dict(claude, task_type="implement", effort="xhigh",
+                                   source="catalog/model-info.json#claude-fable-5-2/xhigh")]
+        routing_path.write_text(json.dumps(routing))
+        (self.cfg_dir / "legacy-policy.json").write_text(json.dumps({"repos": {}}))
+        args = ["--task-file", str(self.task_file), "--allowed-file", "note.txt", "--verify", "true",
+                "--title", "repair", "--est-lines", "20", "--data-level", "normal", "--run-id", "repair"]
+        for extra in ([], ["--retry-failed"]):
+            with self.subTest(retry=bool(extra)):
+                proc = self._run_driver(args + extra)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._launches(), 0, proc.stderr)
+                self.assertIn("native_cloud_local_ban", proc.stderr)
+                handovers = [ev for ev in self._events() if ev["type"] == "handover"]
+                self.assertEqual([ev["data_level"] for ev in handovers], ["local_only"])
+            write_synthetic_repo_policy(self.cfg_dir, REPO_KEY)
+
+        # A fresh explicit local-only request under the repaired policy can launch.
+        explicit = [("local_only" if arg == "normal" else arg) for arg in args]
+        launched = self._run_driver(explicit, state_dir=self.tmp / "explicit")
+        self.assertEqual(self._launches(), 1, launched.stderr)
 
     def test_m5_local_only_at_start_loosened_later_handover_holds(self) -> None:
         sd = self.tmp / "state-m5"

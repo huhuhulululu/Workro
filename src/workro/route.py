@@ -16,7 +16,7 @@ import sys
 from . import local_disk
 from .model_lineage import infer_family_from_model
 from .policy import (ConfigFileError, DATA_LEVEL_NO_MODEL_REASON, HOSTS_ABSENT, INVALID_DATA_LEVEL_REASON, NO_MODEL_LEVEL,
-                     PLACEMENT_DENIED_BY_POLICY_REASON, _entry_explicitly_allows_egress, _is_phi_token,
+                     PLACEMENT_DENIED_BY_POLICY_REASON, REPO_PROVENANCE_KEY, _entry_explicitly_allows_egress, _is_phi_token,
                      _valid_legacy_policy_schema, _valid_repo_policy_schema, default_catalog_path, deny_whole_hosts,
                      load_json_config, load_repo_policy, merge_repo_policies, policy_denied_placements,
                      policy_repo_is_phi, read_config_object, read_optional_config_object, resolve_config_dir,
@@ -25,10 +25,74 @@ from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
 from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_local_load_limits,
                        parse_placement_exec_hosts, parse_remote_load_limits, restrict_lane_accounts)
-from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, WORK_KINDS,
+from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, NATIVE_CLOUD_LOCAL_BAN, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
                      LEGACY_POLICY, EFFORT, INTEGER, TEXT, unique_object)
+
+NATIVE_CLOUD_LOCAL_BAN_REASON = "native_cloud_local_ban"
+INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON = "invalid_native_cloud_local_ban"
+DEFAULT_NATIVE_CLOUD_LOCAL_BAN_CONFIG = {
+    agent: ["implement", "review", "diagnose"] for agent in ("claude", "cursor", "agy")
+}
+DEFAULT_NATIVE_CLOUD_LOCAL_BAN = {
+    agent: frozenset(roles) for agent, roles in DEFAULT_NATIVE_CLOUD_LOCAL_BAN_CONFIG.items()
+}
+_NATIVE_CLOUD_BAN_AGENTS = frozenset({"claude", "cursor", "agy", "codex", "grok"})
+
+
+def normalize_agent_for_local_ban(agent):
+    if type(agent) is not str or not agent or agent != agent.strip():
+        return None
+    low = agent.lower()
+    return "agy" if low == "antigravity" else low
+
+
+def parse_native_cloud_local_ban(routing, *, default_when_missing=True):
+    if not isinstance(routing, Mapping):
+        return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
+    if "native_cloud_local_ban" not in routing:
+        if default_when_missing:
+            return dict(DEFAULT_NATIVE_CLOUD_LOCAL_BAN), None
+        return {}, None
+    raw = routing["native_cloud_local_ban"]
+    if not validate(raw, NATIVE_CLOUD_LOCAL_BAN):
+        return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
+    parsed = {}
+    for raw_agent, raw_roles in raw.items():
+        norm_agent = normalize_agent_for_local_ban(raw_agent)
+        if norm_agent not in _NATIVE_CLOUD_BAN_AGENTS or norm_agent in parsed:
+            return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
+        parsed[norm_agent] = frozenset(raw_roles)
+    return parsed, None
+
+
+def local_native_cloud_necessity_allowed(*, verified_local_only, trusted_host_verify):
+    return bool(verified_local_only or trusted_host_verify)
+
+
+def native_cloud_local_ban_applies(
+    ban_map,
+    *,
+    placement,
+    node_type,
+    declared_agent,
+    resolved_orca_agent=None,
+    verified_local_only=False,
+    trusted_host_verify=False,
+):
+    if not ban_map or placement != "local":
+        return False
+    if local_native_cloud_necessity_allowed(
+        verified_local_only=verified_local_only,
+        trusted_host_verify=trusted_host_verify,
+    ):
+        return False
+    for raw_agent in (declared_agent, resolved_orca_agent):
+        norm = normalize_agent_for_local_ban(raw_agent)
+        if norm is not None and node_type in ban_map.get(norm, ()):
+            return True
+    return False
 
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
 COMPLEXITY_CLASSES = ("S", "M", "L")
@@ -440,7 +504,7 @@ def _or_reason(*checks):
     return None
 
 def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remote_cfg, denied_placements=frozenset(),
-                           cursor_environments=None):
+                           cursor_environments=None, native_cloud_local_ban=None, allow_local_native_cloud=False):
     placement = lane.get("placement")
     if _lane_not_live(lane):
         return "lane_not_live"
@@ -450,6 +514,16 @@ def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remo
         return PLACEMENT_DENIED_BY_POLICY_REASON
     if not restricted and constraint.startswith("host:") and placement != constraint[5:]:
         return "placement_constraint"
+    if native_cloud_local_ban_applies(
+        native_cloud_local_ban,
+        placement=placement,
+        node_type=node_type,
+        declared_agent=lane.get("agent"),
+        resolved_orca_agent=lane.get("orca_agent"),
+        verified_local_only=allow_local_native_cloud,
+        trusted_host_verify=False,
+    ):
+        return NATIVE_CLOUD_LOCAL_BAN_REASON
     if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg, cursor_environments)):
         return "review_placement_not_deliverable"
     return vm_placement_refusal(placement, node_type)
@@ -1403,6 +1477,17 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
                 fallback_to_example=example_dir is not None, required=True, )
         except ConfigFileError as exc:
             return {"reason": str(exc)}
+        if name == "routing":
+            _, ban_err = parse_native_cloud_local_ban(config[name], default_when_missing=True)
+            if ban_err is not None:
+                return {"reason": ban_err}
+            if "native_cloud_local_ban" not in config[name]:
+                config[name] = {
+                    **config[name],
+                    "native_cloud_local_ban": {
+                        agent: list(roles) for agent, roles in DEFAULT_NATIVE_CLOUD_LOCAL_BAN_CONFIG.items()
+                    },
+                }
         if name == "routing" and (invalid := _invalid_launch_models(config[name])):
             return {"reason": f"invalid_launch_model ({', '.join(invalid)})"}
         if enforce_launch_qualification and name == "routing" and (unqualified := _unqualified_launch_models(config[name])):
@@ -1863,6 +1948,7 @@ def _parse_accounts_by_row(rows, invalid_accounts, routing, lanes_cfg, now, read
 class RepoPolicy:
     repos: tuple
     denied_placements: tuple = ()
+    repo_provenance: tuple = ()
 
 @dataclass(frozen=True)
 class StageRegister:
@@ -1895,7 +1981,14 @@ def parse_repo_policy(policy, legacy_policy=None):
         denied_for_repo = policy_denied_placements(name, merged, legacy)
         if denied_for_repo:
             denied.append((name, tuple(sorted(denied_for_repo))))
-    return RepoPolicy(tuple(sorted(repos)), tuple(sorted(denied)))
+    raw_prov = merged.get(REPO_PROVENANCE_KEY)
+    provenance = (
+        tuple(sorted((name, tag) for name, tag in raw_prov.items()
+                     if _norm_str(name) is not None and type(tag) is str))
+        if isinstance(raw_prov, dict)
+        else ()
+    )
+    return RepoPolicy(tuple(sorted(repos)), tuple(sorted(denied)), provenance)
 
 def _denied_placements_for_repo(effective_policy, repo, limits):
     name = _norm_str(repo)
@@ -2354,6 +2447,9 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
         routing_doc = read_config_object(cfg_dir / "routing.json")
     except ConfigFileError as exc:
         return None if exc.kind == "missing" else f"invalid_routing_config: {exc}"
+    _, ban_err = parse_native_cloud_local_ban(routing_doc, default_when_missing=True)
+    if ban_err is not None:
+        return ban_err
     if invalid := _invalid_launch_models(routing_doc):
         return f"invalid_launch_model ({', '.join(invalid)})"
     if unqualified := _unqualified_launch_models(routing_doc, lanes_doc):
@@ -2471,7 +2567,7 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
           allow_single_seat_last_resort=False, review_excluded_accounts=(), static_preflight=False,
-          load_by_lane=None, load_by_plane=None):
+          load_by_lane=None, load_by_plane=None, trusted_local_only=None):
     """Route a node. A rating with last_resort true is used only to fill the second seat of a
     high-risk review when the result without last_resort ratings (R0) is
     two_reviewer_families_unavailable, or when R0 is no_legal_candidate for a single high-risk
@@ -2484,7 +2580,8 @@ def route(node, config, snapshot, now, inflight_by_lane=None, *, excluded_lanes=
               "required_reviewer_families": required_reviewer_families,
               "placement_constraint": placement_constraint, "inflight_by_plane": inflight_by_plane,
               "writer_stickiness": writer_stickiness,
-              "load_by_lane": load_by_lane, "load_by_plane": load_by_plane}
+              "load_by_lane": load_by_lane, "load_by_plane": load_by_plane,
+              "trusted_local_only": trusted_local_only}
     if static_preflight is True and isinstance(node, dict) and node.get("type") == "implement":
         # Preflight must never return a dispatchable writer, even if passed live accounts.
         snapshot = {}
@@ -2534,7 +2631,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
           review_excluded_families=(), required_reviewer_families=None,
           placement_constraint=None, inflight_by_plane=None, writer_stickiness=None,
           _last_resort=False, _excluded_accounts=frozenset(), _capped_only=False, static_preflight=False,
-          load_by_lane=None, load_by_plane=None):
+          load_by_lane=None, load_by_plane=None, trusted_local_only=None):
     if not isinstance(snapshot, dict):
         snapshot = {}
     taken = snapshot.get("taken_at") if isinstance(snapshot.get("taken_at"), str) else None
@@ -2553,7 +2650,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         rc_err, run_constraint = parse_run_placement_constraint(placement_constraint)
         if rc_err is not None:
             return stop(rc_err)
-    raw_data = node.get("data")
+    raw_data_before_downgrade = node.get("data")
+    raw_data_level = node.get("data_level")
+    bad_data_level = "data_level" in node and raw_data_level not in ("normal", "local_only")
+    raw_data = raw_data_before_downgrade
     if raw_data is not None and not isinstance(raw_data, dict):
         return stop("invalid_node")
     if _data_level_is_invalid(node):
@@ -2585,6 +2685,11 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         if data_level_local_only:
             return stop("data_level_local_only")
         return _route_vm_accept(node, config, snapshot, now, run_constraint, excluded_lanes, inflight_by_lane, inflight_by_plane, stop)
+
+    raw_routing = config.get("routing") if isinstance(config.get("routing"), Mapping) else {}
+    ban_map, ban_err = parse_native_cloud_local_ban(raw_routing, default_when_missing=False)
+    if ban_err is not None:
+        return stop(ban_err)
 
     raw_lanes_cfg = config.get("lanes")
     if data_level_local_only:
@@ -2736,6 +2841,29 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     effective_policy = parse_repo_policy(config.get("repo_policy"), config.get("legacy_repo_policy"))
     if "legacy_repo_policy" in config and config["legacy_repo_policy"] is None:
         effective_policy = None
+    repo_str = _norm_str(node.get("repo"))
+    if trusted_local_only is not None:
+        verified_local_only = (not bad_data_level) and bool(trusted_local_only)
+    else:
+        prov = (
+            dict(effective_policy.repo_provenance).get(repo_str)
+            if type(effective_policy) is RepoPolicy and repo_str is not None
+            else None
+        )
+        verified_local_only = (not bad_data_level) and (
+            prov == "trusted_local_only"
+            or (raw_data_level == "local_only" and prov in ("trusted_local_only", "trusted_normal"))
+            or (
+                prov in ("trusted_local_only", "trusted_normal")
+                and isinstance(raw_data_before_downgrade, Mapping)
+                and raw_data_before_downgrade.get("task_local_only") is True
+            )
+        )
+    trusted_host_verify = (not bad_data_level) and ("host_verify" in node_work_kinds)
+    allow_local_native_cloud = local_native_cloud_necessity_allowed(
+        verified_local_only=verified_local_only,
+        trusted_host_verify=trusted_host_verify,
+    )
     restricted = not may_egress( parse_node_egress(node, lanes_cfg), effective_policy, parse_stage_register(lanes_cfg) )
     denied_placements = frozenset() if restricted else _denied_placements_for_repo(effective_policy, node.get("repo"), limits)
     if denied_placements and matched_lanes and all(
@@ -2796,6 +2924,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         "restricted": restricted, "constraint": constraint, "node_type": node_type,
         "orca_remote_cfg": orca_remote_cfg, "denied_placements": denied_placements,
         "cursor_environments": config.get("cursor_environments"),
+        "native_cloud_local_ban": ban_map,
+        "allow_local_native_cloud": allow_local_native_cloud,
     }
 
     for idx, rating in enumerate(ratings):

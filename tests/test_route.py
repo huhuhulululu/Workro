@@ -2953,13 +2953,18 @@ class FloatBalanceGateTest(unittest.TestCase):
 
     def test_example_routing_config_routes_review_to_agy_gemini_models_group(self):
         from datetime import datetime, timezone
-        from workro import readings
+        from workro import policy, readings
 
         repo_root = Path(__file__).resolve().parents[1]
         routing_cfg = json.loads((repo_root / "config" / "routing.json").read_text(encoding="utf-8"))
         lanes_cfg = json.loads((repo_root / "config" / "lanes.json").read_text(encoding="utf-8"))
         limits_cfg = json.loads((repo_root / "config" / "limits.json").read_text(encoding="utf-8"))
-        repo_policy = json.loads((repo_root / "config" / "repo-policy.json").read_text(encoding="utf-8"))
+        legacy_repo_policy = {"repos": {"example/repo": {"local_only": False, "repo_class": "normal"}}}
+        repo_policy = {
+            "version": 1,
+            "repos": {"example/repo": {"local_only": False, "repo_class": "normal"}},
+        }
+        repo_policy["sha256"] = policy.policy_digest(repo_policy)
 
         for rating_id in ("implement-agy", "review-agy"):
             rating = next(r for r in routing_cfg["ratings"] if r["id"] == rating_id)
@@ -2967,7 +2972,7 @@ class FloatBalanceGateTest(unittest.TestCase):
         self.assertEqual(routing_cfg["groups"].get("Gemini Models"), ["google"])
 
         for lane in lanes_cfg["lanes"]:
-            if lane["id"] == "agy-local":
+            if lane["id"] in ("agy-local", "agy-cloud"):
                 lane["status"] = "live"
                 lane["key"] = "direct"
 
@@ -2993,10 +2998,18 @@ class FloatBalanceGateTest(unittest.TestCase):
             "lanes": lanes_cfg,
             "limits": limits_cfg,
             "repo_policy": repo_policy,
+            "legacy_repo_policy": legacy_repo_policy,
             "readings_map": readings_map,
         }
         snapshot = {
             "taken_at": "2026-12-09T11:59:30Z",
+            "remote_load": {
+                "host": readings.REMOTE_LOAD_HOST,
+                "state": "ok",
+                "load_1m": 0.5,
+                "taken_at": "2026-12-09T11:59:30Z",
+                "reason": None,
+            },
             "accounts": accounts,
             "key_allow": [],
             "local": {"state": "enough"},
@@ -3012,9 +3025,10 @@ class FloatBalanceGateTest(unittest.TestCase):
         }
         res = route(review_node, config, snapshot, now_iso)
         self.assertEqual(res.get("agent"), "agy", res)
-        self.assertEqual(res.get("lane_id"), "agy-local", res)
+        self.assertEqual(res.get("lane_id"), "agy-cloud", res)
         self.assertEqual(res.get("account"), "acct-agy1", res)
         self.assertEqual(res.get("family"), "google", res)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "native_cloud_local_ban"}, res.get("excluded", []), res)
         self.assertFalse(
             any(
                 e.get("cand", "").startswith("agy-local/") and e.get("reason") == "account_reading_missing"
@@ -3033,8 +3047,26 @@ class FloatBalanceGateTest(unittest.TestCase):
         }
         impl_res = route(impl_node, config, snapshot, now_iso)
         self.assertEqual(impl_res.get("agent"), "agy", impl_res)
-        self.assertEqual(impl_res.get("lane_id"), "agy-local", impl_res)
+        self.assertEqual(impl_res.get("lane_id"), "agy-cloud", impl_res)
         self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": "native_cloud_local_ban"}, impl_res.get("excluded", []), impl_res)
+
+        local_review = {
+            **review_node,
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+        }
+        local_review_res = route(local_review, config, snapshot, now_iso)
+        self.assertEqual(local_review_res.get("lane_id"), "agy-local", local_review_res)
+        self.assertEqual(local_review_res.get("account"), "acct-agy1", local_review_res)
+
+        local_impl = {
+            **impl_node,
+            "data_level": "local_only",
+            "data": {"repo_class": "normal", "task_local_only": True, "no_model_read": []},
+        }
+        local_impl_res = route(local_impl, config, snapshot, now_iso)
+        self.assertEqual(local_impl_res.get("lane_id"), "agy-local", local_impl_res)
+        self.assertEqual(local_impl_res.get("account"), "acct-agy1", local_impl_res)
 
 
 class TestKeyAllowWhyRouting(unittest.TestCase):

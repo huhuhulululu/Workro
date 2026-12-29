@@ -695,6 +695,13 @@ def start_check_report() -> Dict[str, Any]:
     return {"enforced": root is not None, "source": source}
 
 
+def _check_native_cloud_local_ban(routing: Mapping[str, Any]) -> List[Dict[str, str]]:
+    _, ban_err = route.parse_native_cloud_local_ban(routing, default_when_missing=True)
+    if ban_err is None:
+        return []
+    return [_finding("native_cloud_local_ban_invalid", "error", f"routing.json native_cloud_local_ban is invalid ({ban_err})")]
+
+
 def run_doctor(
     *,
     config_dir: Optional[Union[str, Path]] = None,
@@ -716,6 +723,7 @@ def run_doctor(
     orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
+    findings.extend(_check_native_cloud_local_ban(routing))
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))

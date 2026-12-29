@@ -29,6 +29,11 @@
       "source": "plan §6.3"
     }
   ],
+  "native_cloud_local_ban": {
+    "claude": ["implement", "review", "diagnose"],
+    "cursor": ["implement", "review", "diagnose"],
+    "agy": ["implement", "review", "diagnose"]
+  },
   "groups": {
     "openai": [
       "openai"
