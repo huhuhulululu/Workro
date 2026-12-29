@@ -67,7 +67,7 @@ if args[:2] == ["orchestration", "worker-start"]:
         sys.exit(0)
     wt = R / f"wt-{{n}}"; env = {{**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "workro-test.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "workro-test.invalid"}}
     upd(lambda st: subprocess.run(["git", "-C", ctrl["repo"], "worktree", "add", "-q", "-b", f"wt-{{n}}", str(wt), flag("--base-branch")], check=True, env=env))
-    target = re.search(r"Allowed files: ([^,\\n]+)", spec).group(1).strip(); (wt / target).write_text(f"updated {{n}}\\n", encoding="utf-8")
+    target = re.search(r"Allowed files: ([^,\\n]+)", spec).group(1).strip(); (wt / target).write_text(f"updated = {{n}}\\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(wt), "add", target], check=True, env=env); subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", f"change {{n}}"], check=True, env=env)
     rec("succeeded", str(wt), tip=subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True, env=env).strip())
 sys.exit(2)

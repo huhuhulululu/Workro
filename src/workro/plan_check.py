@@ -984,7 +984,23 @@ def run_task_specs(a, raw_argv, levels, driver, run_task, pool_factory, run_json
         return drive_dependency_batch(pool, worker, entries, deps, worker_cap, history, batch)
 
 
-def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_failed=False, placement=None, data_level=None, risk="normal", estimate=None, owned_files=None, repo_policy=None, *, run_ok, fail) -> tuple[str, str, str, str, object]:
+def preflight_checkout(
+    cfg_dir: str,
+    repo: str,
+    env: dict[str, str],
+    retry_failed=False,
+    placement=None,
+    data_level=None,
+    risk="normal",
+    estimate=None,
+    owned_files=None,
+    repo_policy=None,
+    verify: Optional[Sequence[str]] = None,
+    check_missing_targets: bool = True,
+    *,
+    run_ok,
+    fail,
+) -> tuple[str, str, str, str, object]:
     from workro import accept, cli, dispatch, exec_local, orca_probe, route
 
     try:
@@ -1018,6 +1034,17 @@ def preflight_checkout(cfg_dir: str, repo: str, env: dict[str, str], retry_faile
     if not cfg.repo_push_urls.get(repo): fail(f"preflight: local-exec.json missing repo_push_urls[{repo!r}]")
     probe_cmd = [sys.executable, str(Path(__file__).resolve().parents[2] / "scripts" / "probe_orca.py"), "--config-dir", cfg_dir]
     run_ok(probe_cmd, env, "preflight: probe_orca.py", f"WORKRO_CONFIG_DIR={shlex.quote(cfg_dir)} {shlex.join(probe_cmd)}")
+    if verify:
+        try:
+            validate_verify_commands_for_checkout(
+                repo,
+                verify,
+                checkout=Path(real_cfg),
+                allowed_files=owned_files or (),
+                check_missing_targets=check_missing_targets,
+            )
+        except ValueError as exc:
+            fail(f"preflight: {exc}")
     return cfg.orca_cmd, cfg.git_cmd, real_cfg, cfg.repo_push_urls[repo], cfg.push_credential
 
 
@@ -1897,9 +1924,302 @@ def suggest_targeted_verify(
 
 
 _VERIFY_PROG_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_PYTHON_EXE_RE = re.compile(r"^python(?:3(?:\.[0-9]+)?)?$")
+_SHELL_EXE_NAMES = frozenset({"bash", "sh"})
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PYTHON_STOP_FLAGS = frozenset({"-h", "--help", "-V", "--version", "--help-env", "--help-xoptions", "--help-all"})
+_UNITTEST_VALUE_FLAGS = frozenset({
+    "-k", "-s", "-p", "-t", "--start-directory", "--pattern", "--top-level-directory", "--durations",
+})
+_PYTEST_VALUE_FLAGS = frozenset({
+    "-k", "-m", "-o", "-c", "-n", "--dist", "--junitxml", "--deselect", "--rootdir",
+})
 
 
-def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
+def _parse_python_invocation(argv: Sequence[str]) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Classify a Python argv into ('module'|'code'|'script'|None, target, rest)."""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            if i < len(argv):
+                return "script", argv[i], list(argv[i + 1 :])
+            return None, None, []
+        if tok == "-":
+            return None, None, []
+        if not tok.startswith("-"):
+            return "script", tok, list(argv[i + 1 :])
+        if tok in _PYTHON_STOP_FLAGS:
+            return None, None, []
+        if tok in _PYTHON_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith(("--check-hash-based-pycs=",)):
+            i += 1
+            continue
+        if tok == "-m":
+            if i + 1 < len(argv):
+                return "module", argv[i + 1], list(argv[i + 2 :])
+            return None, None, []
+        if tok == "-c":
+            if i + 1 < len(argv):
+                return "code", argv[i + 1], list(argv[i + 2 :])
+            return "code", "", []
+        if tok.startswith("--"):
+            i += 1
+            continue
+        # Short flag cluster (e.g. -B, -u, -I, -IB, -Wignore, -munittest, -Bm)
+        chars = tok[1:]
+        consumed_next = False
+        for pos, ch in enumerate(chars):
+            tail = chars[pos + 1 :]
+            if ch == "m":
+                if tail:
+                    return "module", tail, list(argv[i + 1 :])
+                if i + 1 < len(argv):
+                    return "module", argv[i + 1], list(argv[i + 2 :])
+                return None, None, []
+            if ch == "c":
+                if tail:
+                    return "code", tail, list(argv[i + 1 :])
+                if i + 1 < len(argv):
+                    return "code", argv[i + 1], list(argv[i + 2 :])
+                return "code", "", []
+            if ch in ("W", "X"):
+                if not tail:
+                    consumed_next = True
+                break
+        i += 2 if consumed_next else 1
+    return None, None, []
+
+
+def _parse_shell_script_arg(argv: Sequence[str]) -> Optional[str]:
+    """Return the script path argument of a bash/sh invocation, or None for -c/-s/no script."""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return argv[i + 1] if i + 1 < len(argv) else None
+        if tok == "-":
+            return None
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith(("-", "+")) and len(tok) > 1:
+            chars = tok[1:]
+            if "c" in chars or "s" in chars:
+                return None
+            if tok in ("-o", "+o") or chars.endswith("o"):
+                i += 2
+                continue
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def _has_pythonpath_src(env_ov: Mapping[str, str]) -> bool:
+    raw = env_ov.get("PYTHONPATH", "")
+    if not raw:
+        return False
+    for part in raw.split(os.pathsep):
+        for entry in part.split(":"):
+            cleaned = entry.strip().replace("\\", "/")
+            if not cleaned:
+                continue
+            if posixpath.normpath(cleaned) == "src":
+                return True
+    return False
+
+
+def _normalize_repo_rel_target(raw: str) -> Optional[str]:
+    if not raw or "\x00" in raw or raw.startswith(("/", "~")) or PureWindowsPath(raw).drive:
+        return None
+    norm = posixpath.normpath(raw.replace("\\", "/"))
+    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
+        return None
+    return norm
+
+
+def _candidate_exists_or_allowed(
+    candidates: Sequence[str],
+    root: Path,
+    combined_allowed: Sequence[str],
+    *,
+    allow_dir: bool = False,
+) -> bool:
+    from workro.accept import path_within_owned_files
+
+    for raw in candidates:
+        norm = _normalize_repo_rel_target(raw)
+        if norm is None:
+            continue
+        path = root / norm
+        try:
+            if path.resolve().is_relative_to(root):
+                if path.is_file() or (allow_dir and path.is_dir()):
+                    return True
+        except (OSError, RuntimeError):
+            pass
+        if combined_allowed and path_within_owned_files(norm, combined_allowed):
+            return True
+        if allow_dir and combined_allowed:
+            prefix = norm + "/"
+            for pat in combined_allowed:
+                norm_pat = _normalize_repo_rel_target(pat)
+                if norm_pat is not None and norm_pat.startswith(prefix):
+                    return True
+    return False
+
+
+def _extract_unittest_targets(args: Sequence[str]) -> List[str]:
+    targets: List[str] = []
+    i = 0
+    after_dd = False
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            targets.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok in _UNITTEST_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if not targets and tok == "discover":
+            return []
+        targets.append(tok)
+        i += 1
+    return targets
+
+
+def _extract_pytest_targets(args: Sequence[str]) -> List[str]:
+    targets: List[str] = []
+    i = 0
+    after_dd = False
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            targets.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok in _PYTEST_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        targets.append(tok)
+        i += 1
+    return targets
+
+
+def _unittest_target_candidates(target: str) -> List[str]:
+    if target.endswith(".py") or "/" in target or "\\" in target:
+        return [target]
+    parts = [seg for seg in target.split(".") if seg]
+    if not parts:
+        return []
+    candidates: List[str] = []
+    full = "/".join(parts)
+    candidates.append(f"{full}/__init__.py")
+    candidates.append(f"src/{full}/__init__.py")
+    for end in range(len(parts), 0, -1):
+        prefix = "/".join(parts[:end])
+        candidates.append(f"{prefix}.py")
+        candidates.append(f"src/{prefix}.py")
+    return candidates
+
+
+def validate_verify_commands_for_checkout(
+    task_id: str,
+    verify: Sequence[str],
+    *,
+    checkout: Path,
+    allowed_files: Sequence[str] = (),
+    predecessor_allowed_files: Sequence[str] = (),
+    check_missing_targets: bool = True,
+) -> None:
+    """Validate static Verify command invariants for a checkout (Gate A).
+
+    Checks:
+    1. src/-layout PYTHONPATH=src requirement for python -m unittest / -m pytest.
+    2. Existence (or allowed_files / predecessor_allowed_files coverage) of Verify targets.
+    """
+    from workro.accept_scope import _parse_policy_command
+
+    root = Path(os.path.realpath(os.fspath(checkout)))
+    has_src_layout = (root / "src").is_dir()
+    combined_allowed = tuple(allowed_files) + tuple(predecessor_allowed_files)
+
+    def _raise_missing(pos: int, target: str) -> None:
+        exc: ValueError = ValueError(
+            f"{task_id}: verify command at position {pos} references missing target {target!r}"
+        )
+        exc.code = "verify_target_missing"  # type: ignore[attr-defined]
+        raise exc
+
+    for pos, cmd in enumerate(verify, start=1):
+        argv, env_ov, parse_err = _parse_policy_command(cmd)
+        if parse_err is not None or not argv:
+            continue
+        exe = os.path.basename(argv[0])
+        if _PYTHON_EXE_RE.fullmatch(exe):
+            mode, target, rest = _parse_python_invocation(argv)
+            if mode == "module" and target in ("unittest", "pytest"):
+                if has_src_layout and not _has_pythonpath_src(env_ov):
+                    exc: ValueError = ValueError(
+                        f"{task_id}: verify command at position {pos} runs {target} in a src/-layout "
+                        "repository without PYTHONPATH=src"
+                    )
+                    exc.code = "verify_missing_pythonpath_src"  # type: ignore[attr-defined]
+                    raise exc
+                if not check_missing_targets:
+                    continue
+                if target == "unittest":
+                    for ut_target in _extract_unittest_targets(rest):
+                        candidates = _unittest_target_candidates(ut_target)
+                        if not _candidate_exists_or_allowed(candidates, root, combined_allowed, allow_dir=False):
+                            _raise_missing(pos, ut_target)
+                else:
+                    for pt_target in _extract_pytest_targets(rest):
+                        target_path = pt_target.split("::", 1)[0]
+                        if not target_path:
+                            continue
+                        if not _candidate_exists_or_allowed([target_path], root, combined_allowed, allow_dir=True):
+                            _raise_missing(pos, pt_target)
+            elif check_missing_targets and mode == "script" and target:
+                if not os.path.isabs(target) and not target.startswith("~") and not PureWindowsPath(target).drive:
+                    if not _candidate_exists_or_allowed([target], root, combined_allowed, allow_dir=False):
+                        _raise_missing(pos, target)
+        elif check_missing_targets and exe in _SHELL_EXE_NAMES:
+            script = _parse_shell_script_arg(argv)
+            if script and not os.path.isabs(script) and not script.startswith("~") and not PureWindowsPath(script).drive:
+                if not _candidate_exists_or_allowed([script], root, combined_allowed, allow_dir=False):
+                    _raise_missing(pos, script)
+
+
+def _validate_task_verify_commands(
+    task_id: str,
+    verify: Sequence[str],
+    *,
+    strict_verify: bool = False,
+    checkout: Optional[Path] = None,
+    allowed_files: Sequence[str] = (),
+    predecessor_allowed_files: Sequence[str] = (),
+    check_missing_targets: bool = True,
+) -> None:
     """Apply the same trusted verify parser the drive uses at accept preflight."""
     from workro.accept_scope import _parse_command_sequence, _parse_policy_command
 
@@ -1925,6 +2245,15 @@ def _validate_task_verify_commands(task_id: str, verify: Sequence[str]) -> None:
         exc: ValueError = ValueError(message)
         exc.code = f"verify_program_missing:{program}"  # type: ignore[attr-defined]
         raise exc
+    if strict_verify and checkout is not None:
+        validate_verify_commands_for_checkout(
+            task_id,
+            verify,
+            checkout=checkout,
+            allowed_files=allowed_files,
+            predecessor_allowed_files=predecessor_allowed_files,
+            check_missing_targets=check_missing_targets,
+        )
 
 
 def emit_task_specs(
@@ -1933,6 +2262,7 @@ def emit_task_specs(
     *,
     auto_verify: bool = False,
     checkout: Optional[str | os.PathLike[str]] = None,
+    strict_verify: bool = False,
 ) -> List[Path]:
     """Validate a decomposed plan object and emit per-task spec JSON and prompt files.
 
@@ -1950,6 +2280,8 @@ def emit_task_specs(
 
     if type(auto_verify) is not bool:
         raise ValueError("auto_verify must be a bool")
+    if type(strict_verify) is not bool:
+        raise ValueError("strict_verify must be a bool")
     if not isinstance(plan_doc, Mapping):
         raise ValueError("plan_doc must be a JSON object with a 'tasks' list")
     raw_tasks = plan_doc.get("tasks")
@@ -2120,6 +2452,22 @@ def emit_task_specs(
     conflicts = check_parallel(emitted_specs, plan=True)
     if conflicts:
         raise ValueError(f"plan conflict: {json.dumps(conflicts)}")
+
+    if strict_verify and resolved_checkout is not None:
+        ancestors_map = _ancestors(deps, waves)
+        for idx, tid in enumerate(ids):
+            if raw_tasks[idx].get("type") == "vm_accept":
+                continue
+            pred_allowed: List[str] = []
+            for anc_id in sorted(ancestors_map.get(tid, ())):
+                pred_allowed.extend(allowed_by_id.get(anc_id, ()))
+            validate_verify_commands_for_checkout(
+                tid,
+                emitted_specs[idx]["verify"],
+                checkout=resolved_checkout,
+                allowed_files=allowed_by_id[tid],
+                predecessor_allowed_files=pred_allowed,
+            )
 
     raw_out.mkdir(parents=True, exist_ok=True)
     resolved_out = Path(os.path.realpath(raw_out))

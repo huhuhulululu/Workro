@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -661,7 +661,7 @@ def _fetch_scratch_bare(
             if cred_err:
                 tmp.cleanup()
                 return None, cred_err
-            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "--bare", "-q", bare]
+            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "init", "--bare", "-q", bare]
             init = accept._invoke_runner(
                 fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=retry_timeout() if retry_timeout else t,
             )
@@ -690,7 +690,7 @@ def _fetch_scratch_bare(
     try:
         def run(*a, _git_timeout=None):
             cmd_t = timeout if _git_timeout is None else _git_timeout
-            return accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=cmd_t)
+            return accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", *a], cwd=home, env=_git_env(home, scratch), timeout=cmd_t)
         yield bare, home, scratch, run, None
     finally:
         tmp.cleanup()
@@ -1900,6 +1900,8 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                     prompt_text = f"{prompt_text}\n{task_section}{review_goal_block}{_CLOUD_REVIEW_GOAL_REJECT_SENTENCE}"
             else:
                 prompt_text = _compose_prompt(dispatch, handover, node, events)
+                if dispatch.node_type == "implement":
+                    prompt_text = preflight_gate.append_writer_self_check(prompt_text)
             if claude:
                 if review_spec is not None:
                     prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))

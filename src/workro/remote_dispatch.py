@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
-from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, readings, remote_adapter, rule_bundle, vm_adapter
+from . import accept, automerge, exec_local, exec_local_config, gateway_usage, ledger as _ledger, load_telemetry, orca_probe, orca_remote, policy, preflight_gate, readings, remote_adapter, rule_bundle, vm_adapter
 from .host_reservations import unknown_submitted_nodes
 from .route import remote_dispatch_exclusion
 from .scheduler import is_needs_human_receipt
@@ -1442,7 +1442,7 @@ def _compose_remote_prompt(
         deadline_utc = datetime.datetime.fromtimestamp(ts_now + float(wait_timeout_s), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (OverflowError, OSError, ValueError) as exc:
         raise exec_local.ExecLocalError("invalid timestamp", code="invalid_timestamp") from exc
-    return "\n".join(
+    header = "\n".join(
         [
             NO_REAL_SAMPLES_LINE,
             f"{ALLOWED_FILES_PREFIX}{', '.join(dispatch.owned_files)}",
@@ -1452,7 +1452,15 @@ def _compose_remote_prompt(
         ]
         + ([f"验收命令：{'; '.join(verify)}"] if verify and dispatch.node_type != "review" else [])
         + ([f"截止时间：{dl.strip()}"] if isinstance(dl, str) and dl.strip() else [])
-    ) + ("" if dispatch.node_type == "review" else f"\n\n{_NO_PULL_REQUEST_LINE}") + f"\n\n{dispatch.spec_text}"
+    )
+    if dispatch.node_type == "review":
+        return f"{header}\n\n{dispatch.spec_text}"
+    self_check = (
+        ""
+        if preflight_gate.WRITER_SELF_CHECK_BLOCK in dispatch.spec_text
+        else f"\n\n{preflight_gate.WRITER_SELF_CHECK_BLOCK}"
+    )
+    return f"{header}\n\n{_NO_PULL_REQUEST_LINE}{self_check}\n\n{dispatch.spec_text}"
 def _print_cloud_ask(wt: Optional[str]) -> None:
     if wt and not (pair := accept._read_regular_bytes_nofollow(pathlib.Path(wt) / "CLOUD_ASK.md", max_bytes=65536, anchor_dir=pathlib.Path(wt)))[1] and pair[0]:
         lines = scrub_ask_text(pair[0])

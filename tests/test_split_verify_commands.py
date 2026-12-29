@@ -348,6 +348,207 @@ class SplitVerifyCommandsTests(unittest.TestCase):
         self.assertIn("shell metacharacters", msg)
         self.assertFalse(self.out.exists())
 
+    def test_gate_a_pythonpath_src_required_for_src_layout_unittest_and_pytest(self) -> None:
+        (self.checkout / "src").mkdir()
+        (self.checkout / "tests").mkdir()
+        (self.checkout / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.checkout / "tests" / "test_alpha.py").write_text("import unittest\n", encoding="utf-8")
+
+        for label, cmd in (
+            ("unittest_missing_pp", "python3 -B -m unittest tests.test_alpha"),
+            ("unittest_flags_missing_pp", "python3 -I -u -W ignore -m unittest tests.test_alpha"),
+            ("pytest_missing_pp", "python3 -m pytest tests/test_alpha.py"),
+            ("wrong_pp", "PYTHONPATH=lib python3 -B -m unittest tests.test_alpha"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as ctx:
+                    plan_check.validate_verify_commands_for_checkout(
+                        "task-pp", [cmd], checkout=self.checkout,
+                    )
+                self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
+                self.assertIn("task-pp", str(ctx.exception))
+                self.assertIn("position 1", str(ctx.exception))
+
+        for label, cmd in (
+            ("src_plain", "PYTHONPATH=src python3 -B -m unittest tests.test_alpha"),
+            ("dot_src", "PYTHONPATH=./src python3 -I -W ignore -m unittest tests.test_alpha"),
+            ("multi_src", "PYTHONPATH=tools:./src python3 -m pytest tests/test_alpha.py"),
+            ("inline_c", "python3 -c 'print(1)'"),
+        ):
+            with self.subTest(accepted=label):
+                plan_check.validate_verify_commands_for_checkout(
+                    "task-pp", [cmd], checkout=self.checkout,
+                )
+
+        # Without src/ directory, PYTHONPATH=src is not required.
+        non_src = self.root / "non-src"
+        (non_src / "tests").mkdir(parents=True)
+        (non_src / "tests" / "test_alpha.py").write_text("import unittest\n", encoding="utf-8")
+        plan_check.validate_verify_commands_for_checkout(
+            "task-non-src", ["python3 -B -m unittest tests.test_alpha"], checkout=non_src,
+        )
+
+    def test_gate_a_missing_verify_targets_and_allowed_or_predecessor_coverage(self) -> None:
+        (self.checkout / "src" / "pkg").mkdir(parents=True)
+        (self.checkout / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (self.checkout / "tests").mkdir()
+        (self.checkout / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.checkout / "tests" / "test_existing.py").write_text("import unittest\n", encoding="utf-8")
+        (self.checkout / "scripts").mkdir()
+        (self.checkout / "scripts" / "check.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        outside = self.root / "outside.py"
+        outside.write_text("x = 1\n", encoding="utf-8")
+        (self.checkout / "tests" / "test_symlink.py").symlink_to(outside)
+
+        refused_cases = (
+            ("unittest_missing_mod", "PYTHONPATH=src python3 -B -m unittest tests.test_missing", "tests.test_missing"),
+            ("unittest_missing_class", "PYTHONPATH=src python3 -B -m unittest -v -k pat tests.test_missing.Case", "tests.test_missing.Case"),
+            ("unittest_symlink_escape", "PYTHONPATH=src python3 -B -m unittest tests.test_symlink", "tests.test_symlink"),
+            ("pytest_missing", "PYTHONPATH=src python3 -m pytest -q -k foo tests/test_missing.py::test_a", "tests/test_missing.py::test_a"),
+            ("python_script_missing", "python3 -B scripts/missing.py", "scripts/missing.py"),
+            ("bash_script_missing", "bash -euo pipefail scripts/missing.sh", "scripts/missing.sh"),
+        )
+        for label, cmd, missing in refused_cases:
+            with self.subTest(refused=label):
+                with self.assertRaises(ValueError) as ctx:
+                    plan_check.validate_verify_commands_for_checkout(
+                        "task-tgt", ["python3 --version", cmd], checkout=self.checkout,
+                    )
+                self.assertEqual(getattr(ctx.exception, "code", None), "verify_target_missing")
+                self.assertIn("task-tgt", str(ctx.exception))
+                self.assertIn("position 2", str(ctx.exception))
+                self.assertIn(missing, str(ctx.exception))
+
+        # Accepted targets: existing file, class/method on existing file, discover, allowed_files, predecessor_allowed_files, bash -c.
+        accepted_cmds = [
+            "PYTHONPATH=src python3 -B -m unittest -v -f -k foo tests.test_existing.Case.test_bar",
+            "PYTHONPATH=src python3 -B -m unittest discover -s tests -p 'test_*.py'",
+            "PYTHONPATH=src python3 -B -m unittest tests.test_new_owned.Case",
+            "PYTHONPATH=src python3 -B -m unittest tests.test_pred_owned",
+            "PYTHONPATH=src python3 -m pytest -n auto --dist loadfile --junitxml=/tmp/j.xml tests/test_existing.py::Case::test_a tests/test_new_owned.py",
+            "python3 scripts/new_tool.py",
+            "bash -eu scripts/check.sh",
+            "sh -c 'true'",
+        ]
+        plan_check.validate_verify_commands_for_checkout(
+            "task-tgt",
+            accepted_cmds,
+            checkout=self.checkout,
+            allowed_files=["tests/test_new_owned.py", "scripts/new_tool.py"],
+            predecessor_allowed_files=["tests/test_pred_owned.py"],
+        )
+
+        # check_missing_targets=False skips target existence while still enforcing PYTHONPATH=src.
+        plan_check.validate_verify_commands_for_checkout(
+            "task-up",
+            ["PYTHONPATH=src python3 -B -m unittest tests.test_from_upstream"],
+            checkout=self.checkout,
+            check_missing_targets=False,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            plan_check.validate_verify_commands_for_checkout(
+                "task-up",
+                ["python3 -B -m unittest tests.test_from_upstream"],
+                checkout=self.checkout,
+                check_missing_targets=False,
+            )
+        self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
+
+    def test_emit_strict_verify_and_preflight_checkout_opt_in_without_size_cap(self) -> None:
+        (self.checkout / "src" / "pkg").mkdir(parents=True)
+        (self.checkout / "tests").mkdir()
+        (self.checkout / "tests" / "__init__.py").write_text("", encoding="utf-8")
+
+        # Default strict_verify=False keeps legacy emit behavior unchanged.
+        legacy_plan = self._minimal_plan(["python3 -B -m unittest tests.test_missing"])
+        paths = plan_check.emit_task_specs(legacy_plan, self.root / "out-legacy", checkout=self.checkout)
+        self.assertEqual(len(paths), 1)
+
+        # strict_verify=True enforces Gate A and computes transitive predecessor_allowed_files.
+        with self.assertRaises(ValueError) as ctx:
+            plan_check.emit_task_specs(
+                legacy_plan, self.root / "out-strict-bad", checkout=self.checkout, strict_verify=True,
+            )
+        self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
+        self.assertFalse((self.root / "out-strict-bad").exists())
+
+        chained_plan = {
+            "tasks": [
+                {
+                    "id": "t1",
+                    "title": "First task",
+                    "task_prompt": "Create helper and test.",
+                    "allowed_files": ["src/pkg/a.py", "src/pkg/b.py", "src/pkg/c.py", "src/pkg/d.py", "src/pkg/e.py", "tests/test_t1.py"],
+                    "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_t1"],
+                    "risk": "high",
+                    "est_lines": 650,
+                    "depends_on": [],
+                },
+                {
+                    "id": "t2",
+                    "title": "Second task",
+                    "task_prompt": "Build on t1.",
+                    "allowed_files": ["src/pkg/f.py"],
+                    "reads": ["src/pkg/a.py"],
+                    "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_t1"],
+                    "risk": "normal",
+                    "depends_on": [{"id": "t1", "evidence": {"kind": "file", "ref": "src/pkg/a.py"}}],
+                },
+                {
+                    "id": "t3",
+                    "title": "Third task",
+                    "task_prompt": "Transitively use t1 test.",
+                    "allowed_files": ["src/pkg/g.py"],
+                    "reads": ["src/pkg/f.py"],
+                    "verify": ["PYTHONPATH=src python3 -B -m unittest tests.test_t1"],
+                    "risk": "normal",
+                    "depends_on": [{"id": "t2", "evidence": {"kind": "file", "ref": "src/pkg/f.py"}}],
+                },
+            ]
+        }
+        strict_paths = plan_check.emit_task_specs(
+            chained_plan, self.root / "out-strict-ok", checkout=self.checkout, strict_verify=True,
+        )
+        self.assertEqual(len(strict_paths), 3)
+
+        # preflight_checkout enforces Gate A when verify is passed and stays backwards-compatible when verify=None.
+        cfg_dir = self.root / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "local-exec.json").write_text(
+            json.dumps({
+                "repos": {"org/repo": str(self.checkout)},
+                "repo_selectors": {"org/repo": "id:proj_1"},
+                "repo_push_urls": {"org/repo": "file:///tmp/synthetic.git"},
+                "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            }),
+            encoding="utf-8",
+        )
+        repo_list_json = json.dumps({"ok": True, "result": {"repos": [{"id": "proj_1", "path": str(self.checkout)}]}})
+        failures: list[str] = []
+
+        def fake_run_ok(cmd, env, step, next_cmd, cwd=None, timeout=None):
+            return repo_list_json if "repo" in cmd else ""
+
+        def fake_fail(msg, *_args, **_kwargs):
+            failures.append(msg)
+            raise SystemExit(1)
+
+        with mock.patch.object(plan_check, "preflight_checkout", wraps=plan_check.preflight_checkout), \
+                mock.patch("workro.route.preflight_lanes_config", return_value=None):
+            # Default verify=None succeeds.
+            plan_check.preflight_checkout(str(cfg_dir), "org/repo", {}, run_ok=fake_run_ok, fail=fake_fail)
+            # Passing bad verify triggers fail("preflight: ...").
+            with self.assertRaises(SystemExit):
+                plan_check.preflight_checkout(
+                    str(cfg_dir), "org/repo", {},
+                    owned_files=["src/pkg/a.py"],
+                    verify=["python3 -B -m unittest tests.test_missing"],
+                    run_ok=fake_run_ok, fail=fake_fail,
+                )
+        self.assertEqual(len(failures), 1)
+        self.assertIn("preflight:", failures[0])
+        self.assertIn("PYTHONPATH=src", failures[0])
+
 
 if __name__ == "__main__":
     unittest.main()

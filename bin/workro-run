@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 WORKRO_BIN = ROOT / "bin" / "workro"  # always the sibling CLI: same revision as the libraries imported below
 from workro.accept_policy import MALFORMED_VERDICT, MalformedVerdict, ReviewNeedsHuman, write_json  # noqa: E402
-from workro import accept, accept_policy, automerge, cli, delivery, dispatch, early_ci, exec_local, host_busy, ledger, plan_check, policy, red_ci, remote_dispatch, rework_writer, route, schema, scopecheck, ship, slot_hold  # noqa: E402
+from workro import accept, accept_policy, automerge, cli, delivery, dispatch, early_ci, exec_local, host_busy, ledger, plan_check, policy, preflight_gate, red_ci, remote_dispatch, rework_writer, route, schema, scopecheck, ship, slot_hold  # noqa: E402
 _task, _merge_stop, _batch_route_lock = local(), Event(), Lock()
 time = type("_Time", (types.ModuleType,), {"__getattr__": lambda _, name: getattr(_time, name)})("time")  # Live view of time; per-driver patches stay off subprocess.
 REVIEW_BUDGET_S = 24 * 60 * 60
@@ -271,7 +271,7 @@ def _run_task(a, raw_argv, batch):
         print("workro-run: engine source=unenforced", file=sys.stderr)
     history = ledger.Ledger(sd)
     try:
-        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
+        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify); plan_check.validate_verify_commands_for_checkout(a.repo, verify_cmds, checkout=Path(repo_path), allowed_files=a.allowed_file, check_missing_targets=(upstream_tip is None))
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
     if (pin_base := getattr(a, "on_base_pinned", None)) is not None: plan_check.pin_task_base(pin_base, base_sha, lambda: run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", f"{base_sha}^{{commit}}"], env, "git rev-parse base", fmt_cmd(resume_cmd, cfg_dir)).strip(), fail)
@@ -315,7 +315,7 @@ def _run_task(a, raw_argv, batch):
     if rework := accept.resume_rework_state(history, impl_id, guard_path, a.no_rework, state=review_state, state_path=review_state_path, verify_commands=verify_cmds):
         (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)
     while True:
-        impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": effective_data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, lambda _att, pl: f"Goal: {goal}\nBase: {base_sha}{feedback}\n" + (f"Allowed files: {', '.join(a.allowed_file)}\nVerify commands: {'; '.join(verify_cmds)}\nDeadline: {accept.review_budget_text(cfg_dir, pl, a.timeout, cap=review_time_left())}\n" if pl in ("local", "cursor_cloud") else ""))
+        impl_placement = drive(impl_id, {"item_ref": impl_id, "repo": a.repo, "acceptance": verify_cmds, "risk_tier": a.risk, "handed_at": now_iso, "kind": "implement", "data_level": effective_data_level, "source": {"plan_sha256": plan_sha, "approval": f"workro-run:{rid}"}, "owned_files": list(a.allowed_file), "base_sha": base_sha}, preflight_gate.writer_prompt_builder(goal, base_sha, feedback, a.allowed_file, verify_cmds, cfg_dir, a.timeout, review_time_left))
         remote_writer, _task.review_deadline = impl_placement != "local", accept.resume_review_clock(review_state_path, review_state, REVIEW_BUDGET_S)
         sub, rec, wbad = dispatch.latest_node(ledger.Ledger(sd).read_events(), impl_id)
         resolve_tip = lambda br: plan_check.resolve_remote_tip(git_cmd, push_url, push_cred, br, repo_path, sh=sh, fail=fail)
@@ -323,6 +323,7 @@ def _run_task(a, raw_argv, batch):
         if upstream_tip is not None and wbase != base_sha: fail(f"{impl_id} writer used a different base than the validated dependency revision")
         wbase, attempt = (original_base if feedback else wbase), sub.get("attempt", 1)
         review_time_left()
+        preflight_gate.check_writer_revision(impl_id, repo=a.repo, base_sha=wbase, tip_sha=tip, allowed_files=a.allowed_file, risk=wrisk, accept_policy=checked_policy, remote_writer=remote_writer, writer_worktree=wt, branch=branch, git_cmd=git_cmd, push_url=push_url, push_cred=push_cred, state_dir=sd, repo_path=repo_path, on_reject=lambda: setattr(_task, "hook", None))
         accept.start_review(review_state_path, review_state, tip, submit=sub, events=history.read_events())
         _task.review_deadline, stem = None, (f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id); early.before_review(remote_writer, tip)
         target = f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)" if remote_writer else f"{a.repo} ({wbase}..{tip})"
