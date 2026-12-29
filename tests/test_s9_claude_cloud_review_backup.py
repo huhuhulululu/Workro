@@ -589,7 +589,7 @@ class ClaudeCloudReviewRoutingTests(unittest.TestCase):
     def test_6_unchanged_other_review_placements_deliverable_and_cursor_cloud_excluded(self) -> None:
         self.assertEqual(
             workro_route.DELIVERABLE_REVIEW_PLACEMENTS,
-            frozenset({"local", "remote-a", "agy_cloud", "claude_cloud"}),
+            frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud"}),
         )
         self.assertNotIn("cursor_cloud", workro_route.DELIVERABLE_REVIEW_PLACEMENTS)
         for placement, expected in (

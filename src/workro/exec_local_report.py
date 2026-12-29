@@ -248,6 +248,7 @@ _KNOWN_REMOTE_PLACEMENTS: FrozenSet[str] = frozenset({
     "remote-a",
     "vm_pro",
     "agy_cloud",
+    "agy_native_cloud",
     "cursor_cloud",
     "claude_cloud",
 })

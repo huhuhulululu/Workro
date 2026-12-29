@@ -25,9 +25,11 @@ REMOTE_STALL_REASON = "remote_stall_no_progress"
 # (--dangerously-skip-permissions); the local mode can stop at an interactive permission prompt.
 AGY_CLOUD_PREAPPROVED_WHERE = "cloud"
 AGY_CLOUD_LANE = "agy-cloud"
+AGY_NATIVE_CLOUD_PLACEMENT = "agy_native_cloud"
+AGY_CLOUD_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT})
 CLOUD_ASK_FILE = "CLOUD_ASK.md"
 _RESPONSE_MAX_LINES = 20
-_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", "remote-a"})
+_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT, "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
         val = fn(raw)
@@ -3221,7 +3223,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=dispatch.lane, repo=dispatch.target_repo_key)
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events, eff_base = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or (cfg["base"] if cfg else None) or dispatch.base_sha)
-        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or ((cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None) or _gate_files(dispatch, eff_base, eff_purpose) or block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None)
+        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or ((cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None) or ("agy_native_cloud_requires_where_cloud" if (placement == AGY_NATIVE_CLOUD_PLACEMENT and cfg["where"] != AGY_CLOUD_PREAPPROVED_WHERE) else None) or _gate_files(dispatch, eff_base, eff_purpose) or block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
@@ -3244,7 +3246,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             if base_err or not pinned_base or updated_dispatch is None:
                 return _done(dispatch, "rejected", base_err or "missing_base_sha")
             dispatch, eff_base = updated_dispatch, pinned_base
-        if placement == "agy_cloud":
+        if placement in AGY_CLOUD_PLACEMENTS:
             _, preflight_err = _run_remote_worktree_preflight(cfg, float(eff_timeout), runner)
             if preflight_err:
                 return _done(dispatch, "rejected", preflight_err)
@@ -3257,7 +3259,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             return _done(dispatch, "rejected", preflight_err or rule_bundle.RULES_UNREADABLE_REASON)
         dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
         review_extra = ""
-        if dispatch.node_type == "review" and placement == "agy_cloud":
+        if dispatch.node_type == "review" and placement in AGY_CLOUD_PLACEMENTS:
             bound, review_extra, review_err = _bind_agy_cloud_review(dispatch, events, ledger, config_dir, git_runner)
             if review_err or bound is None:
                 return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, reason=(review_err or "missing_remote_writer_revision"))
@@ -3268,7 +3270,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
         except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
             return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
-        if dispatch.node_type == "review" and placement == "agy_cloud":
+        if dispatch.node_type == "review" and placement in AGY_CLOUD_PLACEMENTS:
             expected_branch = dispatch.branch or ""
             task = expected_branch[len("workro/"):] if expected_branch.startswith("workro/") else ""
         else:
@@ -3277,7 +3279,7 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         worktree = cfg["worktree"]
         created_child_worktree = False
         # An agy-cloud reviewer starts on the writer tip so its verdict commit's parent is the tip.
-        review_tip = dispatch.tip_sha if (dispatch.node_type == "review" and placement == "agy_cloud") else None
+        review_tip = dispatch.tip_sha if (dispatch.node_type == "review" and placement in AGY_CLOUD_PLACEMENTS) else None
         wt_base = review_tip or eff_base
         if dispatch.agent == "agy":
             import_url = rework_url
@@ -3417,7 +3419,7 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             task = _cloud_task(tid, execution.attempt_id)
         if (record_err := _review_record_reason(execution, sub_ev, br)):
             return refuse(record_err)
-        agy_review = isinstance(sub_ev, Mapping) and sub_ev.get("node_type") == "review" and sub_ev.get("placement") == "agy_cloud"
+        agy_review = isinstance(sub_ev, Mapping) and sub_ev.get("node_type") == "review" and sub_ev.get("placement") in AGY_CLOUD_PLACEMENTS
         if agy_review:
             task = _agy_review_task(execution.node_id, execution.attempt_id)
             if task is None or br != f"workro/{task}":
