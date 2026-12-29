@@ -30,6 +30,7 @@ PART_COUNT=8
 # weight tests/test_s1a_run_lock.py 77
 # weight tests/test_s358_data_level.py 76
 # weight tests/test_automerge.py 67
+# weight tests/test_vm_writer_identity.py 57
 # weight tests/test_s9_agy_cloud_ask.py 56
 # weight tests/test_s9_rework_writer_fallback.py 55
 # weight tests/test_cursor_refusal.py 53
