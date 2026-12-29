@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 79d0a622d1016b96e1ad05f9
+SHA: eecf9ac3e77e4770255c127b0e409b6d9a28e646
+Task text vs original goal: identical; no added, omitted or changed requirement.
+Scope: one commit on BASE ff1d80e6, touching exactly the ten Allowed files; config/lanes.json untouched. The eight carried files are byte-identical to commit 88af3e42; only src/workro/route.py (+6/-2) and tests/test_deepseek_stage2_routing.py (+63) differ from it.
+NEW WORK (route.py _window_spec_for_account): the account_windows subset branch now applies when routing has account_windows and the lane is deepseek or the required windows resolved for the account (lanes or providers) include 30d/total_credits/credits/extra_credits; otherwise the carried behaviour is kept (cursor_models, 5h+weekly still route). Matches the goal.
+New test test_extended_required_windows_on_other_lanes_enforce_account_windows covers credits, total_credits, 30d (optional credits only) refusals with capacity_unknown and the credits-listed selection, under both lanes and providers declarations; test_provider_required_windows_on_other_lanes_still_route is unchanged and passes.
+Checks run (all pass): Verify 1 (46 tests OK), Verify 2 (290 tests OK), Verify 3 (70 tests OK), scripts/leak_scan.py exit 0.
+Note: the extended branch also keeps the carried rule that an account's window keys must all lie inside the lane spec, so a non-deepseek account requiring credits but carrying an unlisted extra window key is refused as capacity_unknown; this is the carried deepseek branch applied as the goal states, fail-closed.
+Note: commit message has no Workro-Attempt-UUID trailer line; form only, not a reason to reject.
