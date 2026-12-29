@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 371b479af82c15c2ffaff6fd
+SHA: f65cefeeee9b94742eba01bd502078a6f54dbed4
+Task text matches the original goal; no added, omitted, or changed requirement.
+Diff stays within the 10 allowed files and leaves config/lanes.json unchanged.
+DeepSeek four-fold binding, extra_credits=0 exemption, dual-provider windows, 1214 catalog evidence, and high-risk diagnose M-tier gate are implemented.
+Targeted verify passed: tests.test_deepseek_stage2_routing tests.test_model_info tests.test_config_boundary (44); tests.test_route tests.test_readings tests.test_launch_model tests.test_s9_bob_dispatch_wire (290); tests.test_model_lineage tests.test_route_implement_ranking tests.test_m3c_small_fast_lane tests.test_s9_parse_accounts_live (70); scripts/leak_scan.py.
+Note: the revision is about 1546 lines versus the about-520 size hint.
+Note: deepseek_1214_version_evidence_ok(..., effort="xhigh") is False because the catalog has no xhigh row; high-risk implement is class L and high-risk diagnose requires tier M, so DeepSeek is excluded as below_min_tier before that check.
