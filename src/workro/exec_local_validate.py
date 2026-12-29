@@ -97,9 +97,7 @@ def _is_valid_vm_event_agent(
             if type(submitted_agent) is str and submitted_agent in VALID_AGENTS:
                 if ev_agent != submitted_agent:
                     return False
-                if submitted_family is not None:
-                    return ev_family == submitted_family
-                return ev_family is None or (type(ev_family) is str and ev_family in _AGENT_COMPAT_FAMILIES[ev_agent])
+                return ev_family == submitted_family
             if submitted_agent is None:
                 if type(ev_agent) is str and ev_agent in VALID_AGENTS:
                     if type(ev_family) is not str or ev_family not in _AGENT_COMPAT_FAMILIES[ev_agent]:
@@ -440,7 +438,11 @@ def validate_dispatch(
 
     agent = raw["agent"]
     vm_agent = _is_valid_vm_agent_lane(agent, lane, target_placement)
-    if not _is_canonical_str(agent) or (agent not in VALID_AGENTS and not vm_agent):
+    if (
+        not _is_canonical_str(agent)
+        or (agent not in VALID_AGENTS and not vm_agent)
+        or (lane in _VM_AGENT_LANE_PLACEMENTS and not vm_agent)
+    ):
         raise ExecLocalError(f"invalid agent: {agent!r}", code="invalid_agent")
 
     model = raw["model"]

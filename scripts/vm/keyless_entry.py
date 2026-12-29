@@ -2647,6 +2647,8 @@ def _resolve_report_identity(
                 return None, None, VM_WRITER_IDENTITY_MISSING
             if raw_uk not in models:
                 models.append(raw_uk)
+    if len(models) > 16:
+        return None, None, VM_WRITER_IDENTITY_MISSING
     if "actual_family" in report and type(report["actual_family"]) is str:
         families.append(report["actual_family"])
     if "observed_families" in report and type(report["observed_families"]) is list:

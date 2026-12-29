@@ -752,7 +752,7 @@ class DeepSeekVMFreeEndToEndAndConcurrencyTests(CliFlowMixin, unittest.TestCase)
             entry={"local_only": False, "repo_class": "normal"},
         )
         (self.config_dir / "config.json").write_text(
-            json.dumps({"vm_lease_entry": str(self.entry), "vm_provider_cmd": "/bin/true"}),
+            json.dumps({"vm_lease_entry": str(self.entry), "vm_provider_cmd": "/usr/bin/true"}),
             encoding="utf-8",
         )
         _write_writer_cfg(self.config_dir, allowed_models=allowed_models)

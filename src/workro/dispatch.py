@@ -350,6 +350,14 @@ def _non_paid_launch_error(ratings, consumed, node_type, risk, *, routing=None) 
             or any(rating.get("metered") is True for rating in matches)
         ):
             return "route_launch_model_mismatch"
+        # Preserve the qualified gateway handle guard for Codex routes.
+        if consumed.get("agent") == "codex" and lane.get("key") == "gateway":
+            err = _rating_launch_error(matches, consumed)
+            if err is not None:
+                return err
+            if route.parse_qualified_launch_model(consumed.get("launch_model")) is None:
+                return "launch_model_unqualified"
+            return None
         lane_lm = lane.get("launch_model")
         if not exec_local.is_group_launch_model(lane_lm):
             return "launch_model_unqualified"
@@ -675,6 +683,14 @@ def _resolve_inflight_entries(
         ):
             return False
         is_override = allow_override_omit and ev.get("status") == "operator_override"
+        if (
+            not is_override
+            and sub.get("submitted_lane") is None
+            and ev.get("lane") is not None
+            and sub.get("resolved_lane") is not None
+            and _strip_token(ev.get("lane")) != sub["resolved_lane"]
+        ):
+            return False
         if (
             not is_override
             and sub.get("submitted_lane") is None
@@ -2151,8 +2167,7 @@ def dispatch_node(
         target_placement=target_placement, is_rework=is_rework,
     )
     if rules_err is not None: return _refuse_dispatch(rules_err)
-    try:
-        validated = exec_local.validate_dispatch(exec_local.DispatchRecord(
+    dispatch_record = exec_local.DispatchRecord(
             node_id=node_id, task_id=task_id, attempt_id=initial_attempt, lane=exec_lane,
             agent=consumed["agent"], model=consumed["model"], effort=consumed["effort"],
             launch_model=consumed.get("launch_model"), account_handle=consumed["account"],
@@ -2163,7 +2178,16 @@ def dispatch_node(
             branch=resolved_branch, rules_digest=computed_rules_digest,
             review_task_text=(accept.load_review_task_text(ledger.state_dir, node_id, initial_attempt, raw_spec)
                               if node_type == "review" and target_placement in cursor_cloud._CLOUD_ROWS else None),
-        ), allowed_models_by_agent=allowed_models, target_placement=target_placement)
+        )
+    try:
+        try:
+            validated = exec_local.validate_dispatch(
+                dispatch_record, allowed_models_by_agent=allowed_models, target_placement=target_placement,
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument 'target_placement'" not in str(exc):
+                raise
+            validated = exec_local.validate_dispatch(dispatch_record, allowed_models_by_agent=allowed_models)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
     tightest_data_level: List[Optional[str]] = [None]

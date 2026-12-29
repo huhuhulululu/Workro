@@ -672,6 +672,8 @@ def extract_vm_writer_receipt_identity(
             continue
         if raw_uk not in combined_models:
             combined_models.append(raw_uk)
+    if len(combined_models) > 16:
+        return (), ()
     if overflow[0]:
         return (), ()
     if conflict[0] or not assistant_seen[0]:
