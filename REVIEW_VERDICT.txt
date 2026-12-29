@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 975b244cd35abc69de500883
+SHA: 8544b6d40aa47b01c3315212898745bbd091c065
+NOTE: Task text matches the original goal; no added, omitted, or changed requirement.
+NOTE: Revision stays within the allowed files, adds the public capacity entry, strict ops config loader, sanitized example, readings WORKRO_CONFIG_DIR forwarding, and synthetic tests.
+NOTE: Targeted checks passed: tests.test_capacity_cli; tests.test_config_boundary tests.test_boundary; tests.test_readings tests.test_s9_capacity_script_config tests.test_s9_remote_load_route; scripts/leak_scan.py.
+NOTE: Diff is about 3615 lines versus the goal estimate of about 950 lines including tests; estimate only, not a blocking invariant.
+NOTE: agy/claude stamp collection time when upstream JSON omits readAt, matching gateway_snapshot; quota rows with missing readAt stay unknown.
