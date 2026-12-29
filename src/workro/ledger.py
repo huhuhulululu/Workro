@@ -443,7 +443,7 @@ def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=Fa
                 if bad_chars:
                     raise LedgerError(f"disallowed control or format character in field {full!r}")
                 for pat_kind, pattern in _SENSITIVE_PATTERNS:
-                    if pat_kind.startswith("secret_") and pattern.search(item):
+                    if (kind == "review_findings" or pat_kind.startswith("secret_")) and pattern.search(item):
                         raise LedgerError(f"sensitive value ({pat_kind}) rejected in field {full!r}")
         elif kind == "local_load":
             if not isinstance(v, dict) or set(v.keys()) != {"loadavg", "writer_processes"}:
