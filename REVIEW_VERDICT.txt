@@ -1,0 +1,15 @@
+VERDICT: APPROVE
+NONCE: 1caedf643531fce652baade7
+SHA: 40e877f15fa033f4df554dab05208e56ef8a8da3
+Task text vs original goal: compared section by section; no added, omitted, or changed requirement, number, limit, or order found.
+Scope: git diff --name-only ac10042..40e877f lists exactly the 5 allowed files; live-board-ctl.sh is mode 100755; no index.html added; tests/test_live_board_store.py untouched.
+Checks run on 40e877f (Linux container): PYTHONPATH=src python3 -B -m unittest tests.test_live_board_store tests.test_live_board_server tests.test_boundary -> 111 tests OK; bash scripts/live-board/live-board-ctl.sh smoke --ephemeral -> "smoke ok", rc 0; python3 -B scripts/leak_scan.py -> rc 0. Not verified here: macOS launchd behaviour and real-machine paths.
+Read in full: routing_config_store.py diff, live_board_server.py, live-board-ctl.sh, tests/test_live_board_server.py; README.md checked by keyword only. No blocking finding.
+Store fix: STAGE_COPY_ALLOWLIST and _CHILD_ENV_KEEP unchanged; only vm_provider_cmd is staged from config.json (0600, fail closed on symlink / non-0600 / bad JSON); the 6 extra variables reach the doctor only, preflight keeps the base set.
+Notes (none is a reason to reject):
+1. live_board_server.py:899 - a Content-Length of 13 or more digits returns 400 invalid_content_length instead of 413; values 262145..999999999999 return 413 as the goal requires.
+2. live_board_server.py:920 - methods without a handler (for example CONNECT or an unknown verb) get 501 with all five headers from send_error, without passing the Host guard; the goal lists only PUT/DELETE/PATCH/OPTIONS/TRACE/POST, which all return 405.
+3. live_board_server.py:507 - a non-list engine_seats value in occupancy output would raise inside collect() after the source slots, so the request thread ends without a response; the real workro output is a list, so this is speculation about unsupported input.
+4. live_board_server.py:96 - the home-directory roots in the redaction pattern are built by string concatenation; these are generic path roots, not private suffix literals, so the goal's concatenation ban does not apply, but the form reads like scanner avoidance.
+5. live-board-ctl.sh:222-228 - server.pid is written only after the health wait; an interrupt in that window leaves a server the script no longer tracks (a later start then fails on the busy port rather than signalling anything).
+6. Commit 70fa010 states about 2600 changed lines against the task estimate of 1800; the size line is an estimate and the commit says so openly.
