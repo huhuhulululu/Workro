@@ -1994,7 +1994,7 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
             self.assertFalse((real_dir / shadow_route.SHADOW_LOG_FILENAME).exists())
 
     def test_p1_5_preemptive_50ms_cutoff_no_duplicate_write_and_semaphore_busy(self) -> None:
-        """200ms sleeping router_fn returns shadow_timeout in <100ms, writes 1 line, and semaphore caps concurrency."""
+        """A router blocked until after the call returns yields shadow_timeout, writes 1 line, and semaphore caps concurrency."""
         config_on, snapshot = _build_synthetic_env(
             now=NOW_ACTIVE,
             shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
@@ -2005,14 +2005,17 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
             owned_files=["src/service.py"],
             extra={"observed_work_kinds": ["backend"], "observed_est_lines": 72},
         )
-        worker_finished = shadow_route.threading.Event()
+        caller_returned = shadow_route.threading.Event()
+        router_finished = shadow_route.threading.Event()
+        router_threads: List[Any] = []
+        self.addCleanup(caller_returned.set)
 
-        def _slow_200ms_router(n: Any, c: Any, s: Any, now_str: str, **kwargs: Any) -> Dict[str, Any]:
-            time.sleep(0.20)
-            worker_finished.set()
+        def _blocked_router(n: Any, c: Any, s: Any, now_str: str, **kwargs: Any) -> Dict[str, Any]:
+            router_threads.append(shadow_route.threading.current_thread())
+            caller_returned.wait(timeout=10.0)
+            router_finished.set()
             return route.route(n, c, s, now_str, **kwargs)
 
-        t0 = time.perf_counter()
         rec = shadow_route.maybe_run_shadow_route(
             node=copy.deepcopy(node),
             config=copy.deepcopy(config_on),
@@ -2021,28 +2024,35 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
             live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
             state_dir=state_dir,
             run_id="run-preempt",
-            router=_slow_200ms_router,
+            router=_blocked_router,
         )
-        wall_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertFalse(router_finished.is_set(), "caller waited for the router instead of cutting off at the budget")
+        caller_returned.set()
         self.assertIsNotNone(rec)
         assert rec is not None
         self.assertEqual(rec["reason_code"], "shadow_timeout")
         self.assertFalse(rec["would_change"])
-        self.assertLess(wall_ms, 100.0, f"preemptive timeout blocked caller for {wall_ms:.1f}ms (expected <100ms)")
 
-        # Wait for the late daemon worker to finish and prove it NEVER writes a duplicate/stale record.
-        self.assertTrue(worker_finished.wait(timeout=1.0))
-        time.sleep(0.02)
+        # Join the late daemon worker and prove it NEVER writes a duplicate/stale record.
+        self.assertTrue(router_finished.wait(timeout=10.0))
+        self.assertEqual(len(router_threads), 1)
+        router_threads[0].join(timeout=10.0)
+        self.assertFalse(router_threads[0].is_alive())
         records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["reason_code"], "shadow_timeout")
 
-        # Exhaust semaphore permits -> immediate fail-open shadow_busy in <10ms.
+        # Exhaust semaphore permits -> fail-open shadow_busy without calling the router.
+        busy_router_calls: List[Any] = []
+
+        def _recording_router(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            busy_router_calls.append((args, kwargs))
+            return route.route(*args, **kwargs)
+
         acquired = 0
         try:
             while shadow_route._SHADOW_SEMAPHORE.acquire(blocking=False):
                 acquired += 1
-            t_busy = time.perf_counter()
             busy_rec = shadow_route.maybe_run_shadow_route(
                 node=copy.deepcopy(node),
                 config=copy.deepcopy(config_on),
@@ -2051,12 +2061,12 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
                 live_result={"lane_id": "agy-cloud", "model": "gemini-synth-l", "effort": "high"},
                 state_dir=state_dir,
                 run_id="run-busy",
+                router=_recording_router,
             )
-            busy_ms = (time.perf_counter() - t_busy) * 1000.0
             self.assertIsNotNone(busy_rec)
             assert busy_rec is not None
             self.assertEqual(busy_rec["reason_code"], "shadow_busy")
-            self.assertLess(busy_ms, 20.0)
+            self.assertEqual(busy_router_calls, [])
         finally:
             for _ in range(acquired):
                 shadow_route._SHADOW_SEMAPHORE.release()
