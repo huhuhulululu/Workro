@@ -72,7 +72,7 @@ class AroSymlinkInvocationTests(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="aro-symlink-")
         self.addCleanup(self._td.cleanup)
-        self.tmp = Path(self._td.name)
+        self.tmp = Path(self._td.name).resolve()
 
     def test_external_absolute_symlink(self) -> None:
         link = self.tmp / "aro"
@@ -94,6 +94,9 @@ class AroSymlinkInvocationTests(unittest.TestCase):
     def test_relative_symlink(self) -> None:
         sub = self.tmp / "nested"
         sub.mkdir()
+        # self.tmp is resolved in setUp: a relative target is followed from the
+        # link's physical directory, so it must be computed from that one too
+        # (the system temp directory can itself sit behind a symlink).
         (sub / "aro").symlink_to(os.path.relpath(BIN_ARO, sub))
         aro = _run([str(sub / "aro"), "--help"])
         self.assertEqual(aro.returncode, 0)
@@ -115,7 +118,7 @@ class AroSiblingPinTests(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="aro-pin-")
         self.addCleanup(self._td.cleanup)
-        self.tmp = Path(self._td.name)
+        self.tmp = Path(self._td.name).resolve()
         self.decoy_dir = self.tmp / "decoy-bin"
         self.decoy_dir.mkdir()
         decoy = self.decoy_dir / "workro"
@@ -141,7 +144,7 @@ class AroArgvFidelityTests(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="aro-argv-")
         self.addCleanup(self._td.cleanup)
-        self.isolated = Path(self._td.name)
+        self.isolated = Path(self._td.name).resolve()
         shutil.copy2(BIN_ARO, self.isolated / "aro")
         (self.isolated / "aro").chmod(0o755)
         stub = self.isolated / "workro"
