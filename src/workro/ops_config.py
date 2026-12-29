@@ -527,3 +527,292 @@ def load_capacity_config(
     """Load and validate WORKRO_CONFIG_DIR/capacity.json strictly."""
     doc = load_ops_json("capacity.json", config_dir=config_dir, env=env, allow_checkout=allow_checkout)
     return validate_capacity_config(doc, check_exec=check_exec, filename="capacity.json")
+
+
+# ---------------------------------------------------------------------------
+# live-board.json
+# ---------------------------------------------------------------------------
+
+ALLOWED_LIVE_BOARD_KEYS: FrozenSet[str] = frozenset({
+    "version",
+    "host_label",
+    "bind_host",
+    "port",
+    "state_dir",
+    "launchd_label",
+    "workro_bin",
+    "orca_cmd",
+    "local_bots",
+    "remote_bots",
+    "bot_repo_map",
+    "plane_labels",
+    "allowed_hosts",
+    "allowed_host_suffixes",
+    "cache_ttl_s",
+    "collection_budget_s",
+})
+
+ALLOWED_REMOTE_BOT_KEYS: FrozenSet[str] = frozenset({"bot", "environment"})
+
+CANONICAL_PLANE_IDS: Tuple[str, ...] = (
+    "local",
+    "claude_cloud",
+    "cursor_cloud",
+    "agy_cloud",
+    "remote-a",
+    "vm_free",
+    "vm_pro",
+)
+
+_LOOPBACK_V4 = ".".join(("127", "0", "0", "1"))
+_LOOPBACK_V6 = "::1"
+_LOOPBACK_NAME = "localhost"
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({_LOOPBACK_V4, _LOOPBACK_V6, _LOOPBACK_NAME})
+_MAX_LABEL_CHARS = 64
+_MAX_HOST_CHARS = 253
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DNS_HOST_RE = re.compile(r"^" + _DNS_LABEL + r"(?:\." + _DNS_LABEL + r")*$")
+_DNS_SUFFIX_RE = re.compile(r"^" + _DNS_LABEL + r"(?:\." + _DNS_LABEL + r")+$")
+_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _live_board_display(value: Any, *, filename: str, field: str) -> str:
+    """Display text: 1..64 chars, Unicode allowed, no control chars, padding, or shell metacharacters."""
+    text = _check_clean_string(value, filename=filename, field=field)
+    if len(text) > _MAX_LABEL_CHARS:
+        raise OpsConfigError("too_long", filename=filename, field=field)
+    if has_shell_meta(text):
+        raise OpsConfigError("shell_metachar_rejected", filename=filename, field=field)
+    return text
+
+
+def _live_board_bot_name(value: Any, *, filename: str, field: str) -> str:
+    name = _live_board_display(value, filename=filename, field=field)
+    if name.startswith("-"):
+        raise OpsConfigError("leading_dash_rejected", filename=filename, field=field)
+    if "/" in name or "\\" in name:
+        raise OpsConfigError("path_separator_rejected", filename=filename, field=field)
+    return name
+
+
+def _live_board_alias(value: Any, *, filename: str, field: str, reason: str) -> str:
+    text = _check_clean_string(value, filename=filename, field=field)
+    if has_shell_meta(text) or _SAFE_ALIAS_RE.fullmatch(text) is None:
+        raise OpsConfigError(reason, filename=filename, field=field)
+    return text
+
+
+def _live_board_command(value: Any, *, check_exec: bool, filename: str, field: str) -> str:
+    cmd = _check_clean_string(value, filename=filename, field=field)
+    if has_shell_meta(cmd) or not keyallow._is_strict_command(cmd):
+        raise OpsConfigError("forbidden_or_invalid_command", filename=filename, field=field)
+    if check_exec:
+        verify_local_executable(cmd, filename=filename, field=field)
+    return cmd
+
+
+def _live_board_number(value: Any, low: float, high: float, *, filename: str, field: str) -> float:
+    if type(value) not in (int, float):
+        raise OpsConfigError("expected_number", filename=filename, field=field)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise OpsConfigError("out_of_range", filename=filename, field=field) from exc
+    if not math.isfinite(number):
+        raise OpsConfigError("non_finite_number", filename=filename, field=field)
+    if not (low <= number <= high):
+        raise OpsConfigError("out_of_range", filename=filename, field=field)
+    return number
+
+
+def _live_board_host_text(value: Any, *, filename: str, field: str) -> str:
+    """Shared host checks. Private DNS suffixes are allowed here: the file is operator-local 0600."""
+    if type(value) is not str:
+        raise OpsConfigError("expected_string", filename=filename, field=field)
+    if not value:
+        raise OpsConfigError("empty_string", filename=filename, field=field)
+    if _has_control_chars(value):
+        raise OpsConfigError("control_char_rejected", filename=filename, field=field)
+    if any(ch.isspace() for ch in value):
+        raise OpsConfigError("whitespace_rejected", filename=filename, field=field)
+    if len(value) > _MAX_HOST_CHARS:
+        raise OpsConfigError("too_long", filename=filename, field=field)
+    if _EMAIL_RE.search(value):
+        raise OpsConfigError("email_shape_rejected", filename=filename, field=field)
+    if (
+        _CREDENTIAL_SHAPE_RE.search(value) or _CRED_KV_RE.search(value)
+        or any(_is_high_entropy_token(m.group()) for m in _HIGH_ENTROPY_SEG_RE.finditer(value))
+    ):
+        raise OpsConfigError("credential_shape_rejected", filename=filename, field=field)
+    if value != value.lower():
+        raise OpsConfigError("uppercase_rejected", filename=filename, field=field)
+    if "*" in value:
+        raise OpsConfigError("wildcard_rejected", filename=filename, field=field)
+    return value
+
+
+def _live_board_hosts(raw: Any, *, filename: str, field: str, suffix: bool) -> List[str]:
+    if type(raw) is not list:
+        raise OpsConfigError("expected_list", filename=filename, field=field)
+    out: List[str] = []
+    for item in raw:
+        host = _live_board_host_text(item, filename=filename, field=field)
+        if suffix:
+            ok = _DNS_SUFFIX_RE.fullmatch(host) is not None
+        else:
+            ok = host in _LOOPBACK_HOSTS or (
+                _DNS_HOST_RE.fullmatch(host) is not None and not host.rsplit(".", 1)[-1].isdigit()
+            )
+        if not ok:
+            raise OpsConfigError("invalid_host_suffix" if suffix else "invalid_host", filename=filename, field=field)
+        if host in out:
+            raise OpsConfigError("duplicate_entry", filename=filename, field=field)
+        out.append(host)
+    return out
+
+
+def validate_live_board_config(
+    doc: Any,
+    *,
+    check_exec: bool = True,
+    filename: str = "live-board.json",
+) -> Dict[str, Any]:
+    """Validate live-board.json strictly and return normalized config + deterministic config_digest.
+
+    Errors name only the file, the field, and a machine reason; no config value is echoed.
+    """
+    if type(doc) is not dict:
+        raise OpsConfigError("expected_json_object", filename=filename)
+    keys = set(doc.keys())
+    if keys - ALLOWED_LIVE_BOARD_KEYS:
+        raise OpsConfigError("unknown_key", filename=filename, field="top_level")
+    missing = sorted(ALLOWED_LIVE_BOARD_KEYS - keys)
+    if missing:
+        raise OpsConfigError("missing_key", filename=filename, field=missing[0])
+
+    version = doc["version"]
+    if type(version) is not int or version != 1:
+        raise OpsConfigError("invalid_version", filename=filename, field="version")
+
+    host_label = _live_board_display(doc["host_label"], filename=filename, field="host_label")
+
+    bind_raw = doc["bind_host"]
+    if type(bind_raw) is not str:
+        raise OpsConfigError("expected_string", filename=filename, field="bind_host")
+    bind_host = _LOOPBACK_NAME if bind_raw.lower() == _LOOPBACK_NAME else bind_raw
+    if bind_host not in _LOOPBACK_HOSTS:
+        raise OpsConfigError("bind_host_not_loopback", filename=filename, field="bind_host")
+
+    port = doc["port"]
+    if type(port) is not int:
+        raise OpsConfigError("expected_integer", filename=filename, field="port")
+    if not (1 <= port <= 65535):
+        raise OpsConfigError("out_of_range", filename=filename, field="port")
+
+    state_dir = _check_clean_string(doc["state_dir"], filename=filename, field="state_dir")
+    _check_no_symlink_ancestors_and_target(state_dir, filename=filename, field="state_dir", require_dir_if_exists=True)
+
+    launchd_label = _live_board_alias(
+        doc["launchd_label"], filename=filename, field="launchd_label", reason="invalid_launchd_label",
+    )
+    workro_bin = _live_board_command(doc["workro_bin"], check_exec=check_exec, filename=filename, field="workro_bin")
+    orca_cmd = _live_board_command(doc["orca_cmd"], check_exec=check_exec, filename=filename, field="orca_cmd")
+
+    raw_local = doc["local_bots"]
+    if type(raw_local) is not list:
+        raise OpsConfigError("expected_list", filename=filename, field="local_bots")
+    local_bots: List[str] = []
+    for item in raw_local:
+        name = _live_board_bot_name(item, filename=filename, field="local_bots")
+        if name in local_bots:
+            raise OpsConfigError("duplicate_entry", filename=filename, field="local_bots")
+        local_bots.append(name)
+
+    raw_remote = doc["remote_bots"]
+    if type(raw_remote) is not list:
+        raise OpsConfigError("expected_list", filename=filename, field="remote_bots")
+    remote_bots: List[Dict[str, str]] = []
+    seen_remote = set()
+    for item in raw_remote:
+        if type(item) is not dict:
+            raise OpsConfigError("expected_object", filename=filename, field="remote_bots")
+        if set(item.keys()) - ALLOWED_REMOTE_BOT_KEYS:
+            raise OpsConfigError("unknown_key", filename=filename, field="remote_bots")
+        absent = sorted(ALLOWED_REMOTE_BOT_KEYS - set(item.keys()))
+        if absent:
+            raise OpsConfigError("missing_key", filename=filename, field=f"remote_bots.{absent[0]}")
+        name = _live_board_bot_name(item["bot"], filename=filename, field="remote_bots.bot")
+        if name in seen_remote:
+            raise OpsConfigError("duplicate_entry", filename=filename, field="remote_bots.bot")
+        if name in local_bots:
+            raise OpsConfigError("bot_listed_local_and_remote", filename=filename, field="remote_bots.bot")
+        seen_remote.add(name)
+        environment = _live_board_alias(
+            item["environment"], filename=filename, field="remote_bots.environment", reason="invalid_environment",
+        )
+        remote_bots.append({"bot": name, "environment": environment})
+
+    raw_map = doc["bot_repo_map"]
+    if type(raw_map) is not dict:
+        raise OpsConfigError("expected_object", filename=filename, field="bot_repo_map")
+    bot_repo_map: Dict[str, str] = {}
+    for key, value in raw_map.items():
+        name = _live_board_bot_name(key, filename=filename, field="bot_repo_map")
+        repo = _check_clean_string(value, filename=filename, field="bot_repo_map")
+        if _OWNER_REPO_RE.fullmatch(repo) is None or any(part in (".", "..") for part in repo.split("/")) or ".." in repo:
+            raise OpsConfigError("invalid_owner_repo", filename=filename, field="bot_repo_map")
+        bot_repo_map[name] = repo
+
+    raw_labels = doc["plane_labels"]
+    if type(raw_labels) is not dict:
+        raise OpsConfigError("expected_object", filename=filename, field="plane_labels")
+    plane_labels: Dict[str, str] = {}
+    for key, value in raw_labels.items():
+        if type(key) is not str or key not in CANONICAL_PLANE_IDS:
+            raise OpsConfigError("unknown_plane_id", filename=filename, field="plane_labels")
+        plane_labels[key] = _live_board_display(value, filename=filename, field="plane_labels")
+
+    allowed_hosts = _live_board_hosts(doc["allowed_hosts"], filename=filename, field="allowed_hosts", suffix=False)
+    allowed_host_suffixes = _live_board_hosts(
+        doc["allowed_host_suffixes"], filename=filename, field="allowed_host_suffixes", suffix=True,
+    )
+    cache_ttl_s = _live_board_number(doc["cache_ttl_s"], 0.5, 60.0, filename=filename, field="cache_ttl_s")
+    collection_budget_s = _live_board_number(
+        doc["collection_budget_s"], 0.5, 30.0, filename=filename, field="collection_budget_s",
+    )
+
+    normalized: Dict[str, Any] = {
+        "version": version,
+        "host_label": host_label,
+        "bind_host": bind_host,
+        "port": port,
+        "state_dir": state_dir,
+        "launchd_label": launchd_label,
+        "workro_bin": workro_bin,
+        "orca_cmd": orca_cmd,
+        "local_bots": local_bots,
+        "remote_bots": remote_bots,
+        "bot_repo_map": bot_repo_map,
+        "plane_labels": plane_labels,
+        "allowed_hosts": allowed_hosts,
+        "allowed_host_suffixes": allowed_host_suffixes,
+        "cache_ttl_s": cache_ttl_s,
+        "collection_budget_s": collection_budget_s,
+    }
+    canonical = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    normalized["config_digest"] = hashlib.sha256(canonical).hexdigest()[:16]
+    return normalized
+
+
+def load_live_board_config(
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    check_exec: bool = True,
+    allow_checkout: bool = False,
+) -> Dict[str, Any]:
+    """Load and validate WORKRO_CONFIG_DIR/live-board.json strictly."""
+    doc = load_ops_json("live-board.json", config_dir=config_dir, env=env, allow_checkout=allow_checkout)
+    return validate_live_board_config(doc, check_exec=check_exec, filename="live-board.json")
