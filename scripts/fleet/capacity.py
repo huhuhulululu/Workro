@@ -410,15 +410,7 @@ def _parse_agy_output(stdout: str, done_dt: datetime) -> List[Dict[str, Any]]:
         read_at = gateway_snapshot.iso(done_dt)
     cmd = doc.get("command")
     data = cmd.get("data") if isinstance(cmd, dict) else None
-    ident = (
-        doc.get("account")
-        or doc.get("user")
-        or (data.get("account") if isinstance(data, dict) else None)
-        or (data.get("user") if isinstance(data, dict) else None)
-        or (data.get("email") if isinstance(data, dict) else None)
-        or "local"
-    )
-    acct = gateway_snapshot.code("agy", ident)
+    acct = gateway_snapshot.code("agy", "default")
     rows = gateway_snapshot.norm_agy_usage(doc, origin="agy", read_at=read_at or "", account=acct)
     if read_at is None:
         for r in rows:
@@ -439,8 +431,7 @@ def _parse_claude_output(stdout: str, done_dt: datetime) -> List[Dict[str, Any]]
     else:
         # No timestamp from the command: the reading is live as of the moment the command finished.
         read_at = gateway_snapshot.iso(done_dt)
-    ident = doc.get("account") or doc.get("user") or doc.get("email") or doc.get("session_id") or "local"
-    acct = gateway_snapshot.code("claude", ident)
+    acct = gateway_snapshot.code("claude", "default")
 
     found: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}
     for raw_line in result.splitlines():
@@ -1005,7 +996,15 @@ def evaluate_account(
             "cursor_classes": {fam: (st, rst)},
         }
 
-    for req in REQUIRED_WINDOWS.get(channel, ()):
+    if channel == "claude":
+        # Live output may report only one common window: require every one that is present, at least one.
+        required_wins = tuple(w for w in REQUIRED_WINDOWS["claude"] if w in by_win)
+        if not required_wins:
+            return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
+    else:
+        required_wins = REQUIRED_WINDOWS.get(channel, ())
+
+    for req in required_wins:
         req_row = by_win.get(req)
         if req_row is None or not _is_row_fresh(req_row, now_dt, max_age_sec) or _numeric_remaining(req_row) is None:
             return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
@@ -1184,9 +1183,9 @@ def _format_account_detail(channel: str, rows: Sequence[Mapping[str, Any]], ev: 
             parts.append(f"{w} {format_pct(rem)}")
         else:
             parts.append(f"{w} -")
-    for req in REQUIRED_WINDOWS.get(channel, ()):
-        if req not in present:
-            parts.append(f"缺{req}")
+    missing = [req for req in REQUIRED_WINDOWS.get(channel, ()) if req not in present]
+    if channel != "claude" or len(missing) == len(REQUIRED_WINDOWS["claude"]):
+        parts.extend(f"缺{req}" for req in missing)
     return " · ".join(parts) if parts else "-"
 
 
