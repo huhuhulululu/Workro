@@ -1386,7 +1386,7 @@ def _release_verified_stopped(ledger, fresh, ctx, node_inflight, reason_text, *,
 
 
 def _confirm_and_release_worker(ledger, fresh, ctx, sub_ev, placement, reason_text, *, runner, config_dir, stop_detail=None):
-    from . import cursor_cloud, dispatch as workro_dispatch
+    from . import cursor_cloud, dispatch as workro_dispatch, remote_dispatch
     state, node, task_id = ctx["state"], ctx["node"], ctx["task_id"]
     node_id = node["id"]
     if workro_dispatch.unresolved_write_ahead(fresh, node_id) or cursor_cloud.has_inflight_claim(ledger.state_dir, task_id, node_id):
@@ -1397,7 +1397,7 @@ def _confirm_and_release_worker(ledger, fresh, ctx, sub_ev, placement, reason_te
         and "remote-a" in (placement, submit_placement)
     )
     command_runner = workro_dispatch.adapt_command_runner(runner)
-    if "agy_cloud" in (placement, submit_placement) or agy_remote_unknown:
+    if bool(remote_dispatch.AGY_CLOUD_PLACEMENTS.intersection((placement, submit_placement))) or agy_remote_unknown:
         if submit_placement != placement or sub_ev.get("agent") != "agy":
             return 1, {"released": False, "reason": "invalid_remote_submit"}
         stopped, proof = workro_dispatch.exec_local.verify_agy_cloud_terminal_stopped(

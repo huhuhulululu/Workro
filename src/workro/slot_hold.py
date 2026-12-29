@@ -379,7 +379,7 @@ def record_undelivered(history, node, config_dir):
     known = undelivered_attempts(events, node)
     if number in known:
         return known[number]
-    if submit.get("placement") != "agy_cloud" or not remote_dispatch.is_valid_task_branch(branch):
+    if submit.get("placement") not in remote_dispatch.AGY_CLOUD_PLACEMENTS or not remote_dispatch.is_valid_task_branch(branch):
         return None
     rows = [ev for ev in events if ev.get("node") == node and ev.get("attempt") == number and ev.get("fence") == fence]
     if any(ev.get("type") == "supervisor_message" and ev.get("status") == WRITER_DELIVERY_UNPROVEN for ev in rows):
@@ -652,7 +652,7 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     elif reworking and placement != "local" and publish_rework is not None:
                         publish_rework()
                     def launch(cmd, dispatch_env):
-                        if nid == impl_id and placement == "agy_cloud":
+                        if nid == impl_id and placement in remote_dispatch.AGY_CLOUD_PLACEMENTS:
                             target = f"workro/{remote_dispatch._cloud_task(task_id, attempt)}"
                             if target not in noted_branches:
                                 note_branch_before(history, cfg_dir, nid, claim, ho.get("repo"), target)
