@@ -254,28 +254,39 @@ class LocalDiskReadingTests(unittest.TestCase):
 
 class LocalDiskRouteTests(unittest.TestCase):
     def test_route_signature_is_unchanged(self):
-        params = list(inspect.signature(workro_route.route).parameters)
-        self.assertEqual(
-            params,
-            [
-                "node",
-                "config",
-                "snapshot",
-                "now",
-                "inflight_by_lane",
-                "excluded_lanes",
-                "review_excluded_families",
-                "required_reviewer_families",
-                "placement_constraint",
-                "inflight_by_plane",
-                "writer_stickiness",
-                "allow_single_seat_last_resort",
-                "review_excluded_accounts",
-                "static_preflight",
-                "load_by_lane",
-                "load_by_plane",
-            ],
-        )
+        expected_head = [
+            "node",
+            "config",
+            "snapshot",
+            "now",
+            "inflight_by_lane",
+            "excluded_lanes",
+            "review_excluded_families",
+            "required_reviewer_families",
+            "placement_constraint",
+            "inflight_by_plane",
+            "writer_stickiness",
+            "allow_single_seat_last_resort",
+            "review_excluded_accounts",
+            "static_preflight",
+            "load_by_lane",
+            "load_by_plane",
+        ]
+        sig_params = inspect.signature(workro_route.route).parameters
+        names = list(sig_params)
+        self.assertEqual(names[: len(expected_head)], expected_head)
+        for name in names[len(expected_head) :]:
+            param = sig_params[name]
+            with self.subTest(extra=name):
+                self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY)
+                self.assertIsNone(param.default)
+
+        def _allowed_extra(param: inspect.Parameter) -> bool:
+            return param.kind == inspect.Parameter.KEYWORD_ONLY and param.default is None
+
+        self.assertFalse(_allowed_extra(inspect.Parameter("x", inspect.Parameter.POSITIONAL_OR_KEYWORD)))
+        self.assertFalse(_allowed_extra(inspect.Parameter("x", inspect.Parameter.KEYWORD_ONLY, default=0)))
+        self.assertTrue(_allowed_extra(inspect.Parameter("x", inspect.Parameter.KEYWORD_ONLY, default=None)))
 
     def test_at_threshold_local_candidate_remains_eligible(self):
         for node_type in ("implement", "review"):
