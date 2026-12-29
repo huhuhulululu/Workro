@@ -1,0 +1,8 @@
+VERDICT: REJECT
+NONCE: f31b4e0feeb9922649979e34
+SHA: 451af847de74aea1c95d84c878973981257635b4
+Finding: present test fails after this revision. tests/test_workro_run_intake.py:471 test_intake_allows_unittest_discover_with_non_python_fixtures still expects bin/workro-run to succeed. The fixture base commit contains src/ (src/workro/example.py) and --verify is "python3 -m unittest discover -s tests", which is the looked-at shape and has no PYTHONPATH=src. The new pin_run_policy check refuses the run.
+Invariant: "A Verify command or present test that fails, always or sometimes, a present check that became weaker, and ordered behaviour that no test would miss are reasons to reject." Also: "Present tests that state an end which this order removes are the old behaviour. Change only those expectations and name the tests in the commit message."
+Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_workro_run_intake.WorkroRunIntakeScopeAndFallbackStubTests.test_intake_allows_unittest_discover_with_non_python_fixtures
+Observed: returncode 1; stderr "workro-run: preflight: verify command at position 1 refused (verify_missing_pythonpath_src): the base commit keeps its packages under src, so the command needs PYTHONPATH=src in front"
+The listed Verify commands passed. Task text and original goal match. The refusal itself follows the stated rule; the reject is the failing present test, which this commit left unchanged and whose message says no present test expectation was changed.
