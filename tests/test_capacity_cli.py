@@ -900,22 +900,23 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         fut = _iso(done + timedelta(hours=2))
         expected_claude = gateway_snapshot.code("claude", "default")
         expected_agy = gateway_snapshot.code("agy", "default")
-        weekly = "Current week (all models): 10% used\n"
+        doc = {"type": "result", "is_error": False, "result": "Current week (all models): 10% used\n"}
         for session_id in (
             "00000000-0000-4000-8000-000000000001",
             "11111111-1111-4111-8111-111111111111",
         ):
             with self.subTest(session_id=session_id):
-                doc = {
-                    "type": "result", "is_error": False, "session_id": session_id,
-                    "account": "should-not-affect-hash", "result": weekly,
-                }
-                rows = mod._parse_claude_output(json.dumps(doc), done)
+                payload = json.dumps({**doc, "session_id": session_id})
+                rows = mod._parse_claude_output(payload, done)
                 self.assertTrue(rows)
                 self.assertEqual({r["account"] for r in rows}, {expected_claude})
+        doc["account"] = "should-not-affect-hash"
+        self.assertEqual(
+            {r["account"] for r in mod._parse_claude_output(json.dumps(doc), done)},
+            {expected_claude},
+        )
         agy_template = {
             "status": "SUCCESS",
-            "session_id": "volatile", "user": "volatile", "account": "volatile",
             "command": {
                 "data": {
                     "groups": [{
@@ -925,10 +926,9 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 },
             },
         }
-        for label in ("first", "second"):
-            with self.subTest(agy_call=label):
-                agy_doc = dict(agy_template)
-                agy_doc["session_id"] = f"id-{label}"
+        for identifiers in ({}, {"session_id": "volatile", "user": "volatile", "account": "volatile"}):
+            with self.subTest(agy_identifiers=identifiers):
+                agy_doc = {**agy_template, **identifiers}
                 rows = mod._parse_agy_output(json.dumps(agy_doc), done)
                 self.assertTrue(rows)
                 self.assertEqual(rows[0]["account"], expected_agy)
@@ -940,7 +940,8 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         old_s = _iso(now - timedelta(seconds=500))
 
         cases = [
-            ("weekly_only_ok", {"readAt": now_s, "result": "Current week (all models): 10% used\n"}, {}, 0),
+            ("weekly_only_ok", {"readAt": now_s, "result": "Current week (all models): 52% used\n"},
+             {"WF_CAPACITY_THRESHOLD": "48"}, 0),
             ("weekly_only_low", {"readAt": now_s, "result": "Current week (all models): 95% used\n"}, {}, 3),
             ("weekly_only_stale", {"readAt": old_s, "result": "Current week (all models): 10% used\n"},
              {"WF_CAPACITY_MAX_AGE_SEC": "60"}, 4),
@@ -950,8 +951,10 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             }, {}, 3),
             ("both_5h_stale", {
                 "readAt": old_s,
-                "result": "Current session: 10% used\nCurrent week (all models): 10% used\n",
-            }, {"WF_CAPACITY_MAX_AGE_SEC": "60"}, 4),
+                "result": "Current session: 10% used resets "
+                          f"{_iso(now - timedelta(seconds=60))}\nCurrent week (all models): 10% used\n",
+            }, {"WF_CAPACITY_MAX_AGE_SEC": "3600"}, 4),
+            ("no_common_window", {"readAt": now_s, "result": "Current week (Fable): 10% used\n"}, {}, 4),
         ]
         ts = 40
         for label, doc_extra, extra_env, expected in cases:
@@ -974,11 +977,13 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         self._write_capacity_json(self._base_config(timeout_s=ts))
         self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
 
+    def test_claude_requires_a_common_window_even_with_fresh_sub_bucket(self) -> None:
         mod = _load_capacity_module()
+        now = datetime.now(timezone.utc)
         no_common = [
             gateway_snapshot.row(
                 "claude", gateway_snapshot.code("claude", "default"), "sub-bucket",
-                Decimal("0.9"), None, False, now_s, "claude", kind="subscription",
+                0.9, None, False, _iso(now), "claude", kind="subscription",
             ),
         ]
         self.assertEqual(
@@ -1043,18 +1048,6 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 })
                 self._write_capacity_json(self._base_config(timeout_s=ts))
                 self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, 0)
-
-        # Claude: no common window present in parsed quota rows -> unknown (4)
-        mod = _load_capacity_module()
-        bare_now = datetime.now(timezone.utc)
-        neither_rows = [
-            gateway_snapshot.row(
-                "claude", gateway_snapshot.code("claude", "default"), "sub-bucket",
-                Decimal("0.9"), None, False, _iso(bare_now), "claude", kind="subscription",
-            ),
-        ]
-        ev_neither = mod.evaluate_account("claude", neither_rows, Decimal("0.20"), bare_now, 3600)
-        self.assertEqual(ev_neither["status"], "unknown")
 
         # 4. Stale readings: age > WF_CAPACITY_MAX_AGE_SEC, missing readAt, or resets_at < now while read_at <= resets_at
         old_s = _iso(now - timedelta(seconds=500))
