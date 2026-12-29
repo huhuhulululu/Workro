@@ -22,6 +22,11 @@ def _is_valid_timeout_s(val: Any) -> bool:
 
 _VM_PLACEMENTS: Tuple[str, ...] = ("vm_pro", "vm_free")
 
+_VM_AGENT_LANE_PLACEMENTS: Mapping[str, FrozenSet[str]] = {
+    "instabox-vm": frozenset(_VM_PLACEMENTS),
+    "deepseek-vm": frozenset({"vm_free"}),
+}
+
 _AGENT_COMPAT_FAMILIES: Mapping[str, FrozenSet[str]] = {
     "vm": VALID_FAMILIES,
     "codex": frozenset({"openai"}),
@@ -30,6 +35,96 @@ _AGENT_COMPAT_FAMILIES: Mapping[str, FrozenSet[str]] = {
     "claude": frozenset({"anthropic"}),
     "agy": frozenset({"google", "anthropic"}),
 }
+
+
+def _is_valid_vm_agent_lane(agent: Any, lane_id: Any, placement: Any) -> bool:
+    if agent != "vm" or type(lane_id) is not str or type(placement) is not str:
+        return False
+    allowed = _VM_AGENT_LANE_PLACEMENTS.get(lane_id)
+    return allowed is not None and placement in allowed
+
+
+def _vm_receipt_writer_agent(family: Any) -> Optional[str]:
+    """The writer agent of a model family (openai -> codex), for a VM dispatch whose agent is the plane itself.
+
+    None when the family has no single writer agent (e.g. deepseek).
+    """
+    if type(family) is not str:
+        return None
+    cands = sorted(a for a, fams in _AGENT_COMPAT_FAMILIES.items() if a in VALID_AGENTS and family in fams)
+    exact = [a for a in cands if _AGENT_COMPAT_FAMILIES[a] == frozenset({family})]
+    pick = exact if exact else cands
+    return pick[0] if len(pick) == 1 else None
+
+
+def _is_valid_vm_event_agent(
+    lane_id: Any,
+    placement: Any,
+    ev_agent: Any,
+    ev_family: Any,
+    *,
+    submitted_agent: Any = None,
+    submitted_family: Any = None,
+    is_receipt: bool = True,
+) -> bool:
+    if type(lane_id) is not str or type(placement) is not str:
+        return False
+    if lane_id == "deepseek-vm":
+        if placement != "vm_free" or ev_agent != "vm":
+            return False
+        if submitted_agent is not None and submitted_agent != "vm":
+            return False
+        if ev_family is not None and ev_family != "deepseek":
+            return False
+        if submitted_family is not None and submitted_family != "deepseek":
+            return False
+        return True
+    if lane_id == "instabox-vm":
+        if placement not in _VM_PLACEMENTS:
+            return False
+        if is_receipt:
+            if submitted_agent == "vm":
+                writer = _vm_receipt_writer_agent(submitted_family)
+                if writer is not None:
+                    if ev_agent == writer:
+                        return ev_family == submitted_family
+                    if ev_agent == "vm":
+                        return submitted_family is None or ev_family is None or ev_family == submitted_family
+                    return False
+                if ev_agent != "vm":
+                    return False
+                return submitted_family is None or ev_family is None or ev_family == submitted_family
+            if type(submitted_agent) is str and submitted_agent in VALID_AGENTS:
+                if ev_agent != submitted_agent:
+                    return False
+                return ev_family == submitted_family
+            if submitted_agent is None:
+                if type(ev_agent) is str and ev_agent in VALID_AGENTS:
+                    if type(ev_family) is not str or ev_family not in _AGENT_COMPAT_FAMILIES[ev_agent]:
+                        return False
+                    return submitted_family is None or ev_family == submitted_family
+                if ev_agent == "vm":
+                    if ev_family is not None and (type(ev_family) is not str or ev_family not in VALID_FAMILIES):
+                        return False
+                    return submitted_family is None or ev_family is None or ev_family == submitted_family
+                return False
+            return False
+        if submitted_agent is not None:
+            if ev_agent != submitted_agent:
+                return False
+            return submitted_family is None or ev_family is None or ev_family == submitted_family
+        if ev_agent is not None and ev_agent != "vm" and not (type(ev_agent) is str and ev_agent in VALID_AGENTS):
+            return False
+        return submitted_family is None or ev_family is None or ev_family == submitted_family
+    return False
+
+
+def _is_deepseek_dispatch(*, model: Any = None, family: Any = None, lane: Any = None) -> bool:
+    return (
+        family == "deepseek"
+        or (type(model) is str and infer_family_from_model(model) == "deepseek")
+        or lane in ("deepseek-vm", "deepseek-local")
+    )
 
 
 def _compatible_families(agent: str, model: str) -> FrozenSet[str]:
@@ -187,9 +282,48 @@ def _expected_gateway_provider(
     return None
 
 
-def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=None, lanes_config=None):
+def _resolve_lane_entry_for_launch(
+    *,
+    lane: Any,
+    config_dir: Optional[Union[str, Path]],
+    lanes_config: Optional[Union[Mapping[str, LaneConfig], Mapping[str, Any]]],
+) -> Tuple[Optional[LaneConfig], bool]:
+    """Return (lane_entry, has_config). Raises ExecLocalError if config is present but invalid."""
+    lane_str = lane if _is_canonical_str(lane) else None
+    lanes_map: Optional[Mapping[str, LaneConfig]] = None
+    if lanes_config is not None:
+        if isinstance(lanes_config, Mapping) and "lanes" in lanes_config:
+            lanes_map = _parse_lanes_config_doc(lanes_config)
+        elif isinstance(lanes_config, Mapping) and all(isinstance(v, LaneConfig) for v in lanes_config.values()):
+            lanes_map = lanes_config
+        else:
+            raise ExecLocalError("invalid lanes_config object", code="invalid_launch_model")
+    else:
+        lanes_path = resolve_config_dir(config_dir) / "lanes.json"
+        try:
+            lanes_doc = read_config_object(lanes_path)
+        except ConfigFileError as exc:
+            if exc.kind == "missing":
+                return None, False
+            raise ExecLocalError(str(exc), code="invalid_launch_model") from exc
+        try:
+            lanes_map = _parse_lanes_config_doc(lanes_doc)
+        except ExecLocalError as exc:
+            raise ExecLocalError(str(exc), code="invalid_launch_model") from exc
+    if lane_str is None or lane_str not in lanes_map:
+        return None, True
+    return lanes_map[lane_str], True
+
+
+def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=None, family=None, lanes_config=None):
     from . import keyallow
     from .route import _disabled_model_set, _normalize_model
+    is_deepseek = _is_deepseek_dispatch(model=model, family=family, lane=lane)
+    if is_deepseek:
+        if not is_group_launch_model(value) or value in FORBIDDEN_MODELS:
+            raise ExecLocalError("deepseek requires group launch_model", code="invalid_launch_model")
+        if (type(model) is str and "1017" in model.lower()) or "1017" in value.lower():
+            raise ExecLocalError("deepseek 1017 model rejected", code="invalid_launch_model")
     if not valid_launch_model(value, model) or value in FORBIDDEN_MODELS:
         raise ExecLocalError("invalid launch_model", code="invalid_launch_model")
     qualified = parse_qualified_launch_model(value)
@@ -203,6 +337,19 @@ def _validate_launch_model(value, model, config_dir=None, lane=None, *, agent=No
         or (qualified is not None and _normalize_model(qualified[2], disabled) is None)
     ):
         raise ExecLocalError("disabled launch_model", code="invalid_launch_model")
+    if is_deepseek:
+        lane_entry, has_cfg = _resolve_lane_entry_for_launch(
+            lane=lane, config_dir=config_dir, lanes_config=lanes_config,
+        )
+        if has_cfg:
+            if (
+                lane_entry is None
+                or lane_entry.key != "gateway"
+                or not is_group_launch_model(lane_entry.launch_model)
+                or not valid_launch_model(value, model, allowed_groups=frozenset({lane_entry.launch_model}))
+                or not group_launch_model_matches(value, lane_entry.launch_model)
+            ):
+                raise ExecLocalError("deepseek launch_model does not match bound gateway group", code="invalid_launch_model")
     if qualified is not None:
         prefix, provider, _launch = qualified
         gateway_prefix = keyallow.load_gateway_prefix(config_dir=config_dir)
@@ -250,13 +397,16 @@ def validate_dispatch(
     model_map = _validate_allowed_models_map(allowed_models_by_agent, config_dir=config_dir)
 
     launch_model = raw.get("launch_model")
-    if "launch_model" in raw:
+    if "launch_model" in raw or _is_deepseek_dispatch(
+        model=raw.get("model"), family=raw.get("family"), lane=raw.get("lane"),
+    ):
         _validate_launch_model(
             launch_model,
             raw.get("model"),
             config_dir,
             lane=raw.get("lane"),
             agent=raw.get("agent"),
+            family=raw.get("family"),
             lanes_config=lanes_config,
         )
 
@@ -287,8 +437,12 @@ def validate_dispatch(
             raise ExecLocalError(f"lane {lane!r} is not a live local lane in registry", code="invalid_lane")
 
     agent = raw["agent"]
-    vm_agent = agent == "vm" and lane == "instabox-vm" and target_placement in _VM_PLACEMENTS
-    if not _is_canonical_str(agent) or (agent not in VALID_AGENTS and not vm_agent):
+    vm_agent = _is_valid_vm_agent_lane(agent, lane, target_placement)
+    if (
+        not _is_canonical_str(agent)
+        or (agent not in VALID_AGENTS and not vm_agent)
+        or (lane == "deepseek-vm" and not vm_agent)
+    ):
         raise ExecLocalError(f"invalid agent: {agent!r}", code="invalid_agent")
 
     model = raw["model"]
@@ -492,10 +646,11 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             return raw
 
         lane_agent = _lane_opt("agent", lambda raw: _is_canonical_str(raw) and (
-            raw in VALID_AGENTS or (raw == "vm" and lane_id == "instabox-vm" and placement in _VM_PLACEMENTS)))
+            raw in VALID_AGENTS or _is_valid_vm_agent_lane(raw, lane_id, placement)))
         lane_account_lane = _lane_opt("account_lane", _is_canonical_str)
         lane_orca_agent = _lane_opt("orca_agent", orca_probe.is_valid_orca_agent)
         lane_key = _lane_opt("key", _is_canonical_str)
+        lane_launch_model = _lane_opt("launch_model", _is_canonical_str)
         raw_timeout_s = _lane_opt("timeout_s", _is_valid_timeout_s)
         lane_timeout_s = None if raw_timeout_s is None else float(raw_timeout_s)
 
@@ -511,6 +666,7 @@ def _parse_lanes_config_doc(doc: Mapping[str, Any]) -> Dict[str, LaneConfig]:
             timeout_s=lane_timeout_s,
             account_lane=lane_account_lane,
             key=lane_key,
+            launch_model=lane_launch_model,
         )
     return result
 

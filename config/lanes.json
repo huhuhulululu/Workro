@@ -146,6 +146,36 @@
       "source": "docs/specs/keyless-vm-entry.md (owner approval: grok-vm normal-only, cap 2, zero long-lived creds)"
     },
     {
+      "id": "deepseek-vm",
+      "agent": "vm",
+      "account_lane": "deepseek",
+      "placement": "vm_free",
+      "priority": 0,
+      "key": "gateway",
+      "launch_model": "group/pool-deepseek-free",
+      "status": "entry_present_unprobed",
+      "entry": "scripts/vm/keyless_entry.py",
+      "submit_point": "lease acquired",
+      "reject_codes": [2, 3, 4, 5, "REJECTED_PREFLIGHT"],
+      "probe": "provider caps and egress gate (data_level normal only, no PHI/local_only, zero long-lived creds in VM)",
+      "source": "docs/specs/keyless-vm-entry.md"
+    },
+    {
+      "id": "deepseek-local",
+      "agent": "grok",
+      "account_lane": "deepseek",
+      "placement": "local",
+      "priority": 2,
+      "key": "gateway",
+      "launch_model": "group/pool-deepseek-free",
+      "status": "entry_present_unprobed",
+      "entry": "orca orchestration worker-start",
+      "submit_point": "dispatch accepted",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "probe": "entry connectivity and identity",
+      "source": "catalog/model-info.json#deepseek-v4.1-flash-sg/high"
+    },
+    {
       "id": "gemini-app",
       "agent": "agy",
       "account_lane": "gemini",

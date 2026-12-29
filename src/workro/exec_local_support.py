@@ -769,6 +769,7 @@ def _bound_writer_completed_pair(
     pending = {key: sub_ev.get(src) for key, src in (
         ("node", "node"), ("attempt", "attempt"), ("lane", "placement"), ("dispatch_id", "sample_ref"),
         ("node_type", "node_type"), ("fence", "fence"), ("repo", "repo"), ("sha", "sha"),
+        ("submitted_lane", "lane"), ("submitted_agent", "agent"), ("submitted_family", "family"),
     )}
     latest_rec: Optional[Mapping[str, Any]] = None
     for _, ev in replay_activity(events, start=sub_idx + 1):

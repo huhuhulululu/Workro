@@ -38,6 +38,7 @@ if _REPO_SRC not in sys.path:
 from workro import vm_keyscan
 from workro.keyallow import _is_strict_command
 from workro.policy import read_config_object
+from workro.types import is_group_launch_model
 from workro.vm_writer_cmd import (
     VM_WRITER_IDENTITY_MISMATCH,
     VM_WRITER_IDENTITY_MISSING,
@@ -588,6 +589,7 @@ _REMOTE_WRITER_RUN_PY = (
     "key_hit = []\n"
     "read_complete = []\n"
     "obs_models = []\n"
+    "obs_result_usage_models = []\n"
     "obs_families = []\n"
     "obs_assistant = []\n"
     "obs_truncated = []\n"
@@ -597,13 +599,13 @@ _REMOTE_WRITER_RUN_PY = (
     "_OBS_DOC_CAP = 4 * 1024 * 1024\n"
     "_EXEC_TYPES = frozenset(('assistant', 'result', 'response'))\n"
     "class _JPairs(list): pass\n"
-    "def _rec_obs(bucket, val, cap):\n"
-    "    item = val.strip() if type(val) is str else ''\n"
+    "def _rec_obs(bucket, val, cap, strip=True):\n"
+    "    item = (val.strip() if strip else val) if type(val) is str else ''\n"
     "    if len(item) > cap: item = ''\n"
     "    if item not in bucket:\n"
     "        if len(bucket) < 16: bucket.append(item)\n"
     "        else: obs_truncated.append(True)\n"
-    "def _obs_extract_all(obj, include_top_model, ev_type=None, allow_assistant=False):\n"
+    "def _obs_extract_all(obj, include_top_model, ev_type=None, allow_assistant=False, result_usage_bucket=None):\n"
     "    for k, v in obj:\n"
     "        if k == 'message' and type(v) is _JPairs:\n"
     "            roles = [mv for mk, mv in v if mk == 'role']\n"
@@ -621,7 +623,9 @@ _REMOTE_WRITER_RUN_PY = (
     "                        obs_assistant.append(True)\n"
     "                elif mk in ('actual_family', 'family'): _rec_obs(obs_families, mv, 64)\n"
     "        elif k == 'modelUsage' and type(v) is _JPairs:\n"
-    "            for uk, _uv in v: _rec_obs(obs_models, uk, 256)\n"
+    "            for uk, _uv in v:\n"
+    "                if result_usage_bucket is not None: _rec_obs(result_usage_bucket, uk, 256, strip=False)\n"
+    "                else: _rec_obs(obs_models, uk, 256)\n"
     "        elif k in ('actual_model', 'served_model'): _rec_obs(obs_models, v, 256)\n"
     "        elif include_top_model and k == 'model': _rec_obs(obs_models, v, 256)\n"
     "        elif k in ('actual_family', 'family'): _rec_obs(obs_families, v, 64)\n"
@@ -649,7 +653,7 @@ _REMOTE_WRITER_RUN_PY = (
     "                    obs_conflict.append(True)\n"
     "                    _obs_extract_all(obj, True)\n"
     "                return\n"
-    "            _obs_extract_all(obj, ev_type in ('result', 'response'), ev_type, ev_type in ('assistant', 'response'))\n"
+    "            _obs_extract_all(obj, ev_type in ('result', 'response'), ev_type, ev_type in ('assistant', 'response'), obs_result_usage_models if ev_type == 'result' else None)\n"
     "            return\n"
     "        if has_exec:\n"
     "            obs_conflict.append(True)\n"
@@ -776,6 +780,7 @@ _REMOTE_WRITER_RUN_PY = (
     "                        obs_truncated.append(True)\n"
     "                    else:\n"
     "                        obs_models.clear()\n"
+    "                        obs_result_usage_models.clear()\n"
     "                        obs_families.clear()\n"
     "                        obs_assistant.clear()\n"
     "                        obs_conflict.clear()\n"
@@ -792,6 +797,7 @@ _REMOTE_WRITER_RUN_PY = (
     "            if _matches_views(raw_buf, nows_buf, nonul_buf, path_buf):\n"
     "                key_hit.append(True)\n"
     "                obs_models.clear()\n"
+    "                obs_result_usage_models.clear()\n"
     "                obs_families.clear()\n"
     "                obs_assistant.clear()\n"
     "                obs_truncated.clear()\n"
@@ -858,6 +864,7 @@ _REMOTE_WRITER_RUN_PY = (
     "    st.update(key_hit=bool(key_hit), read_complete=bool(read_complete))\n"
     "    if not key_hit:\n"
     "        if obs_models: st['observed_models'] = obs_models\n"
+    "        if obs_result_usage_models: st['observed_result_usage_models'] = obs_result_usage_models\n"
     "        if obs_families: st['observed_families'] = obs_families\n"
     "        if obs_assistant: st['assistant_model_seen'] = True\n"
     "        if obs_truncated: st['identity_truncated'] = True\n"
@@ -924,6 +931,8 @@ _REMOTE_WRITER_FINISH_PY = (
     "        if not wstat.get('key_hit'):\n"
     "            if type(wstat.get('observed_models')) is list:\n"
     "                report['observed_models'] = wstat['observed_models']\n"
+    "            if type(wstat.get('observed_result_usage_models')) is list:\n"
+    "                report['observed_result_usage_models'] = wstat['observed_result_usage_models']\n"
     "            if type(wstat.get('observed_families')) is list:\n"
     "                report['observed_families'] = wstat['observed_families']\n"
     "            if wstat.get('assistant_model_seen') is True:\n"
@@ -2508,7 +2517,7 @@ def _format_writer_failure_reason(result: Dict[str, Any]) -> str:
 
 _REQUIRED_WRITER_REPORT_KEYS = frozenset({"writer_status_read", "key_hit", "output_b64", "patch_b64"})
 _OPTIONAL_WRITER_REPORT_KEYS = frozenset({
-    "observed_models", "observed_families", "actual_model", "actual_family",
+    "observed_models", "observed_result_usage_models", "observed_families", "actual_model", "actual_family",
     "assistant_model_seen", "identity_truncated", "identity_conflict",
 })
 
@@ -2536,7 +2545,7 @@ def _scan_writer_return(
                 return None, failed
             if active_matcher.matches(data):
                 return None, "vm_writer_key_hit_rotate_key"
-        for opt_list_key in ("observed_models", "observed_families"):
+        for opt_list_key in ("observed_models", "observed_result_usage_models", "observed_families"):
             if opt_list_key in report:
                 val = report[opt_list_key]
                 if type(val) is not list or len(val) > 16 or any(type(item) is not str for item in val):
@@ -2597,7 +2606,11 @@ def _scan_writer_return(
             active_matcher.close()
 
 
-def _resolve_report_identity(report: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _resolve_report_identity(
+    report: Dict[str, Any],
+    *,
+    expected_launch_model: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Extract and validate observed writer (model, family) strictly from unclipped VM report fields.
 
     Requires at least one assistant event with a valid gateway message.model
@@ -2609,14 +2622,33 @@ def _resolve_report_identity(report: Dict[str, Any]) -> Tuple[Optional[str], Opt
         return None, None, VM_WRITER_IDENTITY_MISMATCH
     if report.get("identity_truncated") is True:
         return None, None, VM_WRITER_IDENTITY_MISSING
-    models: List[str] = []
+    base_models: List[str] = []
     families: List[str] = []
     if "actual_model" in report and type(report["actual_model"]) is str:
-        models.append(report["actual_model"])
+        base_models.append(report["actual_model"])
     if "observed_models" in report and type(report["observed_models"]) is list:
         for item in report["observed_models"]:
-            if type(item) is str and item not in models:
-                models.append(item)
+            if type(item) is str and item not in base_models:
+                base_models.append(item)
+    models: List[str] = list(base_models)
+    can_exempt = (
+        report.get("assistant_model_seen") is True
+        and bool(base_models)
+        and is_group_launch_model(expected_launch_model)
+    )
+    if "observed_result_usage_models" in report:
+        usage_models = report["observed_result_usage_models"]
+        if type(usage_models) is not list:
+            return None, None, VM_WRITER_IDENTITY_MISSING
+        for raw_uk in usage_models:
+            if can_exempt and type(raw_uk) is str and raw_uk == expected_launch_model:
+                continue
+            if type(raw_uk) is not str:
+                return None, None, VM_WRITER_IDENTITY_MISSING
+            if raw_uk not in models:
+                models.append(raw_uk)
+    if len(models) > 16:
+        return None, None, VM_WRITER_IDENTITY_MISSING
     if "actual_family" in report and type(report["actual_family"]) is str:
         families.append(report["actual_family"])
     if "observed_families" in report and type(report["observed_families"]) is list:
@@ -3133,7 +3165,10 @@ def _run_writer_mode(
             expected_model = getattr(args, "expected_model", None)
             expected_family = getattr(args, "expected_family", None)
             require_identity = expected_model is not None or expected_family is not None
-            actual_model, actual_family, id_err = _resolve_report_identity(report)
+            actual_model, actual_family, id_err = _resolve_report_identity(
+                report,
+                expected_launch_model=getattr(args, "launch_model", None),
+            )
             if require_identity:
                 if id_err is not None:
                     return _emit_run_err(id_err, 4)
@@ -3552,6 +3587,7 @@ def _build_parser() -> _JsonArgumentParser:
         command.add_argument("--max-turns")
         command.add_argument("--expected-model")
         command.add_argument("--expected-family")
+        command.add_argument("--launch-model")
     p_rel = sub.add_parser("release", add_help=False)
     p_rel.add_argument("handle")
     p_rel.add_argument("--delete-timeout", dest="delete_timeout", default=None)
@@ -3574,9 +3610,14 @@ def _compute_operation_budget(parsed: argparse.Namespace) -> Tuple[Optional[floa
         )
         exp_model = getattr(parsed, "expected_model", None)
         exp_family = getattr(parsed, "expected_family", None)
+        launch_model = getattr(parsed, "launch_model", None)
         bad_expected = (
-            (not parsed.vm_writer and (exp_model is not None or exp_family is not None))
-            or any(opt is not None and _has_control_chars(opt) for opt in (exp_model, exp_family))
+            (not parsed.vm_writer and (exp_model is not None or exp_family is not None or launch_model is not None))
+            or any(opt is not None and _has_control_chars(opt) for opt in (exp_model, exp_family, launch_model))
+            or (
+                launch_model is not None
+                and (not launch_model or launch_model != launch_model.strip() or any(ch.isspace() for ch in launch_model))
+            )
         )
         if ((parsed.task_id is not None and (len(parsed.task_id) > MAX_VM_TASK_ID_LEN
                 or not _SAFE_TASK_ID_RE.fullmatch(parsed.task_id) or getattr(parsed, "task", None) is not None))
@@ -3695,7 +3736,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return err_out("vm_writer_config_invalid")
         exp_model = getattr(parsed, "expected_model", None)
         exp_family = getattr(parsed, "expected_family", None)
-        require_expected = exp_model is not None or exp_family is not None
+        launch_model = getattr(parsed, "launch_model", None)
+        require_expected = exp_model is not None or exp_family is not None or launch_model is not None
         try:
             parsed.writer_config = load_vm_writer_config(
                 Path(config_dir),
@@ -3703,6 +3745,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 expected_model=exp_model,
                 expected_family=exp_family,
                 require_expected=require_expected,
+                launch_model=launch_model,
             )
         except ValueError as exc:
             return err_out(str(exc))

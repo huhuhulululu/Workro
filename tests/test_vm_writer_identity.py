@@ -858,6 +858,8 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         model: str = "gpt-6.3-astra",
         family: str = "openai",
         agent: str = "codex",
+        lane: str = "instabox-vm",
+        launch_model: str | None = None,
         repo: str | None = None,
         attempt_id: int = 1,
     ) -> exec_local.DispatchRecord:
@@ -865,7 +867,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
             node_id="impl-1",
             task_id="task-1",
             attempt_id=attempt_id,
-            lane="instabox-vm",
+            lane=lane,
             agent=agent,
             model=model,
             effort="high",
@@ -877,6 +879,7 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
             node_type="implement",
             family=family,
             fence=1,
+            launch_model=launch_model,
             rules_digest=rule_bundle.rules_digest(self.repo_dir),
         )
 
@@ -886,6 +889,8 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         model: str = "gpt-6.3-astra",
         family: str = "openai",
         agent: str = "codex",
+        lane: str = "instabox-vm",
+        launch_model: str | None = None,
         attempt_id: int = 1,
         ledger: Ledger | None = None,
         cli_behavior: dict | None = None,
@@ -904,7 +909,10 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         )
         self.provider_cfg.write_text(json.dumps(self.scenario_doc), encoding="utf-8")
         out_buf, err_buf = io.StringIO(), io.StringIO()
-        rec = self._make_record(model=model, family=family, agent=agent, repo=repo, attempt_id=attempt_id)
+        rec = self._make_record(
+            model=model, family=family, agent=agent, lane=lane, launch_model=launch_model,
+            repo=repo, attempt_id=attempt_id,
+        )
         handover = {
             "node": rec.node_id,
             "data_level": "normal",
@@ -1444,14 +1452,32 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         from workro import exec_local_config
 
         self.assertIsNone(remote_dispatch._vm_receipt_writer_agent("deepseek"))
+        lanes_path = self.config_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        lanes_doc["lanes"].append({
+            "id": "deepseek-vm",
+            "agent": "vm",
+            "account_lane": "deepseek",
+            "placement": VM_FREE,
+            "priority": 0,
+            "key": "gateway",
+            "launch_model": "group/pool-deepseek-free",
+            "status": "live",
+            "entry": "scripts/vm/keyless_entry.py",
+            "submit_point": "lease acquired",
+            "reject_codes": [2, 3, 4, 5, "REJECTED_PREFLIGHT"],
+            "probe": "fixture probe",
+            "source": "docs/specs/keyless-vm-entry.md",
+        })
+        lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
         _write_synthetic_writer_config(
             self.config_dir,
             default_model="claude-fable-5-2",
-            allowed_models=("claude-fable-5-2", "deepseek/deepseek-v4.1-flash-sg"),
+            allowed_models=("claude-fable-5-2", "group/pool-deepseek-free"),
             prefix=self.cli_prefix,
         )
         ok_stdout = (
-            json.dumps({"type": "system", "subtype": "init", "model": "deepseek/deepseek-v4.1-flash-sg"}) + "\n"
+            json.dumps({"type": "system", "subtype": "init", "model": "group/pool-deepseek-free"}) + "\n"
             + json.dumps({
                 "type": "assistant",
                 "message": {"role": "assistant", "model": "deepseek/deepseek-v4.1-flash-sg"},
@@ -1459,23 +1485,25 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
             + json.dumps({
                 "type": "result",
                 "subtype": "success",
-                "modelUsage": {"deepseek-v4.1-flash-sg": {"inputTokens": 11, "outputTokens": 4}},
+                "modelUsage": {"group/pool-deepseek-free": {"inputTokens": 11, "outputTokens": 4}},
             }) + "\n"
         )
 
-        # 1. Completion with agent="vm" on lane="instabox-vm", placement="vm_free":
+        # 1. Completion with agent="vm" on lane="deepseek-vm", placement="vm_free":
         #    receipt keeps agent="vm" and settles cleanly so _count_ledger_submitted_unsettled == 0.
         res_ok, ledger_ok, _, actions_ok, cli_obs_ok, _, _ = self._run_e2e(
             model="deepseek-v4.1-flash-sg",
             family="deepseek",
             agent="vm",
+            lane="deepseek-vm",
+            launch_model="group/pool-deepseek-free",
             attempt_id=1,
             cli_behavior={"stdout_text": ok_stdout},
         )
         self.assertEqual((res_ok.status, res_ok.submitted, res_ok.reason), ("completed", True, None), res_ok)
         self.assertIsNotNone(cli_obs_ok)
         assert cli_obs_ok is not None
-        self.assertEqual(cli_obs_ok["argv"][cli_obs_ok["argv"].index("--model") + 1], "deepseek/deepseek-v4.1-flash-sg")
+        self.assertEqual(cli_obs_ok["argv"][cli_obs_ok["argv"].index("--model") + 1], "group/pool-deepseek-free")
         self.assertEqual(actions_ok[-1], "delete")
         events_ok = ledger_ok.read_events()
         for ev in events_ok:
@@ -1483,28 +1511,36 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         submit_ok = next(e for e in events_ok if e["type"] == "submit")
         receipt_ok = next(e for e in events_ok if e["type"] == "receipt")
         self.assertEqual((submit_ok["agent"], submit_ok["lane"], submit_ok["placement"], submit_ok["family"]),
-                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+                         ("vm", "deepseek-vm", VM_FREE, "deepseek"))
         self.assertEqual((receipt_ok["agent"], receipt_ok["lane"], receipt_ok["placement"], receipt_ok["family"]),
-                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+                         ("vm", "deepseek-vm", VM_FREE, "deepseek"))
         pending_ok = {
             "node": submit_ok["node"], "attempt": submit_ok["attempt"], "lane": submit_ok["placement"],
+            "submitted_lane": submit_ok["lane"], "submitted_agent": submit_ok["agent"],
+            "submitted_family": submit_ok["family"],
             "dispatch_id": submit_ok["sample_ref"], "node_type": submit_ok["node_type"],
             "fence": submit_ok.get("fence"), "repo": submit_ok.get("repo"), "sha": submit_ok.get("sha"),
         }
         self.assertTrue(exec_local_config._is_bound_terminal_receipt(receipt_ok, pending_ok, "task-1"))
         # Strict guard: agent="vm" on wrong lane or non-VM placement must still be rejected.
         self.assertFalse(exec_local_config._is_bound_terminal_receipt({**receipt_ok, "lane": "other-vm"}, pending_ok, "task-1"))
+        self.assertFalse(exec_local_config._is_bound_terminal_receipt({**receipt_ok, "lane": "instabox-vm"}, pending_ok, "task-1"))
         self.assertFalse(exec_local_config._is_bound_terminal_receipt({**receipt_ok, "placement": "local"}, {**pending_ok, "lane": "local"}, "task-1"))
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
         self.assertEqual(count_inflight_dispatches(events_ok), 0)
 
         # Attempt-2 retry after settled attempt-1 completion must NOT block with prior_attempt_pending_submit.
-        attempt2_after_ok = self._make_record(model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm", attempt_id=2)
+        attempt2_after_ok = self._make_record(
+            model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm",
+            lane="deepseek-vm", launch_model="group/pool-deepseek-free", attempt_id=2,
+        )
         self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger_ok, attempt2_after_ok))
         res_ok2, _, _, actions_ok2, _, _, _ = self._run_e2e(
             model="deepseek-v4.1-flash-sg",
             family="deepseek",
             agent="vm",
+            lane="deepseek-vm",
+            launch_model="group/pool-deepseek-free",
             attempt_id=2,
             ledger=ledger_ok,
             cli_behavior={"stdout_text": ok_stdout},
@@ -1513,12 +1549,14 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(actions_ok2[-1], "delete")
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
 
-        # 2. Failure with agent="vm" on lane="instabox-vm", placement="vm_free":
+        # 2. Failure with agent="vm" on lane="deepseek-vm", placement="vm_free":
         #    failed receipt settles cleanly (_count_ledger_submitted_unsettled == 0) and attempt-2 retry succeeds.
         res_fail, ledger_fail, _, actions_fail, _, _, _ = self._run_e2e(
             model="deepseek-v4.1-flash-sg",
             family="deepseek",
             agent="vm",
+            lane="deepseek-vm",
+            launch_model="group/pool-deepseek-free",
             attempt_id=1,
             cli_behavior={"stdout_text": ok_stdout, "exit_code": 1},
         )
@@ -1530,19 +1568,24 @@ class VMWriterEndToEndIdentityTests(CliFlowMixin, unittest.TestCase):
         submit_fail = next(e for e in events_fail if e["type"] == "submit")
         fail_receipt = next(e for e in events_fail if e["type"] == "receipt" and e["status"] == "failed")
         self.assertEqual((submit_fail["agent"], submit_fail["lane"], submit_fail["placement"], submit_fail["family"]),
-                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+                         ("vm", "deepseek-vm", VM_FREE, "deepseek"))
         self.assertEqual((fail_receipt["agent"], fail_receipt["lane"], fail_receipt["placement"], fail_receipt["family"]),
-                         ("vm", "instabox-vm", VM_FREE, "deepseek"))
+                         ("vm", "deepseek-vm", VM_FREE, "deepseek"))
         self.assertIn(("worker_release", "released"), [(e["type"], e.get("status")) for e in events_fail])
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_fail), 0)
         self.assertEqual(count_inflight_dispatches(events_fail), 0)
 
-        attempt2_after_fail = self._make_record(model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm", attempt_id=2)
+        attempt2_after_fail = self._make_record(
+            model="deepseek-v4.1-flash-sg", family="deepseek", agent="vm",
+            lane="deepseek-vm", launch_model="group/pool-deepseek-free", attempt_id=2,
+        )
         self.assertIsNone(exec_local._check_ledger_dispatch_allowed(ledger_fail, attempt2_after_fail))
         res_retry, _, _, actions_retry, _, _, _ = self._run_e2e(
             model="deepseek-v4.1-flash-sg",
             family="deepseek",
             agent="vm",
+            lane="deepseek-vm",
+            launch_model="group/pool-deepseek-free",
             attempt_id=2,
             ledger=ledger_fail,
             cli_behavior={"stdout_text": ok_stdout},

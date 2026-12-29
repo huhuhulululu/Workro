@@ -316,8 +316,8 @@ def _is_bound_terminal_receipt(
         and ev.get("placement") == pending_submit["lane"]
         and _is_canonical_str(ev.get("node_type"))
         and ev.get("node_type") == pending_submit["node_type"]
-        and (ev.get("agent") in VALID_AGENTS or (
-            ev.get("agent") == "vm" and ev.get("lane") == "instabox-vm" and ev.get("placement") in _VM_PLACEMENTS))
+        and (ev.get("agent") in VALID_AGENTS or _is_valid_vm_agent_lane(
+            ev.get("agent"), ev.get("lane"), ev.get("placement")))
         and _is_canonical_str(ev.get("model"))
         and ev["model"].lower() not in FORBIDDEN_MODELS
         and ev.get("effort") in VALID_EFFORTS
@@ -347,7 +347,7 @@ def _is_bound_terminal_receipt(
         if pending_submit[opt_key] is not None and ev.get(opt_key) != pending_submit[opt_key]:
             return False
 
-    return True
+    return _matches_pending_lane_and_agent(ev, pending_submit, is_receipt=True)
 
 
 def _entry_binding_tag(entry: str) -> str:
@@ -377,11 +377,70 @@ def _matches_pending_submit_identity(ev: Mapping[str, Any], pending_submit: Mapp
     return bool(_is_valid_dispatch_id(sub_did) and ev.get("sample_ref") == sub_did)
 
 
+def _matches_pending_lane_and_agent(
+    ev: Mapping[str, Any],
+    pending_submit: Mapping[str, Any],
+    *,
+    is_receipt: bool,
+    allow_override_omit: bool = False,
+) -> bool:
+    submitted_lane = pending_submit.get("submitted_lane")
+    submitted_agent = pending_submit.get("submitted_agent")
+    submitted_family = pending_submit.get("submitted_family")
+    ev_lane = ev.get("lane")
+    ev_agent = ev.get("agent")
+    ev_family = ev.get("family")
+    ev_placement = ev.get("placement")
+    pending_placement = pending_submit.get("lane")
+
+    is_vm = (
+        (type(submitted_lane) is str and submitted_lane in _VM_AGENT_LANE_PLACEMENTS)
+        or (type(ev_lane) is str and ev_lane in _VM_AGENT_LANE_PLACEMENTS)
+        or submitted_agent == "vm"
+        or ev_agent == "vm"
+    )
+    is_override = allow_override_omit and ev.get("status") == "operator_override"
+
+    if is_vm and not is_override:
+        if not _is_canonical_str(ev_placement) or ev_placement != pending_placement:
+            return False
+    elif ev_placement is not None:
+        if ev_placement != pending_placement:
+            return False
+
+    if is_override:
+        if submitted_lane is not None and ev_lane is not None and ev_lane != submitted_lane:
+            return False
+        return True
+
+    if is_vm:
+        if not _is_canonical_str(ev_lane):
+            return False
+        if submitted_lane is not None or ev_agent == "vm" or ev_lane == "deepseek-vm":
+            if not _is_canonical_str(submitted_lane) or ev_lane != submitted_lane:
+                return False
+        return _is_valid_vm_event_agent(
+            ev_lane,
+            ev_placement,
+            ev_agent,
+            ev_family,
+            submitted_agent=submitted_agent,
+            submitted_family=submitted_family,
+            is_receipt=is_receipt,
+        )
+
+    if submitted_lane is not None and ev_lane is not None and ev_lane != submitted_lane:
+        return False
+    return True
+
+
 def _is_bound_failed_receipt_for_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
     """True when ev is a bound failed receipt for pending_submit awaiting confirmed worker_release."""
     if ev.get("type") != "receipt" or ev.get("status") != "failed":
         return False
-    return _matches_pending_submit_identity(ev, pending_submit)
+    if not _matches_pending_submit_identity(ev, pending_submit):
+        return False
+    return _matches_pending_lane_and_agent(ev, pending_submit, is_receipt=True)
 
 
 def _is_bound_worker_release(ev: Mapping[str, Any], pending_submit: Mapping[str, Any]) -> bool:
@@ -390,7 +449,9 @@ def _is_bound_worker_release(ev: Mapping[str, Any], pending_submit: Mapping[str,
         return False
     if not pending_submit.get("failed_receipt_seen"):
         return False
-    return _matches_pending_submit_identity(ev, pending_submit)
+    if not _matches_pending_submit_identity(ev, pending_submit):
+        return False
+    return _matches_pending_lane_and_agent(ev, pending_submit, is_receipt=False, allow_override_omit=True)
 
 
 def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
@@ -419,6 +480,9 @@ def _count_ledger_submitted_unsettled(ledger: Ledger) -> Optional[int]:
                 "node": ev.get("node"),
                 "attempt": ev.get("attempt"),
                 "lane": ev.get("placement"),
+                "submitted_lane": ev.get("lane"),
+                "submitted_agent": ev.get("agent"),
+                "submitted_family": ev.get("family"),
                 "dispatch_id": ev.get("sample_ref"),
                 "node_type": ev.get("node_type"),
                 "fence": ev.get("fence"),
@@ -496,6 +560,9 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
                 "node": ev.get("node"),
                 "attempt": ev.get("attempt"),
                 "lane": ev.get("placement"),
+                "submitted_lane": ev.get("lane"),
+                "submitted_agent": ev.get("agent"),
+                "submitted_family": ev.get("family"),
                 "dispatch_id": ev.get("sample_ref"),
                 "node_type": ev.get("node_type"),
                 "fence": ev.get("fence"),
