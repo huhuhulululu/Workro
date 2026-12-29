@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 29fc827de7443b33b7f4bd51
+SHA: 4a85298591429b261c410b32cf6e22127024850a
+Task text matches the original goal; no added, omitted, or altered requirement.
+Gate A adds PYTHONPATH=src and missing-target checks with strict_verify defaulting off, and bin/workro-run validates the pinned verify_cmds before any writer starts.
+Gate B runs the eight non-executing checks before review, clears the cloud-ask hook on refusal, and keeps the completed-receipt recovery contract.
+Gate C injects the shared five-line self-check on local, remote, cursor_cloud, and claude_cloud implement prompts only.
+Scheduled macOS CI now depends on plan main_changed_24h, with always() retained for workflow_dispatch.
+Notes: the diff is larger than the ~450-line estimate; that estimate is not a hard cap. emit_task_specs applies strict_verify in its own loop while _validate_task_verify_commands also accepts the flag. Leak-scanner probe failures refuse closed after ls-tree confirms absence.
