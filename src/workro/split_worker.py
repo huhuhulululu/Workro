@@ -14,7 +14,7 @@ import subprocess
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from workro import accept_fs, accept_policy, exec_local, exec_local_model, exec_local_support, host_reservations, orca_probe
+from workro import accept_fs, accept_policy, exec_local, exec_local_model, exec_local_support, host_reservations, orca_probe, policy, route
 from workro.intake_split import ReplySource, RevisionBrief, SplitRefused, _derive_split_data_level, parse_plan_reply
 from workro.policy import resolve_config_dir
 from workro.slot_hold import DRIVER_SLOT_ENV
@@ -234,15 +234,75 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
     return reply
 
 
+def _load_split_ban_map(cfg_dir: Path):
+    try:
+        routing_doc = policy.read_config_object(cfg_dir / "routing.json")
+    except policy.ConfigFileError as exc:
+        if exc.kind == "missing":
+            return dict(route.DEFAULT_NATIVE_CLOUD_LOCAL_BAN)
+        raise SplitRefused(route.INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON, f"routing.json unreadable: {exc}") from exc
+    ban_map, ban_err = route.parse_native_cloud_local_ban(routing_doc, default_when_missing=True)
+    if ban_err is not None or ban_map is None:
+        raise SplitRefused(route.INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON, "invalid native_cloud_local_ban in routing.json")
+    return ban_map
+
+
+def _resolve_split_launch_identity(decision: Mapping[str, Any], cfg, cfg_dir: Path):
+    lanes_map = None
+    try:
+        lanes_map = exec_local.load_lanes_config(config_dir=cfg_dir)
+    except exec_local.ExecLocalError as exc:
+        if exc.code != "missing_lanes_config":
+            raise SplitRefused(exc.code, str(exc)) from exc
+    lane_id = decision.get("lane_id") if isinstance(decision, Mapping) else None
+    lane_cfg = lanes_map.get(lane_id) if (isinstance(lanes_map, Mapping) and isinstance(lane_id, str)) else None
+    routed_agent = decision.get("agent") if isinstance(decision, Mapping) else None
+    lane_agent = lane_cfg.agent if lane_cfg is not None else None
+    if lane_cfg is not None and lane_cfg.orca_agent is not None:
+        orca_agent = lane_cfg.orca_agent
+    else:
+        orca_agent = cfg.agents.get(routed_agent) if isinstance(routed_agent, str) else None
+    return routed_agent, lane_agent, orca_agent
+
+
+def _split_verified_local_only(repo: str, level: str, merged_policy: Mapping[str, Any]) -> bool:
+    pdec = policy.classify_repo_policy(repo, merged_policy)
+    return bool(
+        pdec.ok
+        and pdec.provenance in ("trusted_local_only", "trusted_normal")
+        and (pdec.trusted_local_only or level == "local_only")
+    )
+
+
+def _split_ban_applies(ban_map, agents, *, verified_local_only: bool) -> bool:
+    return any(
+        route.native_cloud_local_ban_applies(
+            ban_map,
+            placement="local",
+            node_type="diagnose",
+            declared_agent=agent,
+            verified_local_only=verified_local_only,
+            trusted_host_verify=False,
+        )
+        for agent in agents
+        if agent is not None
+    )
+
+
 def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, runner, launch_runner, seat_timeout_s, worker_timeout_s, poll_s, clock, sleep, on_stage):
     repo = node["repo"]
     repo_selector = cfg.repo_selectors.get(repo)
     if not orca_probe.is_valid_repo_selector(repo_selector):
         raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
-    routed_agent = decision.get("agent")
-    orca_agent = cfg.agents.get(routed_agent) if isinstance(routed_agent, str) else None
+    ban_map = _load_split_ban_map(cfg_dir)
+    routed_agent, lane_agent, orca_agent = _resolve_split_launch_identity(decision, cfg, cfg_dir)
+    pre_level, pre_merged_policy = _derive_split_data_level(repo, config_dir=cfg_dir)
+    pre_verified_local_only = _split_verified_local_only(repo, pre_level, pre_merged_policy)
+    if _split_ban_applies(ban_map, (routed_agent, lane_agent, orca_agent), verified_local_only=pre_verified_local_only):
+        raise SplitRefused(route.NATIVE_CLOUD_LOCAL_BAN_REASON, f"native-cloud agent banned on local diagnose for {repo!r}")
     if not orca_probe.is_valid_orca_agent(orca_agent):
         raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
+    initial_identity = (orca_agent, cfg.orca_cmd, repo_selector)
     spec_path = work_dir / f"attempt-{attempt}.spec.md"
     reply_path = work_dir / f"attempt-{attempt}.reply.json"
     try:
@@ -273,13 +333,36 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         on_stage("intent", work_dir)
                     start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
                     try:
-                        level, _ = _derive_split_data_level(repo)
+                        level, merged_policy = _derive_split_data_level(repo, config_dir=cfg_dir)
                         if level != node.get("data_level", level):
                             raise SplitRefused("split_policy_changed", "Repository policy changed after routing. Retry split.")
-                    except SplitRefused as exc:
-                        state.update(status="closed", closed_reason=exc.kind)
+                        fresh_ban_map = _load_split_ban_map(cfg_dir)
+                        fresh_cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+                        fresh_repo_selector = fresh_cfg.repo_selectors.get(repo)
+                        if not orca_probe.is_valid_repo_selector(fresh_repo_selector):
+                            raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
+                        fresh_routed_agent, fresh_lane_agent, fresh_orca_agent = _resolve_split_launch_identity(
+                            decision, fresh_cfg, cfg_dir,
+                        )
+                        fresh_verified_local_only = _split_verified_local_only(repo, level, merged_policy)
+                        if _split_ban_applies(
+                            fresh_ban_map,
+                            (routed_agent, fresh_routed_agent, fresh_lane_agent, fresh_orca_agent, orca_agent),
+                            verified_local_only=fresh_verified_local_only,
+                        ):
+                            raise SplitRefused(
+                                route.NATIVE_CLOUD_LOCAL_BAN_REASON,
+                                f"native-cloud agent banned on local diagnose for {repo!r}",
+                            )
+                        if not orca_probe.is_valid_orca_agent(fresh_orca_agent):
+                            raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
+                        if (fresh_orca_agent, fresh_cfg.orca_cmd, fresh_repo_selector) != initial_identity:
+                            raise SplitRefused("split_policy_changed", "Split launch identity changed after routing. Retry split.")
+                    except (exec_local.ExecLocalError, SplitRefused) as exc:
+                        refusal = exc if isinstance(exc, SplitRefused) else SplitRefused(exc.code, str(exc))
+                        state.update(status="closed", closed_reason=refusal.kind)
                         _save_state(work_dir, state)
-                        raise
+                        raise refusal from exc
                     _save_state(work_dir, state)
                     started = True
                     result = refused = None
@@ -371,10 +454,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
     if worker_timeout_s is not None:
         worker_limit = worker_timeout_s
 
-    def source(brief: str, node: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
-        placement = decision.get("placement") if isinstance(decision, Mapping) else None
-        if placement != "local":
-            raise SplitRefused("split_placement_not_local", f"split worker requires local placement, got {placement!r}")
+    def _resolve_work_dir(brief: str, node: Mapping[str, Any]):
         repo = node.get("repo") if isinstance(node, Mapping) else None
         if not isinstance(repo, str) or not repo.strip():
             raise SplitRefused("invalid_arguments", "decompose node missing repo")
@@ -386,6 +466,57 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
         work_dir = Path(os.path.realpath(root_dir)) / "split-workers" / digest
         if os.path.lexists(work_dir) and (work_dir.is_symlink() or not work_dir.is_dir()):
             raise SplitRefused("split_workdir_invalid", f"invalid work_dir: {work_dir}")
+        return repo, base_sha, work_dir
+
+    def _replay_invalid_reply(work_dir: Path, state: Mapping[str, Any]) -> None:
+        finding = state.get("finding")
+        if isinstance(finding, str) and finding.strip():
+            raise SplitRefused("invalid_plan_reply", finding)
+        # Older runs saved only the kind and the reply file.
+        if isinstance(state.get("reply_path"), str):
+            parse_plan_reply(_read_reply(work_dir, Path(state["reply_path"])))
+        raise SplitRefused("split_state_unreadable", f"expected an invalid plan reply in {work_dir}")
+
+    def recover_existing(brief: str, node: Mapping[str, Any]):
+        _, _, work_dir = _resolve_work_dir(brief, node)
+        if not os.path.lexists(work_dir):
+            return False, None
+        cfg_dir = resolve_config_dir(config_dir)
+        now, pause = clock or time.monotonic, sleep or time.sleep
+        try:
+            with (work_dir / "split.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = _load_state(work_dir)
+                status = state.get("status")
+                if status == "finished":
+                    return True, _read_reply(work_dir, Path(state["reply_path"]))
+                if (status == "closed" and state.get("closed_reason") == "invalid_plan_reply"
+                        and not isinstance(brief, RevisionBrief)):
+                    _replay_invalid_reply(work_dir, state)
+                if status == "starting":
+                    raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id. Inspect {work_dir}")
+                if status in ("running", "settled", "released"):
+                    cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
+
+                    def run(argv, **kwargs):
+                        if argv[0] == "orca":
+                            argv = [cfg.orca_cmd, *argv[1:]]
+                        return exec_local._invoke_runner(runner or exec_local.default_runner, argv, **kwargs)
+
+                    reply = _settle(work_dir, state, cfg, cfg_dir, run, timeout_s=worker_limit, poll_s=poll_s,
+                                    clock=now, sleep=pause, on_stage=on_stage)
+                    return True, reply
+                return False, None
+        except (exec_local.ExecLocalError, host_reservations.HostReservationError) as exc:
+            raise SplitRefused(exc.code, str(exc)) from exc
+        except OSError as exc:
+            raise SplitRefused("split_state_unreadable", f"split state error in {work_dir}: {exc}") from exc
+
+    def source(brief: str, node: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
+        placement = decision.get("placement") if isinstance(decision, Mapping) else None
+        if placement != "local":
+            raise SplitRefused("split_placement_not_local", f"split worker requires local placement, got {placement!r}")
+        _, base_sha, work_dir = _resolve_work_dir(brief, node)
         cfg_dir = resolve_config_dir(config_dir)
         now, pause = clock or time.monotonic, sleep or time.sleep
 
@@ -404,13 +535,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 if (state.get("status") == "closed" and state.get("closed_reason") == "invalid_plan_reply"
                         and not isinstance(brief, RevisionBrief)):
                     # Replay the first finding to recover the exact revision key. Only the revision can retry.
-                    finding = state.get("finding")
-                    if isinstance(finding, str) and finding.strip():
-                        raise SplitRefused("invalid_plan_reply", finding)
-                    # Older runs saved only the kind and the reply file.
-                    if isinstance(state.get("reply_path"), str):
-                        parse_plan_reply(_read_reply(work_dir, Path(state["reply_path"])))
-                    raise SplitRefused("split_state_unreadable", f"expected an invalid plan reply in {work_dir}")
+                    _replay_invalid_reply(work_dir, state)
                 if state.get("status") == "starting":
                     raise SplitRefused("split_start_unknown", f"split start intent has no dispatch id. Inspect {work_dir}")
                 cfg = exec_local.load_local_exec_config(config_dir=cfg_dir)
@@ -424,4 +549,5 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
             raise SplitRefused(exc.code, str(exc)) from exc
         except OSError as exc:
             raise SplitRefused("split_state_unreadable", f"split state error in {work_dir}: {exc}") from exc
+    source.recover_existing = recover_existing
     return source

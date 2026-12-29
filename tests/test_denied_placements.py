@@ -49,6 +49,20 @@ def _example_live_config(
             lane["status"] = "live"
             if lane.get("key") != "none":
                 lane["key"] = "direct"
+    lanes["lanes"].append({
+        "id": "codex-local",
+        "agent": "codex",
+        "account_lane": "codex",
+        "placement": "local",
+        "priority": 3,
+        "key": "direct",
+        "status": "live",
+        "entry": "orca orchestration worker-start",
+        "submit_point": "dispatch accepted",
+        "reject_codes": [17, "REJECTED_PREFLIGHT"],
+        "probe": "entry connectivity and identity",
+        "source": "synth",
+    })
 
     routing["group_members"] = {
         "openai": ["acct-o1"],
@@ -58,6 +72,17 @@ def _example_live_config(
         "xai": ["acct-x1"],
         "cursor": ["acct-u1"],
     }
+    routing["ratings"].append({
+        "id": "implement-codex-l",
+        "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
+        "task_type": "implement",
+        "agent": "codex",
+        "family": "openai",
+        "group": "openai",
+        "model": "gpt-6.2-astra",
+        "effort": {"small": "medium", "normal": "xhigh", "high": "xhigh"},
+        "priority": 4,
+    })
     routing["ratings"].append({
         "id": "plan-codex",
         "source": "catalog/model-info.json#gpt-6.2-sol/high",
@@ -418,9 +443,15 @@ class DeniedPlacementsRoutingTests(unittest.TestCase):
         )
         w = route.route(_normal_node("implement", owned_files=["src/a.py"], est_lines=40), cfg, snap, NOW_ISO)
         self.assertEqual(w.get("placement"), "local", w)
-        r = route.route(_normal_node("review", stage="review", risk="high", writer=_writer_fact("openai")), cfg, snap, NOW_ISO)
-        self.assertEqual(r.get("placement"), "local", r)
-        self.assertEqual(r["second_reviewer"]["placement"], "local", r)
+        r1 = route.route(
+            _normal_node("review", stage="review", risk="normal", writer=_writer_fact("openai")),
+            cfg, snap, NOW_ISO, required_reviewer_families=1,
+        )
+        self.assertEqual(r1.get("placement"), "local", r1)
+        self.assertEqual(r1.get("lane_id"), "grok-local", r1)
+        r2 = route.route(_normal_node("review", stage="review", risk="high", writer=_writer_fact("openai")), cfg, snap, NOW_ISO)
+        self.assertIsNone(r2.get("placement"), r2)
+        self.assertEqual(r2.get("reason"), "two_reviewer_families_unavailable", r2)
         p = route.route(_normal_node("diagnose"), cfg, snap, NOW_ISO)
         self.assertEqual(p.get("placement"), "local", p)
         self.assertIn(policy.PLACEMENT_DENIED_BY_POLICY_REASON, {row["reason"] for row in w["excluded"]})

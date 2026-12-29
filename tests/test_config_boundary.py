@@ -23,7 +23,7 @@ class CommittedExamplesTest(unittest.TestCase):
             "lanes.json": "34287146a8910bdde50486f9ffd2db26acf2ac7b548a7a29c3f770676c03ebcc",
             "limits.json": "f157eb371e6b8746b5e181245fd353af76f8f34d37a1a000de41c1fbe854f863",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
-            "routing.json": "61af6e501541ccb7475785ca18797dfeb1ca3f446e4e8742f04dc644d4fd7882",
+            "routing.json": "1df86e686ca408255871056adc6f5f4bbc67f1c3f2f2ec3bcdbeb8b3c5d9f68a",
         }
         self.assertEqual({p.name for p in EXAMPLES.glob("*.json")}, expected.keys())
         for name, digest in expected.items():
@@ -47,7 +47,7 @@ class CommittedExamplesTest(unittest.TestCase):
         # both a paid account registration and trusted subscription members.
         self.assertTrue(validate(routing, ROUTING))
         self.assertLessEqual(routing.keys(), {
-            "disabled_models", "agent_placement_bans", "groups", "group_sources",
+            "disabled_models", "agent_placement_bans", "native_cloud_local_ban", "groups", "group_sources",
             "group_members", "account_windows", "ratings", "paid_accounts",
             "tier_table", "paid_allow", "model_family",
         })

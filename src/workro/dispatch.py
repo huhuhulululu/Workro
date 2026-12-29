@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
+from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, orca_probe, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
 from . import host_busy, host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
@@ -985,6 +985,137 @@ def _mark_legal_with_free_seat(result: Mapping[str, Any], lane: str, model: Any)
     return {**result, "excluded": rows}
 
 
+def _load_dispatch_native_cloud_local_ban() -> Tuple[Optional[Dict[str, FrozenSet[str]]], Optional[str]]:
+    routing, cfg_err = _policy_doc("routing.json")
+    if cfg_err is not None:
+        if isinstance(cfg_err, policy.ConfigFileError) and cfg_err.kind == "missing":
+            return dict(route.DEFAULT_NATIVE_CLOUD_LOCAL_BAN), None
+        return None, "invalid_config"
+    ban_map, ban_err = route.parse_native_cloud_local_ban(routing, default_when_missing=True)
+    if ban_err is not None:
+        return None, ban_err
+    return ban_map, None
+
+
+def _resolve_local_launch_identity(
+    node_type: str,
+    declared_agent: str,
+    lane_cfg: Any,
+    local_cfg: Any,
+    *,
+    validated: Optional[exec_local.DispatchRecord] = None,
+) -> Tuple[Optional[Tuple[Any, ...]], Tuple[Any, ...], Optional[str]]:
+    if node_type in _NON_REPO_NODE_TYPES:
+        agents = (declared_agent, lane_cfg.agent, lane_cfg.orca_agent)
+        identity = (lane_cfg.lane_id, lane_cfg.agent, lane_cfg.orca_agent, local_cfg.non_repo_entry)
+        return identity, agents, None
+    if validated is not None:
+        try:
+            orca_agent = exec_local._resolve_orca_agent(validated, lane_cfg, local_cfg)
+        except exec_local.ExecLocalError as exc:
+            return None, (declared_agent, lane_cfg.agent, lane_cfg.orca_agent), exc.code
+    else:
+        orca_agent = lane_cfg.orca_agent
+        if orca_agent is None:
+            orca_agent = local_cfg.agents.get(declared_agent)
+        if orca_agent is None and orca_probe.is_valid_orca_agent(declared_agent):
+            orca_agent = declared_agent
+        if not orca_probe.is_valid_orca_agent(orca_agent):
+            return None, (declared_agent, lane_cfg.agent, lane_cfg.orca_agent), "agent_unconfigured"
+    agents = (declared_agent, lane_cfg.agent, lane_cfg.orca_agent, orca_agent)
+    identity = (lane_cfg.lane_id, lane_cfg.agent, lane_cfg.orca_agent, orca_agent, local_cfg.orca_cmd)
+    return identity, agents, None
+
+
+def _check_local_native_cloud_policy(
+    *,
+    cur: Mapping[str, Any],
+    ledger: Ledger,
+    handover_record_loader: Callable[[Mapping[str, Any], str], Dict[str, Any]],
+    node_type: str,
+    declared_agent: str,
+    lane_cfg: Any,
+    local_cfg: Any,
+    validated: Optional[exec_local.DispatchRecord] = None,
+    expected_identity: Optional[Tuple[Any, ...]] = None,
+    cur_record: Any = None,
+    merged_policy: Any = None,
+    dl_err: Optional[str] = None,
+    has_resolved_data_level: bool = False,
+) -> Tuple[Optional[Tuple[Any, ...]], Optional[str]]:
+    from . import cli
+
+    ban_map, ban_err = _load_dispatch_native_cloud_local_ban()
+    if ban_err is not None or ban_map is None:
+        return None, ban_err or "invalid_config"
+    if not has_resolved_data_level:
+        try:
+            cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
+        except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
+            cur_record = None
+            dl_err = "malformed_handover_record"
+            merged_policy = None
+        else:
+            _, dl_err, merged_policy = cli.resolve_node_effective_data_level(
+                cur["node"], cur_record, cur["handover"], None, cur["events"],
+                ledger.state_dir, cur["scheduler"].nodes,
+            )
+    cur_node = cur["node"]
+    wk_err, node_work_kinds = route._validate_work_kinds(cur_node)
+    bad_data_level = (
+        isinstance(cur_node, Mapping)
+        and "data_level" in cur_node
+        and cur_node["data_level"] not in ("normal", "local_only")
+    )
+    verified_local_only = (
+        dl_err is None
+        and not bad_data_level
+        and cur_record is not None
+        and cli.resolve_trusted_local_only_necessity(
+            cur_node, cur_record, cur["handover"], None, cur["events"],
+            ledger.state_dir, cur["scheduler"].nodes, merged_policy,
+        )
+    )
+    trusted_host_verify = (
+        dl_err is None
+        and not bad_data_level
+        and wk_err is None
+        and ("host_verify" in node_work_kinds)
+    )
+    identity: Optional[Tuple[Any, ...]] = None
+    id_err: Optional[str] = None
+    agents_to_check: List[Any] = [declared_agent]
+    if lane_cfg is not None and local_cfg is not None:
+        identity, resolved_agents, id_err = _resolve_local_launch_identity(
+            node_type, declared_agent, lane_cfg, local_cfg, validated=validated,
+        )
+        agents_to_check.extend(resolved_agents)
+    else:
+        if lane_cfg is not None:
+            agents_to_check.extend((lane_cfg.agent, lane_cfg.orca_agent))
+        if local_cfg is not None and node_type not in _NON_REPO_NODE_TYPES:
+            agents_to_check.append(local_cfg.agents.get(declared_agent))
+    if expected_identity is not None:
+        agents_to_check.extend((expected_identity[1], expected_identity[2]))
+        if node_type not in _NON_REPO_NODE_TYPES and len(expected_identity) >= 4:
+            agents_to_check.append(expected_identity[3])
+    for agent_candidate in agents_to_check:
+        if agent_candidate is not None and route.native_cloud_local_ban_applies(
+            ban_map,
+            placement="local",
+            node_type=node_type,
+            declared_agent=agent_candidate,
+            verified_local_only=verified_local_only,
+            trusted_host_verify=trusted_host_verify,
+        ):
+            return None, route.NATIVE_CLOUD_LOCAL_BAN_REASON
+    if id_err is not None:
+        return None, id_err
+    if expected_identity is not None and identity != expected_identity:
+        return None, "launch_identity_changed"
+    return identity, None
+
+
 def route_after_dispatch_failures(
     router: Callable[..., Dict[str, Any]],
     node: Mapping[str, Any],
@@ -999,10 +1130,13 @@ def route_after_dispatch_failures(
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
     placement_constraint: Optional[str] = None,
+    trusted_local_only: Optional[bool] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
     extra: Dict[str, Any] = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
+    if trusted_local_only is not None:
+        extra["trusted_local_only"] = trusted_local_only
     by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
     refused_again: set[str] = set()
@@ -1844,6 +1978,28 @@ def dispatch_node(
                                           seats=vm_seats, driver_slot=driver_slot)
         if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
         if target_placement == "local" and node_type in ("implement", "review"):
+            pre_lane_cfg = None
+            pre_local_cfg = None
+            pre_env_err: Optional[str] = None
+            try:
+                lanes_map = exec_local.load_lanes_config()
+                pre_lane_cfg = lanes_map.get(exec_lane)
+            except exec_local.ExecLocalError as exc:
+                pre_env_err = exc.code
+            try:
+                pre_local_cfg = exec_local.load_local_exec_config()
+            except exec_local.ExecLocalError as exc:
+                if pre_env_err is None:
+                    pre_env_err = exc.code
+            _, pre_ban_err = _check_local_native_cloud_policy(
+                cur=ctx, ledger=ledger, handover_record_loader=handover_record_loader,
+                node_type=node_type, declared_agent=consumed["agent"],
+                lane_cfg=pre_lane_cfg, local_cfg=pre_local_cfg,
+            )
+            if pre_ban_err is not None:
+                return _refuse_dispatch(pre_ban_err)
+            if pre_env_err is not None and (base_sha or node.get("base_sha")):
+                return _refuse_dispatch(pre_env_err)
             reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
                                                   ledger.state_dir, adapt_command_runner(runner))
             if reason: return _refuse_dispatch(reason)
@@ -1900,14 +2056,15 @@ def dispatch_node(
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
     tightest_data_level: List[Optional[str]] = [None]
+    cached_launch_identity: List[Optional[Tuple[Any, ...]]] = [None]
 
-    def _check_dispatch_data_level(cur: Mapping[str, Any]) -> Optional[str]:
+    def _resolve_dispatch_data_level(cur: Mapping[str, Any]) -> Tuple[Optional[str], Any, Any]:
         from . import cli
 
         try:
             cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
         except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
-            return "malformed_handover_record"
+            return "malformed_handover_record", None, None
         eff_level, dl_err, merged_policy = cli.resolve_node_effective_data_level(
             cur["node"], cur_record, cur["handover"], None, cur["events"],
             ledger.state_dir, cur["scheduler"].nodes,
@@ -1918,11 +2075,11 @@ def dispatch_node(
                 else policy._stricter_data_level(tightest_data_level[0], eff_level)
             )
         if dl_err is not None:
-            return dl_err
+            return dl_err, cur_record, merged_policy
         if tightest_data_level[0] == policy.NO_MODEL_LEVEL:
-            return policy.DATA_LEVEL_NO_MODEL_REASON
+            return policy.DATA_LEVEL_NO_MODEL_REASON, cur_record, merged_policy
         if tightest_data_level[0] == "local_only" and target_placement != "local":
-            return "data_level_local_only"
+            return "data_level_local_only", cur_record, merged_policy
         if target_placement != "local" and merged_policy is not None:
             repos_to_check = []
             own_repo = (cur["node"].get("repo") if isinstance(cur["node"], Mapping) else None) or (
@@ -1935,8 +2092,11 @@ def dispatch_node(
                     repos_to_check.append(wrepo)
             for check_repo in repos_to_check:
                 if target_placement in policy.policy_denied_placements(check_repo, merged_policy):
-                    return policy.PLACEMENT_DENIED_BY_POLICY_REASON
-        return None
+                    return policy.PLACEMENT_DENIED_BY_POLICY_REASON, cur_record, merged_policy
+        return None, cur_record, merged_policy
+
+    def _check_dispatch_data_level(cur: Mapping[str, Any]) -> Optional[str]:
+        return _resolve_dispatch_data_level(cur)[0]
 
     def _recheck_under_lock() -> Optional[str]:
         _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
@@ -1948,7 +2108,24 @@ def dispatch_node(
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
-        if dl_recheck_err := _check_dispatch_data_level(cur): return dl_recheck_err
+        dl_recheck_err, cur_record, merged_policy = _resolve_dispatch_data_level(cur)
+        if dl_recheck_err is not None: return dl_recheck_err
+        if target_placement == "local":
+            fresh_lane_cfg, fresh_local_cfg, _, _, fresh_env_err = exec_local.resolve_dispatch_environment(
+                validated, exec_config=None, require_limits=True,
+            )
+            if fresh_env_err is not None or fresh_lane_cfg is None or fresh_local_cfg is None:
+                return fresh_env_err or "invalid_config"
+            _, ban_recheck_err = _check_local_native_cloud_policy(
+                cur=cur, ledger=ledger, handover_record_loader=handover_record_loader,
+                node_type=node_type, declared_agent=consumed["agent"],
+                lane_cfg=fresh_lane_cfg, local_cfg=fresh_local_cfg,
+                validated=validated, expected_identity=cached_launch_identity[0],
+                cur_record=cur_record, merged_policy=merged_policy,
+                dl_err=None, has_resolved_data_level=True,
+            )
+            if ban_recheck_err is not None:
+                return ban_recheck_err
         fresh_cap, fresh_plane_caps, fresh_placement_caps, fresh_lane_caps, fresh_host_mapped, fresh_cap_err = _load_inflight_cap_bundle()
         if (fresh_cap_err is not None or fresh_cap is None or fresh_plane_caps is None
                 or fresh_placement_caps is None or fresh_lane_caps is None or fresh_host_mapped is None):
@@ -1972,14 +2149,28 @@ def dispatch_node(
         cloud_review = False
         lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
         if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")
+        pre_dl_err, pre_record, pre_merged_policy = _resolve_dispatch_data_level(ctx)
+        if pre_dl_err is not None:
+            return _refuse_dispatch(pre_dl_err)
+        bound_identity, ban_err = _check_local_native_cloud_policy(
+            cur=ctx, ledger=ledger, handover_record_loader=handover_record_loader,
+            node_type=node_type, declared_agent=consumed["agent"],
+            lane_cfg=lane_cfg, local_cfg=local_cfg, validated=validated,
+            cur_record=pre_record, merged_policy=pre_merged_policy,
+            dl_err=None, has_resolved_data_level=True,
+        )
+        if ban_err is not None:
+            return _refuse_dispatch(ban_err)
+        cached_launch_identity[0] = bound_identity
         exec_kwargs: Dict[str, Any] = {
             "ledger": ledger, "runner": cmd_runner, "exec_config": local_cfg,
             "lanes_config": {lane_cfg.lane_id: lane_cfg}, "allowed_models_by_agent": allowed_models,
             "now": now, "pre_submit_check": _recheck_under_lock,
             **({"timeout_s": float(timeout_s)} if timeout_s is not None else {}),
         }
-    if pre_dl_err := _check_dispatch_data_level(ctx):
-        return _refuse_dispatch(pre_dl_err)
+    if target_placement != "local":
+        if pre_dl_err := _check_dispatch_data_level(ctx):
+            return _refuse_dispatch(pre_dl_err)
     with ExitStack() as locks:
         locks.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)

@@ -203,6 +203,8 @@ def materialize_e2e_operator(
     cap_script=None,
     cap_body=None,
 ):
+    if isinstance(routing, dict) and "native_cloud_local_ban" not in routing:
+        routing = {**routing, "native_cloud_local_ban": {"cursor": ["replay"]}}
     legacy, repo_pol = policy_docs(repo_key)
     write_json_docs(cfg_dir, {
         "routing.json": routing,

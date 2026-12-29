@@ -220,9 +220,11 @@ def _finding_kind(message: str, exc: BaseException) -> str:
     return "plan_check"
 
 
-def _derive_split_data_level(repo: str, *, used_path: bool = False) -> tuple[str, Dict[str, Any]]:
+def _derive_split_data_level(
+    repo: str, *, used_path: bool = False, config_dir: Optional[os.PathLike[str] | str] = None,
+) -> tuple[str, Dict[str, Any]]:
     """Derive split's effective data level from operator repo policy before routing or decompose."""
-    merged, err_reason, err_msg = policy.load_repo_policy_checked()
+    merged, err_reason, err_msg = policy.load_repo_policy_checked(config_dir=config_dir)
     if merged is None:
         raise SplitRefused(err_reason or policy.POLICY_UNREADABLE_REASON, err_msg or "repo policy unreadable")
     pdec = policy.classify_repo_policy(repo, merged)
@@ -529,10 +531,16 @@ def split_goal(
     if isinstance(getattr(route_fn, "_policy_ref", None), list):
         route_fn._policy_ref[:] = [merged_policy]
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
-    decision = route_decompose(route_fn, node)
+    decision: Optional[Dict[str, Any]] = None
+    recover_fn = getattr(reply_source, "recover_existing", None)
     for attempt in (1, 2):
         try:
-            plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+            recovered, raw_reply = recover_fn(brief, dict(node)) if callable(recover_fn) else (False, None)
+            if not recovered:
+                if decision is None:
+                    decision = route_decompose(route_fn, node)
+                raw_reply = reply_source(brief, dict(node), dict(decision))
+            plan = parse_plan_reply(raw_reply)
         except SplitRefused as exc:
             if exc.kind != "invalid_plan_reply" or attempt == 2:
                 raise
