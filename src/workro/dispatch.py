@@ -997,6 +997,20 @@ def _load_dispatch_native_cloud_local_ban() -> Tuple[Optional[Dict[str, FrozenSe
     return ban_map, None
 
 
+def _local_launch_configs(lane):
+    """Read both identities even when the dispatch no longer matches its lane."""
+    lane_cfg = local_cfg = error = None
+    try:
+        lane_cfg = exec_local.load_lanes_config().get(lane)
+    except exec_local.ExecLocalError as exc:
+        error = exc.code
+    try:
+        local_cfg = exec_local.load_local_exec_config()
+    except exec_local.ExecLocalError as exc:
+        error = error or exc.code
+    return lane_cfg, local_cfg, error
+
+
 def _resolve_local_launch_identity(
     node_type: str,
     declared_agent: str,
@@ -1977,20 +1991,10 @@ def dispatch_node(
                                           load_record=handover_record_loader, timeout_s=timeout_s, now=now, unlock=vm_lock.close,
                                           seats=vm_seats, driver_slot=driver_slot)
         if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
-        if target_placement == "local" and node_type in ("implement", "review"):
-            pre_lane_cfg = None
-            pre_local_cfg = None
-            pre_env_err: Optional[str] = None
-            try:
-                lanes_map = exec_local.load_lanes_config()
-                pre_lane_cfg = lanes_map.get(exec_lane)
-            except exec_local.ExecLocalError as exc:
-                pre_env_err = exc.code
-            try:
-                pre_local_cfg = exec_local.load_local_exec_config()
-            except exec_local.ExecLocalError as exc:
-                if pre_env_err is None:
-                    pre_env_err = exc.code
+        if target_placement == "local":
+            # Check non-repo launches here too, before model loading can mask
+            # a missing or malformed routing policy.
+            pre_lane_cfg, pre_local_cfg, pre_env_err = _local_launch_configs(exec_lane)
             _, pre_ban_err = _check_local_native_cloud_policy(
                 cur=ctx, ledger=ledger, handover_record_loader=handover_record_loader,
                 node_type=node_type, declared_agent=consumed["agent"],
@@ -1998,6 +2002,7 @@ def dispatch_node(
             )
             if pre_ban_err is not None:
                 return _refuse_dispatch(pre_ban_err)
+        if target_placement == "local" and node_type in ("implement", "review"):
             if pre_env_err is not None and (base_sha or node.get("base_sha")):
                 return _refuse_dispatch(pre_env_err)
             reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
@@ -2098,9 +2103,26 @@ def dispatch_node(
     def _check_dispatch_data_level(cur: Mapping[str, Any]) -> Optional[str]:
         return _resolve_dispatch_data_level(cur)[0]
 
+    def _checked_local_environment(cur, cur_record, merged_policy, *, exec_config=None, expected_identity=None):
+        lane, local, _, _, env_err = exec_local.resolve_dispatch_environment(
+            validated, exec_config=exec_config, require_limits=True,
+        )
+        # Binding errors can themselves indicate drift. The resolver
+        # discards the lane on contradiction, so recover it for the ban
+        # check only. Never dispatch through a failed environment check.
+        if env_err == "contradictory_lane_agent":
+            lane, local, _ = _local_launch_configs(exec_lane)
+        if lane is None or local is None:
+            return None, None, None, env_err or "invalid_config"
+        identity, ban_err = _check_local_native_cloud_policy(
+            cur=cur, ledger=ledger, handover_record_loader=handover_record_loader,
+            node_type=node_type, declared_agent=consumed["agent"],
+            lane_cfg=lane, local_cfg=local, validated=validated, expected_identity=expected_identity,
+            cur_record=cur_record, merged_policy=merged_policy, has_resolved_data_level=True,
+        )
+        return lane, local, identity, ban_err or env_err
+
     def _recheck_under_lock() -> Optional[str]:
-        _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
-        if config_err: return config_err
         cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)
         if cur_err or cur is None: return cur_err or "unknown_node"
         st = cur["state"]
@@ -2111,21 +2133,13 @@ def dispatch_node(
         dl_recheck_err, cur_record, merged_policy = _resolve_dispatch_data_level(cur)
         if dl_recheck_err is not None: return dl_recheck_err
         if target_placement == "local":
-            fresh_lane_cfg, fresh_local_cfg, _, _, fresh_env_err = exec_local.resolve_dispatch_environment(
-                validated, exec_config=None, require_limits=True,
+            _, _, _, env_err = _checked_local_environment(
+                cur, cur_record, merged_policy, expected_identity=cached_launch_identity[0],
             )
-            if fresh_env_err is not None or fresh_lane_cfg is None or fresh_local_cfg is None:
-                return fresh_env_err or "invalid_config"
-            _, ban_recheck_err = _check_local_native_cloud_policy(
-                cur=cur, ledger=ledger, handover_record_loader=handover_record_loader,
-                node_type=node_type, declared_agent=consumed["agent"],
-                lane_cfg=fresh_lane_cfg, local_cfg=fresh_local_cfg,
-                validated=validated, expected_identity=cached_launch_identity[0],
-                cur_record=cur_record, merged_policy=merged_policy,
-                dl_err=None, has_resolved_data_level=True,
-            )
-            if ban_recheck_err is not None:
-                return ban_recheck_err
+            if env_err is not None:
+                return env_err
+        _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
+        if config_err: return config_err
         fresh_cap, fresh_plane_caps, fresh_placement_caps, fresh_lane_caps, fresh_host_mapped, fresh_cap_err = _load_inflight_cap_bundle()
         if (fresh_cap_err is not None or fresh_cap is None or fresh_plane_caps is None
                 or fresh_placement_caps is None or fresh_lane_caps is None or fresh_host_mapped is None):
@@ -2147,20 +2161,14 @@ def dispatch_node(
         exec_fn = cursor_cloud.execute_cursor_cloud if cloud_placement else remote_dispatch.execute_remote
     elif target_placement == "local":
         cloud_review = False
-        lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
-        if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")
         pre_dl_err, pre_record, pre_merged_policy = _resolve_dispatch_data_level(ctx)
         if pre_dl_err is not None:
             return _refuse_dispatch(pre_dl_err)
-        bound_identity, ban_err = _check_local_native_cloud_policy(
-            cur=ctx, ledger=ledger, handover_record_loader=handover_record_loader,
-            node_type=node_type, declared_agent=consumed["agent"],
-            lane_cfg=lane_cfg, local_cfg=local_cfg, validated=validated,
-            cur_record=pre_record, merged_policy=pre_merged_policy,
-            dl_err=None, has_resolved_data_level=True,
+        lane_cfg, local_cfg, bound_identity, env_err = _checked_local_environment(
+            ctx, pre_record, pre_merged_policy, exec_config=cfg,
         )
-        if ban_err is not None:
-            return _refuse_dispatch(ban_err)
+        if env_err is not None:
+            return _refuse_dispatch(env_err)
         cached_launch_identity[0] = bound_identity
         exec_kwargs: Dict[str, Any] = {
             "ledger": ledger, "runner": cmd_runner, "exec_config": local_cfg,

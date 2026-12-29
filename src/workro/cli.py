@@ -575,10 +575,30 @@ def _writer_repos_for_review(node, handover_record, binding, events, state_dir):
     return repos
 
 
-def _explicit_handover_local_only(record, event):
+def _explicit_handover_local_only(record, event, events, state_dir):
     rec_level = record.get("data_level") if isinstance(record, Mapping) else None
     ev_level = event.get("data_level") if isinstance(event, Mapping) else None
-    return rec_level == "local_only" or ev_level == "local_only"
+    if rec_level != "local_only" and ev_level != "local_only":
+        return False
+    # workro-run persists the strictest effective level, not its CLI input.
+    # Only a normal policy at intake distinguishes a task declaration from
+    # policy tightening. Old driver records without provenance stay restricted.
+    if _has_workro_run_approval(record):
+        return record.get("intake_policy_provenance") == "trusted_normal"
+    # Automatic reviews copy the driver's effective level. Do not let a
+    # copied restriction authorize either the review or a later writer retry.
+    if isinstance(record, Mapping) and record.get("kind") == "review":
+        writer = record.get("writer_node")
+        own_repo = event.get("repo") if isinstance(event, Mapping) else None
+        source = _find_handover(events, writer["id"]) if isinstance(writer, dict) and writer.get("id") else None
+        if source and source.get("repo") == own_repo:
+            try:
+                original = _handover_record(source, state_dir)
+            except (OSError, ValueError, KeyError, TypeError, GraphError):
+                return False
+            if _has_workro_run_approval(original) and _effective_handover_data_level(original, source) == "local_only":
+                return original.get("intake_policy_provenance") == "trusted_normal"
+    return True
 
 
 def _explicit_node_local_only(raw_node):
@@ -593,17 +613,21 @@ def _explicit_node_local_only(raw_node):
 def _explicit_sibling_review_local_only(events, state_dir, writer_node_id):
     if not validate(writer_node_id, TEXT):
         return False
+    bound_reviews = {
+        ev.get("node") for ev in events
+        if ev.get("type") == "graph_accepted" and ev.get("writer_node_id") == writer_node_id
+    }
     for ev in events:
-        if ev.get("type") != "handover":
+        if ev.get("type") != "handover" or ev.get("node") not in bound_reviews:
             continue
         try:
             rec = _handover_record(ev, state_dir)
         except (OSError, ValueError, KeyError, TypeError, GraphError):
             continue
-        writer_node = rec.get("writer_node") if isinstance(rec, Mapping) else None
-        if isinstance(writer_node, Mapping) and writer_node.get("id") == writer_node_id:
-            if _explicit_handover_local_only(rec, ev):
-                return True
+        writer_node = rec.get("writer_node")
+        if (rec.get("kind") == "review" and isinstance(writer_node, Mapping)
+                and writer_node.get("id") == writer_node_id and _explicit_handover_local_only(rec, ev, events, state_dir)):
+            return True
     return False
 
 
@@ -639,7 +663,12 @@ def resolve_trusted_local_only_necessity(
     if policy_authorized_local_only:
         return True
 
-    if _explicit_handover_local_only(handover_record, target_handover) or _explicit_node_local_only(node):
+    # For a single-node handover, _nodes_from_handover synthesizes data
+    # from the effective level. Only draft nodes supply their own raw data.
+    if (_explicit_handover_local_only(handover_record, target_handover, events, state_dir)
+            or node.get("data_level") == "local_only"
+            or (isinstance(handover_record, Mapping) and "draft_split" in handover_record
+                and _explicit_node_local_only(node))):
         return True
 
     node_type = node.get("type") if isinstance(node, Mapping) else None
@@ -682,7 +711,7 @@ def resolve_trusted_local_only_necessity(
                         matched = event.get("node") == writer_node_id
                     if not matched:
                         continue
-                    if _explicit_handover_local_only(wrec, event):
+                    if _explicit_handover_local_only(wrec, event, events, state_dir):
                         return True
                     if any(
                         acc.get("type") == "graph_accepted"
@@ -2764,7 +2793,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             if record["kind"] == "implement" and "source" in record and not validate(record["source"], HANDOVER["optional"]["source"]):
                 raise ValueError("invalid implement provenance")
             persisted = {"item_ref": record["item_ref"], "kind": record["kind"], "acceptance": record["acceptance"], "data_level": record["data_level"]}
-            if record["kind"] == "implement": persisted["source"] = record.get("source", {})
+            if record["kind"] == "implement":
+                persisted["source"] = record.get("source", {})
+                if record["data_level"] == "local_only" and _has_workro_run_approval(record):
+                    merged, _, _ = workro_policy.load_repo_policy_checked()
+                    decision = workro_policy.classify_repo_policy(record["repo"], merged)
+                    persisted["intake_policy_provenance"] = decision.provenance
             _copy_present(persisted, record, ("writer", "writer_node", "owned_files", "required_checks", "stages", "stage", "base_sha", "review_role", "est_lines", "observed_work_kinds", "observed_est_lines"))
             split_raw = None
             split_digest = None

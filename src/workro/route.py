@@ -25,23 +25,18 @@ from .scheduler import _resolve_claimed_and_model
 from .types import STANDARD_ACCOUNT_WINDOW_KEYS, VALID_FAMILIES, blocked, parse_qualified_launch_model, strict_reading_token, valid_launch_model
 from .readings import (REMOTE_LOAD_HOST, _finite_remote_load_number, parse_local_load_limits,
                        parse_placement_exec_hosts, parse_remote_load_limits, restrict_lane_accounts)
-from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, LOCAL_BAN_ROLES, WORK_KINDS,
+from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, NATIVE_CLOUD_LOCAL_BAN, WORK_KINDS,
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
                      LEGACY_POLICY, EFFORT, INTEGER, TEXT, unique_object)
 
 NATIVE_CLOUD_LOCAL_BAN_REASON = "native_cloud_local_ban"
 INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON = "invalid_native_cloud_local_ban"
-_DEFAULT_LOCAL_BAN_ROLES = frozenset({"implement", "review", "diagnose"})
-DEFAULT_NATIVE_CLOUD_LOCAL_BAN = {
-    "claude": _DEFAULT_LOCAL_BAN_ROLES,
-    "cursor": _DEFAULT_LOCAL_BAN_ROLES,
-    "agy": _DEFAULT_LOCAL_BAN_ROLES,
-}
 DEFAULT_NATIVE_CLOUD_LOCAL_BAN_CONFIG = {
-    "claude": ["implement", "review", "diagnose"],
-    "cursor": ["implement", "review", "diagnose"],
-    "agy": ["implement", "review", "diagnose"],
+    agent: ["implement", "review", "diagnose"] for agent in ("claude", "cursor", "agy")
+}
+DEFAULT_NATIVE_CLOUD_LOCAL_BAN = {
+    agent: frozenset(roles) for agent, roles in DEFAULT_NATIVE_CLOUD_LOCAL_BAN_CONFIG.items()
 }
 _NATIVE_CLOUD_BAN_AGENTS = frozenset({"claude", "cursor", "agy", "codex", "grok"})
 
@@ -61,21 +56,14 @@ def parse_native_cloud_local_ban(routing, *, default_when_missing=True):
             return dict(DEFAULT_NATIVE_CLOUD_LOCAL_BAN), None
         return {}, None
     raw = routing["native_cloud_local_ban"]
-    if type(raw) is not dict or not raw:
+    if not validate(raw, NATIVE_CLOUD_LOCAL_BAN):
         return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
     parsed = {}
     for raw_agent, raw_roles in raw.items():
         norm_agent = normalize_agent_for_local_ban(raw_agent)
-        if norm_agent is None or norm_agent not in _NATIVE_CLOUD_BAN_AGENTS or norm_agent in parsed:
+        if norm_agent not in _NATIVE_CLOUD_BAN_AGENTS or norm_agent in parsed:
             return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
-        if type(raw_roles) is not list or not raw_roles:
-            return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
-        roles = set()
-        for role in raw_roles:
-            if type(role) is not str or not role or role != role.strip() or role not in LOCAL_BAN_ROLES or role in roles:
-                return None, INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
-            roles.add(role)
-        parsed[norm_agent] = frozenset(roles)
+        parsed[norm_agent] = frozenset(raw_roles)
     return parsed, None
 
 

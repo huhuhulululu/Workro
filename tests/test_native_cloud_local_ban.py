@@ -363,18 +363,17 @@ class TestSchemaAndConfigValidation(unittest.TestCase):
             doc_report,
         )
 
-        # Using loaded config (from routing.json omitting native_cloud_local_ban) bans local agy/claude/cursor.
-        for agent, lid in (("agy", "agy-local"), ("claude", "claude-local"), ("cursor", "cursor-local")):
-            with self.subTest(agent=agent):
-                res = route.route(
-                    _make_node("implement"),
-                    loaded,
-                    _base_snapshot(),
-                    NOW_ISO,
-                    placement_constraint=lid,
-                )
-                self.assertIsNone(res.get("placement"), res)
-                self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(res, f"{lid}/"), res)
+        expected = {agent: frozenset(("implement", "review", "diagnose")) for agent in ("agy", "claude", "cursor")}
+        with mock.patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.cfg_dir)}):
+            self.assertEqual(dispatch._load_dispatch_native_cloud_local_ban(), (expected, None))
+        self.assertEqual(split_worker._load_split_ban_map(self.cfg_dir), expected)
+        for agent, roles in expected.items():
+            lid = f"{agent}-local"
+            for role in roles:
+                with self.subTest(agent=agent, role=role):
+                    res = route.route(_make_node(role), loaded, _base_snapshot(), NOW_ISO, placement_constraint=lid)
+                    self.assertIsNone(res.get("placement"), res)
+                    self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(res, f"{lid}/"), res)
 
     def test_schema_and_all_entrypoints_reject_invalid_native_cloud_local_ban(self) -> None:
         schema_invalid = [
@@ -387,6 +386,7 @@ class TestSchemaAndConfigValidation(unittest.TestCase):
             ("unknown_role", {"agy": ["bogus_role"]}),
             ("duplicate_role", {"agy": ["implement", "implement"]}),
             ("unknown_agent", {"unknown_agent": ["implement"]}),
+            ("uppercase_key", {"AGY": ["implement"]}),
         ]
         parser_only_invalid = [
             ("alias_collision", {"agy": ["implement"], "antigravity": ["review"]}),
@@ -515,11 +515,28 @@ class TestNecessityMatrixRouting(unittest.TestCase):
         self.assertIsNone(b_res.get("placement"), b_res)
         self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(b_res, "agy-local/"), b_res)
 
-        # High-risk dual-blind + last_resort.
+        # High-risk dual-blind.
         hr_node = _make_node("review", risk="high")
         hr_res = route.route(hr_node, cfg, _base_snapshot(), NOW_ISO, allow_single_seat_last_resort=True)
         self.assertIsNone(hr_res.get("placement"), hr_res)
         self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(hr_res, "claude-local/"), hr_res)
+
+        # Force a real retry with only the last-resort rating eligible. The
+        # projected egress restriction must not mask an explicit False on retry.
+        fallback = copy.deepcopy(cfg)
+        fallback["routing"]["ratings"] = [r for r in routing["ratings"] if r.get("last_resort")]
+        retry_node = dict(hr_node, data_level="local_only")
+        retry_options = dict(required_reviewer_families=1, allow_single_seat_last_resort=True)
+        with mock.patch.object(route, "_route_core", wraps=route._route_core) as core:
+            refused = route.route(retry_node, fallback, _base_snapshot(), NOW_ISO,
+                                  trusted_local_only=False, **retry_options)
+        self.assertEqual(refused.get("reason"), "no_legal_candidate", refused)
+        self.assertEqual([c.kwargs.get("_last_resort", False) for c in core.call_args_list], [False, True])
+        self.assertIs(core.call_args.kwargs["trusted_local_only"], False)
+        allowed = route.route(retry_node, fallback, _base_snapshot(), NOW_ISO,
+                              trusted_local_only=True, **retry_options)
+        self.assertEqual(allowed.get("lane_id"), "claude-local", allowed)
+        self.assertIs(allowed.get("last_resort"), True, allowed)
 
         # Cloud paused / exhausted does not spill to local native-cloud.
         cloud_and_local = _base_lanes()
@@ -774,6 +791,9 @@ class TestProvenanceAndCrossRepoAgreement(CliFlowMixin, unittest.TestCase):
             ("normal_x_normal", {REPO_A: normal, REPO_B: normal}, {REPO_A: normal, REPO_B: normal}, "normal", "normal", False),
             ("trusted_lo_writer_repo", {REPO_A: local_only_entry, REPO_B: normal}, {REPO_A: local_only_entry, REPO_B: normal}, "normal", "normal", True),
             ("explicit_lo_writer_ho", {REPO_A: normal, REPO_B: normal}, {REPO_A: normal, REPO_B: normal}, "local_only", "normal", True),
+            ("explicit_lo_review_ho", {REPO_A: normal, REPO_B: normal}, {REPO_A: normal, REPO_B: normal}, "normal", "local_only", True),
+            ("bad_writer_explicit_review", {REPO_A: bad_dp, REPO_B: normal}, {REPO_A: normal, REPO_B: normal}, "normal", "local_only", False),
+            ("bad_review_explicit_writer", {REPO_A: normal, REPO_B: bad_dp}, {REPO_A: normal, REPO_B: normal}, "local_only", "normal", False),
         ]
 
         for tag, w_repos, l_repos, w_lv, r_lv, expect_allowed in cases:
@@ -1005,12 +1025,63 @@ class TestDispatchRevalidationAndLaunchIdentity(CliFlowMixin, unittest.TestCase)
         self.assertEqual((rc2, res2["dispatched"], res2["reason"]), (1, False, route.NATIVE_CLOUD_LOCAL_BAN_REASON))
         mock_prep2.assert_not_called()
 
+    def test_driver_review_copy_does_not_promote_an_old_restriction(self) -> None:
+        merged = _merged_policy({REPO_A: {"local_only": False}})
+        review = {"item_ref": "r", "kind": "review", "data_level": "local_only", "writer_node": {"id": "w"}}
+        for intake in (None, "defensive_downgrade", "trusted_normal"):
+            writer = {"item_ref": "w", "kind": "implement", "data_level": "local_only",
+                      "source": {"approval": "workro-run:driver"}}
+            if intake:
+                writer["intake_policy_provenance"] = intake
+            events = [{"type": "handover", "node": rec["item_ref"], "repo": REPO_A,
+                       "data_level": "local_only", "graph": json.dumps(rec)} for rec in (writer, review)]
+            events.append({"type": "graph_accepted", "node": "r", "writer_node_id": "w"})
+            for rec, ev in zip((writer, review), events):
+                with self.subTest(intake=intake, kind=rec["kind"]):
+                    node = {"type": rec["kind"], "id": ev["node"], "repo": REPO_A,
+                            "data": {"task_local_only": True}}
+                    authorized = cli.resolve_trusted_local_only_necessity(
+                        node, rec, ev, None, events, str(self.root), {}, merged,
+                    )
+                    self.assertEqual(authorized, intake == "trusted_normal")
+
+    def test_unrelated_diagnose_cannot_authorize_writer(self) -> None:
+        led, nid, spec, env = self._setup_node("unbound")
+        path = self.root / "unrelated.json"
+        path.write_text(json.dumps({
+            "item_ref": "unrelated", "repo": REPO_A, "kind": "diagnose",
+            "risk_tier": "normal", "handed_at": NOW_ISO, "acceptance": ["ok"],
+            "data_level": "local_only", "writer_node": {
+                "id": nid, "type": "implement", "risk": "normal", "actual_family": "google", "mainline": nid,
+            },
+        }))
+        snap = _base_snapshot()
+        snap["taken_at"] = datetime.now(timezone.utc).isoformat()
+        with mock.patch.dict(os.environ, env), mock.patch.object(readings, "snapshot", return_value=snap):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["intake-handover", str(path)]), 0)
+                self.assertEqual(cli.main(["plan", "unrelated"]), 0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = cli.main(["route", nid, "--placement", "agy-local"])
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("native_cloud_local_ban", _excluded_reasons(json.loads(out.getvalue()), "agy-local/"))
+            with mock.patch.object(exec_local, "prepare_local_base", side_effect=AssertionError("unexpected checkout")):
+                rc, result = dispatch.dispatch_node(
+                    ledger=led, node_id=nid, spec_file=str(spec),
+                    find_node_context=cli._find_node_context, handover_record_loader=cli._handover_record,
+                )
+            self.assertEqual((rc, result["reason"]), (1, "native_cloud_local_ban"))
+
     def test_mid_dispatch_drift_under_lock_refuses_before_submit(self) -> None:
         # Case A: mid-dispatch drift to banned orca_agent -> native_cloud_local_ban.
         # Case B: mid-dispatch drift of orca_cmd -> launch_identity_changed.
         for tag, mutate_kind, expected_reason in (
             ("drift-ban", "ban", route.NATIVE_CLOUD_LOCAL_BAN_REASON),
-            ("drift-id", "orca_cmd", "launch_identity_changed"),
+            ("drift-id", "agent", "launch_identity_changed"),
+            ("drift-cmd", "orca_cmd", "launch_identity_changed"),
+            ("drift-lane", "lane", route.NATIVE_CLOUD_LOCAL_BAN_REASON),
+            ("drift-other", "other", "launch_identity_changed"),
         ):
             with self.subTest(case=tag):
                 led, nid, spec, env = self._setup_node(
@@ -1025,10 +1096,15 @@ class TestDispatchRevalidationAndLaunchIdentity(CliFlowMixin, unittest.TestCase)
                     if calls[0] == 2:
                         le_path = self.config_dir / "local-exec.json"
                         doc = json.loads(le_path.read_text(encoding="utf-8"))
-                        if mutate_kind == "ban":
-                            doc["agents"]["codex"] = "antigravity"
+                        if mutate_kind in ("lane", "other"):
+                            le_path = self.config_dir / "lanes.json"
+                            doc = json.loads(le_path.read_text())
+                            lane = next(row for row in doc["lanes"] if row["id"] == "codex-local")
+                            lane["agent"] = "claude" if mutate_kind == "lane" else "grok"
+                        elif mutate_kind == "orca_cmd":
+                            doc["entries"]["orca_cmd"] = str(self.non_repo_bin_2)
                         else:
-                            doc["agents"]["codex"] = "grok"
+                            doc["agents"]["codex"] = "antigravity" if mutate_kind == "ban" else "grok"
                         le_path.write_text(json.dumps(doc), encoding="utf-8")
                     return real_resolve(*args, **kwargs)
 
@@ -1045,6 +1121,24 @@ class TestDispatchRevalidationAndLaunchIdentity(CliFlowMixin, unittest.TestCase)
                     )
                 self.assertEqual((rc, res["dispatched"], res["reason"]), (1, False, expected_reason), res)
                 mock_exec.assert_not_called()
+
+    def test_diagnose_checks_routing_before_model_loading(self) -> None:
+        lanes = _base_lanes()
+        next(row for row in lanes["lanes"] if row["id"] == "agy-local")["entry"] = str(self.non_repo_bin)
+        led, nid, spec, env = self._setup_node("routing", node_type="diagnose", lanes=lanes)
+        path = self.config_dir / "routing.json"
+        for contents, reason in ((None, "native_cloud_local_ban"), ("{", "invalid_config"),
+                                 ('{"native_cloud_local_ban":{}}', "invalid_native_cloud_local_ban")):
+            with self.subTest(routing=contents), mock.patch.dict(os.environ, env):
+                if contents is None:
+                    path.unlink()
+                else:
+                    path.write_text(contents)
+                rc, res = dispatch.dispatch_node(
+                    ledger=led, node_id=nid, spec_file=str(spec),
+                    find_node_context=cli._find_node_context, handover_record_loader=cli._handover_record,
+                )
+                self.assertEqual((rc, res["dispatched"], res["reason"]), (1, False, reason))
 
     def test_non_repo_local_entry_and_drift(self) -> None:
         # 1. codex diagnose succeeds cleanly WITHOUT calling _resolve_orca_agent (no Orca agent mapping needed).
@@ -1107,8 +1201,13 @@ class TestDispatchRevalidationAndLaunchIdentity(CliFlowMixin, unittest.TestCase)
                 self.assertEqual((rc_b, res_b["dispatched"], res_b["reason"]), (1, False, route.NATIVE_CLOUD_LOCAL_BAN_REASON))
 
         # 3. Mid-dispatch local_cfg.non_repo_entry drift refuses with launch_identity_changed.
+        for update_lane in (False, True):
+            with self.subTest(update_lane=update_lane):
+                self._assert_non_repo_drift(non_repo_lanes, le_no_agents, update_lane)
+
+    def _assert_non_repo_drift(self, non_repo_lanes, le_no_agents, update_lane):
         led_d, nid_d, spec_d, env_d = self._setup_node(
-            "nonrepo-drift", node_type="diagnose", route_lane="codex-local", route_agent="codex",
+            f"nonrepo-drift-{update_lane}", node_type="diagnose", route_lane="codex-local", route_agent="codex",
             route_model="gpt-6.2-sol", route_family="openai", route_account="acct-o1",
             lanes=non_repo_lanes, local_exec=le_no_agents,
         )
@@ -1122,6 +1221,8 @@ class TestDispatchRevalidationAndLaunchIdentity(CliFlowMixin, unittest.TestCase)
                 doc = json.loads(le_path.read_text(encoding="utf-8"))
                 doc["entries"]["local_non_repo"] = str(self.non_repo_bin_2)
                 le_path.write_text(json.dumps(doc), encoding="utf-8")
+                if not update_lane:
+                    return real_resolve(*args, **kwargs)
                 lanes_path = self.config_dir / "lanes.json"
                 ldoc = json.loads(lanes_path.read_text(encoding="utf-8"))
                 for row in ldoc["lanes"]:
@@ -1307,6 +1408,21 @@ class TestSplitWorkerAndRecovery(unittest.TestCase):
         self.assertEqual((len(self._starts()), self._seats()), (0, {}))
         le_path.write_text(json.dumps(le_orig), encoding="utf-8")
 
+        for tag, entry, legacy in (
+            ("missing", {"local_only": False}, {}),
+            ("invalid", {"local_only": False, "denied_placements": []}, {REPO_A: {"local_only": False}}),
+        ):
+            with self.subTest(defensive=tag):
+                _write_dual_policy(self.cfg, {REPO_A: entry}, {"repos": legacy})
+                g, out_d = self._goal(f"defensive-{tag}")
+                code, output, _ = self._run_split(g, out_d, route_fn=lambda _n: {
+                    "placement": "local", "lane_id": "agy-local", "agent": "agy",
+                    "model": "synth-model", "effort": "high",
+                })
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(output.splitlines()[-1])["kind"], "native_cloud_local_ban")
+                self.assertEqual((len(self._starts()), self._seats()), (0, {}))
+
         # Explicitly authorized local_only=True repo succeeds even with missing routing.json.
         write_synthetic_repo_policy(self.cfg, REPO_A, entry={"local_only": True, "repo_class": "local_only"})
         g_ok, out_ok = self._goal("lo-ok")
@@ -1447,8 +1563,13 @@ class TestRevertMustFail(unittest.TestCase):
         committed_routing = json.loads((REPO_ROOT / "config" / "routing.json").read_text(encoding="utf-8"))
         committed_lanes = json.loads((REPO_ROOT / "config" / "lanes.json").read_text(encoding="utf-8"))
         committed_limits = json.loads((REPO_ROOT / "config" / "limits.json").read_text(encoding="utf-8"))
+        self.assertEqual(committed_routing["native_cloud_local_ban"], {
+            agent: ["implement", "review", "diagnose"] for agent in ("agy", "claude", "cursor")
+        })
+        # The template has a Claude review rating but no local Claude lane.
+        committed_lanes["lanes"].append(next(l for l in _base_lanes()["lanes"] if l["id"] == "claude-local"))
         for lane in committed_lanes["lanes"]:
-            if lane["id"] == "agy-local":
+            if lane["id"] in ("agy-local", "cursor-local"):
                 lane["status"] = "live"
                 lane["key"] = "direct"
 
@@ -1466,6 +1587,12 @@ class TestRevertMustFail(unittest.TestCase):
         banned_res = route.route(node, cfg, snap, NOW_ISO, placement_constraint="agy-local")
         self.assertIsNone(banned_res.get("placement"), banned_res)
         self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(banned_res, "agy-local/"), banned_res)
+
+        for lane, role in (("cursor-local", "implement"), ("claude-local", "review")):
+            with self.subTest(lane=lane):
+                result = route.route(_make_node(role), cfg, snap, NOW_ISO, placement_constraint=lane)
+                self.assertIsNone(result.get("placement"), result)
+                self.assertIn("native_cloud_local_ban", _excluded_reasons(result, lane + "/"), result)
 
         # Negative control: with an explicit ban excluding agy, the exact same agy-local candidate is selected.
         relaxed_routing = {
