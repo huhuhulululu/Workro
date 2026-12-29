@@ -57,7 +57,6 @@ MAX_UI_BYTES = 4 * 1024 * 1024
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_JOURNAL_BYTES = 1024 * 1024
 LEDGER_TAIL_BYTES = 512 * 1024
-MAX_RUNS = 200
 MAX_RECENT_RUNS = 30
 MAX_ORCA_PAGES = 10
 REMOTE_BOT_TIMEOUT_S = 2.5
@@ -156,15 +155,17 @@ def safe_pr_url(value: Any) -> Optional[str]:
 
 def _item_pr_url(raw: Mapping[str, Any]) -> Optional[str]:
     links = raw.get("links")
-    if type(links) is list:
-        pr_entries = [entry for entry in links if type(entry) is dict and entry.get("kind") == "pr"]
-        if pr_entries:
-            ref = pr_entries[-1].get("ref")
-            match = _PR_REF_RE.fullmatch(ref) if type(ref) is str else None
-            if match is None or any(part in (".", "..") for part in match.group(1).split("/")):
-                return None
-            return safe_pr_url(f"https://github.com/{match.group(1)}/pull/{match.group(2)}")
-    return safe_pr_url(raw.get("prUrl", raw.get("pr_url")))
+    if type(links) is not list:
+        return None
+    for entry in reversed(links):
+        if type(entry) is not dict or entry.get("kind") != "pr":
+            continue
+        ref = entry.get("ref")
+        match = _PR_REF_RE.fullmatch(ref) if type(ref) is str else None
+        if match is None or any(part in (".", "..") for part in match.group(1).split("/")):
+            return None
+        return safe_pr_url(f"https://github.com/{match.group(1)}/pull/{match.group(2)}")
+    return None
 
 
 def _epoch(value: Any) -> Optional[float]:
@@ -340,7 +341,7 @@ class Collector:
     def invalidate_cache(self) -> None:
         with self._lock:
             self._generation += 1
-            self._cache_at = -math.inf
+            self._cache = None
 
     def _cached(self, now: float) -> Dict[str, Any]:
         out = dict(self._cache or {})
@@ -354,7 +355,7 @@ class Collector:
                 now = time.monotonic()
                 if self._cache is not None:
                     fresh = now - self._cache_at < float(self.cfg["cache_ttl_s"])
-                    throttled = math.isfinite(self._cache_at) and now - self._last_start < MIN_REFRESH_INTERVAL_S
+                    throttled = now - self._last_start < MIN_REFRESH_INTERVAL_S
                     if (fresh and not force) or (force and throttled):
                         return self._cached(now)
                 flight = self._flight
@@ -363,15 +364,14 @@ class Collector:
                     self._last_start = now
                     generation = self._generation
                     break
-            flight.wait(float(self.cfg["collection_budget_s"]) + 5.0)
-            with self._lock:
-                if self._cache is not None and self._flight is not flight:
-                    return self._cached(time.monotonic())
+            if flight.wait(float(self.cfg["collection_budget_s"]) + 5.0):
+                force = False
         try:
             snap = self.collect()
             with self._lock:
-                self._cache = snap
-                self._cache_at = time.monotonic() if generation == self._generation else -math.inf
+                if generation == self._generation:
+                    self._cache = snap
+                    self._cache_at = time.monotonic()
         finally:
             with self._lock:
                 self._flight = None
@@ -433,31 +433,45 @@ class Collector:
             seen.add(cursor)
         return rows
 
-    def _runs(self, now: float) -> List[Dict[str, Any]]:
+    def _runs(self, now: float, deadline: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
         """Run cards from journal.json and the ledger tail. goal.md is never opened."""
         runs_dir = self.state_root / "entry"
         try:
             names = [name for name in os.listdir(str(runs_dir)) if _RUN_ID_RE.fullmatch(name)]
         except FileNotFoundError:
-            return []
+            return [], [], 0
         except OSError:
             raise CollectError("runs_unreadable") from None
         stamped = []
         for name in names:
+            if time.monotonic() >= deadline:
+                raise CollectError("timeout")
             try:
                 st = os.lstat(str(runs_dir / name / "journal.json"))
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):
                 stamped.append((st.st_mtime, name))
-        cards = []
-        for mtime, name in sorted(stamped, reverse=True)[:MAX_RUNS]:
+        active, recent = [], []
+        total_24h = 0
+        for mtime, name in sorted(stamped, reverse=True):
+            if time.monotonic() >= deadline:
+                raise CollectError("timeout")
             raw = _read_regular(runs_dir / name / "journal.json", MAX_JOURNAL_BYTES)
             try:
                 journal = json.loads(raw) if raw is not None else None
             except ValueError:
                 journal = None
             if type(journal) is not dict:
+                continue
+            in_day = now - mtime < DAY_S
+            if in_day:
+                total_24h += 1
+            if journal.get("status") in ("running", "waiting"):
+                cards = active
+            elif in_day and len(recent) < MAX_RECENT_RUNS:
+                cards = recent
+            else:
                 continue
             facts = _ledger_facts(runs_dir / name / "engine" / "ledger.jsonl")
             repo = journal.get("repo") if type(journal.get("repo")) is str else ""
@@ -485,7 +499,7 @@ class Collector:
                 "last_event": facts["last_event"],
                 "last_event_at": _iso(facts["last_event_at"]),
             })
-        return cards
+        return active, recent, total_24h
 
     # -- assembly ---------------------------------------------------------
 
@@ -567,7 +581,7 @@ class Collector:
         bots += [(row["bot"], row["environment"]) for row in self.cfg["remote_bots"]]
         pool = ThreadPoolExecutor(max_workers=2 + len(bots), thread_name_prefix="live-board")
         try:
-            jobs = {"workro": pool.submit(self._runs, now), "occupancy": pool.submit(self._occupancy, deadline)}
+            jobs = {"workro": pool.submit(self._runs, now, deadline), "occupancy": pool.submit(self._occupancy, deadline)}
             for bot, environment in bots:
                 jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
             results: Dict[str, Any] = {}
@@ -584,9 +598,7 @@ class Collector:
         finally:
             pool.shutdown(wait=False)
 
-        runs = results.get("workro") or []
-        active = [run for run in runs if run["status"] in ("running", "waiting")]
-        recent = [run for run in runs if run not in active and (run["age_s"] or 0) < DAY_S][:MAX_RECENT_RUNS]
+        active, recent, total_24h = results.get("workro", ([], [], 0))
         planes = self._planes(results.get("occupancy"))
 
         needs_you: List[Dict[str, Any]] = []
@@ -648,7 +660,7 @@ class Collector:
                 "needs_you_total": len(needs_you), "in_progress_items": count("in_progress"),
                 "waiting_items": count("waiting"), "planned_items": count("planned"),
                 "workro_active_runs": len(active),
-                "workro_24h_runs": sum(1 for run in runs if (run["age_s"] or 0) < DAY_S),
+                "workro_24h_runs": total_24h,
                 "anomalies_count": len(anomalies),
             },
             "planes": planes,

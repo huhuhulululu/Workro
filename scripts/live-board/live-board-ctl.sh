@@ -148,6 +148,13 @@ pid_alive() {
 
 acquire_lock() {
   [ "$LOCK_HELD" = 1 ] && return 0
+  # Keep the directory inode locked across stale-owner checks, replacement and EXIT cleanup.
+  exec 9<"$STATE_DIR"
+  python3 -I -B -c '
+import fcntl, signal
+signal.alarm(10)
+fcntl.flock(9, fcntl.LOCK_EX)
+' || die "could not lock state directory"
   local lock=$STATE_DIR/ctl.lock tries=0 owner
   while ! mkdir -m 700 "$lock" 2>/dev/null; do
     owner=$(cat "$lock/pid" 2>/dev/null || true)
@@ -176,28 +183,50 @@ pid_lstart() {
 
 # Print the recorded pid only when it is still our server: same script, same port, same start time.
 verified_pid() {
-  local pid port lstart cmd head tail pre
+  local pid port lstart
   [ -f "$PID_FILE" ] || return 1
-  { IFS= read -r pid; IFS= read -r port; IFS= read -r lstart; } <"$PID_FILE" || true
-  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  case "$port" in ''|*[!0-9]*) return 1 ;; esac
-  cmd=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
-  head=${cmd%% --*}
-  [ "$head" != "$cmd" ] || return 1
-  tail=${cmd#"$head"}
-  case "$tail " in
-    *" --port $port "*) ;;
-    *) return 1 ;;
-  esac
-  head=${head%"${head##*[! ]}"}
-  case " $head" in
-    *"/live_board_server.py"|*" live_board_server.py") ;;
-    *) return 1 ;;
-  esac
-  pre=${head%live_board_server.py}
-  case " $pre" in
-    *" -c "*|*" -m "*|*".py "*) return 1 ;;
-  esac
+  { IFS= read -r pid; IFS= read -r port; IFS= read -r lstart; } <"$PID_FILE" || return 1
+  case "$pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+  case "$port" in ''|0*|*[!0-9]*) return 1 ;; esac
+  # ps flattens argv, so a space inside a filename cannot be distinguished from a separator.
+  python3 -I -B - "$pid" "$port" <<'PY' 2>/dev/null || return 1
+import os, sys
+
+pid, port = map(int, sys.argv[1:])
+if not (0 < pid < 2**31 and 0 < port <= 65535):
+    sys.exit(1)
+if sys.platform == "darwin":
+    import ctypes as c
+    # KERN_PROCARGS2 contains argc, the executable path, padding, then NUL-separated arguments.
+    mib = (c.c_int * 3)(1, 49, pid)
+    size = c.c_size_t(os.sysconf("SC_ARG_MAX"))
+    buf = bytearray(size.value)
+    data = (c.c_char * len(buf)).from_buffer(buf)
+    if c.CDLL(None).sysctl(mib, 3, data, c.byref(size), None, 0):
+        sys.exit(1)
+    argc = c.c_int.from_buffer(buf).value
+    start = buf.index(0, c.sizeof(c.c_int), size.value) + 1
+    while start < size.value and buf[start] == 0:
+        start += 1
+    argv = []
+    for _ in range(argc):
+        end = buf.index(0, start, size.value)
+        argv.append(bytes(buf[start:end]))
+        start = end + 1
+elif sys.platform.startswith("linux"):
+    with open(f"/proc/{pid}/cmdline", "rb") as stream:
+        argv = stream.read().split(b"\0")
+else:
+    sys.exit(1)
+
+args = argv[1:]
+while args and args[0] in (b"-I", b"-B"):
+    args.pop(0)
+if not args or os.path.basename(args[0]) != b"live_board_server.py" or args.count(b"--port") != 1:
+    sys.exit(1)
+i = args.index(b"--port") + 1
+sys.exit(i >= len(args) or args[i] != str(port).encode())
+PY
   [ -n "$lstart" ] && [ "$(pid_lstart "$pid")" = "$lstart" ] || return 1
   echo "$pid"
 }
@@ -232,7 +261,7 @@ cmd_start() {
   local args=(python3 -I -B "$SERVER_SCRIPT" --host "$HOST" --port "$PORT")
   [ -n "$WORKRO_CONFIG" ] && args+=(--workro-config "$WORKRO_CONFIG")
   [ "$ROUTING_WRITE" = 1 ] && args+=(--enable-routing-write)
-  nohup "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null &
+  nohup "${args[@]}" 9<&- >>"$LOG_FILE" 2>&1 </dev/null &
   pid=$!
   if ! wait_healthy "$pid" "$HOST" "$PORT"; then
     kill "$pid" 2>/dev/null || true

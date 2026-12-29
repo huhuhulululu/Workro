@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 import hashlib
@@ -227,13 +228,10 @@ class GuardTest(_BoardBase):
                 lbs.validate_loopback_bind(bad)
             with self.assertRaises(ValueError):
                 lbs.make_server(mock.Mock(), bad, 0)
-        if socket.has_ipv6:
-            try:
-                server = lbs.make_server(mock.Mock(), "::1", 0)
-            except OSError:
-                return
+        with mock.patch.object(lbs.ThreadingHTTPServer, "__init__", return_value=None) as init:
+            server = lbs.make_server(mock.Mock(), "::1", 0)
+            init.assert_called_once_with(("::1", 0), lbs.Handler)
             self.assertEqual(server.address_family, socket.AF_INET6)
-            server.server_close()
 
     def test_host_guard(self):
         self.serve()
@@ -401,11 +399,12 @@ class SnapshotTest(_BoardBase):
                     "https://github.com/org/app/pull/1\n", "https://" + mail_address("user", "github.com") + "/org/app/pull/1", None, 5):
             self.assertIsNone(lbs.safe_pr_url(bad), bad)
         self.put("items-bot-alpha.json", {"items": [
-            {"id": "a", "status": "running", "prUrl": good},
-            {"id": "b", "status": "running", "pr_url": "https://example.org/org/app/pull/1"}]})
+            {"id": "a", "status": "running", "links": [{"kind": "pr", "ref": "org/app-alpha#12"}]},
+            {"id": "b", "status": "running", "pr_url": "https://example.org/org/app/pull/1"},
+            {"id": "c", "status": "running", "prUrl": good}]})
         self.add_run("run-pr", events=[{"type": "pr_opened", "node": "n1", "pr_number": 7}])
         snap = self.app().collector.snapshot()
-        self.assertEqual([c["pr_url"] for c in snap["mainline"]["groups"][0]["in_progress"]], [good, None])
+        self.assertEqual([c["pr_url"] for c in snap["mainline"]["groups"][0]["in_progress"]], [good, None, None])
         run = snap["routing"]["active_runs"][0]
         self.assertEqual((run["pr_number"], run["pr_url"]), (7, "https://github.com/org/app-alpha/pull/7"))
 
@@ -434,6 +433,19 @@ class SnapshotTest(_BoardBase):
             self.assertNotIn(marker, text, marker)
         self.assertIn(lbs.REDACTED, text)
         self.assertIn("model-x", text)
+
+    def test_recent_limit_does_not_hide_waiting_runs_or_reduce_totals(self):
+        self.add_run("blocked", status="waiting", reason="awaiting_files", age_s=3600)
+        self.add_run("old", status="running", age_s=lbs.DAY_S + 60)
+        for i in range(200):
+            self.add_run(f"done-{i}", status="done")
+        snap = self.app().collector.snapshot()
+        self.assertTrue(snap["sources"]["workro_ok"])
+        self.assertEqual(snap["summary"]["workro_active_runs"], 2)
+        self.assertEqual(snap["summary"]["workro_24h_runs"], 201)
+        self.assertEqual(len(snap["routing"]["recent_runs"]), lbs.MAX_RECENT_RUNS)
+        self.assertEqual([r["run_id"] for r in snap["routing"]["active_runs"]], ["blocked", "old"])
+        self.assertIn(("awaiting_files_lock", "blocked"), [(a["kind"], a["subject"]) for a in snap["anomalies"]])
 
     def test_runs_read_from_entry_not_runs(self):
         now = time.time()
@@ -561,6 +573,7 @@ class SnapshotTest(_BoardBase):
                      ]},
                     {"number": 602, "uid": "u-602", "title": "no pr", "status": "in_progress",
                      "createdAt": now_ms, "updatedAt": now_ms,
+                     "prUrl": "https://github.com/org/app-alpha/pull/12",
                      "links": [{"kind": "issue", "ref": "org/app-alpha#12"}]},
                     {"number": 603, "uid": "u-603", "title": "short ref", "status": "in_progress",
                      "createdAt": now_ms, "updatedAt": now_ms,
@@ -583,8 +596,11 @@ class SnapshotTest(_BoardBase):
                     {"number": 608, "uid": "u-608", "title": "dotdot owner", "status": "in_progress",
                      "createdAt": now_ms, "updatedAt": now_ms,
                      "links": [{"kind": "pr", "ref": "../app-alpha#12"}]},
+                    {"number": 609, "uid": "u-609", "title": "empty links", "status": "in_progress",
+                     "createdAt": now_ms, "updatedAt": now_ms, "links": [],
+                     "pr_url": "https://github.com/org/app-alpha/pull/12"},
                 ],
-                "counts": {"in_progress": 8},
+                "counts": {"in_progress": 9},
                 "nextCursor": None,
             },
             "_meta": {},
@@ -600,6 +616,7 @@ class SnapshotTest(_BoardBase):
             "606": None,
             "607": None,
             "608": None,
+            "609": None,
         })
 
     def test_sanitize_text_redacts_private_ipv4_before_full_stop(self):
@@ -790,6 +807,42 @@ class RoutingWriteTest(_BoardBase):
                                    if_match=self.etag("lanes"))
         self.assertEqual((status, doc["error"]), (422, "lane_forbidden_locked"))
         self.assertEqual(self.board.store.list_backups("routing") + self.board.store.list_backups("lanes"), [])
+
+    def test_save_during_collection_invalidates_result_for_waiters(self):
+        self.serve(write=True)
+        collector = self.board.collector
+        collect = collector.collect
+        ready, release = threading.Event(), threading.Event()
+
+        def paused_collect():
+            snap = collect()
+            ready.set()
+            if not release.wait(10):
+                raise TimeoutError
+            return snap
+
+        with mock.patch.object(collector, "collect", paused_collect), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.get_json, "/api/snapshot")
+            try:
+                self.assertTrue(ready.wait(5))
+                self.add_run("after-save")
+                status, saved, _ = self.post("save", {"target": "routing", "ratings": self.bumped()},
+                                             if_match=self.etag("routing"))
+                self.assertEqual(status, 200, saved)
+                wait = collector._flight.wait
+
+                def wait_for_first(timeout):
+                    release.set()
+                    return wait(timeout)
+
+                with mock.patch.object(collector._flight, "wait", wait_for_first):
+                    second = self.get_json("/api/snapshot")[1]
+            finally:
+                release.set()
+            self.assertEqual(first.result()[1]["summary"]["workro_active_runs"], 0)
+            self.assertEqual(second["summary"]["workro_active_runs"], 1)
+            self.assertFalse(second["cached"])
+            self.assertTrue(self.get_json("/api/snapshot")[1]["cached"])
 
     def test_save_invalidates_cache_and_rollback_restores(self):
         self.serve(write=True)
@@ -1061,14 +1114,39 @@ class ControlScriptTest(_BoardBase):
         self.assertEqual(self.ctl("status").returncode, 3)
         self.assertFalse((self.state_dir / "ctl.lock").exists())
 
+    def test_stale_lock_recovery_is_exclusive_through_cleanup(self):
+        lock = self.state_dir / "ctl.lock"
+        lock.mkdir(parents=True, mode=0o700)
+        _write_private(lock / "pid", "99999999")
+        _write_private(self.state_dir / "server.pid", "invalid")
+        probe = self.root / "probe.py"
+        probe.write_text("""import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("locked")
+else:
+    print("unlocked")
+""", encoding="utf-8")
+        _stub(self.bin_dir / "rm", f'python3 -I -B "{probe}" "{self.state_dir}" >> "{self.root}/checks"\n'
+              'exec /bin/rm "$@"\n')
+        result = self.ctl("stop", env={"PATH": str(self.bin_dir) + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "checks").read_text().splitlines(), ["locked"] * 3)
+        self.assertFalse(lock.exists())
+
     def test_stop_refuses_archive_script_with_matching_port_and_lstart(self):
         self.state_dir.mkdir(mode=0o700)
         archive = self.root / "archive_live_board_server.py"
         archive.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        spaced = self.root / "archive live_board_server.py"
+        shutil.copyfile(archive, spaced)
         other = self.root / "other_runner.py"
         other.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
         cases = (
             [sys.executable, "-I", "-B", str(archive), "--host", "127.0.0.1", "--port", str(self.free_port)],
+            [sys.executable, "-I", "-B", str(spaced), "--host", "127.0.0.1", "--port", str(self.free_port)],
             [sys.executable, "-I", "-B", str(other), "--arg", str(self.root / "live_board_server.py"),
              "--port", str(self.free_port)],
         )
