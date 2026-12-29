@@ -1,0 +1,9 @@
+VERDICT: REJECT
+NONCE: 7f0fac035ca1d2a81dc50614
+SHA: 190414ce85a9ee09b52ab55f86ae62203bfb3dfe
+Finding: src/workro/preflight_gate.py:497-498 skips Gate B check 8 whenever the scripts/leak_scan.py existence probe fails, including git timeout or runner error, so a leaking tip can pass static preflight.
+Invariant: leak_detected must run when scripts/leak_scan.py exists at <wbase>; Gate B is a pure fail-fast gate and must not treat an unverified leak check as success.
+Reproducer: local worktree with scripts/leak_scan.py at base and an email leak in src/app.py at tip; git_runner raises TimeoutExpired only for git cat-file -e <wbase>:scripts/leak_scan.py. check_writer_revision returns without ReviewRejected, while the same revision is refused as leak_detected when that probe succeeds.
+Note: task text matches the original goal.
+Note: listed Verify commands passed, including tests.test_exec_local and tests.test_remote_dispatch.
+Note: the revision is about 2200 changed lines versus the planning estimate of about 450.
