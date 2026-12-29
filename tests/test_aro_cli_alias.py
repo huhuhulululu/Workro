@@ -118,12 +118,14 @@ class AroSymlinkInvocationTests(unittest.TestCase):
         pathbin = parent / "pathbin"
         pathbin.mkdir(parents=True)
         (pathbin / "aro").symlink_to(os.path.relpath(BIN_ARO, pathbin))
+        # A leading ./ would make cd skip CDPATH and hide the regression.
         env = {
             "CDPATH": ".",
-            "PATH": f".{os.sep}pathbin{os.pathsep}/usr/bin:/bin",
+            "PATH": f"pathbin{os.pathsep}{os.environ.get('PATH', os.defpath)}",
         }
-        wr = _run([str(BIN_WORKRO), "--help"])
+        wr = _run([str(BIN_WORKRO), "--help"], env=env, cwd=parent)
         aro = _run(["aro", "--help"], env=env, cwd=parent)
+        self.assertEqual(wr.returncode, 0, wr.stderr)
         self.assertEqual(aro.returncode, 0, aro.stderr)
         self.assertEqual(aro.stdout, wr.stdout)
         self.assertEqual(aro.stderr, wr.stderr)
