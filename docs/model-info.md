@@ -1,6 +1,6 @@
 # 模型能力公开目录
 
-> 结构化目录见 `catalog/model-info.json`。公开数值于 **2026-12-10** 逐站核验，`gpt-6.3-astra` 于 **2026-12-13** 核验。可路由思考档与 Workro 路由配置一致（`low` / `medium` / `high` / `xhigh`）；不含私有订阅额度、内部通道或自测胜率。
+> 结构化目录见 `catalog/model-info.json`。公开数值于 **2026-12-10** 逐站核验，`gpt-6.3-astra` 于 **2026-12-13** 核验，`deepseek-v4.1-flash-sg`（1214）与 `grok-4.7` Terminal-Bench 4.1 于 **2026-12-29** 核验。可路由思考档与 Workro 路由配置一致（`low` / `medium` / `high` / `xhigh`）；不含私有订阅额度、内部通道或自测胜率。
 >
 > **配置对齐说明**：路由示例配置（`config/routing.json`）中的模型名与思考档已与 `catalog/model-info.json` 统一（各条 `ratings[].source` 直接引用对应目录条目 `catalog/model-info.json#<model>/<effort>`），策略校验（`policy.validate_routing_catalog`）与启动只读预检（`route.preflight_lanes_config`）会以 `ratings[].model` 核对 `catalog/model-info.json` 并拒绝不在目录中的已评级模型（`rated_model_not_in_catalog`）。若底层工作进程 CLI 需要额外后缀或分组参数（如 `example-model-high`、`group/example`），请在评级中使用可选 `launch_model` 而不要改动目录 `model`；形态约束、全链路拒派规则与目录预检排障见 [operator-guide.md](operator-guide.md)。
 
@@ -38,9 +38,9 @@
 
 ### 4. xAI（`xai`）
 
-| 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据（2026-12-10） |
+| 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据（2026-12-10 / 2026-12-29） |
 |---|---|---|---|---|---|
-| `grok-4.7` / `xhigh` | `current` | 排名偏低的跨家族备选（AA 35、ARC-AGI-2 61.4%、ARC-AGI-3 Standard 1.8%）；轻度诊断与有界修改属外推 | `diagnose`, `bounded_fix` | `block_impl`, `host_accept` | [AA](https://artificialanalysis.ai/leaderboards/models) 智能 35；[ARC-AGI-2](https://arcprize.org/leaderboard) 61.4% / [ARC-AGI-3 Standard](https://arcprize.org/leaderboard) 1.8%（页未标思考档） |
+| `grok-4.7` / `xhigh` | `current` | 排名偏低的跨家族备选（AA 35、TB 4.1 25.3%、ARC-AGI-2 61.4%、ARC-AGI-3 Standard 1.8%）；终端修复弱于 `deepseek-v4.1-flash-sg`（1214） | `diagnose`, `bounded_fix` | `block_impl`, `host_accept` | [AA](https://artificialanalysis.ai/leaderboards/models) 智能 35；[TB 4.1](https://www.tbench.ai/) 25.3%（2026-12-29）；[ARC-AGI-2](https://arcprize.org/leaderboard) 61.4% / [ARC-AGI-3 Standard](https://arcprize.org/leaderboard) 1.8%（页未标思考档） |
 | `grok-4.7` / `high` | `current` | 无保留公开榜证据的降级备选；轻度诊断与有界小改属外推 | `diagnose`, `bounded_fix` | `block_impl`, `host_accept` | 无保留公开榜数值（见 `gaps`） |
 | `grok-4.6` / `xhigh` | `deprecated` | 被 `grok-4.7` 取代的前代型号，仅留作 MacroscopeBench 参考 | `diagnose`, `bounded_fix` | `block_impl`, `review` | [MacroscopeBench](https://macroscope.com/benchmark) 75.9（P 83.3%/R 69.7%） |
 
@@ -52,9 +52,10 @@
 
 ### 6. DeepSeek（`deepseek`）
 
-| 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据 |
+| 型号与思考档 | 状态 | 一句话定位 | 适合任务 | 避免任务 | 公开依据（2026-12-29） |
 |---|---|---|---|---|---|
-| `deepseek-v4.1-flash-sg` / `high`, `medium` | `unlisted` | 无保留公开榜证据的有界修改与轻度诊断备选；适配性属运维外推 | `bounded_fix`, `diagnose` | `block_impl`, `review` | 无保留公开榜数值（见 `gaps`） |
+| `deepseek-v4.1-flash-sg` / `high`（`1214`） | `current` | S 档有界修改与轻度诊断主力备选（TB 4.1 53.0%，显著高于 `grok-4.7` 的 25.3%）；不作 `block_impl` 与 `review` | `bounded_fix`, `diagnose` | `block_impl`, `review` | [TB 4.1](https://www.tbench.ai/) 53.0%（checkpoint `1214`，2026-12-29，对比 `grok-4.7` 25.3%） |
+| `deepseek-v4.1-flash-sg` / `medium`（`1214`） | `current` | 中等思考 S 档有界修改与轻度诊断备选（checkpoint `1214`）；适配从 `high` 档外推 | `bounded_fix`, `diagnose` | `block_impl`, `review` | 无独立 `medium` 公开榜数值（见 `gaps`） |
 
 ## 二、任务类型与首选 / 备选对照表
 
@@ -62,7 +63,7 @@
 |---|---|---|---|
 | `block_impl`（>350 行成块实现） | `gemini-4-carbon` / `high` | `gemini-4-neon` / `xhigh` | [TB 4.1](https://www.tbench.ai/) 64.5% / 61.2%、AA 智能 60 / 62、ARC-AGI-3 Standard 65.1% |
 | `implement`（一般实现） | `gemini-4-neon` / `high` | `gemini-4-carbon` / `high` | AA 智能 60 / 60、MacroscopeBench 80.2、TB 4.1 64.5% |
-| `bounded_fix`（≤350 行有界修改） | `gemini-4-carbon` / `medium` | `grok-4.7` / `xhigh` | `gemini-4-carbon/medium` AA 智能 58（适配从 `high` 外推）；`grok-4.7/xhigh`（AA 35）与 `composer-2.5/high`（无保留证据）作低优先级外推备选 |
+| `bounded_fix`（≤350 行有界修改） | `gemini-4-carbon` / `medium` | `deepseek-v4.1-flash-sg` / `high`（`1214`）→ `grok-4.7` / `xhigh` | `gemini-4-carbon/medium` AA 智能 58；`deepseek-v4.1-flash-sg/high`（`1214`，TB 4.1 53.0%）排在 `grok-4.7/xhigh`（TB 4.1 25.3%、AA 35）与 `composer-2.5/high`（无保留证据）之前 |
 | `review`（高风险 / 独立审查） | `gpt-6.3-astra` / `high` | `claude-fable-5-2` / `xhigh` | `gpt-6.3-astra` 的代码审查评测见第三节型号级 `gaps`。`claude-fable-5-2` 的 MacroscopeBench 78.5（P 88.8%/R 70.4%）支持异族双审。`claude-opus-5-5` 离线 F2 35.1 / P 75.3% 作次选。 |
 | `review_std`（常规标准审查） | `gpt-6.2-sol` / `high` | `gemini-4-neon` / `high` | MacroscopeBench `gpt-6.2-sol` 81.7（P 91.6%/信噪比 3.2）低噪音；`gemini-4-neon` 80.2（P 86.0%/R 75.2%）作异族备选 |
 | `diagnose`（只读诊断与排障） | `gpt-6.3-astra` / `xhigh` | `claude-fable-5-2` / `xhigh` | 两者的 `xhigh` 档 AA 智能指数均为 62。`claude-fable-5-2` 的 ARC-AGI-3 Standard 型号级结果为 81.2%。 |
@@ -70,7 +71,7 @@
 
 ## 三、暂无公开证据或未覆盖的维度清单
 
-1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high`、`composer-2.5/high`、`deepseek-v4.1-flash-sg`（`medium` / `high`）与 `gpt-6-luna` / `gpt-6.1-sol` 的 `low` / `medium` 档当前无保留公开榜数值。
+1. **仅存在于脚本渲染图表的榜单已移出 `evidence`**：Artificial Analysis Coding Agent Index、AA-Omniscience 指数与子项及 `composer-2.5` 的 CAI v2 / Terminal-Bench v2 均仅存于前端脚本图表中，未在静态公开页面文本列出，已全部移入对应条目的 `gaps`。`grok-4.7/high`、`composer-2.5/high`、`deepseek-v4.1-flash-sg/medium`（`1214`）与 `gpt-6-luna` / `gpt-6.1-sol` 的 `low` / `medium` 档当前无保留公开榜数值。
 2. **DesignArena 迁移与失配**：`designarena.ai` 已重定向至 `intelligence.ai`，主榜不再展示 Elo，移动端榜单数值与旧录不符且未拆分思考档，`data-viz` 路径跳至 Website HTML 榜无数据可视化排名，原全部 Elo 已移入 `gaps`。
 3. **ARC-AGI 思考档与评测列说明**。历史条目在 `gaps` 中注明榜单的思考档缺口，并记录 ARC-AGI-3 的 **Standard** 列和 Provider adapter 列的区别。[ARC-AGI 榜单](https://arcprize.org/leaderboard)
 4. **CodeReviewBench 实盘榜与思考档缺口**。`gpt-6.3-astra` 的离线 harness 榜单行只给出型号级结果，分数记在目录 `gpt-6.3-astra/high` 条目的 `gaps` 中。前端通过 `/api/live.json` 加载的实盘采纳率（`applied`）同样是型号级指标。[CodeReviewBench 榜单](https://codereviewbench.com/leaderboard)
