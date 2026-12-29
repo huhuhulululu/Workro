@@ -1,0 +1,14 @@
+VERDICT: APPROVE
+NONCE: 12c400ee6f1cc0b367bf7f81
+SHA: 57fdfb1faee343850304b67257680dc25ee1fb0f
+Task text vs original goal: the two texts are identical; no added, omitted or changed requirement found.
+Scope: the revision touches exactly the 17 allowed files; one commit on base 1ee231e1.
+Checks run on 57fdfb1: the three unittest Verify lines pass (81, 285 and 228 tests, OK); scripts/leak_scan.py printed no findings. Full suite not rerun.
+Reviewed by reading: lanes.json templates, doctor exemption (deepseek + gateway + group only), LaneConfig.launch_model, shared VM lane/agent mapping, _matches_pending_lane_and_agent and its three callers, _resolve_inflight_entries lane/placement/agent binding for receipt, failed receipt and worker_release, DeepSeek four-way binding in _non_paid_launch_error (Codex gateway three-segment branch left unchanged), launch_model pass-through in vm_writer_cmd / vm_adapter / remote_dispatch / keyless_entry, and the separate unstripped result.modelUsage bucket with exact pre-strip comparison. No violation found.
+Release emitters checked against the new binding (remote_dispatch _event rows, cli operator stop, cursor_cloud stale release, dispatch failed-receipt rows): each copies placement, lane and agent from the submit, so real releases still settle.
+NOTE: size is 1909 added lines against "about 620"; tests/test_deepseek_stage2_vm_free.py alone is 1262 lines.
+NOTE: _paid_lane_launch_error now refuses every DeepSeek dispatch (model, family or lane) and any lane with account_lane "deepseek". This follows the goal's "never fall back to a paid provider" but is broader than the listed edits; a deployment with a paid DeepSeek route would now get route_launch_model_mismatch.
+NOTE: VMWriterAdapter.execute appends --launch-model for every kind, while keyless_entry rejects it without --vm-writer. The only caller passing it (_execute_vm_free_writer) builds an implement task, so no current path hits this; a future review-kind caller would get invalid_writer_args.
+NOTE: for any vm_free dispatch that carries a non-group launch_model, resolve_vm_writer_model now requires that exact string in .models instead of matching the bare model through the allowlist. This is what the goal specifies; hosts whose .models lists only another spelling will see vm_writer_model_not_allowed.
+NOTE: result.modelUsage keys are now kept unstripped and merged after the other models, so each bucket has its own 16-item cap and a legacy key with surrounding whitespace is no longer trimmed before identity resolution. Fail-closed direction only.
+NOTE: the implementation commit message shows no Workro-Attempt-UUID / Cursor-Task trailer in its body; commit-message form only.
