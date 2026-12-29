@@ -7,7 +7,7 @@ import unittest
 
 from tests import config_test_dir
 from tests.synthetic_shapes import mail_address
-from workro import exec_local, orca_remote, remote_dispatch
+from workro import exec_local, orca_remote, preflight_gate, remote_dispatch
 
 _SYNTH_SECRET = "sk" + "-synthsecret1234567890"
 
@@ -318,22 +318,27 @@ class OrcaRemoteIdAndArgvTests(unittest.TestCase):
         )
         header, rest = prompt.split("\n\n", 1)
         self.assertNotIn(sentence, header)
-        self.assertEqual(rest, f"{sentence}\n\n{body}")
+        self.assertNotIn(preflight_gate.WRITER_SELF_CHECK_BLOCK, header)
+        self.assertEqual(rest, f"{sentence}\n\n{preflight_gate.WRITER_SELF_CHECK_BLOCK}\n\n{body}")
         spec = orca_remote.compose_worker_spec(prompt, branch="workro/task-1", base_ref=base, identity=identity)
         self.assertEqual(spec.count(sentence), 1)
-        self.assertLess(spec.index(sentence), spec.index(body))
+        self.assertEqual(spec.count(preflight_gate.WRITER_SELF_CHECK_BLOCK), 1)
+        self.assertLess(spec.index(sentence), spec.index(preflight_gate.WRITER_SELF_CHECK_BLOCK))
+        self.assertLess(spec.index(preflight_gate.WRITER_SELF_CHECK_BLOCK), spec.index(body))
         self.assertLess(spec.index(body), spec.index(push))
 
         review_prompt = remote_dispatch._compose_remote_prompt(
             _record("review"), {"node": "node-1", "data_level": "normal"}, None, [], now=1700000000.0,
         )
         self.assertNotIn(sentence, review_prompt)
+        self.assertNotIn(preflight_gate.WRITER_SELF_CHECK_BLOCK, review_prompt)
         self.assertTrue(review_prompt.endswith(f"\n\n{body}"))
         review_spec = orca_remote.compose_worker_spec(
             body, branch="workro/task-1", base_ref=base, identity=identity,
             review=("org-x/repo-y", "workro/writer-1", "a" * 40, "b" * 64),
         )
         self.assertNotIn(sentence, review_spec)
+        self.assertNotIn(preflight_gate.WRITER_SELF_CHECK_BLOCK, review_spec)
 
 
 class OrcaRemoteParsingAndBindingTests(unittest.TestCase):
