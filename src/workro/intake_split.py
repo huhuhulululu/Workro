@@ -529,10 +529,17 @@ def split_goal(
     if isinstance(getattr(route_fn, "_policy_ref", None), list):
         route_fn._policy_ref[:] = [merged_policy]
     brief = build_brief(load_skill_text(skill_path), goal_text, repo=node["repo"], base_sha=base_sha)
-    decision = route_decompose(route_fn, node)
+    decision = None
+    recover_existing = getattr(reply_source, "recover_existing", None)
     for attempt in (1, 2):
         try:
-            plan = parse_plan_reply(reply_source(brief, dict(node), dict(decision)))
+            # A worker that already runs or finished for this brief is collected without a new route.
+            recovered, raw_reply = recover_existing(brief, dict(node)) if callable(recover_existing) else (False, None)
+            if not recovered:
+                if decision is None:
+                    decision = route_decompose(route_fn, node)
+                raw_reply = reply_source(brief, dict(node), dict(decision))
+            plan = parse_plan_reply(raw_reply)
         except SplitRefused as exc:
             if exc.kind != "invalid_plan_reply" or attempt == 2:
                 raise

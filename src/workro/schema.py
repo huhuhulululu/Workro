@@ -21,7 +21,7 @@ def validate(value, schema):
         return all(validate(item, (required if key in required else optional)[key])
                    for key, item in value.items())
     if kind == "map":
-        return type(value) is dict and all(validate(key, schema["key"]) and validate(item, schema["value"])
+        return type(value) is dict and len(value) >= schema.get("min", 0) and all(validate(key, schema["key"]) and validate(item, schema["value"])
                                            for key, item in value.items())
     if kind == "list":
         if type(value) is not list or len(value) < schema.get("min", 0) or ("max" in schema and len(value) > schema["max"]):
@@ -136,7 +136,11 @@ TIER_TABLE_ENTRY = {"type": "dict", "keys": {"task_type": TEXT, "tier": TEXT}, "
 PAID_ALLOW_ENTRY = {"type": "dict", "keys": {"family": TEXT, "quota_group": TEXT, "model_prefix": TEXT}}
 MODEL_FAMILY_ENTRY = {"type": "dict", "keys": {"prefix": TEXT, "family": TEXT}}
 SHADOW_ROUTING = {"type": "dict", "keys": {"enabled": BOOLEAN, "until": TEXT}, "optional": {"timeout_ms": INTEGER}}
-ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}, "shadow_routing": ANY}}
+LOCAL_BAN_AGENTS = frozenset({"claude", "cursor", "agy", "antigravity", "codex", "grok"})
+LOCAL_BAN_ROLES = frozenset({"implement", "review", "diagnose", "host_accept", "replay"})
+NATIVE_CLOUD_LOCAL_BAN = {"type": "map", "min": 1, "key": {"type": "str", "enum": LOCAL_BAN_AGENTS},
+    "value": {"type": "list", "item": {"type": "str", "enum": LOCAL_BAN_ROLES}, "unique": True, "min": 1}}
+ROUTING = {"type": "dict", "keys": {"ratings": {"type": "list", "item": RATING, "unique": True}, "groups": GROUPS, "group_members": MEMBERS}, "optional": {"paid_accounts": PAID_REGISTER, "account_windows": WINDOWS, "group_sources": {"type": "map", "key": TEXT, "value": TEXT}, "disabled_models": {"type": "list", "item": {"type": "dict", "keys": {"model": TEXT, "source": TEXT}}, "unique": True}, "agent_placement_bans": {"type": "list", "item": {"type": "dict", "keys": {"agent": TEXT, "placement": TEXT, "source": TEXT}}, "unique": True}, "tier_table": {"type": "list", "item": TIER_TABLE_ENTRY}, "paid_allow": {"type": "list", "item": PAID_ALLOW_ENTRY}, "model_family": {"type": "list", "item": MODEL_FAMILY_ENTRY}, "shadow_routing": ANY, "native_cloud_local_ban": NATIVE_CLOUD_LOCAL_BAN}}
 
 NODE_STAGE = {"type": "dict", "keys": {"name": TEXT}}
 WRITER = {"type": "dict", "keys": {}, "optional": {"actual_family": TEXT, "actual_families": FAMILY_LIST, "verified": BOOLEAN, "actual_verified": BOOLEAN, "verified_by": TEXT, "status": TEXT, "model": TEXT, "served_model": TEXT}}

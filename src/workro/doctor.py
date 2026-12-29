@@ -120,6 +120,16 @@ def _check_placements_without_legal_agent(
     return findings
 
 
+def _check_native_cloud_local_ban(routing: Any) -> List[Dict[str, str]]:
+    """Use the parser of route and preflight, so doctor refuses exactly what they refuse."""
+    _, ban_err = route.parse_native_cloud_local_ban(routing, default_when_missing=True)
+    if ban_err is None:
+        return []
+    return [_finding("native_cloud_local_ban_invalid", "error",
+                     f"routing.json native_cloud_local_ban is invalid ({ban_err}): it must map each of "
+                     "claude, cursor, agy, codex or grok once to a non-empty list of distinct roles")]
+
+
 def _check_plane_caps(limits: Mapping[str, Any]) -> List[Dict[str, str]]:
     _, plane_error = route._parse_plane_caps(limits)
     if plane_error is None:
@@ -718,6 +728,7 @@ def run_doctor(
     findings: List[Dict[str, str]] = []
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
+    findings.extend(_check_native_cloud_local_ban(routing))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))

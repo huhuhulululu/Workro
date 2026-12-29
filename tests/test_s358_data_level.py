@@ -195,7 +195,8 @@ class _S358Harness(unittest.TestCase):
         }
         readings_map = {k: v for k, v in REPLAY_READINGS_MAP.items() if k != "valid"}
         for name, doc in (
-            ("routing.json", routing),
+            # A scoped ban: these fixtures run unrelated local claude and agy work on normal or policyless repositories.
+            ("routing.json", {"native_cloud_local_ban": {"cursor": ["replay"]}, **routing}),
             ("lanes.json", lanes),
             ("limits.json", limits),
             ("readings-map.json", readings_map),

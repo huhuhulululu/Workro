@@ -296,7 +296,11 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual((code, len(self._starts()), self._seats()), (0, 1, {}), err)
         self.assertFalse(any("worker-stop" in entry["argv"] for entry in self._log()))
         remote = lambda node: dict(_DECISION, placement="remote")
-        self.assertEqual(self._kind(self._run(goal, self.root / "cached", route_fn=remote)[1]), "split_placement_not_local")
+        # The finished reply of this goal is recovered before any route is asked for.
+        self.assertEqual((self._run(goal, self.root / "cached", route_fn=remote)[0], len(self._starts())), (0, 1))
+        self.assertTrue((self.root / "cached" / "alpha.json").is_file())
+        # A goal without a worker still routes, and a route off this machine is still refused.
+        self.assertEqual(self._kind(self._run(*self._case("remote"), route_fn=remote)[1]), "split_placement_not_local")
         unmapped = lambda node: dict(_DECISION, agent="codex")
         self.assertEqual(self._kind(self._run(*self._case("agent"), route_fn=unmapped)[1]), "agent_unconfigured")
         self.assertEqual(len(self._starts()), 1)

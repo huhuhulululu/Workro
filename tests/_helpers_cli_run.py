@@ -205,7 +205,8 @@ def materialize_e2e_operator(
 ):
     legacy, repo_pol = policy_docs(repo_key)
     write_json_docs(cfg_dir, {
-        "routing.json": routing,
+        # A scoped ban: these fixtures run unrelated local claude and agy work on normal or policyless repositories.
+        "routing.json": {"native_cloud_local_ban": {"cursor": ["replay"]}, **routing},
         "lanes.json": lanes,
         "limits.json": plane_limits(),
         "readings-map.json": readings_without_valid(),

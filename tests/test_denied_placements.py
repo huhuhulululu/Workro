@@ -50,6 +50,25 @@ def _example_live_config(
             if lane.get("key") != "none":
                 lane["key"] = "direct"
 
+    # Local agy, cursor and claude runs are banned for a normal repository, so the example gets a
+    # local codex lane and an L-tier codex writer to keep a legal local seat in these samples.
+    lanes["lanes"].append({
+        "id": "codex-local", "agent": "codex", "account_lane": "codex", "placement": "local", "priority": 4,
+        "key": "direct", "status": "live", "entry": "orca orchestration worker-start",
+        "submit_point": "dispatch accepted", "reject_codes": [17, "REJECTED_PREFLIGHT"],
+        "probe": "entry connectivity and identity", "source": "synthetic test lane",
+    })
+    routing["ratings"].append({
+        "id": "implement-codex-astra",
+        "source": "catalog/model-info.json#gpt-6.2-astra/xhigh",
+        "task_type": "implement",
+        "agent": "codex",
+        "family": "openai",
+        "group": "openai",
+        "model": "gpt-6.2-astra",
+        "effort": {"small": "medium", "normal": "xhigh", "high": "xhigh"},
+        "priority": 4,
+    })
     routing["group_members"] = {
         "openai": ["acct-o1"],
         "anthropic": ["acct-c1"],
@@ -418,9 +437,14 @@ class DeniedPlacementsRoutingTests(unittest.TestCase):
         )
         w = route.route(_normal_node("implement", owned_files=["src/a.py"], est_lines=40), cfg, snap, NOW_ISO)
         self.assertEqual(w.get("placement"), "local", w)
-        r = route.route(_normal_node("review", stage="review", risk="high", writer=_writer_fact("openai")), cfg, snap, NOW_ISO)
-        self.assertEqual(r.get("placement"), "local", r)
-        self.assertEqual(r["second_reviewer"]["placement"], "local", r)
+        review = _normal_node("review", stage="review", risk="high", writer=_writer_fact("openai"))
+        # Local agy is banned for a normal repository, so grok is the only local reviewer family left.
+        seat = route.route(review, cfg, snap, NOW_ISO, required_reviewer_families=1)
+        self.assertEqual((seat.get("placement"), seat.get("lane_id")), ("local", "grok-local"), seat)
+        r = route.route(review, cfg, snap, NOW_ISO)
+        self.assertIsNone(r.get("placement"), r)
+        self.assertEqual(r.get("reason"), "two_reviewer_families_unavailable", r)
+        self.assertIn({"cand": "agy-local/gemini-4-neon", "reason": route.NATIVE_CLOUD_LOCAL_BAN_REASON}, r["excluded"])
         p = route.route(_normal_node("diagnose"), cfg, snap, NOW_ISO)
         self.assertEqual(p.get("placement"), "local", p)
         self.assertIn(policy.PLACEMENT_DENIED_BY_POLICY_REASON, {row["reason"] for row in w["excluded"]})

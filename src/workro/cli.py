@@ -649,6 +649,91 @@ def resolve_node_effective_data_level(
     return effective, None, merged_policy
 
 
+def _declares_local_only(record, event):
+    """True when a handover record or its event itself says local_only. A missing level is not a declaration."""
+    return any(isinstance(item, dict) and item.get("data_level") == "local_only" for item in (record, event))
+
+
+def _node_declares_local_only(raw_node):
+    if not isinstance(raw_node, dict):
+        return False
+    data = raw_node.get("data")
+    return raw_node.get("data_level") == "local_only" or (type(data) is dict and data.get("task_local_only") is True)
+
+
+def _explicit_local_only_declared(node, handover_record, target_handover, binding, events, state_dir, scheduler_nodes):
+    """Find a local_only level that someone wrote down for this node, its reviews or its writer.
+
+    Fallbacks that tighten to local_only (another repository, an unreadable or unmatched handover) are
+    restrictions on egress and are never counted here."""
+    if _declares_local_only(handover_record, target_handover) or _node_declares_local_only(node):
+        return True
+    node_type = node.get("type")
+    rec_w = handover_record.get("writer_node") if isinstance(handover_record, dict) else None
+    if node_type == "implement":
+        review_target = node.get("id") or (target_handover.get("node") if isinstance(target_handover, dict) else None)
+    elif node_type == "review":
+        review_target = ((binding.get("writer_node_id") if isinstance(binding, dict) else None)
+                         or (rec_w.get("id") if isinstance(rec_w, dict) else None) or node.get("review_of"))
+    else:
+        return False
+    if "local_only" in _review_handover_levels_for_writer(events, state_dir, review_target):
+        return True
+    if node_type != "review":
+        return False
+    writer_ids = {wid for wid in (rec_w.get("id") if isinstance(rec_w, dict) else None,
+                                  binding.get("writer_node_id") if isinstance(binding, dict) else None)
+                  if validate(wid, TEXT)}
+    for event in events if writer_ids else ():
+        if event.get("type") != "handover":
+            continue
+        try:
+            record = _handover_record(event, state_dir)
+        except (OSError, ValueError, KeyError, TypeError, GraphError):
+            continue
+        matched_node = None
+        if isinstance(record, dict) and isinstance(record.get("draft_split"), list):
+            matched_node = next((raw for raw in record["draft_split"]
+                                 if isinstance(raw, dict) and raw.get("id") in writer_ids), None)
+            if matched_node is None:
+                continue
+        elif event.get("node") not in writer_ids:
+            continue
+        if _declares_local_only(record, event) or _node_declares_local_only(matched_node):
+            return True
+        if any(acc.get("type") == "graph_accepted" and acc.get("node") == event.get("node")
+               and acc.get("data_level") == "local_only" for acc in events):
+            return True
+    by_id = scheduler_nodes if isinstance(scheduler_nodes, dict) else {}
+    return any(_node_declares_local_only(by_id.get(wid)) for wid in _draft_review_hard_implement_ids(node, by_id))
+
+
+def resolve_trusted_local_only_necessity(node, handover_record, target_handover, binding, events, state_dir,
+                                         scheduler_nodes, merged_policy):
+    """Whether a trusted local_only authorization covers this node, for the ban on local native-cloud runs.
+
+    Route and dispatch both ask here, so they give one answer. A repository that is local_only only
+    because its policy could not be read as an authorization, and a review that is local_only only
+    because its writer lives in another repository, do not count."""
+    if merged_policy is None or not isinstance(node, dict):
+        return False
+    if binding is None and isinstance(target_handover, dict):
+        binding = next((ev for ev in events if ev.get("type") == "graph_accepted"
+                        and ev.get("node") == target_handover.get("node")), None)
+    repos_to_check = [node.get("repo") or (target_handover.get("repo") if isinstance(target_handover, dict) else None)]
+    for wrepo in _writer_repos_for_review(node, handover_record, binding, events, state_dir):
+        if wrepo not in repos_to_check:
+            repos_to_check.append(wrepo)
+    policy_authorized_local_only = False
+    for check_repo in repos_to_check:
+        pdec = workro_policy.classify_repo_policy(check_repo, merged_policy)
+        if not pdec.ok or pdec.provenance not in workro_policy.TRUSTED_PROVENANCE:
+            return False
+        policy_authorized_local_only = policy_authorized_local_only or pdec.trusted_local_only
+    return bool(policy_authorized_local_only or _explicit_local_only_declared(
+        node, handover_record, target_handover, binding, events, state_dir, scheduler_nodes))
+
+
 def _writer_data_level_for_review(events, state_dir, writer_node_id, review_repo=None):
     """Resolve writer_node_id to its handover(s) and return the strictest data_level; fail closed to local_only."""
     if not validate(writer_node_id, TEXT): return "local_only"
@@ -1610,7 +1695,13 @@ def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.
         if runner is not None: snapshot_kwargs["run_cmd"] = runner
         snapshot = readings.snapshot(**snapshot_kwargs)
         if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
-        return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat())
+        route_kw = {}
+        if route_node is workro_route.route:
+            pdec = workro_policy.classify_repo_policy(node.get("repo"), config.get("repo_policy"))
+            route_kw["trusted_local_only"] = bool(
+                pdec.ok and pdec.provenance in workro_policy.TRUSTED_PROVENANCE
+                and (pdec.trusted_local_only or derived_level == "local_only"))
+        return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat(), **route_kw)
 
     def route_fn(node):
         deadline = clock() + split_worker.DEFAULT_TIMEOUT_S
@@ -1667,7 +1758,7 @@ def _split_worker_source(root_dir, base_sha, runner, *, go_run=False):
     source = split_worker.worker_reply_source(root_dir, runner=runner)
     workers = Path(os.path.realpath(root_dir)) / "split-workers"
 
-    def reply(brief, node, decision):
+    def _resolve_cached_brief(brief, node):
         def worker_dir(text):
             key = json.dumps([node["repo"], base_sha, text], ensure_ascii=True, separators=(",", ":"))
             return workers / hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -1681,8 +1772,13 @@ def _split_worker_source(root_dir, base_sha, runner, *, go_run=False):
             elif go_run and isinstance(brief, intake_split.RevisionBrief):
                 # A go run has its own locked directory. Standalone split shares a root across goals.
                 brief = _saved_go_revision(workers, brief, worker_dir)
-        return source(brief, node, decision)
+        return brief
 
+    def reply(brief, node, decision):
+        return source(_resolve_cached_brief(brief, node), node, decision)
+
+    # An existing worker is found under the same cache keys, before any route is asked for.
+    reply.recover_existing = lambda brief, node: source.recover_existing(_resolve_cached_brief(brief, node), node)
     return reply
 
 
@@ -2208,11 +2304,26 @@ class _GoDeps:
         except (OSError, ValueError, KeyError, TypeError, intake_split.SplitRefused) as exc:
             raise entry.PhaseRefused("plan_dir_incomplete", retry) from exc
 
-        def reply_source(*args):
-            reply = source(*args)
+        def _record_manifest(reply):
             tasks = intake_split.parse_plan_reply(reply)["tasks"]
             entry._write_json(manifest, {"tasks": [t.get("id") for t in tasks if isinstance(t, dict)]})
+
+        def reply_source(*args):
+            reply = source(*args)
+            _record_manifest(reply)
             return reply
+
+        def _recover_existing(brief, node):
+            recover = getattr(source, "recover_existing", None)
+            if not callable(recover):
+                return False, None
+            recovered, reply = recover(brief, node)
+            if not recovered:
+                return False, None
+            _record_manifest(reply)
+            return True, reply
+
+        reply_source.recover_existing = _recover_existing
 
         _, launch_env = self._prepare_launch(
             commit=self._wave_commit, allow_create=self._wave_commit is None, resume_cmd=retry,
@@ -2879,6 +2990,11 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         if order[original_tier] > order[current_tier]:
                             _raise_min_tier(route_input, original_tier)
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
+                if route_node is workro_route.route:
+                    # Kept apart from the egress restrictions above: they must never lift the local-run ban.
+                    route_extra["trusted_local_only"] = resolve_trusted_local_only_necessity(
+                        node, handover_record, target_handover, binding, events, ledger.state_dir,
+                        scheduler.nodes, merged_policy)
                 router_fn = route_node
                 if allow_single_seat_last_resort:
                     router_fn = lambda *r_args, **r_kwargs: route_node(

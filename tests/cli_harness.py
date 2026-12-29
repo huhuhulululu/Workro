@@ -191,7 +191,8 @@ class CliFlowMixin:
             key: value for key, value in REPLAY_READINGS_MAP.items() if key != "valid"
         }
         for name, doc in (
-            ("routing.json", routing),
+            # A scoped ban: these fixtures run unrelated local claude and agy work on normal or policyless repositories.
+            ("routing.json", {"native_cloud_local_ban": {"cursor": ["replay"]}, **routing}),
             ("lanes.json", lanes),
             ("limits.json", limits),
             ("readings-map.json", readings_map),

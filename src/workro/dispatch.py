@@ -999,10 +999,13 @@ def route_after_dispatch_failures(
     review_excluded_families: Sequence[str] | set[str] | frozenset[str] = (),
     required_reviewer_families: Optional[int] = None,
     placement_constraint: Optional[str] = None,
+    trusted_local_only: Optional[bool] = None,
 ) -> Dict[str, Any]:
     target_id = node_id if isinstance(node_id, str) and node_id else node.get("id")
     excluded = failed_lanes(events, target_id, attempt, fence=fence) if isinstance(target_id, str) and target_id else set()
     extra: Dict[str, Any] = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
+    if trusted_local_only is not None:
+        extra["trusted_local_only"] = trusted_local_only  # False is an answer too and is passed on
     by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
     refused_again: set[str] = set()
@@ -1790,6 +1793,40 @@ def _drop_unlaunched_files(ledger: Ledger, record: exec_local.DispatchRecord) ->
         return  # The lane reports the file it cannot replace.
 
 
+def _load_native_cloud_local_ban() -> Tuple[Optional[Dict[str, FrozenSet[str]]], Optional[str]]:
+    """Read the ban from the routing.json on disk now. A missing file bans the default agents."""
+    try:
+        routing = policy.read_config_object(policy.resolve_config_dir() / "routing.json")
+    except policy.ConfigFileError as exc:
+        if exc.kind == "missing":
+            return dict(route.DEFAULT_NATIVE_CLOUD_LOCAL_BAN), None
+        return None, "invalid_config"
+    return route.parse_native_cloud_local_ban(routing, default_when_missing=True)
+
+
+def _local_launch_identity(
+    record_or_agent: Any, lane_cfg: Any, local_cfg: Any, *, is_non_repo: bool,
+) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+    """Return (identity, agents) of the launch a local dispatch would make.
+
+    A repo entry starts the Orca agent that exec_local resolves. A non-repo entry runs the configured
+    script with the dispatched agent and has no Orca agent mapping to resolve."""
+    if is_non_repo:
+        identity = (lane_cfg.lane_id, lane_cfg.agent, lane_cfg.orca_agent, local_cfg.non_repo_entry)
+        return identity, (lane_cfg.agent, lane_cfg.orca_agent)
+    if isinstance(record_or_agent, exec_local.DispatchRecord):
+        orca_agent = exec_local._resolve_orca_agent(record_or_agent, lane_cfg, local_cfg)
+    else:
+        # Before the dispatch record exists: the same order as exec_local._resolve_orca_agent.
+        orca_agent = lane_cfg.orca_agent
+        if orca_agent is None:
+            orca_agent = local_cfg.agents.get(record_or_agent)
+        if orca_agent is None and exec_local.orca_probe.is_valid_orca_agent(record_or_agent):
+            orca_agent = record_or_agent
+    identity = (lane_cfg.lane_id, lane_cfg.agent, lane_cfg.orca_agent, orca_agent, local_cfg.orca_cmd)
+    return identity, (lane_cfg.agent, lane_cfg.orca_agent, orca_agent)
+
+
 def dispatch_node(
     *, ledger: Ledger, node_id: str, spec_file: str,
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
@@ -1843,6 +1880,50 @@ def dispatch_node(
                                           load_record=handover_record_loader, timeout_s=timeout_s, now=now, unlock=vm_lock.close,
                                           seats=vm_seats, driver_slot=driver_slot)
         if node_type not in _LOCAL_NODE_TYPES: return _refuse_dispatch("unsupported_local_node_type")
+        is_non_repo = node_type in _NON_REPO_NODE_TYPES
+
+        def _local_ban_refusal(cur: Mapping[str, Any], agents: Collection[Any]) -> Optional[str]:
+            """Check the agents of a local launch against the ban on disk now and the node's verified necessity."""
+            from . import cli
+
+            ban_map, ban_err = _load_native_cloud_local_ban()
+            if ban_err is not None or ban_map is None:
+                return ban_err or route.INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON
+            banned = lambda verified, host_verify: any(route.native_cloud_local_ban_applies(
+                ban_map, placement="local", node_type=node_type, declared_agent=agent,
+                verified_local_only=verified, trusted_host_verify=host_verify) for agent in agents)
+            if not banned(False, False):
+                return None
+            try:
+                cur_record = handover_record_loader(cur["handover"], ledger.state_dir)
+            except (OSError, ValueError, KeyError, TypeError, _scheduler.GraphError):
+                return "malformed_handover_record"
+            _, dl_err, merged_policy = cli.resolve_node_effective_data_level(
+                cur["node"], cur_record, cur["handover"], None, cur["events"],
+                ledger.state_dir, cur["scheduler"].nodes,
+            )
+            if dl_err is not None:
+                return dl_err  # no data level, so no necessity can be verified
+            verified = cli.resolve_trusted_local_only_necessity(
+                cur["node"], cur_record, cur["handover"], None, cur["events"],
+                ledger.state_dir, cur["scheduler"].nodes, merged_policy)
+            wk_err, work_kinds = route._validate_work_kinds(cur["node"])
+            host_verify = wk_err is None and "host_verify" in (work_kinds or ())
+            return route.NATIVE_CLOUD_LOCAL_BAN_REASON if banned(verified, host_verify) else None
+
+        if target_placement == "local":
+            # Refuse a banned local route from the files on disk now, before any checkout or base fetch.
+            early_agents: List[Any] = [consumed["agent"]]
+            try:
+                early_lane = exec_local.load_lanes_config().get(exec_lane)
+                early_cfg = exec_local.load_local_exec_config()
+                if early_lane is not None:
+                    early_agents.extend(_local_launch_identity(
+                        consumed["agent"], early_lane, early_cfg, is_non_repo=is_non_repo)[1])
+            except exec_local.ExecLocalError:
+                pass  # the environment check below names the unreadable file
+            if ban_reason := _local_ban_refusal(ctx, early_agents):
+                return _refuse_dispatch(ban_reason)
         if target_placement == "local" and node_type in ("implement", "review"):
             reason = exec_local.prepare_local_base(node.get("repo"), base_sha or node.get("base_sha"),
                                                   ledger.state_dir, adapt_command_runner(runner))
@@ -1864,7 +1945,6 @@ def dispatch_node(
     if models_err is not None or allowed_models is None: return _refuse_dispatch(models_err or "invalid_model_config")
     resolved_branch = branch if branch is not None else default_branch_for_node(node_id)
     cmd_runner = adapt_command_runner(runner)
-    is_non_repo = node_type in _NON_REPO_NODE_TYPES
     if target_placement == "local" and not is_non_repo:
         raw_spec += "\n\n" + _scratch_rule(exec_local.scratch_path(ledger.state_dir, task_id, node_id, initial_attempt, exec_lane))
     target_repo_key = None if is_non_repo else (node.get("repo") or handover.get("repo"))
@@ -1938,6 +2018,18 @@ def dispatch_node(
                     return policy.PLACEMENT_DENIED_BY_POLICY_REASON
         return None
 
+    bound_launch: List[Any] = [None, ()]
+
+    def _recheck_local_launch(cur: Mapping[str, Any]) -> Optional[str]:
+        """Resolve the launch from disk again: it must be the one bound for execute_local and not banned."""
+        lane_now, cfg_now, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=None, require_limits=True)
+        if env_err is not None or lane_now is None or cfg_now is None: return env_err or "invalid_config"
+        try:
+            identity_now, agents_now = _local_launch_identity(validated, lane_now, cfg_now, is_non_repo=is_non_repo)
+        except exec_local.ExecLocalError as exc: return exc.code
+        if ban_reason := _local_ban_refusal(cur, [consumed["agent"], *agents_now, *bound_launch[1]]): return ban_reason
+        return "launch_identity_changed" if identity_now != bound_launch[0] else None
+
     def _recheck_under_lock() -> Optional[str]:
         _, config_err = _load_allowed_models_by_agent(consumed, node_type, risk=risk)
         if config_err: return config_err
@@ -1949,6 +2041,7 @@ def dispatch_node(
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
         if dl_recheck_err := _check_dispatch_data_level(cur): return dl_recheck_err
+        if target_placement == "local" and (launch_err := _recheck_local_launch(cur)): return launch_err
         fresh_cap, fresh_plane_caps, fresh_placement_caps, fresh_lane_caps, fresh_host_mapped, fresh_cap_err = _load_inflight_cap_bundle()
         if (fresh_cap_err is not None or fresh_cap is None or fresh_plane_caps is None
                 or fresh_placement_caps is None or fresh_lane_caps is None or fresh_host_mapped is None):
@@ -1972,6 +2065,10 @@ def dispatch_node(
         cloud_review = False
         lane_cfg, local_cfg, _, _, env_err = exec_local.resolve_dispatch_environment(validated, exec_config=cfg, require_limits=True)
         if env_err is not None or lane_cfg is None or local_cfg is None: return _refuse_dispatch(env_err or "invalid_config")
+        try:
+            # execute_local launches from these two objects, so their launch identity is the bound one.
+            bound_launch[:] = _local_launch_identity(validated, lane_cfg, local_cfg, is_non_repo=is_non_repo)
+        except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
         exec_kwargs: Dict[str, Any] = {
             "ledger": ledger, "runner": cmd_runner, "exec_config": local_cfg,
             "lanes_config": {lane_cfg.lane_id: lane_cfg}, "allowed_models_by_agent": allowed_models,
@@ -1980,6 +2077,9 @@ def dispatch_node(
         }
     if pre_dl_err := _check_dispatch_data_level(ctx):
         return _refuse_dispatch(pre_dl_err)
+    if target_placement == "local" and (
+            ban_reason := _local_ban_refusal(ctx, [consumed["agent"], *bound_launch[1]])):
+        return _refuse_dispatch(ban_reason)
     with ExitStack() as locks:
         locks.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)

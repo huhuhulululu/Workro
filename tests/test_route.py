@@ -2959,7 +2959,6 @@ class FloatBalanceGateTest(unittest.TestCase):
         routing_cfg = json.loads((repo_root / "config" / "routing.json").read_text(encoding="utf-8"))
         lanes_cfg = json.loads((repo_root / "config" / "lanes.json").read_text(encoding="utf-8"))
         limits_cfg = json.loads((repo_root / "config" / "limits.json").read_text(encoding="utf-8"))
-        repo_policy = json.loads((repo_root / "config" / "repo-policy.json").read_text(encoding="utf-8"))
 
         for rating_id in ("implement-agy", "review-agy"):
             rating = next(r for r in routing_cfg["ratings"] if r["id"] == rating_id)
@@ -2967,9 +2966,14 @@ class FloatBalanceGateTest(unittest.TestCase):
         self.assertEqual(routing_cfg["groups"].get("Gemini Models"), ["google"])
 
         for lane in lanes_cfg["lanes"]:
-            if lane["id"] == "agy-local":
+            if lane["id"] in ("agy-local", "agy-cloud"):
                 lane["status"] = "live"
                 lane["key"] = "direct"
+        # Both policy tables mark example/repo normal, so its work may leave this machine.
+        normal_entry = {"local_only": False, "repo_class": "normal"}
+        legacy_policy = {"repos": {"example/repo": dict(normal_entry)}}
+        repo_policy = {"version": 1, "repos": {"example/repo": dict(normal_entry)}}
+        repo_policy["sha256"] = policy_digest(repo_policy)
 
         now_iso = "2026-12-09T12:00:00Z"
         now_dt = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
@@ -2993,6 +2997,7 @@ class FloatBalanceGateTest(unittest.TestCase):
             "lanes": lanes_cfg,
             "limits": limits_cfg,
             "repo_policy": repo_policy,
+            "legacy_repo_policy": legacy_policy,
             "readings_map": readings_map,
         }
         snapshot = {
@@ -3000,7 +3005,10 @@ class FloatBalanceGateTest(unittest.TestCase):
             "accounts": accounts,
             "key_allow": [],
             "local": {"state": "enough"},
+            "remote_load": {"state": "ok", "host": readings.REMOTE_LOAD_HOST, "load_1m": 1.0,
+                            "taken_at": "2026-12-09T11:59:30Z"},
         }
+        banned_local = {"cand": "agy-local/gemini-4-neon", "reason": "native_cloud_local_ban"}
         review_node = {
             "id": "n-review-agy-example",
             "type": "review",
@@ -3012,9 +3020,11 @@ class FloatBalanceGateTest(unittest.TestCase):
         }
         res = route(review_node, config, snapshot, now_iso)
         self.assertEqual(res.get("agent"), "agy", res)
-        self.assertEqual(res.get("lane_id"), "agy-local", res)
+        self.assertEqual(res.get("lane_id"), "agy-cloud", res)
         self.assertEqual(res.get("account"), "acct-agy1", res)
         self.assertEqual(res.get("family"), "google", res)
+        self.assertEqual(res.get("group"), "Gemini Models", res)
+        self.assertIn(banned_local, res.get("excluded", []), res)
         self.assertFalse(
             any(
                 e.get("cand", "").startswith("agy-local/") and e.get("reason") == "account_reading_missing"
@@ -3033,8 +3043,17 @@ class FloatBalanceGateTest(unittest.TestCase):
         }
         impl_res = route(impl_node, config, snapshot, now_iso)
         self.assertEqual(impl_res.get("agent"), "agy", impl_res)
-        self.assertEqual(impl_res.get("lane_id"), "agy-local", impl_res)
+        self.assertEqual(impl_res.get("lane_id"), "agy-cloud", impl_res)
         self.assertEqual(impl_res.get("account"), "acct-agy1", impl_res)
+        self.assertIn(banned_local, impl_res.get("excluded", []), impl_res)
+
+        # A verified local_only task on the same repository is the necessity that keeps agy-local legal.
+        for node in (review_node, impl_node):
+            local_node = {**node, "data": {**node["data"], "task_local_only": True}}
+            local_res = route(local_node, config, snapshot, now_iso)
+            self.assertEqual(local_res.get("lane_id"), "agy-local", local_res)
+            self.assertEqual(local_res.get("account"), "acct-agy1", local_res)
+            self.assertNotIn(banned_local, local_res.get("excluded", []), local_res)
 
 
 class TestKeyAllowWhyRouting(unittest.TestCase):

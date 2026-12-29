@@ -25,6 +25,16 @@ INVALID_DATA_LEVEL_REASON = "invalid_data_level"
 RESUME_DATA_LEVEL_TIGHTER_REASON = "resume_data_level_stricter_than_existing"
 PLACEMENT_DENIED_BY_POLICY_REASON = "placement_denied_by_policy"
 
+# Raw authorization provenance per repo, computed before the merge tightens local_only. It lives only in
+# merged policies in memory: a file on disk that carries the key is refused.
+REPO_PROVENANCE_KEY = "_merged_provenance"
+PROVENANCE_TRUSTED_LOCAL_ONLY = "trusted_local_only"
+PROVENANCE_TRUSTED_NORMAL = "trusted_normal"
+PROVENANCE_DEFENSIVE = "defensive_downgrade"
+PROVENANCE_PHI = "phi"
+VALID_PROVENANCE = frozenset({PROVENANCE_TRUSTED_LOCAL_ONLY, PROVENANCE_TRUSTED_NORMAL, PROVENANCE_DEFENSIVE, PROVENANCE_PHI})
+TRUSTED_PROVENANCE = frozenset({PROVENANCE_TRUSTED_LOCAL_ONLY, PROVENANCE_TRUSTED_NORMAL})
+
 
 @dataclass(frozen=True)
 class DataLevelDecision:
@@ -32,6 +42,8 @@ class DataLevelDecision:
     policy_level: object
     reason: object
     message: object
+    provenance: str = "defensive_downgrade"
+    trusted_local_only: bool = False
 
 
 def _stricter_data_level(*levels):
@@ -222,7 +234,7 @@ def load_json_config(filename, config_dir=None, example_dir=None, env=None, *,
 
 
 def policy_digest(policies):
-    content = {key: value for key, value in policies.items() if key != "sha256"}
+    content = {key: value for key, value in policies.items() if key not in ("sha256", REPO_PROVENANCE_KEY)}
     encoded = json.dumps(
         content, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
@@ -267,7 +279,7 @@ def _strip_denied_placements_legacy(legacy_policy):
 def _strip_denied_placements_policy(policies):
     if type(policies) is not dict:
         return policies
-    out = dict(policies)
+    out = {key: value for key, value in policies.items() if key != REPO_PROVENANCE_KEY}
     if type(out.get("repos")) is dict:
         out["repos"] = {name: _strip_denied_placements_entry(entry) for name, entry in out["repos"].items()}
     if "legacy_policy" in out:
@@ -365,6 +377,45 @@ def _entry_explicitly_allows_egress(entry):
     return True
 
 
+def _entry_explicitly_local_only(entry):
+    """True only for a well-formed, non-phi entry that itself declares local_only true."""
+    return (isinstance(entry, dict) and all(key in ALLOWED_POLICY_ENTRY_KEYS for key in entry)
+            and not _entry_is_phi(entry) and not _is_phi_token(entry.get("source"))
+            and ("denied_placements" not in entry or _valid_denied_placements(entry["denied_placements"]))
+            and entry.get("local_only") is True and entry.get("repo_class") in (None, "normal", "local_only"))
+
+
+def _entry_well_formed_for_auth(entry):
+    """A missing entry, or one whose every field can be read as an authorization."""
+    return entry is None or (
+        isinstance(entry, dict) and all(key in ALLOWED_POLICY_ENTRY_KEYS for key in entry)
+        and ("denied_placements" not in entry or _valid_denied_placements(entry["denied_placements"]))
+        and type(entry.get("local_only")) is bool and entry.get("repo_class") in (None, "normal", "local_only"))
+
+
+def _repo_provenance(workro_entry, legacy_entry, in_legacy_list, prior=None):
+    """Classify what the raw entries authorize. A defensive tightening never reads as an authorization."""
+    if _entry_is_phi(workro_entry) or _entry_is_phi(legacy_entry) or prior == PROVENANCE_PHI:
+        return PROVENANCE_PHI
+    w_denied, w_ok = _entry_denied_placements(workro_entry)
+    l_denied, l_ok = _entry_denied_placements(legacy_entry)
+    if (not (w_ok and l_ok) or len(w_denied | l_denied) > MAX_DENIED_PLACEMENTS
+            or not _entry_well_formed_for_auth(workro_entry) or not _entry_well_formed_for_auth(legacy_entry)
+            or prior == PROVENANCE_DEFENSIVE):
+        return PROVENANCE_DEFENSIVE
+    if _entry_explicitly_local_only(workro_entry) or _entry_explicitly_local_only(legacy_entry) or in_legacy_list:
+        return PROVENANCE_TRUSTED_LOCAL_ONLY
+    if (workro_entry is not None and _entry_explicitly_allows_egress(workro_entry)
+            and legacy_entry is not None and _entry_explicitly_allows_egress(legacy_entry) and not in_legacy_list):
+        return PROVENANCE_TRUSTED_NORMAL
+    return PROVENANCE_DEFENSIVE
+
+
+def _prior_provenance(policies):
+    raw = policies.get(REPO_PROVENANCE_KEY) if isinstance(policies, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
 def _extract_legacy_restrictions(legacy_policy):
     """Import ONLY restrictions from legacy policy; any entry without an explicit decidable egress-allow becomes local_only."""
     if not _valid_legacy_policy_schema(legacy_policy):
@@ -407,6 +458,15 @@ def merge_repo_policies(workro_policy, legacy_policy):
         return None
     merged_repos = {}
     legacy_repos = legacy_policy.get("repos")
+    # Provenance comes from the raw entries of both tables, before any entry is tightened below.
+    legacy_entries = legacy_repos if isinstance(legacy_repos, dict) else {}
+    legacy_list = legacy_policy.get("local_only") if isinstance(legacy_policy.get("local_only"), list) else []
+    prior = _prior_provenance(workro_policy)
+    provenance = {}
+    for name in [*workro_policy["repos"], *legacy_entries, *legacy_list]:
+        if type(name) is str and name not in provenance:
+            provenance[name] = _repo_provenance(workro_policy["repos"].get(name), legacy_entries.get(name),
+                                                name in legacy_list, prior.get(name))
     for name, entry in workro_policy["repos"].items():
         if not isinstance(entry, dict):
             return None
@@ -435,8 +495,9 @@ def merge_repo_policies(workro_policy, legacy_policy):
             merged_repos[name] = tightened
         else:
             merged_repos[name] = {"local_only": True, "source": "legacy_restriction"}
-    merged = {key: value for key, value in workro_policy.items() if key not in ("sha256", "repos")}
+    merged = {key: value for key, value in workro_policy.items() if key not in ("sha256", "repos", REPO_PROVENANCE_KEY)}
     merged["repos"] = merged_repos
+    merged[REPO_PROVENANCE_KEY] = provenance
     merged["legacy_policy"] = legacy_policy
     try:
         merged["sha256"] = policy_digest(merged)
@@ -496,12 +557,14 @@ def load_repo_policy(config_dir=None, example_dir=None, env=None, *, settings=No
         if exc.kind != "missing":
             return None
     else:
+        if REPO_PROVENANCE_KEY in local_policy:
+            return None  # provenance is computed by the merge and never read from disk
         return _resolve_local_policy_with_legacy(local_dir, local_policy, settings)
 
     if example_dir is None:
         return None
     example = _read_json_dict(Path(example_dir) / "repo-policy.json", allow_checkout=True)
-    if not isinstance(example, dict):
+    if not isinstance(example, dict) or REPO_PROVENANCE_KEY in example:
         return None
     repos = example.get("repos")
     if not isinstance(repos, dict):
@@ -554,6 +617,8 @@ def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
         return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {exc}"
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
         return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {local_path.name}"
+    if REPO_PROVENANCE_KEY in local_policy:
+        return None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: {REPO_PROVENANCE_KEY} is not a policy file key"
     err_reason, err_msg = _validate_workro_policy_checked(local_policy)
     if err_reason is not None:
         return None, err_reason, err_msg
@@ -617,11 +682,18 @@ def classify_repo_policy(repo, merged_policy):
         return DataLevelDecision(False, None, POLICY_REPO_MISSING_REASON, f"repo {repo!r} has no entry in repo policy; a policy entry is needed")
     if _entry_is_phi(workro_entry) or _entry_is_phi(legacy_entry):
         return DataLevelDecision(False, NO_MODEL_LEVEL, DATA_LEVEL_NO_MODEL_REASON, f"data_level 'phi' forbids all model calls for repo {repo!r}")
-    if (workro_entry is not None and _entry_explicitly_allows_egress(workro_entry)
-            and legacy_entry is not None and _entry_explicitly_allows_egress(legacy_entry)
-            and not in_legacy_list):
-        return DataLevelDecision(True, "normal", None, None)
-    return DataLevelDecision(True, "local_only", None, None)
+    allows_egress = (workro_entry is not None and _entry_explicitly_allows_egress(workro_entry)
+                     and legacy_entry is not None and _entry_explicitly_allows_egress(legacy_entry)
+                     and not in_legacy_list)
+    # A merged policy carries the provenance of its raw entries. Its tightened entries no longer show it.
+    stored = _prior_provenance(merged_policy)
+    provenance = stored.get(repo) if REPO_PROVENANCE_KEY in merged_policy else _repo_provenance(
+        workro_entry, legacy_entry, in_legacy_list)
+    if allows_egress and provenance == PROVENANCE_TRUSTED_NORMAL:
+        return DataLevelDecision(True, "normal", None, None, provenance=PROVENANCE_TRUSTED_NORMAL, trusted_local_only=False)
+    if not allows_egress and provenance == PROVENANCE_TRUSTED_LOCAL_ONLY:
+        return DataLevelDecision(True, "local_only", None, None, provenance=PROVENANCE_TRUSTED_LOCAL_ONLY, trusted_local_only=True)
+    return DataLevelDecision(True, "local_only", None, None, provenance=PROVENANCE_DEFENSIVE, trusted_local_only=False)
 
 
 def local_only(node, policies, legacy_policies=None, lanes_cfg=None):
