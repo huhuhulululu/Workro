@@ -877,6 +877,46 @@ class DeepSeekRankingEscalationAndGuardTests(unittest.TestCase):
             self.assertEqual(snap["accounts"][0]["state"], "enough")
             self.assertIs(snap["accounts"][0]["paid"], False)
 
+    def test_provider_required_windows_on_other_lanes_still_route(self) -> None:
+        cases = (
+            ("cursor", "cursor", "composer-2.5", ["cursor_models"], {"cursor_models": 50}, 50),
+            ("codex", "openai", "gpt-6.2-sol", ["5h", "weekly"], {"5h": 50, "7d": 40}, 40),
+            ("codex", "openai", "gpt-6.2-sol", ["5h", "7d"], {"5h": 50, "7d": 40}, 40),
+        )
+        account_windows = {
+            "subscription": {"required": ["5h", "7d"], "optional": ["30d"]},
+            "paid": {"required": [], "optional": ["5h", "7d", "30d"]},
+        }
+        for lane_name, family, model, required, windows, expected in cases:
+            with self.subTest(lane=lane_name, required=required):
+                rmap = {
+                    "valid": True,
+                    "lanes": {},
+                    "providers": {
+                        "prov-x": {
+                            "lane": lane_name,
+                            "family": family,
+                            "group": family,
+                            "paid": False,
+                            "required_windows": required,
+                        },
+                    },
+                }
+                cfg, snap = build_env(
+                    [rating("impl-x", task_type="implement", agent=lane_name, family=family, group=family,
+                            model=model)],
+                    [lane("local-a", agent=lane_name, account_lane=lane_name, placement="local")],
+                    [account("acct-a1", lane=lane_name, family=family, group=family, windows=windows)],
+                    account_windows=account_windows,
+                    readings_map=rmap,
+                    taken_at=NOW_ISO,
+                )
+                res = route.route(_impl_node(est_lines=30, risk="small"), cfg, snap, NOW_ISO)
+                self.assertEqual(res.get("account"), "acct-a1", res)
+                raw = {"account": "acct-a1", "lane": lane_name, "family": family, "group": family,
+                       "paid": False, "state": "enough", "windows": windows}
+                self.assertEqual(route._remaining_window(raw, _load_public_routing(), rmap), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

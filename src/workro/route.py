@@ -1786,14 +1786,13 @@ def _window_spec_for_account(account, routing, readings_map=None):
             return _routing_window_spec(routing, "subscription")
         if isinstance(readings_map, dict) and not readings_map.get("valid"):
             return None
-        from .readings import subscription_provider_window_sets, subscription_required_windows
+        from .readings import subscription_required_windows
 
         global_spec = _routing_window_spec(routing, "subscription")
         if global_spec is None:
             return None
         windows = account.get("windows")
-        if (isinstance(routing, dict) and "account_windows" in routing
-                and (lane == "deepseek" or subscription_provider_window_sets(lane, readings_map))):
+        if lane == "deepseek" and isinstance(routing, dict) and "account_windows" in routing:
             spec = _lane_subscription_spec(lane, global_spec, readings_map, windows)
             if spec is None or not isinstance(windows, dict) or not windows.keys() <= set(spec[0] + spec[1]):
                 return None
