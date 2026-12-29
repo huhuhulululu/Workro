@@ -334,6 +334,8 @@ class TestModelInfoCatalog(unittest.TestCase):
         self.assertEqual(observed_kinds, ALLOWED_TASK_KINDS)
 
     def test_catalog_rated_tasks_route_at_each_eligible_risk_tier(self) -> None:
+        from workro.route import model_tier_from_catalog
+
         # These implement rows have tier M at the listed effort.
         below_high_risk_minimum = {
             ("claude-fable-5-2", "high"),
@@ -342,25 +344,58 @@ class TestModelInfoCatalog(unittest.TestCase):
             ("gemini-4-carbon", "medium"),
             ("gpt-6.2-sol", "medium"),
         }
+        # High-risk diagnose enforces minimum tier M, excluding every S-tier catalog entry.
+        below_high_risk_diagnose = {
+            ("deepseek-v4.1-flash-sg", "high"),
+            ("deepseek-v4.1-flash-sg", "medium"),
+            ("grok-4.7", "xhigh"),
+            ("grok-4.7", "high"),
+            ("grok-4.6", "xhigh"),
+            ("gpt-6.2-astra", "high"),
+        }
         for entry in validate_model_info_catalog(CATALOG_PATH):
             model, effort, family = entry["model"], entry["effort"], entry["family"]
             source = f"catalog/model-info.json#{model}/{effort}"
             agent = "codex" if family == "openai" else "agent-a"
+            is_deepseek = family == "deepseek"
+            rating_extra = {"launch_model": "group/pool-deepseek-free"} if is_deepseek else {}
             ratings = [
                 rating(
                     f"rating-{task_type}", task_type=task_type, agent=agent,
                     family=family, group=family, model=model, effort=effort, source=source,
+                    **rating_extra,
                 )
                 for task_type in entry["best_for"]
             ]
+            if is_deepseek:
+                lane_row = lane(
+                    "local-a",
+                    agent=agent,
+                    account_lane="deepseek",
+                    key="gateway",
+                    launch_model="group/pool-deepseek-free",
+                )
+                acct_row = account("acct-a1", lane="deepseek", family=family, group=family, paid=False)
+                env_extra = {
+                    "group_members": {"deepseek": ["acct-a1"]},
+                    "key_allow": [{"key": "gateway", "account": "acct-a1", "model": model, "allowed": True}],
+                }
+            else:
+                lane_row = lane("local-a", agent=agent)
+                acct_row = account("acct-a1", lane=agent, family=family, group=family)
+                env_extra = {}
             config, snapshot = build_env(
                 ratings,
-                [lane("local-a", agent=agent)],
-                [account("acct-a1", lane=agent, family=family, group=family)],
+                [lane_row],
+                [acct_row],
+                **env_extra,
             )
             writer = verified_writer("google" if family == "openai" else "openai")
             # A scalar routing effort applies wherever the model meets the complexity minimum.
             for task_type in entry["best_for"]:
+                if task_type == "diagnose":
+                    tier = model_tier_from_catalog(model, effort=effort)
+                    self.assertEqual(tier == "S", (model, effort) in below_high_risk_diagnose)
                 for risk in sorted(ALLOWED_RISKS):
                     with self.subTest(model=model, effort=effort, task_type=task_type, risk=risk):
                         node = {
@@ -370,6 +405,10 @@ class TestModelInfoCatalog(unittest.TestCase):
                         }
                         result = route(node, config, snapshot, ROUTE_NOW, required_reviewer_families=1)
                         if task_type == "implement" and risk == "high" and (model, effort) in below_high_risk_minimum:
+                            self.assertEqual(result["reason"], "no_legal_candidate", result)
+                            self.assertIn({"cand": f"local-a/{model}", "reason": "below_min_tier"}, result["excluded"])
+                            continue
+                        if task_type == "diagnose" and risk == "high" and (model, effort) in below_high_risk_diagnose:
                             self.assertEqual(result["reason"], "no_legal_candidate", result)
                             self.assertIn({"cand": f"local-a/{model}", "reason": "below_min_tier"}, result["excluded"])
                             continue
@@ -472,13 +511,35 @@ class TestModelInfoCatalog(unittest.TestCase):
                 entry = entries[("deepseek-v4.1-flash-sg", effort)]
                 self.assertEqual(entry["family"], "deepseek")
                 self.assertEqual(entry["vendor"], "DeepSeek")
-                self.assertEqual(entry["status"], "unlisted")
+                self.assertEqual(entry["status"], "current")
+                self.assertEqual(entry["checkpoint"], "1214")
                 self.assertEqual(entry["best_for"], ["bounded_fix", "diagnose"])
                 self.assertEqual(entry["avoid_for"], ["block_impl", "review"])
-                self.assertEqual(entry["evidence"], [])
                 self.assertTrue(entry["gaps"] and all(isinstance(g, str) and g.strip() for g in entry["gaps"]))
+                if effort == "high":
+                    tb_rows = [
+                        ev for ev in entry["evidence"]
+                        if ev["benchmark"] == "Terminal-Bench 4.1"
+                    ]
+                    self.assertEqual(len(tb_rows), 1)
+                    self.assertEqual(tb_rows[0]["metric"], "resolution_rate_pct")
+                    self.assertEqual(tb_rows[0]["value"], 53.0)
+                    self.assertEqual(tb_rows[0]["checkpoint"], "1214")
+                    self.assertEqual(tb_rows[0]["url"], "https://www.tbench.ai/")
+                    self.assertEqual(tb_rows[0]["checked"], "2026-12-29")
+                else:
+                    self.assertEqual(entry["evidence"], [])
+        grok_entry = entries[("grok-4.7", "xhigh")]
+        grok_tb = [ev for ev in grok_entry["evidence"] if ev["benchmark"] == "Terminal-Bench 4.1"]
+        self.assertEqual(len(grok_tb), 1)
+        self.assertEqual(grok_tb[0]["value"], 25.3)
+        self.assertEqual(grok_tb[0]["url"], "https://www.tbench.ai/")
+        self.assertEqual(grok_tb[0]["checked"], "2026-12-29")
         docs_text = validate_model_info_docs(DOCS_PATH)
         self.assertIn("deepseek-v4.1-flash-sg", docs_text)
+        self.assertIn("1214", docs_text)
+        self.assertIn("53.0%", docs_text)
+        self.assertIn("25.3%", docs_text)
         self.assertLessEqual(len(docs_text.splitlines()), MAX_DOCS_LINES)
 
 

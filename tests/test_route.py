@@ -32,7 +32,7 @@ from workro.route import (
 )
 
 
-VALID_FAMILIES = {"openai", "anthropic", "google", "xai", "cursor"}
+VALID_FAMILIES = {"openai", "anthropic", "google", "xai", "cursor", "deepseek"}
 ROUTE_ITEM_REQUIRED_KEYS = {
     "placement",
     "agent",
