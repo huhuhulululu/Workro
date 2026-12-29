@@ -487,6 +487,25 @@ class DeepSeekDualProviderReadingsTests(unittest.TestCase):
                 )
                 self.assertEqual(rows[0]["state"], expected, case_name)
 
+        # A null duplicate beside a measured value blocks only the new windows; older lanes keep the measured value.
+        dup_cases = (
+            ({"lanes": {"grok": {"group": "xai", "required_windows": ["5h", "7d"]}}, "providers": {}, "valid": True},
+             "grok", ("5h", "7d"), "enough"),
+            (rmap_credits, "provider-wb", ("credits",), "unknown"),
+        )
+        for dup_map, channel, names, expected in dup_cases:
+            with self.subTest(dup_channel=channel):
+                qrows = [
+                    {"source": "measured", "channel": channel, "account": "acct-ds-1", "kind": "subscription",
+                     "window": name, "remaining": 0.8, "read_at": NOW_ISO}
+                    for name in names
+                ]
+                qrows.append(dict(qrows[0], remaining=None))
+                rows, _gen, _fresh = readings._accounts_from_gateway_snapshot(
+                    {"sources": {"quota": {"status": "ok"}}, "quota": qrows}, dup_map, NOW_DT, 600,
+                )
+                self.assertEqual(rows[0]["state"], expected, channel)
+
         # Optional extra_credits with negative / NaN / non-number -> _remaining_window returns None -> capacity_unknown
         rmap_single = {
             "lanes": {"deepseek": {"group": "deepseek", "required_windows": ["credits"]}},

@@ -2461,7 +2461,7 @@ def _accounts_from_gateway_snapshot(
                     and _finite_negative(row.get("remaining"))):
                 number = 0
             if number is None:
-                if required or key == "extra_credits":
+                if key == "extra_credits" or (required and _negative_exhausts(meta["lane"], key)):
                     bucket["blocked"] = True
                 continue
             _note_min(bucket["windows"], key, number)
