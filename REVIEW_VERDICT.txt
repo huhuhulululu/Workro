@@ -1,0 +1,30 @@
+VERDICT: REJECT
+NONCE: 1f842f5396f2a2f0cbfdf0e7
+SHA: 190414ce85a9ee09b52ab55f86ae62203bfb3dfe
+Task text vs original goal: identical, no departure.
+
+FINDING 1 (reject) - regression in an existing test outside the allowed files
+Location: src/workro/cursor_cloud.py:1903-1904 (_dispatch_cursor_core appends WRITER_SELF_CHECK_BLOCK to the output of _compose_prompt for implement nodes).
+Invariant (goal): "Only update existing test expectations explicitly listed above ... do not weaken any other test", and Gate C must be injected "while preserving _compose_prompt sample-line invariants".
+Reproducer: PYTHONPATH=src python3 -B -m unittest tests.test_claude_cloud.ClaudeCloudAdapterTests.test_writer_spec_carries_handover_acceptance_commands
+Result at 190414c: FAIL at tests/test_claude_cloud.py:377 (AssertionError: False is not true). Result at base 0d827ba: OK.
+Cause: for a claude_cloud writer the block is appended before _claude_spec_document adds the acceptance section, so spec["goal"] no longer starts with "<sample line>\n\nGoal: implement feature\n\nAcceptance commands"; the five self-check lines now sit between the goal text and "Acceptance commands". tests/test_claude_cloud.py is not in the allowed files and is not one of the tests the goal permits to change, so the hosted full suite goes red on this revision. The block has to be placed so the existing claude_cloud spec layout still holds (for example after the acceptance section, or by another placement that keeps this test green).
+
+Targeted commands run (no full suite):
+- Verify 1 (test_preflight_gate, test_split_verify_commands, test_plan_check_emit, test_ci_select, test_orca_remote, test_cursor_cloud): 101 tests OK.
+- Verify 2 (test_order_text_kept, test_s9_auto_verify, test_s10_plan_reads_polyglot, test_s9_intake_split, test_exec_local.TestLocalImplementLane): 94 tests OK.
+- tests.test_workro_run (whole module) + tests.test_boundary: 126 tests OK; bin/workro-run is 380 lines.
+- Verify 4 (test_entry_sweep.SweepKillTests): 4 tests OK.
+- python3 scripts/leak_scan.py: rc 0.
+- An extra run of test_remote_dispatch, test_claude_cloud, test_s1b_go, test_entry_sweep, test_workro_run_guardrails, test_workro_run_intake, test_workro_run_datalevel, test_remote_review, test_cloud_review_delivery was stopped after about 165 of 320 tests with exactly the one failure above; the rest of that run is unverified here.
+
+NOTES (not reasons to reject)
+- Size: the goal says about 450 lines; the diff is 2200 insertions (preflight_gate.py 645, plan_check.py +352, test_preflight_gate.py 848).
+- plan_check._unittest_target_candidates tries <prefix>/__init__.py only for the full dotted target, not for shorter prefixes, so a test class defined in a package __init__.py (pkg.tests.CaseName) is refused as verify_target_missing. The literal goal wording would instead let any missing module under an existing package pass, so this reading is defensible.
+- Gate B check 6 follows the goal's command; git diff --check also flags a line of exactly seven "=" (for example a setext heading underline in Markdown/RST) as a conflict marker.
+- Gate B check 7 reads any changed path ending in .py with cat-file; a symlink or gitlink entry with such a name would be reported as syntax_error.
+- Gate B reports extra codes beyond the eight (diff_compute_failed, invalid_branch, missing_push_url, and fetch error codes passed through from cursor_cloud._fetched_bare). A transient fetch failure is therefore shown with the "start a fresh run" text although a plain resume would pass.
+- Gate B loads .leakscan-allow from the base only (as the goal requires), so a revision that adds both a new allowlist entry and the file needing it is refused.
+- ci.yml: the 86400-second window is measured at job start; a commit landing shortly after one nightly run can be just over 24 hours old when a delayed next run starts and would then get no macOS run. This follows the goal's stated rule.
+- Leak rules in preflight_gate.py match scripts/leak_scan.py (patterns, entropy rule, synthetic-shapes exemption, allowlist parsing); the WORKRO_LEAK_WORDS_FILE denylist is not applied, which the goal does not ask for.
+- Commit author/committer and message: no URL, no Co-Authored-By, updated tests are named.
