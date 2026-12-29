@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 82e0886aa8545821c4d97711
+SHA: 0e741b09086709847de6fbf16b28d361bbc73103
+Task text matches the original goal; no added, omitted, or altered requirement.
+Gate A, Gate B, Gate C, and the on-demand macOS schedule are implemented on the allowed files. bin/workro-run stays at 380 lines. Required Verify commands passed.
+NOTE: the revision is about 1869 added lines versus the goal estimate of about 450 lines including tests.
+NOTE: workro-run passes the repository key as the Gate A task_id, matching the specified call site.
+NOTE: Gate B also fail-closes with git_error and fetch_failed in addition to the eight required codes.
