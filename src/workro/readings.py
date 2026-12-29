@@ -1921,10 +1921,13 @@ def _collect_accounts(
     config_dir: Optional[Any] = None,
     orca_oauth_runner: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[datetime], bool]:
-    script, err = _validate_capacity_script(capacity_script)
+    eff_config_dir = config_dir.strip() or None if isinstance(config_dir, str) else config_dir
+    script, err = _validate_capacity_script(capacity_script, config_dir=eff_config_dir)
     if err is not None or script is None:
         return [], None, False
     env = dict(os.environ)
+    if eff_config_dir is not None:
+        env["WORKRO_CONFIG_DIR"] = os.fspath(resolve_config_dir(config_dir=eff_config_dir))
     env["WF_CAPACITY_MAX_AGE_SEC"] = str(int(freshness_s))
     try:
         rc, out = run_cmd(["bash", script, "summary"], DEFAULT_CAPACITY_TIMEOUT_S, env)
@@ -2337,6 +2340,26 @@ def _blocked_snapshot(now_dt: datetime, reason: str) -> Dict[str, Any]:
     }
 
 
+def _derive_capacity_config_dir(
+    eff_config_dir: Optional[Any],
+    limits_path: Optional[Path],
+    readings_map_path: Optional[Path],
+) -> Optional[Any]:
+    if eff_config_dir is not None:
+        return eff_config_dir
+    env_cfg = os.environ.get("WORKRO_CONFIG_DIR")
+    if isinstance(env_cfg, str) and env_cfg.strip():
+        return None
+    parents: List[Path] = []
+    for raw_path in (limits_path, readings_map_path):
+        if raw_path is None:
+            continue
+        parent = Path(raw_path).expanduser().absolute().parent
+        if parent not in parents:
+            parents.append(parent)
+    return parents[0] if len(parents) == 1 else None
+
+
 def snapshot(
     now: Optional[datetime] = None, limits_path: Optional[Path] = None, freshness_s: Optional[int] = None,
     capacity_script: Optional[str] = None, orca_cmd: Optional[str] = None,
@@ -2357,12 +2380,20 @@ def snapshot(
     """
     now_dt = _now_utc(now)
     eff_config_dir = config_dir.strip() or None if isinstance(config_dir, str) else config_dir
-    limits = load_limits(limits_path) if parsed_limits is None else parsed_limits
+    eff_limits_path = limits_path
+    eff_readings_map_path = readings_map_path
+    if eff_config_dir is not None:
+        resolved_cfg_dir = resolve_config_dir(config_dir=eff_config_dir)
+        if eff_limits_path is None:
+            eff_limits_path = resolved_cfg_dir / "limits.json"
+        if eff_readings_map_path is None:
+            eff_readings_map_path = resolved_cfg_dir / "readings-map.json"
+    limits = load_limits(eff_limits_path) if parsed_limits is None else parsed_limits
     if not limits["valid"]:
         return _blocked_snapshot(now_dt, limits["reason"])
     eff_freshness = limits["freshness_s"] if freshness_s is None else int(freshness_s)
     limits_valid = eff_freshness > 0
-    readings_map = load_readings_map(readings_map_path)
+    readings_map = load_readings_map(eff_readings_map_path)
     if not readings_map["valid"]:
         return _blocked_snapshot(now_dt, readings_map["reason"])
     runner = run_cmd or _default_run_cmd
@@ -2390,11 +2421,12 @@ def snapshot(
                 orca_oauth_runner=orca_oauth_runner,
             )
         else:
+            capacity_config_dir = _derive_capacity_config_dir(eff_config_dir, limits_path, readings_map_path)
             accounts, generated_at, cap_fresh = _collect_accounts(
                 runner, now_dt=now_dt, freshness_s=fresh_s,
                 capacity_script=resolved_script, readings_map=readings_map,
                 claude_usage_runner=claude_usage_runner,
-                config_dir=eff_config_dir,
+                config_dir=capacity_config_dir,
                 orca_oauth_runner=orca_oauth_runner,
             )
         if not limits_valid:
