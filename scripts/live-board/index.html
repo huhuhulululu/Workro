@@ -382,6 +382,8 @@ a:hover { text-decoration: underline; }
 
 .diff-box { background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .diff-lines { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; word-break: break-word; }
+.diff-lines .diff-conflict { color: var(--status-warn); font-weight: 600; }
+.diff-lines .diff-note { color: var(--text-muted); }
 .rollback-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .empty-state { padding: var(--space-4); text-align: center; color: var(--text-muted); font-size: 13px; background: var(--bg-surface-alt); border: 1px dashed var(--border); border-radius: var(--radius-md); }
 .footer-note { margin-top: auto; padding-top: var(--space-3); border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); font-size: 11.5px; color: var(--text-muted); }
@@ -536,7 +538,7 @@ a:hover { text-decoration: underline; }
           <span id="plug-feedback-title" class="banner-title">--</span>
           <span id="plug-feedback-detail" class="banner-detail">--</span>
         </div>
-        <button id="btn-plug-feedback-reload" type="button" class="btn btn-sm" aria-label="重新加载最新服务端配置" hidden>重新加载配置</button>
+        <button id="btn-plug-feedback-reload" type="button" class="btn btn-sm" aria-label="保留草稿并重新加载最新服务端配置" hidden>重新加载配置</button>
       </div>
 
       <div id="plug-workspace" hidden>
@@ -880,6 +882,7 @@ a:hover { text-decoration: underline; }
     draftRatings: [],
     draftDisabledModels: [],
     draftLaneStatus: {},
+    rebaseNotes: { routing: { conflicts: {}, missing: [] }, lanes: { conflicts: {}, missing: [] } },
     catalogModels: [],
     catalogByModel: {},
     catalogUnavailable: false,
@@ -1398,12 +1401,37 @@ a:hover { text-decoration: underline; }
       const view = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(view.message || view.code || view.error || `HTTP ${res.status}`);
 
-      plugState.apiEnabled = true;
-      plugState.csrfToken = view.csrf_token || '';
-      plugState.targets = {
+      const freshTargets = {
         routing: view.targets && view.targets.routing ? Core.deepClone(view.targets.routing) : { revision: view.routing_revision, sha256: view.routing_sha256, etag: view.routing_sha256 ? `"${view.routing_sha256}"` : '' },
         lanes: view.targets && view.targets.lanes ? Core.deepClone(view.targets.lanes) : { revision: view.lanes_revision, sha256: view.lanes_sha256, etag: view.lanes_sha256 ? `"${view.lanes_sha256}"` : '' }
       };
+      const freshRatings = Array.isArray(view.ratings) ? Core.deepClone(view.ratings) : [];
+      const freshDisabled = Array.isArray(view.disabled_models) ? Core.deepClone(view.disabled_models) : [];
+      const freshLanes = Array.isArray(view.lanes) ? Core.deepClone(view.lanes) : [];
+      // A target with a draft stays bound to the version and baseline it was drafted from.
+      const routingNext = opts.resetRouting || (!opts.rebase && !hasChanges(computeRoutingDiff()))
+        ? { ratings: Core.deepClone(freshRatings), disabled: Core.deepClone(freshDisabled), notes: opts.resetRouting ? emptyNotes() : plugState.rebaseNotes.routing }
+        : (opts.rebase ? rebaseRouting(freshRatings, freshDisabled) : null);
+      const lanesNext = opts.resetLanes || (!opts.rebase && !hasChanges(computeLanesDiff()))
+        ? { draft: {}, notes: opts.resetLanes ? emptyNotes() : plugState.rebaseNotes.lanes }
+        : (opts.rebase ? rebaseLanes(freshLanes) : null);
+
+      plugState.apiEnabled = true;
+      plugState.csrfToken = view.csrf_token || '';
+      if (routingNext) {
+        plugState.targets.routing = freshTargets.routing;
+        plugState.serverRatings = freshRatings;
+        plugState.serverDisabledModels = freshDisabled;
+        plugState.draftRatings = routingNext.ratings;
+        plugState.draftDisabledModels = routingNext.disabled;
+        plugState.rebaseNotes.routing = routingNext.notes;
+      }
+      if (lanesNext) {
+        plugState.targets.lanes = freshTargets.lanes;
+        plugState.serverLanes = freshLanes;
+        plugState.draftLaneStatus = lanesNext.draft;
+        plugState.rebaseNotes.lanes = lanesNext.notes;
+      }
       plugState.taskTypes = Array.isArray(view.task_types) ? view.task_types.slice() : ['implement', 'review', 'diagnose'];
       plugState.efforts = Array.isArray(view.efforts) && view.efforts.length > 0 ? view.efforts.slice() : Core.EFFORT_OPTIONS.slice();
       plugState.workKindsEnum = Array.isArray(view.work_kinds_enum) ? view.work_kinds_enum.slice() : [];
@@ -1418,15 +1446,6 @@ a:hover { text-decoration: underline; }
         routing: view.latest_backups ? view.latest_backups.routing : null,
         lanes: view.latest_backups ? view.latest_backups.lanes : null
       };
-      plugState.serverRatings = Array.isArray(view.ratings) ? Core.deepClone(view.ratings) : [];
-      plugState.serverDisabledModels = Array.isArray(view.disabled_models) ? Core.deepClone(view.disabled_models) : [];
-      plugState.serverLanes = Array.isArray(view.lanes) ? Core.deepClone(view.lanes) : [];
-
-      if (opts.resetRouting) {
-        plugState.draftRatings = Core.deepClone(plugState.serverRatings);
-        plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
-      }
-      if (opts.resetLanes) plugState.draftLaneStatus = {};
       syncSelectedBackups();
       byId('plug-readonly-banner').hidden = true;
       byId('plug-workspace').hidden = false;
@@ -1486,10 +1505,71 @@ a:hover { text-decoration: underline; }
   }
 
   const findServerRating = (id) => plugState.serverRatings.find((r) => r.id === id) || null;
+  const RATING_FIELDS = ['priority', 'effort'];
+  const sameRatingField = (field, a, b) => (field === 'effort' ? Core.sameEffort(a, b) : a === b);
+  const showRatingField = (field, value) => (field === 'effort' ? Core.normalizeEffortDisplay(value) : String(value));
   const isRatingDirty = (draft) => {
     const orig = findServerRating(draft.id);
-    return Boolean(orig && (orig.priority !== draft.priority || !Core.sameEffort(orig.effort, draft.effort)));
+    return Boolean(orig && RATING_FIELDS.some((f) => !sameRatingField(f, orig[f], draft[f])));
   };
+  const emptyNotes = () => ({ conflicts: {}, missing: [] });
+  const hasChanges = (lines) => lines.some((line) => !line.note);
+
+  // Conflict reload: take the new server state and carry over only the fields edited against the old baseline.
+  function rebaseRouting(freshRatings, freshDisabled) {
+    const notes = emptyNotes();
+    const baseById = new Map(plugState.serverRatings.map((r) => [r.id, r]));
+    const draftById = new Map(plugState.draftRatings.map((r) => [r.id, r]));
+    const freshIds = new Set(freshRatings.map((r) => r.id));
+    for (const draft of plugState.draftRatings) {
+      const base = baseById.get(draft.id);
+      if (base && !freshIds.has(draft.id) && RATING_FIELDS.some((f) => !sameRatingField(f, base[f], draft[f]))) notes.missing.push(`rating ${draft.id}`);
+    }
+    const ratings = freshRatings.map((srv) => {
+      const next = Core.deepClone(srv);
+      const base = baseById.get(srv.id);
+      const draft = draftById.get(srv.id);
+      if (!base || !draft) return next;
+      for (const field of RATING_FIELDS) {
+        if (sameRatingField(field, base[field], draft[field])) continue;
+        next[field] = Core.deepClone(draft[field]);
+        if (!sameRatingField(field, srv[field], base[field]) && !sameRatingField(field, srv[field], draft[field])) {
+          notes.conflicts[`rating ${srv.id}.${field}`] = showRatingField(field, base[field]);
+        }
+      }
+      return next;
+    });
+    const added = plugState.draftDisabledModels.filter((d) => !isModelDisabledInList(plugState.serverDisabledModels, d.model));
+    const removed = plugState.serverDisabledModels.filter((d) => !isModelDisabledInList(plugState.draftDisabledModels, d.model));
+    const disabled = Core.deepClone(freshDisabled).filter((d) => !isModelDisabledInList(removed, d.model));
+    for (const d of added) if (!isModelDisabledInList(disabled, d.model)) disabled.push(Core.deepClone(d));
+    return { ratings, disabled, notes };
+  }
+
+  function rebaseLanes(freshLanes) {
+    const notes = emptyNotes();
+    const draft = {};
+    const baseById = new Map(plugState.serverLanes.map((l) => [l.id, l]));
+    const freshById = new Map(freshLanes.map((l) => [l.id, l]));
+    for (const [id, status] of Object.entries(plugState.draftLaneStatus)) {
+      const base = baseById.get(id);
+      if (!base || status === base.status) continue;
+      const srv = freshById.get(id);
+      if (!srv) { notes.missing.push(`lane ${id}`); continue; }
+      if (srv.status === status) continue;
+      draft[id] = status;
+      if (srv.status !== base.status) notes.conflicts[`lane ${id}.status`] = String(base.status);
+    }
+    return { draft, notes };
+  }
+
+  function diffLine(target, key, serverText, draftText) {
+    const baseText = plugState.rebaseNotes[target].conflicts[key];
+    if (baseText === undefined) return { text: `${key}: ${serverText} -> ${draftText}` };
+    return { text: `冲突 ${key}：原基线 ${baseText} · 服务端现值 ${serverText} · 草稿 ${draftText}`, conflict: true };
+  }
+
+  const missingLines = (target) => plugState.rebaseNotes[target].missing.map((name) => ({ text: `${name} 已不在服务端，草稿改动不会提交`, note: true }));
 
   function buildCleanRatingsPayload() {
     const draftById = new Map(plugState.draftRatings.map((r) => [r.id, r]));
@@ -1516,25 +1596,26 @@ a:hover { text-decoration: underline; }
     for (const draft of plugState.draftRatings) {
       const orig = findServerRating(draft.id);
       if (!orig) continue;
-      if (orig.priority !== draft.priority) lines.push(`rating ${draft.id}.priority: ${orig.priority} -> ${draft.priority}`);
-      if (!Core.sameEffort(orig.effort, draft.effort)) lines.push(`rating ${draft.id}.effort: ${Core.normalizeEffortDisplay(orig.effort)} -> ${Core.normalizeEffortDisplay(draft.effort)}`);
+      for (const field of RATING_FIELDS) {
+        if (!sameRatingField(field, orig[field], draft[field])) lines.push(diffLine('routing', `rating ${draft.id}.${field}`, showRatingField(field, orig[field]), showRatingField(field, draft[field])));
+      }
     }
     for (const row of plugState.draftDisabledModels) {
-      if (!isModelDisabledInList(plugState.serverDisabledModels, row.model)) lines.push(`disabled_models + {model: ${row.model}, source: ${row.source}}`);
+      if (!isModelDisabledInList(plugState.serverDisabledModels, row.model)) lines.push({ text: `disabled_models + {model: ${row.model}, source: ${row.source}}` });
     }
     for (const origDis of plugState.serverDisabledModels) {
-      if (!isModelDisabledInList(plugState.draftDisabledModels, origDis.model)) lines.push(`disabled_models - {model: ${origDis.model}}`);
+      if (!isModelDisabledInList(plugState.draftDisabledModels, origDis.model)) lines.push({ text: `disabled_models - {model: ${origDis.model}}` });
     }
-    return lines;
+    return lines.concat(missingLines('routing'));
   }
 
   function computeLanesDiff() {
     const lines = [];
     for (const lane of plugState.serverLanes) {
       const nextStatus = plugState.draftLaneStatus[lane.id];
-      if (nextStatus && nextStatus !== lane.status) lines.push(`lane ${lane.id}.status: ${lane.status} -> ${nextStatus}`);
+      if (nextStatus && nextStatus !== lane.status) lines.push(diffLine('lanes', `lane ${lane.id}.status`, lane.status, nextStatus));
     }
-    return lines;
+    return lines.concat(missingLines('lanes'));
   }
 
   function collectAllKnownModels() {
@@ -1571,7 +1652,7 @@ a:hover { text-decoration: underline; }
       const t = plugState.targets[name];
       wrap.appendChild(createPill(`${name} rev ${t ? t.revision : '--'} · ${t && t.sha256 ? t.sha256.slice(0, 8) : '--'}`, 'info'));
     }
-    const dirtyTotal = computeRoutingDiff().length + computeLanesDiff().length;
+    const dirtyTotal = computeRoutingDiff().concat(computeLanesDiff()).filter((line) => !line.note).length;
     byId('tab-count-plug').textContent = dirtyTotal > 0 ? `${dirtyTotal} 待存` : '已同步';
   }
 
@@ -1752,19 +1833,23 @@ a:hover { text-decoration: underline; }
     const rollbackBtn = byId(`btn-rollback-${target}`);
 
     clearNode(list);
-    if (diffLines.length === 0) {
+    const changeCount = diffLines.filter((line) => !line.note).length;
+    const conflictCount = diffLines.filter((line) => line.conflict).length;
+    if (changeCount === 0) {
       badge.className = 'pill pill-muted';
       badge.textContent = '无改动';
-      list.appendChild(el('li', { text: '当前草稿与服务端一致。' }));
+      if (diffLines.length === 0) list.appendChild(el('li', { text: '当前草稿与服务端一致。' }));
     } else {
-      badge.className = 'pill pill-info';
-      badge.textContent = `${diffLines.length} 项待保存`;
-      for (const line of diffLines) list.appendChild(el('li', { text: line }));
+      badge.className = conflictCount > 0 ? 'pill pill-warn' : 'pill pill-info';
+      badge.textContent = conflictCount > 0 ? `${changeCount} 项待保存 · ${conflictCount} 项冲突` : `${changeCount} 项待保存`;
+    }
+    for (const line of diffLines) {
+      list.appendChild(el('li', { text: line.text, className: line.conflict ? 'diff-conflict' : (line.note ? 'diff-note' : '') }));
     }
 
     const busy = plugState.savingTarget !== null;
     const hasMeta = Boolean(plugState.targets[target] && plugState.targets[target].etag);
-    saveBtn.disabled = busy || diffLines.length === 0 || !hasMeta;
+    saveBtn.disabled = busy || changeCount === 0 || !hasMeta;
     saveBtn.textContent = plugState.savingTarget === target ? `提交 ${target} 中...` : `保存 ${target}`;
 
     const backups = plugState.backups[target] || [];
@@ -1828,7 +1913,7 @@ a:hover { text-decoration: underline; }
     }
     if (status === 409) {
       // Preserve draftRatings, draftDisabledModels, and draftLaneStatus on conflict.
-      setPlugFeedback('warn', '版本冲突（HTTP 409），草稿已保留', `${formatErrorDetails(doc)}；请点击「重新加载配置」获取最新 revision 后再提交。`, true);
+      setPlugFeedback('warn', '版本冲突（HTTP 409），草稿已保留', `${formatErrorDetails(doc)}；点击「重新加载配置」会保留草稿并换到最新 revision，冲突项在改动预览中标出，核对后请再次保存。`, true);
       return;
     }
     if (status === 422) {
@@ -1864,7 +1949,11 @@ a:hover { text-decoration: underline; }
         disabled_models: Core.deepClone(plugState.draftDisabledModels)
       };
     } else if (target === 'lanes') {
-      const lanePatch = Object.assign({}, plugState.draftLaneStatus);
+      const lanePatch = {};
+      for (const lane of plugState.serverLanes) {
+        const next = plugState.draftLaneStatus[lane.id];
+        if (next && next !== lane.status) lanePatch[lane.id] = next;
+      }
       if (Object.keys(lanePatch).length === 0) return;
       payload = {
         target: 'lanes',
@@ -1953,13 +2042,14 @@ a:hover { text-decoration: underline; }
     byId('filter-routing-query').addEventListener('input', (ev) => { snapState.routingFilter.query = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
     byId('plug-rating-query').addEventListener('input', (ev) => { plugState.ratingQuery = ev.target.value; renderPlugRatings(); });
 
-    const reloadPlug = () => { clearPlugFeedback(); loadPlugConfig({ resetRouting: true, resetLanes: true }); loadPlugCatalog(); };
-    byId('btn-plug-reload').addEventListener('click', reloadPlug);
-    byId('btn-plug-feedback-reload').addEventListener('click', reloadPlug);
+    const reloadPlug = (opts) => { clearPlugFeedback(); loadPlugConfig(opts); loadPlugCatalog(); };
+    byId('btn-plug-reload').addEventListener('click', () => reloadPlug({ resetRouting: true, resetLanes: true }));
+    byId('btn-plug-feedback-reload').addEventListener('click', () => reloadPlug({ rebase: true }));
     byId('btn-plug-reset').addEventListener('click', () => {
       plugState.draftRatings = Core.deepClone(plugState.serverRatings);
       plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
       plugState.draftLaneStatus = {};
+      plugState.rebaseNotes = { routing: emptyNotes(), lanes: emptyNotes() };
       clearPlugFeedback();
       renderPlugWorkspace();
     });
