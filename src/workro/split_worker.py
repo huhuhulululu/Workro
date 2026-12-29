@@ -262,7 +262,18 @@ def _resolve_split_launch_identity(decision: Mapping[str, Any], cfg, cfg_dir: Pa
         orca_agent = lane_cfg.orca_agent
     else:
         orca_agent = cfg.agents.get(routed_agent) if isinstance(routed_agent, str) else None
-    return routed_agent, lane_agent, orca_agent
+    return routed_agent, lane_agent, orca_agent, lane_cfg
+
+
+def _validate_split_oauth_lane(lane_cfg: Optional[exec_local_model.LaneConfig], orca_agent: Optional[str]) -> None:
+    if lane_cfg is not None and lane_cfg.key == "oauth":
+        if (
+            lane_cfg.placement != "local"
+            or lane_cfg.status != "live"
+            or lane_cfg.agent != "codex"
+            or orca_agent != "codex"
+        ):
+            raise SplitRefused("invalid_split_config", "invalid_split_config")
 
 
 def _split_verified_local_only(repo: str, level: str, merged_policy: Mapping[str, Any]) -> bool:
@@ -295,14 +306,16 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
     if not orca_probe.is_valid_repo_selector(repo_selector):
         raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
     ban_map = _load_split_ban_map(cfg_dir)
-    routed_agent, lane_agent, orca_agent = _resolve_split_launch_identity(decision, cfg, cfg_dir)
+    routed_agent, lane_agent, orca_agent, lane_cfg = _resolve_split_launch_identity(decision, cfg, cfg_dir)
+    lane_key = lane_cfg.key if lane_cfg is not None else None
     pre_level, pre_merged_policy = _derive_split_data_level(repo, config_dir=cfg_dir)
     pre_verified_local_only = _split_verified_local_only(repo, pre_level, pre_merged_policy)
     if _split_ban_applies(ban_map, (routed_agent, lane_agent, orca_agent), verified_local_only=pre_verified_local_only):
         raise SplitRefused(route.NATIVE_CLOUD_LOCAL_BAN_REASON, f"native-cloud agent banned on local diagnose for {repo!r}")
+    _validate_split_oauth_lane(lane_cfg, orca_agent)
     if not orca_probe.is_valid_orca_agent(orca_agent):
         raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
-    initial_identity = (orca_agent, cfg.orca_cmd, repo_selector)
+    initial_identity = (orca_agent, cfg.orca_cmd, repo_selector, lane_key)
     spec_path = work_dir / f"attempt-{attempt}.spec.md"
     reply_path = work_dir / f"attempt-{attempt}.reply.json"
     try:
@@ -332,6 +345,10 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                     if on_stage is not None:
                         on_stage("intent", work_dir)
                     start = launch_runner or partial(exec_local.default_runner, pass_fds=(launch_fd,))
+                    lock_cm = None
+                    use_codex_lock = False
+                    guard_account_handle = "split-worker"
+                    guard_recorded_at = 0.0
                     try:
                         level, merged_policy = _derive_split_data_level(repo, config_dir=cfg_dir)
                         if level != node.get("data_level", level):
@@ -341,9 +358,10 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         fresh_repo_selector = fresh_cfg.repo_selectors.get(repo)
                         if not orca_probe.is_valid_repo_selector(fresh_repo_selector):
                             raise SplitRefused("missing_repo_selector", f"missing repo_selector for {repo!r}")
-                        fresh_routed_agent, fresh_lane_agent, fresh_orca_agent = _resolve_split_launch_identity(
+                        fresh_routed_agent, fresh_lane_agent, fresh_orca_agent, fresh_lane_cfg = _resolve_split_launch_identity(
                             decision, fresh_cfg, cfg_dir,
                         )
+                        fresh_lane_key = fresh_lane_cfg.key if fresh_lane_cfg is not None else None
                         fresh_verified_local_only = _split_verified_local_only(repo, level, merged_policy)
                         if _split_ban_applies(
                             fresh_ban_map,
@@ -356,28 +374,111 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             )
                         if not orca_probe.is_valid_orca_agent(fresh_orca_agent):
                             raise SplitRefused("agent_unconfigured", f"no valid Orca agent for {routed_agent!r}")
-                        if (fresh_orca_agent, fresh_cfg.orca_cmd, fresh_repo_selector) != initial_identity:
+                        if (fresh_orca_agent, fresh_cfg.orca_cmd, fresh_repo_selector, fresh_lane_key) != initial_identity:
                             raise SplitRefused("split_policy_changed", "Split launch identity changed after routing. Retry split.")
+                        _validate_split_oauth_lane(fresh_lane_cfg, fresh_orca_agent)
+                        if fresh_orca_agent == "codex":
+                            use_codex_lock = True
+                            raw_account = decision.get("account") if isinstance(decision, Mapping) else None
+                            if exec_local._is_valid_orca_oauth_account_handle(raw_account):
+                                guard_account_handle = raw_account
+                            elif fresh_lane_key == "oauth":
+                                guard_account_handle = ""
+                            else:
+                                guard_account_handle = "split-worker"
+                            guard_recorded_at = time.time()
+                            try:
+                                lock_cm = exec_local._orca_oauth_select_lock(cfg_dir)
+                                lock_cm.__enter__()
+                            except exec_local.ExecLocalError:
+                                lock_cm = None
+                                raise SplitRefused("orca_oauth_select_lock_failed", "orca_oauth_select_lock_failed") from None
+                            try:
+                                prep_err, _ = exec_local._prepare_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    lane_key=fresh_lane_key,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                                if prep_err is not None:
+                                    raise SplitRefused(prep_err, prep_err)
+                            except BaseException:
+                                lock_cm.__exit__(None, None, None)
+                                lock_cm = None
+                                raise
                     except (exec_local.ExecLocalError, SplitRefused) as exc:
                         refusal = exc if isinstance(exc, SplitRefused) else SplitRefused(exc.code, str(exc))
                         state.update(status="closed", closed_reason=refusal.kind)
                         _save_state(work_dir, state)
                         raise refusal from exc
-                    _save_state(work_dir, state)
-                    started = True
-                    result = refused = None
+                    start_unknown_exc = None
                     try:
-                        result = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s)
-                        output = result.stdout
-                    except subprocess.TimeoutExpired as exc:
-                        output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
-                    except (OSError, exec_local.ExecLocalError) as exc:
-                        if not _never_ran(exc, argv):
-                            raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from exc
-                        output, refused = "", f"the start command could not be executed: {exc}"
-                    receipt = orca_probe.parse_receipt_line(output)
-                    if not receipt and result is not None and _orca_refused(result):
-                        refused = "Orca refused the start"
+                        _save_state(work_dir, state)
+                        started = True
+                        result = refused = None
+                        try:
+                            result = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s)
+                            output = result.stdout
+                        except subprocess.TimeoutExpired as exc:
+                            output = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else exc.stdout
+                        except (OSError, exec_local.ExecLocalError) as exc:
+                            if not _never_ran(exc, argv):
+                                start_unknown_exc = exc
+                                output = ""
+                            else:
+                                output, refused = "", f"the start command could not be executed: {exc}"
+                        receipt = None if start_unknown_exc is not None else orca_probe.parse_receipt_line(output)
+                        if start_unknown_exc is None and not receipt and result is not None and _orca_refused(result):
+                            refused = "Orca refused the start"
+                        if use_codex_lock:
+                            if refused:
+                                exec_local._finalize_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    status="rejected",
+                                    submitted=False,
+                                    dispatch_id=None,
+                                    receipt_fields=None,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                            elif start_unknown_exc is not None or not receipt:
+                                exec_local._finalize_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    status="unknown_submitted",
+                                    submitted=None,
+                                    dispatch_id=None,
+                                    receipt_fields=None,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                            else:
+                                exec_local._finalize_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    status="submitted",
+                                    submitted=True,
+                                    dispatch_id=receipt["dispatchId"],
+                                    receipt_fields=receipt,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                    finally:
+                        if lock_cm is not None:
+                            lock_cm.__exit__(None, None, None)
+                            lock_cm = None
+                    if start_unknown_exc is not None:
+                        raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from start_unknown_exc
                     if refused:
                         # Nothing runs, so the seat goes back like after a policy change.
                         started = False
