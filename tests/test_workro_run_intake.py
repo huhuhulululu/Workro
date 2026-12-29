@@ -459,7 +459,7 @@ class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
             "--allowed-file", "src/workro/example.py",
             "--allowed-file", "tests/test_example.py",
             "--allowed-file", "tests/test_example_extra.py",
-            "--verify", "python3 -m unittest discover -s tests",
+            "--verify", "PYTHONPATH=src python3 -m unittest discover -s tests",
             "--data-level", "normal",
             "--title", "verify the test suite",
             "--state-dir", str(self.state_dir),

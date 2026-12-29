@@ -271,7 +271,7 @@ def _run_task(a, raw_argv, batch):
         print("workro-run: engine source=unenforced", file=sys.stderr)
     history = ledger.Ledger(sd)
     try:
-        policy_path, policy_digest, verify_cmds = pin_run_policy(history, run_dir, cfg_dir, a.repo, verify)
+        policy_path, policy_digest, verify_cmds = plan_check.check_verify_commands(pin_run_policy(history, run_dir, cfg_dir, a.repo, verify), git_cmd, repo_path, base_sha, env)
     except (OSError, ValueError, ledger.LedgerError) as exc:
         fail(str(exc))
     if (pin_base := getattr(a, "on_base_pinned", None)) is not None: plan_check.pin_task_base(pin_base, base_sha, lambda: run_ok([git_cmd, "-C", repo_path, "rev-parse", "--verify", f"{base_sha}^{{commit}}"], env, "git rev-parse base", fmt_cmd(resume_cmd, cfg_dir)).strip(), fail)

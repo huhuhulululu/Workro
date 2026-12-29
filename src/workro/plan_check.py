@@ -1613,6 +1613,63 @@ def check_policy_pin(path, digest):
     return json.loads(payload)
 
 
+VERIFY_MISSING_PYTHONPATH_SRC = "verify_missing_pythonpath_src"
+_VERIFY_ENV_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+_VERIFY_PYTHON_RE = re.compile(r"python(?:3(?:\.[0-9]+)?)?")
+
+
+def _verify_lacks_pythonpath_src(command: Any) -> bool:
+    """Whether a plain ``python -m unittest|pytest`` command has no ``src`` entry in its PYTHONPATH prefix."""
+    if not isinstance(command, str):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    index, python_path = 0, None
+    while index < len(words) and _VERIFY_ENV_WORD_RE.fullmatch(words[index]):
+        name, _, value = words[index].partition("=")
+        if name == "PYTHONPATH":
+            python_path = value
+        index += 1
+    if index >= len(words) or not _VERIFY_PYTHON_RE.fullmatch(posixpath.basename(words[index])):
+        return False
+    index += 1
+    while index < len(words) and words[index] in ("-B", "-u"):
+        index += 1
+    if words[index:index + 1] != ["-m"] or words[index + 1:index + 2] not in (["unittest"], ["pytest"]):
+        return False
+    return python_path is None or not any(posixpath.normpath(entry) == "src" for entry in python_path.split(":"))
+
+
+def check_verify_commands(pinned, git_cmd, repo_path, base_sha, env=None):
+    """Refuse final verify commands that cannot import from the base commit's ``src`` folder.
+
+    ``pinned`` is the ``pin_run_policy`` result and is returned unchanged.  The
+    folder is read from the pinned base commit; when git cannot answer, every
+    command passes.
+    """
+    commands = pinned[2]
+    position = next((pos for pos, cmd in enumerate(commands, start=1) if _verify_lacks_pythonpath_src(cmd)), None)
+    if position is None:
+        return pinned
+    try:
+        probe = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "cat-file", "-t", f"{base_sha}:src"],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return pinned
+    if probe.returncode != 0 or probe.stdout.strip() != "tree":
+        return pinned
+    exc = ValueError(
+        f"preflight: verify command at position {position} refused ({VERIFY_MISSING_PYTHONPATH_SRC}): "
+        "the base commit keeps its packages under src, so the command needs PYTHONPATH=src in front"
+    )
+    exc.code = VERIFY_MISSING_PYTHONPATH_SRC  # type: ignore[attr-defined]
+    raise exc
+
+
 @contextmanager
 def accept_config(cfg_dir, policy_path, resume, fail, *, include_repo_policy):
     """Expose the pinned policy to the accept CLI's normal config loader."""
