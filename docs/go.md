@@ -129,6 +129,10 @@ Workro 会在后台扫描中断的运行并续跑，启动命令不等扫描结�
 
 在自动交付的工作流仓库中，审阅控制器在运行记录中的 PR head 提交上签发 commit status。`normal` 订单要求 `88/review` 为 `success`。`high` 订单或改动命中高风险路径时，还要求 `88/blind` 为 `success`。签名通过后自动合并并按配置部署。`local_only`、`no_self_merge` 产品仓在 `done` / `prs_open`（含 `prs_open: no checks`）时交回开放 PR：记录的 head 上检查已全部通过，或间隔至少 60 秒的两次读取均无检查（仓库已关闭 GitHub Actions，且本次运行的开放 PR 都没有任何检查时，不等这 60 秒）；随后由产品 bot 真机验收并合并。
 
+## Local PR test selection
+
+要在本机复现托管 PR 上 plan 步骤的测试收窄（与 `.github/workflows/ci.yml` 中 Ubuntu plan 作业相同），可从仓库根目录操作。先导出合并基提交，例如 `export PR_BASE_SHA=替换为 PR 的 base 提交`。再准备输出文件，例如 `selection=/tmp/pr-tests`。第一步用改名列表驱动 `scripts/ci/select_pr_tests.py`：`git diff --name-only -z --no-renames --diff-filter=d "${PR_BASE_SHA}...HEAD" -- | python3 scripts/ci/select_pr_tests.py --runner-os Linux tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py tests/test_vendor_legacy_smoke.py::VendorLegacySmokeTests::test_d_manifest_matches_vendored_files_bijection tests/test_policy.py tests/test_accept_policy.py tests/test_route.py tests/test_route_lanes_invalid.py tests/test_lane_caps.py tests/test_readme_paths.py tests/test_docs_cli.py tests/test_cli.py > "$selection"`。第二步把路径状态 diff 交给 `scripts/ci/changed_paths.py` 并追加到同一文件：`git diff --name-status -z -M "${PR_BASE_SHA}...HEAD" -- | python3 scripts/ci/changed_paths.py --runner-os Linux >> "$selection"`。这样得到的 NUL 分隔目标列表与 CI 在 PR 上生成的选择一致，适合在推送前做本地快验；它不能代替在 main 上跑全量 unittest。
+
 ## 看哪里最费事、修了有没有用
 
 `python3 scripts/ops/flywheel.py` 汇总状态目录下 `entry` 里的运行记录，可选 `--state-dir` 和 `--days`（默认 7 天）。它只读：不写文件、不启动任何东西、不联网。读不了的运行文件夹会跳过，并打印个数。输出分三块：
