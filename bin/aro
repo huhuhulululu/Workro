@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+self=$0
+case "$self" in */*) ;; *) self=$(command -v -- "$self" || printf '%s\n' "./$self") ;; esac
+case "$self" in -*) self="./$self" ;; esac
+while [ -L "$self" ]; do
+  dir=$(cd -P "$(dirname "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case "$target" in /*) self=$target ;; *) self="$dir/$target" ;; esac
+done
+dir=$(cd -P "$(dirname "$self")" && pwd -P)
+exec "$dir/workro" "$@"
