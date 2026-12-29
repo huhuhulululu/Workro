@@ -454,6 +454,29 @@ class SplitVerifyCommandsTests(unittest.TestCase):
             )
         self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
 
+    def test_gate_a_unittest_package_class_and_method_targets(self) -> None:
+        for package in ("tests", "tests/test_root", "src/pkg/test_src"):
+            directory = self.checkout / package
+            directory.mkdir(parents=True)
+            (directory / "__init__.py").touch()
+
+        def validate(target: str) -> None:
+            plan_check.validate_verify_commands_for_checkout(
+                "task-pkg", [f"PYTHONPATH=src python3 -m unittest {target}"],
+                checkout=self.checkout, allowed_files=("tests/test_new/__init__.py",),
+                predecessor_allowed_files=("src/pkg/test_pred/__init__.py",),
+            )
+
+        for module in ("tests.test_root", "pkg.test_src", "tests.test_new", "pkg.test_pred"):
+            for suffix in (".Case", ".Case.test_bar"):
+                with self.subTest(target=module + suffix):
+                    validate(module + suffix)
+
+        # A package initializer cannot stand in for a missing child module.
+        with self.assertRaisesRegex(ValueError, "test_missing") as ctx:
+            validate("tests.test_root.test_missing.Case.test_bar")
+        self.assertEqual(ctx.exception.code, "verify_target_missing")
+
     def test_emit_strict_verify_opt_in_predecessor_files_preflight_checkout_and_no_size_cap(self) -> None:
         (self.checkout / "src").mkdir()
         (self.checkout / "tests").mkdir()

@@ -2066,14 +2066,17 @@ def _unittest_target_candidates(target: str) -> Optional[List[str]]:
     if not parts or any(not part for part in parts):
         return []
     candidates: List[str] = []
-    full_rel = "/".join(parts)
-    for prefix in ("", "src/"):
-        candidates.append(f"{prefix}{full_rel}.py")
-        candidates.append(f"{prefix}{full_rel}/__init__.py")
-    for end in range(len(parts) - 1, 0, -1):
+    for end in range(len(parts), 0, -1):
         sub_rel = "/".join(parts[:end])
+        # A package can define Case or Case.method itself. Don't let a parent
+        # __init__.py mask a missing submodule such as tests.test_missing.
+        package_target = end == len(parts) or (
+            len(parts) - end <= 2 and parts[end].lstrip("_")[:1].isupper()
+        )
         for prefix in ("", "src/"):
             candidates.append(f"{prefix}{sub_rel}.py")
+            if package_target:
+                candidates.append(f"{prefix}{sub_rel}/__init__.py")
     return candidates
 
 
