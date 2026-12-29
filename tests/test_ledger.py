@@ -321,6 +321,96 @@ class LedgerWhitelistAndSchemaTests(unittest.TestCase):
                     }
                 )
 
+    def test_review_findings_rejects_all_sensitive_patterns_and_keeps_ask_lines_secret_only(self):
+        gh_pat_token = "github_" + "pat_placeholder1234567890"
+        with tempfile.TemporaryDirectory() as raw_d:
+            ledger = Ledger(os.path.realpath(raw_d))
+            clean_findings = [
+                "src/workro/ledger.py:445:\tcheck sensitive guard\nkeep ask_lines scoped",
+                "tests/test_ledger.py: verify repo-relative paths and task-1 identifiers",
+            ]
+            clean_event = {
+                "type": "receipt",
+                "node": "rev-clean",
+                "node_type": "review",
+                "review_verdict": "reject",
+                "review_findings": clean_findings,
+                "exit_code": 0,
+            }
+            ledger.append(clean_event)
+            self.assertEqual(ledger.read_events()[-1]["review_findings"], clean_findings)
+
+            sensitive_cases = (
+                ("email", _ASCII_EMAIL),
+                ("email", _UNICODE_EMAIL),
+                ("abs_path", _USERS_PATH),
+                ("abs_path", _USERS_UNICODE_PATH),
+                ("abs_path", _HOME_PATH),
+                ("abs_path", _PRIVATE_PATH),
+                ("abs_path", _VAR_PATH),
+                ("tilde_path", _TILDE_PATH),
+                ("tilde_path", _TILDE_USER_PATH),
+                ("tilde_path", _TILDE_UNICODE_PATH),
+                ("tailnet_host", _TS_NET_HOST),
+                ("secret_sk", _SK_TOKEN),
+                ("secret_sk", _SK_UNICODE_TOKEN),
+                ("secret_github", _GH_TOKEN),
+                ("secret_github", gh_pat_token),
+                ("secret_akia", _AKIA_TOKEN),
+                ("secret_private_key", _PEM_HEADER),
+            )
+            for pat_kind, payload in sensitive_cases:
+                with self.subTest(field="review_findings", pat_kind=pat_kind, payload=payload):
+                    with self.assertRaisesRegex(
+                        LedgerError,
+                        rf"sensitive value \({pat_kind}\) rejected in field 'review_findings'",
+                    ):
+                        ledger.append(
+                            {
+                                "type": "receipt",
+                                "node": "rev-bad",
+                                "node_type": "review",
+                                "review_findings": ["src/workro/ledger.py: ok", f"detail:\t{payload}\nend"],
+                            }
+                        )
+
+            secret_cases = (
+                ("secret_sk", _SK_TOKEN),
+                ("secret_sk", _SK_UNICODE_TOKEN),
+                ("secret_github", _GH_TOKEN),
+                ("secret_github", gh_pat_token),
+                ("secret_akia", _AKIA_TOKEN),
+                ("secret_private_key", _PEM_HEADER),
+            )
+            for pat_kind, payload in secret_cases:
+                with self.subTest(field="ask_lines", pat_kind=pat_kind, payload=payload):
+                    with self.assertRaisesRegex(
+                        LedgerError,
+                        rf"sensitive value \({pat_kind}\) rejected in field 'ask_lines'",
+                    ):
+                        ledger.append(
+                            {
+                                "type": "receipt",
+                                "node": "impl-ask-bad",
+                                "exit_code": 20,
+                                "ask_lines": [f"question: {payload}"],
+                            }
+                        )
+
+            ask_non_secret = {
+                "type": "receipt",
+                "node": "impl-ask-ok",
+                "exit_code": 20,
+                "ask_lines": [
+                    f"contact {_ASCII_EMAIL}",
+                    f"path {_USERS_PATH}",
+                    f"tilde {_TILDE_PATH}",
+                    f"host {_TS_NET_HOST}",
+                ],
+            }
+            ledger.append(ask_non_secret)
+            self.assertEqual(ledger.read_events()[-1]["ask_lines"], ask_non_secret["ask_lines"])
+
     def test_usage_schema_accepts_present_and_unavailable_and_rejects_malformed(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = Ledger(d)
