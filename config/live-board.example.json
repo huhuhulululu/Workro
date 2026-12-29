@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "host_label": "host-local",
+  "bind_host": "127.0.0.1",
+  "port": 18030,
+  "state_dir": "/opt/workro-example/state/live-board",
+  "launchd_label": "org.example.aro.live-board",
+  "workro_bin": "/opt/workro-example/bin/workro",
+  "orca_cmd": "/opt/workro-example/bin/orca",
+  "local_bots": [
+    "bot-alpha",
+    "bot-beta"
+  ],
+  "remote_bots": [
+    {
+      "bot": "bot-remote",
+      "environment": "remote-host"
+    }
+  ],
+  "bot_repo_map": {
+    "bot-alpha": "org/app-alpha",
+    "bot-beta": "org/app-beta",
+    "bot-remote": "org/app-remote"
+  },
+  "plane_labels": {
+    "local": "本机",
+    "remote-a": "远端节点"
+  },
+  "allowed_hosts": [],
+  "allowed_host_suffixes": [],
+  "cache_ttl_s": 2.0,
+  "collection_budget_s": 4.2
+}
