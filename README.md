@@ -1,5 +1,7 @@
 # Workro
 
+**aro** 是本产品的对外品牌名；仓库根目录下的 `bin/aro` 是与 `bin/workro` 等价的 CLI 别名（转发到同目录的 `bin/workro`）。Python 包名、`import workro`、既有 `workro` 子命令与参数保持 **100% 向后兼容**，无需为品牌更名而改脚本或配置。
+
 > 公开版：内部主机、PHI 仓名与本机路径已替换为占位符；实际配置在本机 WORKRO_CONFIG_DIR，不入库。
 
 任务路由、与 bot 的结合、凝练的原则经验总册。
