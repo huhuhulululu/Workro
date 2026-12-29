@@ -542,14 +542,18 @@ cmd_smoke() {
     make_synthetic_config
     WORKRO_CONFIG=$EPH_DIR/cfg
   fi
-  printf '%s\n' '<!doctype html>' '<html lang="en"><head><meta charset="utf-8"><title>live board</title></head>' \
-    '<body><p>synthetic smoke page</p></body></html>' >"$EPH_DIR/index.html"
+  local ui_file="$SCRIPT_DIR/index.html"
+  if [ ! -f "$ui_file" ]; then
+    ui_file="$EPH_DIR/index.html"
+    printf '%s\n' '<!doctype html>' '<html lang="en"><head><meta charset="utf-8"><title>live board</title></head>' \
+      '<body><p>synthetic smoke page</p></body></html>' >"$ui_file"
+  fi
   python3 -I -B "$SERVER_SCRIPT" --workro-config "$WORKRO_CONFIG" --once-json >"$EPH_DIR/once.json" \
     || die "smoke failed: --once-json"
   local port
   port=$(python3 -I -B -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   local args=(python3 -I -B "$SERVER_SCRIPT" --host 127.0.0.1 --port "$port" --workro-config "$WORKRO_CONFIG"
-    --ui-file "$EPH_DIR/index.html")
+    --ui-file "$ui_file")
   [ "$ROUTING_WRITE" = 1 ] && args+=(--enable-routing-write)
   "${args[@]}" >"$EPH_DIR/server.log" 2>&1 </dev/null &
   EPH_PID=$!

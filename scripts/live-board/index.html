@@ -1,0 +1,1987 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aro 实时指挥板</title>
+<style>
+/* ==========================================================================
+   1. Editorial Theme Tokens (Dark & Light, WCAG AA)
+   ========================================================================== */
+:root {
+  color-scheme: light dark;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.14);
+  --transition-fast: 140ms ease;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0f1318;
+  --bg-surface: #161c24;
+  --bg-surface-alt: #1c242e;
+  --bg-elevated: #222c38;
+  --bg-inset: #0c1015;
+  --text-primary: #eef2f6;
+  --text-secondary: #c5ced9;
+  --text-muted: #93a1b2;
+  --border: #2a3544;
+  --border-strong: #3d4d61;
+  --accent: #6cb4ff;
+  --accent-soft: rgba(108, 180, 255, 0.15);
+  --accent-text: #0b1622;
+  --focus-ring: #8ac5ff;
+  --status-ok: #5dd39e;
+  --status-ok-bg: rgba(93, 211, 158, 0.14);
+  --status-warn: #f4bd52;
+  --status-warn-bg: rgba(244, 189, 82, 0.15);
+  --status-err: #ff7b72;
+  --status-err-bg: rgba(255, 123, 114, 0.15);
+  --status-info: #7cc4ff;
+  --status-info-bg: rgba(124, 196, 255, 0.14);
+  --status-muted: #9aa7b8;
+  --status-muted-bg: rgba(154, 167, 184, 0.14);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f5f4f0;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #faf9f6;
+  --bg-elevated: #efede8;
+  --bg-inset: #eceae3;
+  --text-primary: #171d24;
+  --text-secondary: #34404d;
+  --text-muted: #536273;
+  --border: #d7d4cb;
+  --border-strong: #b6b1a4;
+  --accent: #1458a6;
+  --accent-soft: rgba(20, 88, 166, 0.11);
+  --accent-text: #ffffff;
+  --focus-ring: #1458a6;
+  --status-ok: #136f45;
+  --status-ok-bg: rgba(19, 111, 69, 0.11);
+  --status-warn: #8a5600;
+  --status-warn-bg: rgba(138, 86, 0, 0.12);
+  --status-err: #b42318;
+  --status-err-bg: rgba(180, 35, 24, 0.11);
+  --status-info: #1458a6;
+  --status-info-bg: rgba(20, 88, 166, 0.11);
+  --status-muted: #4b5868;
+  --status-muted-bg: rgba(75, 88, 104, 0.11);
+  --shadow-sm: 0 1px 2px rgba(23, 29, 36, 0.06);
+}
+
+/* ==========================================================================
+   2. Base Layout (100dvh, max-width 1440px, 390px overflow-safe)
+   ========================================================================== */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+.board-shell {
+  min-height: 100dvh;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: var(--space-4) var(--space-5) var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+button, input, select { font: inherit; color: inherit; }
+code, .mono { font-family: var(--font-mono); font-size: 12.5px; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+[hidden] { display: none !important; }
+
+/* ==========================================================================
+   3. Topbar, Pills, Buttons, Banners & Tabs
+   ========================================================================== */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.brand-group { display: flex; align-items: center; gap: var(--space-3); min-width: 0; flex-wrap: wrap; }
+.brand-copy { display: flex; flex-direction: column; min-width: 0; }
+.brand-title { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
+.brand-subtitle { font-size: 11.5px; color: var(--text-muted); }
+.topbar-meta, .topbar-controls, .target-meta-row, .commit-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.04em;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-alt);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill-host { font-family: var(--font-mono); letter-spacing: 0.02em; }
+.pill-ok { color: var(--status-ok); background: var(--status-ok-bg); border-color: transparent; }
+.pill-warn { color: var(--status-warn); background: var(--status-warn-bg); border-color: transparent; }
+.pill-err { color: var(--status-err); background: var(--status-err-bg); border-color: transparent; }
+.pill-info { color: var(--status-info); background: var(--status-info-bg); border-color: transparent; }
+.pill-muted { color: var(--status-muted); background: var(--status-muted-bg); border-color: transparent; }
+
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--status-ok); display: inline-block; flex-shrink: 0; }
+.live-dot.is-paused { background: var(--status-warn); }
+.live-dot.is-offline { background: var(--status-err); }
+.live-dot.is-demo { background: var(--status-info); }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) { background: var(--bg-elevated); border-color: var(--accent); }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; }
+.btn-primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.btn-primary:hover:not(:disabled) { opacity: 0.92; background: var(--accent); }
+.btn-danger { color: var(--status-err); border-color: var(--status-err); background: var(--status-err-bg); }
+.btn-danger:hover:not(:disabled) { background: var(--status-err); color: #ffffff; }
+.btn-sm { padding: 4px 9px; font-size: 12px; }
+
+.banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.banner-err { background: var(--status-err-bg); border-color: var(--status-err); }
+.banner-warn { background: var(--status-warn-bg); border-color: var(--status-warn); }
+.banner-info { background: var(--status-info-bg); border-color: var(--status-info); }
+.banner-ok { background: var(--status-ok-bg); border-color: var(--status-ok); }
+.banner-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
+.banner-title { font-weight: 700; font-size: 13px; }
+.banner-detail { font-size: 12.5px; color: var(--text-secondary); word-break: break-word; }
+
+.tabbar { display: flex; align-items: center; gap: var(--space-2); border-bottom: 1px solid var(--border); padding-bottom: var(--space-2); overflow-x: auto; }
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 8px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.tab-btn:hover { background: var(--bg-surface); color: var(--text-primary); }
+.tab-btn[aria-selected="true"] { background: var(--bg-surface); color: var(--text-primary); border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.tab-count { font-family: var(--font-mono); font-size: 11.5px; padding: 1px 7px; border-radius: var(--radius-pill); background: var(--bg-elevated); color: var(--text-secondary); }
+.board-main, .tabpanel { flex: 1; display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+
+/* ==========================================================================
+   4. Sections, Cards, Grids & Controls
+   ========================================================================== */
+.section-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.section-head, .plug-toolbar, .plane-head, .item-top, .run-head, .lane-head, .rating-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.section-title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: 0.01em; }
+.section-meta { font-size: 12px; color: var(--text-muted); }
+
+.planes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
+.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: var(--space-3); }
+.needs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
+.groups-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: var(--space-3); }
+.runs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--space-3); }
+.models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--space-2); }
+.lanes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: var(--space-3); }
+.diff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--space-3); }
+
+.plane-card, .group-card, .run-card, .lane-card, .rating-card {
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.plane-name { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plane-meter { height: 7px; border-radius: var(--radius-pill); background: var(--bg-inset); overflow: hidden; border: 1px solid var(--border); }
+.plane-meter-fill { height: 100%; border-radius: var(--radius-pill); background: var(--status-ok); transition: width var(--transition-fast); }
+.plane-meter-fill.is-busy { background: var(--accent); }
+.plane-meter-fill.is-full { background: var(--status-err); }
+.plane-numbers { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
+.seat-list, .run-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+
+.seat-chip, .tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.anomalies-list, .item-list, .ratings-list { display: flex; flex-direction: column; gap: var(--space-2); }
+
+.anomaly-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-alt);
+  border-left: 3px solid var(--status-warn);
+  font-size: 12.5px;
+}
+
+.anomaly-row.is-error { border-left-color: var(--status-err); }
+.anomaly-subject { font-family: var(--font-mono); font-weight: 700; }
+.anomaly-detail { color: var(--text-secondary); flex: 1 1 200px; word-break: break-word; }
+
+.kpi-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); display: flex; flex-direction: column; gap: 4px; box-shadow: var(--shadow-sm); }
+.kpi-label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+.kpi-value { font-family: var(--font-mono); font-size: 24px; font-weight: 800; line-height: 1.15; }
+.kpi-card.is-alert .kpi-value { color: var(--status-err); }
+.kpi-card.is-warn .kpi-value { color: var(--status-warn); }
+.kpi-card.is-accent .kpi-value { color: var(--accent); }
+
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.input, .select { padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-primary); font-size: 13px; min-width: 0; }
+.input-search { flex: 1 1 180px; max-width: 320px; }
+.segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.seg-btn { padding: 5px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; }
+.seg-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+.needs-card { background: var(--status-err-bg); border: 1px solid var(--status-err); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding-bottom: var(--space-2); border-bottom: 1px solid var(--border); }
+.item-row { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.item-title { font-weight: 600; font-size: 13px; word-break: break-word; }
+.item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: 11.5px; color: var(--text-muted); }
+
+.run-card.is-recent { background: var(--bg-surface); }
+.run-id { font-family: var(--font-mono); font-weight: 700; font-size: 13px; word-break: break-all; }
+.run-reason { font-size: 12px; color: var(--status-warn); word-break: break-word; }
+
+.rating-card.is-dirty, .lane-card.is-dirty { border-color: var(--accent); }
+.rating-card.is-model-off { opacity: 0.78; border-style: dashed; }
+.rating-identity { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.rating-controls, .effort-risk-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
+.field-group { display: flex; flex-direction: column; gap: 4px; }
+.field-label { font-size: 11.5px; color: var(--text-muted); font-weight: 600; }
+.input-priority { width: 82px; font-family: var(--font-mono); }
+.catalog-hint { font-size: 12px; color: var(--text-muted); word-break: break-word; }
+
+.model-toggle-card { background: var(--bg-surface-alt); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.model-toggle-info { display: flex; flex-direction: column; min-width: 0; }
+.model-name { font-family: var(--font-mono); font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
+.model-source { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+
+.switch-btn { padding: 4px 10px; border-radius: var(--radius-pill); border: 1px solid var(--border-strong); background: var(--status-ok-bg); color: var(--status-ok); font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
+.switch-btn[aria-checked="false"] { background: var(--status-err-bg); color: var(--status-err); border-color: var(--status-err); }
+.switch-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.diff-box { background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.diff-lines { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; word-break: break-word; }
+.rollback-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border); }
+.empty-state { padding: var(--space-4); text-align: center; color: var(--text-muted); font-size: 13px; background: var(--bg-surface-alt); border: 1px dashed var(--border); border-radius: var(--radius-md); }
+.footer-note { margin-top: auto; padding-top: var(--space-3); border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); font-size: 11.5px; color: var(--text-muted); }
+
+/* ==========================================================================
+   5. Responsive (390px safe) & Reduced Motion
+   ========================================================================== */
+@media (max-width: 960px) {
+  .board-shell { padding: var(--space-3); }
+  .groups-grid, .runs-grid, .lanes-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 600px) {
+  .board-shell { padding: var(--space-2); gap: var(--space-3); }
+  .topbar { padding: var(--space-3); }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .planes-grid, .needs-grid, .models-grid, .diff-grid { grid-template-columns: 1fr; }
+  .input-search { max-width: 100%; flex-basis: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="board-shell">
+  <header class="topbar" role="banner">
+    <div class="brand-group">
+      <span class="brand-mark" aria-hidden="true">a</span>
+      <div class="brand-copy">
+        <h1 class="brand-title">aro 实时指挥板</h1>
+        <span class="brand-subtitle">主线协同 · 分流运行 · 路由拔插</span>
+      </div>
+      <span id="host-badge" class="pill pill-host">HOST --</span>
+      <span id="demo-badge" class="pill pill-info" hidden>DEMO</span>
+      <span id="readonly-badge" class="pill pill-muted">只读快照</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="live-pill" class="pill pill-ok" role="status" aria-live="polite">
+        <span id="live-dot" class="live-dot" aria-hidden="true"></span>
+        <span id="live-label">连接中</span>
+      </span>
+      <span id="cache-pill" class="pill">--</span>
+    </div>
+    <div class="topbar-controls">
+      <button id="btn-pause" type="button" class="btn btn-sm" aria-label="暂停自动轮询" aria-pressed="false">暂停</button>
+      <button id="btn-refresh" type="button" class="btn btn-sm" aria-label="立即刷新快照">刷新</button>
+      <button id="btn-theme" type="button" class="btn btn-sm" aria-label="切换明暗主题">浅色模式</button>
+    </div>
+  </header>
+
+  <section id="offline-banner" class="banner banner-err" role="alert" hidden>
+    <div class="banner-body">
+      <span class="banner-title">快照服务暂时不可达，已保留上次正常快照</span>
+      <span id="offline-detail" class="banner-detail">--</span>
+    </div>
+    <button id="btn-retry-snapshot" type="button" class="btn btn-sm btn-danger" aria-label="立即重试获取快照">立即重试</button>
+  </section>
+
+  <section id="degraded-banner" class="banner banner-warn" role="status" aria-live="polite" hidden>
+    <div class="banner-body">
+      <span class="banner-title">部分采集源降级</span>
+      <span id="degraded-detail" class="banner-detail">--</span>
+    </div>
+  </section>
+
+  <nav class="tabbar" role="tablist" aria-label="指挥板视图">
+    <button id="tab-mainline" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-mainline" tabindex="0"><span>主线</span><span id="tab-count-mainline" class="tab-count">0</span></button>
+    <button id="tab-routing" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-routing" tabindex="-1"><span>分流</span><span id="tab-count-routing" class="tab-count">0</span></button>
+    <button id="tab-plug" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-plug" tabindex="-1"><span>路由拔插</span><span id="tab-count-plug" class="tab-count">--</span></button>
+  </nav>
+
+  <main class="board-main">
+    <section id="panel-mainline" class="tabpanel" role="tabpanel" aria-labelledby="tab-mainline" aria-hidden="false">
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">执行平面水位</h2><span id="planes-meta" class="section-meta">--</span></div>
+        <div id="planes-grid" class="planes-grid"></div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">异常信号</h2><span id="anomalies-meta" class="section-meta">--</span></div>
+        <div id="anomalies-list" class="anomalies-list"></div>
+      </div>
+
+      <div id="kpi-strip" class="kpi-strip" aria-label="总览指标"></div>
+
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">待你处理（Needs You）</h2><span id="needs-meta" class="section-meta">--</span></div>
+        <div id="needs-grid" class="needs-grid"></div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">主线分组</h2><span id="groups-meta" class="section-meta">--</span></div>
+        <div class="filter-bar">
+          <select id="filter-mainline-bot" class="select" aria-label="按 Bot 筛选"></select>
+          <div id="filter-mainline-bucket" class="segmented" role="group" aria-label="按状态桶筛选"></div>
+          <input id="filter-mainline-query" type="search" class="input input-search" placeholder="搜索事项编号、标题或仓库" aria-label="搜索主线事项">
+        </div>
+        <div id="groups-grid" class="groups-grid"></div>
+      </div>
+    </section>
+
+    <section id="panel-routing" class="tabpanel" role="tabpanel" aria-labelledby="tab-routing" aria-hidden="true" hidden>
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">分流实时筛选</h2><span id="routing-meta" class="section-meta">--</span></div>
+        <div class="filter-bar">
+          <select id="filter-routing-plane" class="select" aria-label="按平面筛选"></select>
+          <select id="filter-routing-repo" class="select" aria-label="按仓库筛选"></select>
+          <select id="filter-routing-scope" class="select" aria-label="按运行范围筛选">
+            <option value="all">全部运行</option>
+            <option value="active">仅活跃</option>
+            <option value="recent">仅 24h 近期</option>
+          </select>
+          <input id="filter-routing-query" type="search" class="input input-search" placeholder="搜索 run_id、模型、agent 或原因" aria-label="搜索分流运行">
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">活跃 Run</h2><span id="active-runs-meta" class="section-meta">--</span></div>
+        <div id="active-runs-grid" class="runs-grid"></div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-head"><h2 class="section-title">近期 Run（24h）</h2><span id="recent-runs-meta" class="section-meta">--</span></div>
+        <div id="recent-runs-grid" class="runs-grid"></div>
+      </div>
+    </section>
+
+    <section id="panel-plug" class="tabpanel" role="tabpanel" aria-labelledby="tab-plug" aria-hidden="true" hidden>
+      <div id="plug-readonly-banner" class="banner banner-info" role="status" hidden>
+        <div class="banner-body">
+          <span class="banner-title">路由拔插接口未启用（只读态）</span>
+          <span id="plug-readonly-detail" class="banner-detail">当前服务端未开启 --enable-routing-write，仅展示只读说明。</span>
+        </div>
+      </div>
+
+      <div id="plug-catalog-banner" class="banner banner-warn" role="status" hidden>
+        <div class="banner-body">
+          <span class="banner-title">模型目录暂不可用（503 catalog_unavailable）</span>
+          <span id="plug-catalog-detail" class="banner-detail">目录信息暂时无法读取，既有评级与车道编辑不受影响。</span>
+        </div>
+      </div>
+
+      <div id="plug-feedback-banner" class="banner" role="alert" hidden>
+        <div class="banner-body">
+          <span id="plug-feedback-title" class="banner-title">--</span>
+          <span id="plug-feedback-detail" class="banner-detail">--</span>
+        </div>
+        <button id="btn-plug-feedback-reload" type="button" class="btn btn-sm" aria-label="重新加载最新服务端配置" hidden>重新加载配置</button>
+      </div>
+
+      <div id="plug-workspace" hidden>
+        <div class="section-card">
+          <div class="plug-toolbar">
+            <div class="target-meta-row" id="plug-target-meta"></div>
+            <div class="commit-actions">
+              <button id="btn-plug-reload" type="button" class="btn btn-sm" aria-label="重新拉取服务端路由配置">重新加载</button>
+              <button id="btn-plug-reset" type="button" class="btn btn-sm" aria-label="放弃全部未保存草稿">放弃草稿</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head"><h2 class="section-title">评级排序与 Effort（仅编辑 priority / effort）</h2><span id="plug-ratings-meta" class="section-meta">--</span></div>
+          <div class="filter-bar">
+            <div id="plug-task-tabs" class="segmented" role="group" aria-label="按任务类型筛选评级"></div>
+            <input id="plug-rating-query" type="search" class="input input-search" placeholder="筛选评级 id、agent 或模型" aria-label="筛选评级">
+          </div>
+          <div id="plug-ratings-list" class="ratings-list"></div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head"><h2 class="section-title">模型启停（disabled_models）</h2><span id="plug-models-meta" class="section-meta">核心保留项已锁定，启停通过 disabled_models 对象数组提交</span></div>
+          <div id="plug-models-grid" class="models-grid"></div>
+          <div id="plug-bans-wrap" class="filter-bar"></div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head"><h2 class="section-title">执行车道状态（lanes）</h2><span id="plug-lanes-meta" class="section-meta">--</span></div>
+          <div id="plug-lanes-grid" class="lanes-grid"></div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head"><h2 class="section-title">变更预览、单目标保存与回滚</h2><span id="plug-diff-meta" class="section-meta">每次写入仅提交单个目标并校验 If-Match / revision</span></div>
+          <div class="diff-grid">
+            <div class="diff-box">
+              <div class="section-head"><strong class="section-title">目标：routing.json</strong><span id="diff-routing-badge" class="pill pill-muted">无改动</span></div>
+              <ul id="diff-routing-list" class="diff-lines"></ul>
+              <div class="commit-actions"><button id="btn-save-routing" type="button" class="btn btn-primary btn-sm" aria-label="保存路由配置" disabled>保存 routing</button></div>
+              <div class="rollback-row">
+                <select id="select-backup-routing" class="select" aria-label="选择 routing 回滚备份"></select>
+                <button id="btn-rollback-routing" type="button" class="btn btn-danger btn-sm" aria-label="回滚 routing 配置" disabled>一键回滚 routing</button>
+              </div>
+            </div>
+
+            <div class="diff-box">
+              <div class="section-head"><strong class="section-title">目标：lanes.json</strong><span id="diff-lanes-badge" class="pill pill-muted">无改动</span></div>
+              <ul id="diff-lanes-list" class="diff-lines"></ul>
+              <div class="commit-actions"><button id="btn-save-lanes" type="button" class="btn btn-primary btn-sm" aria-label="保存车道配置" disabled>保存 lanes</button></div>
+              <div class="rollback-row">
+                <select id="select-backup-lanes" class="select" aria-label="选择 lanes 回滚备份"></select>
+                <button id="btn-rollback-lanes" type="button" class="btn btn-danger btn-sm" aria-label="回滚 lanes 配置" disabled>一键回滚 lanes</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-note">
+    <span>aro 实时指挥板 · Loopback Only · Frozen API v1</span>
+    <span id="footer-updated">尚未同步</span>
+  </footer>
+</div>
+
+<!-- DEMO_SNAPSHOT_START -->
+<script id="demo-snapshot" type="application/json">
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-29T09:30:00Z",
+  "cached": false,
+  "cache_age_ms": 0,
+  "read_only": true,
+  "host": "host-local",
+  "summary": {"needs_you_total": 1, "in_progress_items": 2, "waiting_items": 1, "planned_items": 2, "workro_active_runs": 1, "workro_24h_runs": 3, "anomalies_count": 1},
+  "planes": [
+    {"id": "local", "label": "本机", "placements": ["local"], "inflight": 1, "cap": 3, "heavy_inflight": 1, "heavy_cap": 1, "full": false, "heavy_full": true, "status": "busy", "seats": [{"node": "node-smoke-1", "placement": "local", "kind": "heavy", "age_s": 145}]},
+    {"id": "claude_cloud", "label": "Claude 云端", "placements": ["claude_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
+    {"id": "cursor_cloud", "label": "Cursor 云端", "placements": ["cursor_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
+    {"id": "agy_cloud", "label": "AGY 云端", "placements": ["agy_cloud"], "inflight": 1, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "busy", "seats": [{"node": "node-smoke-2", "placement": "agy_cloud", "kind": "light", "age_s": 42}]},
+    {"id": "remote-a", "label": "远端节点", "placements": ["remote-a"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
+    {"id": "vm_free", "label": "免费虚拟机", "placements": ["vm_free"], "inflight": 0, "cap": 1, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "unmapped", "seats": []},
+    {"id": "vm_pro", "label": "专业虚拟机", "placements": ["vm_pro"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []}
+  ],
+  "anomalies": [
+    {"kind": "needs_you_overdue", "severity": "error", "subject": "102", "detail": "演示样例：事项等待人工确认已超过 4 小时", "age_s": 16200}
+  ],
+  "mainline": {
+    "bots_queried": 2,
+    "bots_failed": [],
+    "needs_you": [
+      {"id": "102", "bot": "bot-alpha", "repo": "org/app-alpha", "title": "确认发布窗口与只读视图默认配置", "status": "needs_you", "bucket": "needs_you", "updated_at": "2026-12-29T05:00:00Z", "age_s": 16200, "pr_url": null}
+    ],
+    "groups": [
+      {
+        "bot": "bot-alpha", "repo": "org/app-alpha", "remote": false, "ok": true,
+        "in_progress": [{"id": "101", "bot": "bot-alpha", "repo": "org/app-alpha", "title": "交付指挥板三 Tab 与明暗主题切换", "status": "in_progress", "bucket": "in_progress", "updated_at": "2026-12-29T09:20:00Z", "age_s": 600, "pr_url": "https://github.com/org/app-alpha/pull/12"}],
+        "waiting": [{"id": "103", "bot": "bot-alpha", "repo": "org/app-alpha", "title": "等待依赖合并后继续集成测试", "status": "waiting", "bucket": "waiting", "updated_at": "2026-12-29T08:00:00Z", "age_s": 5400, "pr_url": null}],
+        "planned": [{"id": "104", "bot": "bot-alpha", "repo": "org/app-alpha", "title": "补充窄屏布局视觉巡检清单", "status": "planned", "bucket": "planned", "updated_at": "2026-12-29T07:30:00Z", "age_s": 7200, "pr_url": null}]
+      },
+      {
+        "bot": "bot-beta", "repo": "org/app-beta", "remote": true, "ok": true,
+        "in_progress": [{"id": "201", "bot": "bot-beta", "repo": "org/app-beta", "title": "巡检远端平面水位与并发上限", "status": "in_progress", "bucket": "in_progress", "updated_at": "2026-12-29T09:12:00Z", "age_s": 1080, "pr_url": "https://github.com/org/app-beta/pull/8"}],
+        "waiting": [],
+        "planned": [{"id": "202", "bot": "bot-beta", "repo": "org/app-beta", "title": "核对模型目录缓存刷新周期", "status": "planned", "bucket": "planned", "updated_at": "2026-12-29T06:40:00Z", "age_s": 10200, "pr_url": null}]
+      }
+    ]
+  },
+  "routing": {
+    "active_runs": [
+      {"run_id": "run-smoke-1", "repo": "org/app-alpha", "risk": "normal", "phase": "drive", "status": "running", "reason": "", "wave": 1, "started_at": "2026-12-29T09:15:00Z", "updated_at": "2026-12-29T09:29:00Z", "age_s": 60, "nodes": 2, "rework_rounds": 0, "placements": ["local", "agy_cloud"], "agents": ["agy", "codex"], "models": ["gemini-4-neon", "gpt-6.2-sol"], "pr_number": 12, "pr_url": "https://github.com/org/app-alpha/pull/12", "last_event": "route", "last_event_at": "2026-12-29T09:29:00Z"}
+    ],
+    "recent_runs": [
+      {"run_id": "run-smoke-0", "repo": "org/app-beta", "risk": "small", "phase": "ship", "status": "done", "reason": "", "wave": 1, "started_at": "2026-12-29T07:00:00Z", "updated_at": "2026-12-29T07:45:00Z", "age_s": 6300, "nodes": 1, "rework_rounds": 0, "placements": ["remote-a"], "agents": ["grok"], "models": ["grok-4.7"], "pr_number": 7, "pr_url": "https://github.com/org/app-beta/pull/7", "last_event": "done", "last_event_at": "2026-12-29T07:45:00Z"}
+    ]
+  },
+  "sources": {"workro_ok": true, "occupancy_ok": true, "orca_items_ok": true, "errors": []}
+}
+</script>
+<!-- DEMO_SNAPSHOT_END -->
+
+<script>
+(() => {
+  'use strict';
+
+  /* ========================================================================
+     Module 1: Core Constants, Validation, Safe DOM Helpers, Theme & Formatters
+     ======================================================================== */
+  const THEME_STORAGE_KEY = 'workro_live_board_theme';
+  const POLL_INTERVAL_MS = 5000;
+  const EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh'];
+  const RISK_TIERS = ['small', 'normal', 'high'];
+  const IMMUTABLE_RATING_KEYS = ['id', 'source', 'task_type', 'agent', 'family', 'group', 'model'];
+  const GITHUB_PR_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]{0,8})$/;
+
+  const ANOMALY_LABELS = {
+    seat_full_starvation: '席位满载饥饿',
+    awaiting_files_lock: '文件锁等待',
+    rework_churn: '返工抖动',
+    stale_waiting: '长期等待',
+    needs_you_overdue: '待你处理超时',
+    source_degraded: '采集源降级'
+  };
+
+  const PLANE_STATUS_LABELS = { idle: '空闲', busy: '忙碌', full: '满载', unmapped: '未映射', unknown: '未知' };
+
+  const LANE_BLOCK_REASONS = {
+    lane_forbidden_locked: '禁止态已锁定，不可切换',
+    lane_unprobed_locked: '未探测车道已锁定，不可切换',
+    lane_contract_missing: '车道契约字段不完整，不可切换'
+  };
+
+  const ERROR_CODE_LABELS = {
+    version_conflict: '版本冲突（配置已被其他变更更新）',
+    schema_invalid: 'Schema 校验未通过',
+    immutable_rating_field: '评级不可变字段或数量被修改',
+    core_disabled_model_locked: '核心禁用模型不可启用',
+    disabled_model_in_launch_model: '已禁用模型仍被某评级的 launch_model 引用',
+    last_live_lane: '不能关闭最后一个活跃车道',
+    task_type_coverage: '核心任务类型缺少可用评级或活跃车道',
+    lane_forbidden_locked: '禁止态车道不可切换',
+    lane_unprobed_locked: '未探测车道不可切换',
+    lane_contract_missing: '车道契约字段缺失',
+    doctor_rejected: 'workro doctor 预检拒绝',
+    preflight_rejected: '路由 preflight 校验拒绝',
+    preflight_unavailable: '路由 preflight 暂不可用',
+    backup_missing: '指定备份不存在',
+    precondition_required: '缺少版本前置条件（If-Match）',
+    invalid_if_match: 'If-Match 头格式无效',
+    csrf_invalid: 'CSRF 令牌失效，请重新加载配置',
+    routing_config_disabled: '服务端未开启路由写入接口'
+  };
+
+  function safeGithubUrl(value) {
+    if (typeof value !== 'string') return null;
+    const match = GITHUB_PR_RE.exec(value);
+    if (!match) return null;
+    const [, owner, repo] = match;
+    if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+    return value;
+  }
+
+  function sanitizeHostLabel(value) {
+    if (typeof value !== 'string') return '';
+    const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
+    return cleaned ? cleaned.slice(0, 64) : '';
+  }
+
+  const byId = (id) => document.getElementById(id);
+  const deepClone = (value) => JSON.parse(JSON.stringify(value));
+  const clearNode = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      if (props.className) node.className = props.className;
+      if (props.text !== undefined && props.text !== null) node.textContent = String(props.text);
+      if (props.type) node.type = props.type;
+      if (props.value !== undefined) node.value = String(props.value);
+      if (props.disabled !== undefined) node.disabled = Boolean(props.disabled);
+      if (props.attrs) {
+        for (const [k, v] of Object.entries(props.attrs)) {
+          if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      node.appendChild(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
+    }
+    return node;
+  }
+
+  const createPill = (text, tone) => el('span', { className: tone ? `pill pill-${tone}` : 'pill', text });
+
+  function createSafeExternalLink(url, label, className) {
+    const checked = safeGithubUrl(url);
+    if (!checked) return null;
+    return el('a', { className: className || 'mono', text: label, attrs: { href: checked, target: '_blank', rel: 'noopener noreferrer' } });
+  }
+
+  function fillSelect(selectEl, options, selectedValue) {
+    clearNode(selectEl);
+    for (const [value, text] of options) selectEl.appendChild(el('option', { value, text }));
+    selectEl.value = selectedValue;
+  }
+
+  function formatAge(ageSeconds) {
+    if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds) || ageSeconds < 0) return '--';
+    const s = Math.floor(ageSeconds);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return m % 60 > 0 ? `${h}h ${m % 60}m` : `${h}h`;
+    const d = Math.floor(h / 24);
+    return h % 24 > 0 ? `${d}d ${h % 24}h` : `${d}d`;
+  }
+
+  function formatIsoShort(iso) {
+    if (typeof iso !== 'string' || !iso) return '--';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    const pad = (n) => (n < 10 ? `0${n}` : String(n));
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function readStoredTheme() {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch (_err) { /* ignore storage restrictions */ }
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+
+  function applyTheme(theme, persist) {
+    const next = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    const btn = byId('btn-theme');
+    if (btn) {
+      btn.textContent = next === 'dark' ? '浅色模式' : '深色模式';
+      btn.setAttribute('aria-label', next === 'dark' ? '切换到浅色主题' : '切换到深色主题');
+    }
+    if (persist) {
+      try { window.localStorage.setItem(THEME_STORAGE_KEY, next); } catch (_err) { /* ignore */ }
+    }
+    return next;
+  }
+
+  function normalizeEffortDisplay(effort) {
+    if (typeof effort === 'string') return effort;
+    if (effort && typeof effort === 'object') return `S:${effort.small || '-'} / N:${effort.normal || '-'} / H:${effort.high || '-'}`;
+    return '--';
+  }
+
+  function sameEffort(a, b) {
+    if (typeof a === 'string' && typeof b === 'string') return a === b;
+    if (a && b && typeof a === 'object' && typeof b === 'object') {
+      return a.small === b.small && a.normal === b.normal && a.high === b.high;
+    }
+    return false;
+  }
+
+  window.AroBoardCore = {
+    THEME_STORAGE_KEY, POLL_INTERVAL_MS, EFFORT_OPTIONS, RISK_TIERS, IMMUTABLE_RATING_KEYS,
+    ANOMALY_LABELS, PLANE_STATUS_LABELS, LANE_BLOCK_REASONS, ERROR_CODE_LABELS,
+    safeGithubUrl, sanitizeHostLabel, byId, deepClone, clearNode, el, createPill,
+    createSafeExternalLink, fillSelect, formatAge, formatIsoShort, readStoredTheme,
+    applyTheme, normalizeEffortDisplay, sameEffort
+  };
+})();
+</script>
+
+<script>
+(() => {
+  'use strict';
+
+  const Core = window.AroBoardCore;
+  const { byId, el, clearNode, createPill, createSafeExternalLink, fillSelect } = Core;
+
+  /* ========================================================================
+     Module 2: Isolated State Containers
+     - snapState is owned exclusively by the 5s snapshot poller & tabs 1/2.
+     - plugState is owned exclusively by tab 3 (routing-config & catalog APIs).
+     ======================================================================== */
+  const params = new URLSearchParams(window.location.search);
+
+  const snapState = {
+    activeTab: 'mainline',
+    theme: Core.readStoredTheme(),
+    demo: params.get('demo') === '1',
+    paused: false,
+    inFlight: false,
+    timerId: null,
+    snapshot: null,
+    lastGoodSnapshot: null,
+    offlineError: null,
+    mainlineFilter: { bot: 'all', bucket: 'all', query: '' },
+    routingFilter: { plane: 'all', repo: 'all', scope: 'all', query: '' }
+  };
+
+  const plugState = {
+    initialized: false,
+    loading: false,
+    apiEnabled: null,
+    csrfToken: '',
+    targets: { routing: null, lanes: null },
+    taskTypes: [],
+    efforts: Core.EFFORT_OPTIONS.slice(),
+    workKindsEnum: [],
+    groups: {},
+    coreDisabledModels: [],
+    agentPlacementBans: [],
+    backups: { routing: [], lanes: [] },
+    latestBackups: { routing: null, lanes: null },
+    serverRatings: [],
+    serverDisabledModels: [],
+    serverLanes: [],
+    draftRatings: [],
+    draftDisabledModels: [],
+    draftLaneStatus: {},
+    catalogModels: [],
+    catalogByModel: {},
+    catalogUnavailable: false,
+    catalogMessage: '',
+    selectedTaskType: 'all',
+    ratingQuery: '',
+    selectedBackup: { routing: '', lanes: '' },
+    savingTarget: null,
+    feedback: null
+  };
+
+  /* ========================================================================
+     Module 3: Tab Switching (ARIA + Keyboard Navigation)
+     ======================================================================== */
+  const TAB_IDS = ['mainline', 'routing', 'plug'];
+
+  function switchTab(nextTab) {
+    if (!TAB_IDS.includes(nextTab)) return;
+    snapState.activeTab = nextTab;
+    for (const id of TAB_IDS) {
+      const selected = id === nextTab;
+      const btn = byId(`tab-${id}`);
+      const panel = byId(`panel-${id}`);
+      if (btn) {
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+        btn.setAttribute('tabindex', selected ? '0' : '-1');
+      }
+      if (panel) {
+        panel.hidden = !selected;
+        panel.setAttribute('aria-hidden', selected ? 'false' : 'true');
+      }
+    }
+    if (nextTab === 'plug' && !plugState.initialized) initPlugSubsystem();
+  }
+
+  function bindTabs() {
+    TAB_IDS.forEach((tabId, idx) => {
+      const btn = byId(`tab-${tabId}`);
+      if (!btn) return;
+      btn.addEventListener('click', () => switchTab(tabId));
+      btn.addEventListener('keydown', (ev) => {
+        const move = { ArrowRight: (idx + 1) % TAB_IDS.length, ArrowLeft: (idx - 1 + TAB_IDS.length) % TAB_IDS.length, Home: 0, End: TAB_IDS.length - 1 };
+        if (move[ev.key] !== undefined) {
+          ev.preventDefault();
+          const targetId = TAB_IDS[move[ev.key]];
+          switchTab(targetId);
+          byId(`tab-${targetId}`).focus();
+        }
+      });
+    });
+  }
+
+  /* ========================================================================
+     Module 4: Snapshot Rendering (Topbar, Mainline Tab, Routing Tab)
+     ======================================================================== */
+  function renderTopbar(snap) {
+    const hostName = snap ? Core.sanitizeHostLabel(snap.host) : '';
+    byId('host-badge').textContent = hostName ? `HOST ${hostName}` : 'HOST --';
+    byId('demo-badge').hidden = !snapState.demo;
+    byId('readonly-badge').textContent = snap && snap.read_only === false ? '可写视图' : '只读快照';
+
+    const livePill = byId('live-pill');
+    const liveDot = byId('live-dot');
+    const liveLabel = byId('live-label');
+    liveDot.className = 'live-dot';
+    livePill.className = 'pill';
+    if (snapState.demo) {
+      livePill.classList.add('pill-info'); liveDot.classList.add('is-demo'); liveLabel.textContent = '演示模式';
+    } else if (snapState.offlineError) {
+      livePill.classList.add('pill-err'); liveDot.classList.add('is-offline'); liveLabel.textContent = '离线降级';
+    } else if (snapState.paused) {
+      livePill.classList.add('pill-warn'); liveDot.classList.add('is-paused'); liveLabel.textContent = '已暂停';
+    } else {
+      livePill.classList.add('pill-ok'); liveLabel.textContent = '实时 5s';
+    }
+
+    if (!snap) {
+      byId('cache-pill').textContent = '等待首帧';
+      byId('footer-updated').textContent = '尚未同步';
+      return;
+    }
+    const ageText = snap.cached ? `缓存 ${snap.cache_age_ms || 0}ms` : '实时采集';
+    byId('cache-pill').textContent = `${ageText} · ${Core.formatIsoShort(snap.generated_at)}`;
+    byId('footer-updated').textContent = `最近快照：${snap.generated_at || '--'}`;
+  }
+
+  function renderBanners(snap) {
+    const offlineBanner = byId('offline-banner');
+    if (snapState.offlineError) {
+      const lastTime = snapState.lastGoodSnapshot ? Core.formatIsoShort(snapState.lastGoodSnapshot.generated_at) : '无';
+      byId('offline-detail').textContent = `${snapState.offlineError}（上次正常快照时间：${lastTime}）`;
+      offlineBanner.hidden = false;
+    } else {
+      offlineBanner.hidden = true;
+    }
+
+    const degradedBanner = byId('degraded-banner');
+    const sources = snap && snap.sources ? snap.sources : null;
+    if (sources && (!sources.workro_ok || !sources.occupancy_ok || !sources.orca_items_ok || (sources.errors && sources.errors.length > 0))) {
+      const parts = [];
+      if (!sources.workro_ok) parts.push('workro 不可用');
+      if (!sources.occupancy_ok) parts.push('occupancy 不可用');
+      if (!sources.orca_items_ok) parts.push('orca 事项部分失败');
+      for (const errRow of Array.isArray(sources.errors) ? sources.errors : []) {
+        if (errRow && errRow.source) parts.push(`${errRow.source}: ${errRow.reason || 'failed'}`);
+      }
+      byId('degraded-detail').textContent = parts.join(' · ');
+      degradedBanner.hidden = false;
+    } else {
+      degradedBanner.hidden = true;
+    }
+  }
+
+  function renderPlanes(planes) {
+    const container = byId('planes-grid');
+    clearNode(container);
+    const list = Array.isArray(planes) ? planes : [];
+    const toneMap = { idle: 'ok', busy: 'info', full: 'err', unknown: 'warn', unmapped: 'muted' };
+    let totalInflight = 0;
+    let totalCap = 0;
+
+    for (const plane of list) {
+      const inflight = typeof plane.inflight === 'number' ? plane.inflight : 0;
+      const cap = typeof plane.cap === 'number' ? plane.cap : 0;
+      totalInflight += inflight;
+      totalCap += cap;
+
+      const status = plane.status || 'unknown';
+      const pct = cap > 0 ? Math.min(100, Math.round((inflight / cap) * 100)) : 0;
+      const fillClass = plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill');
+      const meterFill = el('div', { className: fillClass });
+      meterFill.style.width = `${pct}%`;
+
+      const seats = Array.isArray(plane.seats) ? plane.seats : [];
+      const seatsWrap = el('div', { className: 'seat-list' });
+      if (seats.length === 0) {
+        seatsWrap.appendChild(el('span', { className: 'section-meta', text: '无占座' }));
+      } else {
+        for (const seat of seats) {
+          seatsWrap.appendChild(el('span', { className: 'seat-chip', text: `${seat.node || 'seat'} · ${seat.kind || '-'} · ${Core.formatAge(seat.age_s)}` }));
+        }
+      }
+
+      container.appendChild(el('article', { className: 'plane-card' },
+        el('div', { className: 'plane-head' },
+          el('span', { className: 'plane-name', text: plane.label || plane.id || '--' }),
+          createPill(Core.PLANE_STATUS_LABELS[status] || status, toneMap[status] || 'muted')
+        ),
+        el('div', { className: 'plane-meter', attrs: { 'aria-hidden': 'true' } }, meterFill),
+        el('div', { className: 'plane-numbers' },
+          el('span', { text: `总席位 ${inflight}/${cap}` }),
+          el('span', { text: `重型 ${plane.heavy_inflight || 0}/${plane.heavy_cap || 0}` })
+        ),
+        seatsWrap
+      ));
+    }
+    byId('planes-meta').textContent = `${list.length} 个平面 · 占用 ${totalInflight}/${totalCap}`;
+  }
+
+  function renderAnomalies(anomalies) {
+    const container = byId('anomalies-list');
+    clearNode(container);
+    const list = Array.isArray(anomalies) ? anomalies : [];
+    byId('anomalies-meta').textContent = list.length > 0 ? `共 ${list.length} 条异常` : '无异常';
+    if (list.length === 0) {
+      container.appendChild(el('div', { className: 'empty-state', text: '当前无异常信号，各平面与队列运行平稳。' }));
+      return;
+    }
+    for (const row of list) {
+      const isErr = row.severity === 'error';
+      container.appendChild(el('div', { className: isErr ? 'anomaly-row is-error' : 'anomaly-row' },
+        createPill(Core.ANOMALY_LABELS[row.kind] || row.kind || '异常', isErr ? 'err' : 'warn'),
+        el('span', { className: 'anomaly-subject', text: row.subject || '--' }),
+        el('span', { className: 'anomaly-detail', text: row.detail || '' }),
+        row.age_s !== null && row.age_s !== undefined ? createPill(Core.formatAge(row.age_s), 'muted') : null
+      ));
+    }
+  }
+
+  function renderKpis(summary) {
+    const container = byId('kpi-strip');
+    clearNode(container);
+    const s = summary || {};
+    const specs = [
+      ['待你处理', s.needs_you_total || 0, (s.needs_you_total || 0) > 0 ? 'is-alert' : ''],
+      ['进行中事项', s.in_progress_items || 0, 'is-accent'],
+      ['等待中事项', s.waiting_items || 0, (s.waiting_items || 0) > 0 ? 'is-warn' : ''],
+      ['计划中事项', s.planned_items || 0, ''],
+      ['活跃 Run', s.workro_active_runs || 0, 'is-accent'],
+      ['24h Run', s.workro_24h_runs || 0, ''],
+      ['异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '']
+    ];
+    for (const [label, value, cls] of specs) {
+      container.appendChild(el('div', { className: `kpi-card ${cls}` },
+        el('span', { className: 'kpi-label', text: label }),
+        el('span', { className: 'kpi-value', text: value })
+      ));
+    }
+  }
+
+  function renderNeedsYou(mainline) {
+    const container = byId('needs-grid');
+    clearNode(container);
+    const list = mainline && Array.isArray(mainline.needs_you) ? mainline.needs_you : [];
+    byId('needs-meta').textContent = `${list.length} 项待确认`;
+    if (list.length === 0) {
+      container.appendChild(el('div', { className: 'empty-state', text: '暂无需要人工介入的事项。' }));
+      return;
+    }
+    for (const item of list) {
+      container.appendChild(el('article', { className: 'needs-card' },
+        el('div', { className: 'item-top' },
+          el('span', { className: 'mono', text: `#${item.id || '--'} · ${item.bot || '--'}` }),
+          createPill(Core.formatAge(item.age_s), 'err')
+        ),
+        el('div', { className: 'item-title', text: item.title || '(无标题)' }),
+        el('div', { className: 'item-meta' },
+          item.repo ? el('span', { className: 'mono', text: item.repo }) : null,
+          el('span', { text: `状态：${item.status || 'needs_you'}` }),
+          createSafeExternalLink(item.pr_url, '查看 PR')
+        )
+      ));
+    }
+  }
+
+  function renderMainlineFilters(mainline) {
+    const groups = mainline && Array.isArray(mainline.groups) ? mainline.groups : [];
+    const botOpts = [['all', `全部 Bot（${groups.length}）`], ...groups.map((g) => [g.bot || '', g.bot || ''])];
+    if (!botOpts.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
+    fillSelect(byId('filter-mainline-bot'), botOpts, snapState.mainlineFilter.bot);
+
+    const bucketWrap = byId('filter-mainline-bucket');
+    clearNode(bucketWrap);
+    for (const [id, label] of [['all', '全部状态'], ['in_progress', '进行中'], ['waiting', '等待中'], ['planned', '计划中']]) {
+      const btn = el('button', { type: 'button', className: 'seg-btn', text: label, attrs: { 'aria-pressed': snapState.mainlineFilter.bucket === id ? 'true' : 'false' } });
+      btn.addEventListener('click', () => {
+        snapState.mainlineFilter.bucket = id;
+        if (snapState.snapshot) {
+          renderMainlineFilters(snapState.snapshot.mainline);
+          renderMainlineGroups(snapState.snapshot.mainline);
+        }
+      });
+      bucketWrap.appendChild(btn);
+    }
+  }
+
+  function renderMainlineGroups(mainline) {
+    const container = byId('groups-grid');
+    clearNode(container);
+    const groups = mainline && Array.isArray(mainline.groups) ? mainline.groups : [];
+    const failed = mainline && Array.isArray(mainline.bots_failed) ? mainline.bots_failed : [];
+    const queried = mainline && typeof mainline.bots_queried === 'number' ? mainline.bots_queried : groups.length;
+    byId('groups-meta').textContent = `已查 ${queried} 个 Bot${failed.length > 0 ? ` · 失败：${failed.join(', ')}` : ''}`;
+
+    const query = (snapState.mainlineFilter.query || '').trim().toLowerCase();
+    const { bot: botFilter, bucket: bucketFilter } = snapState.mainlineFilter;
+    const bucketNames = { in_progress: ['进行中', 'info'], waiting: ['等待中', 'warn'], planned: ['计划中', 'muted'] };
+    let shownGroups = 0;
+
+    for (const group of groups) {
+      if (botFilter !== 'all' && group.bot !== botFilter) continue;
+      const bucketOrder = bucketFilter === 'all' ? ['in_progress', 'waiting', 'planned'] : [bucketFilter];
+      const matchedItems = [];
+      for (const bName of bucketOrder) {
+        for (const card of Array.isArray(group[bName]) ? group[bName] : []) {
+          if (query && !`${card.id || ''} ${card.title || ''} ${card.repo || ''} ${group.bot || ''}`.toLowerCase().includes(query)) continue;
+          matchedItems.push({ bucket: bName, item: card });
+        }
+      }
+      if (query && matchedItems.length === 0) continue;
+
+      shownGroups += 1;
+      const itemList = el('div', { className: 'item-list' });
+      if (matchedItems.length === 0) {
+        itemList.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下无事项。' }));
+      } else {
+        for (const { bucket, item } of matchedItems) {
+          const [bLabel, bTone] = bucketNames[bucket];
+          itemList.appendChild(el('div', { className: 'item-row' },
+            el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'}` }), createPill(bLabel, bTone)),
+            el('div', { className: 'item-title', text: item.title || '(无标题)' }),
+            el('div', { className: 'item-meta' }, el('span', { text: `状态 ${item.status || '--'}` }), el('span', { text: `耗时 ${Core.formatAge(item.age_s)}` }), createSafeExternalLink(item.pr_url, 'PR'))
+          ));
+        }
+      }
+
+      container.appendChild(el('article', { className: 'group-card' },
+        el('div', { className: 'group-head' },
+          el('div', null, el('strong', { text: group.bot || '--' }), group.repo ? el('div', { className: 'section-meta mono', text: group.repo }) : null),
+          el('div', { className: 'topbar-meta' }, createPill(group.remote ? '远端' : '本机', group.remote ? 'info' : 'muted'), createPill(group.ok ? '正常' : '采样失败', group.ok ? 'ok' : 'err'))
+        ),
+        el('div', { className: 'item-meta' },
+          el('span', { text: `进行中 ${(group.in_progress || []).length}` }),
+          el('span', { text: `等待 ${(group.waiting || []).length}` }),
+          el('span', { text: `计划 ${(group.planned || []).length}` })
+        ),
+        itemList
+      ));
+    }
+    if (shownGroups === 0) container.appendChild(el('div', { className: 'empty-state', text: '没有匹配当前筛选条件的主线分组。' }));
+  }
+
+  function renderRoutingFilters(routing, planes) {
+    const allRuns = ((routing && routing.active_runs) || []).concat((routing && routing.recent_runs) || []);
+    const planeMap = {};
+    const repoSet = new Set();
+    for (const plane of Array.isArray(planes) ? planes : []) if (plane && plane.id) planeMap[plane.id] = plane.label || plane.id;
+    for (const run of allRuns) {
+      if (run.repo) repoSet.add(run.repo);
+      for (const pl of Array.isArray(run.placements) ? run.placements : []) if (!planeMap[pl]) planeMap[pl] = pl;
+    }
+
+    const planeOpts = [['all', '全部平面'], ...Object.entries(planeMap).map(([id, label]) => [id, `${label} (${id})`])];
+    if (!planeOpts.some(([v]) => v === snapState.routingFilter.plane)) snapState.routingFilter.plane = 'all';
+    fillSelect(byId('filter-routing-plane'), planeOpts, snapState.routingFilter.plane);
+
+    const repoOpts = [['all', '全部仓库'], ...Array.from(repoSet).sort().map((r) => [r, r])];
+    if (!repoOpts.some(([v]) => v === snapState.routingFilter.repo)) snapState.routingFilter.repo = 'all';
+    fillSelect(byId('filter-routing-repo'), repoOpts, snapState.routingFilter.repo);
+  }
+
+  function matchesRoutingFilter(run) {
+    const f = snapState.routingFilter;
+    if (f.plane !== 'all' && !(Array.isArray(run.placements) && run.placements.includes(f.plane))) return false;
+    if (f.repo !== 'all' && run.repo !== f.repo) return false;
+    const q = (f.query || '').trim().toLowerCase();
+    if (!q) return true;
+    return [run.run_id, run.repo, run.phase, run.status, run.reason, (run.agents || []).join(' '), (run.models || []).join(' '), (run.placements || []).join(' ')].join(' ').toLowerCase().includes(q);
+  }
+
+  function createRunCard(run, isRecent) {
+    const toneMap = { running: 'info', waiting: 'warn', done: 'ok', merged: 'ok', failed: 'err', blocked: 'err' };
+    const tags = el('div', { className: 'run-tags' });
+    if (run.risk) tags.appendChild(el('span', { className: 'tag', text: `risk:${run.risk}` }));
+    if (run.phase) tags.appendChild(el('span', { className: 'tag', text: `phase:${run.phase}` }));
+    if (run.wave !== null && run.wave !== undefined) tags.appendChild(el('span', { className: 'tag', text: `wave:${run.wave}` }));
+    tags.appendChild(el('span', { className: 'tag', text: `nodes:${run.nodes || 0}` }));
+    if (run.rework_rounds > 0) tags.appendChild(createPill(`返工 ${run.rework_rounds}`, 'warn'));
+    for (const pl of Array.isArray(run.placements) ? run.placements : []) tags.appendChild(el('span', { className: 'tag', text: `plane:${pl}` }));
+    for (const ag of Array.isArray(run.agents) ? run.agents : []) tags.appendChild(el('span', { className: 'tag', text: `agent:${ag}` }));
+    for (const md of Array.isArray(run.models) ? run.models : []) tags.appendChild(el('span', { className: 'tag', text: md }));
+
+    return el('article', { className: isRecent ? 'run-card is-recent' : 'run-card' },
+      el('div', { className: 'run-head' }, el('span', { className: 'run-id', text: run.run_id || '--' }), createPill(run.status || '--', toneMap[run.status] || 'muted')),
+      el('div', { className: 'item-meta' },
+        el('span', { className: 'mono', text: run.repo || '(未记录仓库)' }),
+        el('span', { text: `距今 ${Core.formatAge(run.age_s)}` }),
+        run.last_event ? el('span', { text: `末事件 ${run.last_event}` }) : null,
+        createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR')
+      ),
+      run.reason ? el('div', { className: 'run-reason', text: `原因：${run.reason}` }) : null,
+      tags
+    );
+  }
+
+  function renderRoutingTab(routing) {
+    const activeGrid = byId('active-runs-grid');
+    const recentGrid = byId('recent-runs-grid');
+    clearNode(activeGrid);
+    clearNode(recentGrid);
+
+    const { scope } = snapState.routingFilter;
+    const activeRuns = routing && Array.isArray(routing.active_runs) ? routing.active_runs : [];
+    const recentRuns = routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : [];
+    const filteredActive = scope === 'recent' ? [] : activeRuns.filter(matchesRoutingFilter);
+    const filteredRecent = scope === 'active' ? [] : recentRuns.filter(matchesRoutingFilter);
+
+    byId('routing-meta').textContent = `活跃 ${activeRuns.length} · 24h 近期 ${recentRuns.length}`;
+    byId('active-runs-meta').textContent = `显示 ${filteredActive.length} / ${activeRuns.length}`;
+    byId('recent-runs-meta').textContent = `显示 ${filteredRecent.length} / ${recentRuns.length}`;
+
+    if (filteredActive.length === 0) activeGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的活跃 Run。' }));
+    else for (const run of filteredActive) activeGrid.appendChild(createRunCard(run, false));
+
+    if (filteredRecent.length === 0) recentGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的近期 Run。' }));
+    else for (const run of filteredRecent) recentGrid.appendChild(createRunCard(run, true));
+  }
+
+  function renderSnapshotViews() {
+    const snap = snapState.snapshot || snapState.lastGoodSnapshot;
+    renderTopbar(snap);
+    renderBanners(snap);
+    if (!snap) return;
+    const summary = snap.summary || {};
+    byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
+    byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
+    renderPlanes(snap.planes);
+    renderAnomalies(snap.anomalies);
+    renderKpis(summary);
+    renderNeedsYou(snap.mainline);
+    renderMainlineFilters(snap.mainline);
+    renderMainlineGroups(snap.mainline);
+    renderRoutingFilters(snap.routing, snap.planes);
+    renderRoutingTab(snap.routing);
+  }
+
+  /* ========================================================================
+     Module 5: 5-Second Snapshot Poller (Completely Isolated from plugState)
+     ======================================================================== */
+  function loadDemoSnapshot() {
+    const scriptEl = byId('demo-snapshot');
+    if (!scriptEl || !scriptEl.textContent) return null;
+    try { return JSON.parse(scriptEl.textContent); } catch (_err) { return null; }
+  }
+
+  async function fetchSnapshot(forceRefresh) {
+    if (snapState.demo) {
+      const demoDoc = loadDemoSnapshot();
+      if (demoDoc) {
+        snapState.snapshot = demoDoc;
+        snapState.lastGoodSnapshot = demoDoc;
+        snapState.offlineError = null;
+        renderSnapshotViews();
+      }
+      return;
+    }
+    if (snapState.inFlight) return;
+    snapState.inFlight = true;
+    const url = forceRefresh ? '/api/snapshot?refresh=1' : '/api/snapshot';
+    try {
+      const res = await fetch(url, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const doc = await res.json();
+      snapState.snapshot = doc;
+      snapState.lastGoodSnapshot = doc;
+      snapState.offlineError = null;
+    } catch (err) {
+      snapState.offlineError = `获取 /api/snapshot 失败：${err && err.message ? err.message : '网络错误'}`;
+    } finally {
+      snapState.inFlight = false;
+      renderSnapshotViews();
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    if (snapState.demo || snapState.paused) return;
+    snapState.timerId = window.setInterval(() => { if (!snapState.paused) fetchSnapshot(false); }, Core.POLL_INTERVAL_MS);
+  }
+
+  function stopPolling() {
+    if (snapState.timerId !== null) {
+      window.clearInterval(snapState.timerId);
+      snapState.timerId = null;
+    }
+  }
+
+  /* ========================================================================
+     Module 6: Isolated Routing Plug Subsystem
+     Uses ONLY /api/health, /api/routing-config, /api/routing-config/catalog,
+     /api/routing-config/save, and /api/routing-config/rollback.
+     ======================================================================== */
+  const isCoreDisabledModel = (name) => plugState.coreDisabledModels.some((m) => String(m).toLowerCase() === String(name || '').toLowerCase());
+  const getDisabledEntry = (list, name) => list.find((row) => row && String(row.model || '').toLowerCase() === String(name || '').toLowerCase()) || null;
+  const isModelDisabledInList = (list, name) => Boolean(getDisabledEntry(list, name));
+
+  function setPlugFeedback(kind, title, detail, showReload) {
+    plugState.feedback = { kind, title, detail, showReload: Boolean(showReload) };
+    renderPlugFeedback();
+  }
+
+  function clearPlugFeedback() {
+    plugState.feedback = null;
+    renderPlugFeedback();
+  }
+
+  function renderPlugFeedback() {
+    const banner = byId('plug-feedback-banner');
+    if (!plugState.feedback) { banner.hidden = true; return; }
+    const { kind, title, detail, showReload } = plugState.feedback;
+    banner.className = `banner ${{ ok: 'banner-ok', warn: 'banner-warn', info: 'banner-info' }[kind] || 'banner-err'}`;
+    byId('plug-feedback-title').textContent = title;
+    byId('plug-feedback-detail').textContent = detail;
+    byId('btn-plug-feedback-reload').hidden = !showReload;
+    banner.hidden = false;
+  }
+
+  function setPlugReadOnly(reason) {
+    plugState.apiEnabled = false;
+    byId('tab-count-plug').textContent = '只读';
+    byId('plug-readonly-detail').textContent = reason;
+    byId('plug-readonly-banner').hidden = false;
+    byId('plug-catalog-banner').hidden = true;
+    byId('plug-workspace').hidden = true;
+  }
+
+  async function initPlugSubsystem() {
+    plugState.initialized = true;
+    if (snapState.demo) {
+      setPlugReadOnly('当前处于 ?demo=1 离线演示模式，路由拔插接口已保持只读隔离。');
+      return;
+    }
+    try {
+      const res = await fetch('/api/health', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const health = await res.json();
+      if (!health || health.routing_config_api === false) {
+        setPlugReadOnly('服务端 health.routing_config_api 为关闭状态，当前仅允许只读查看，不会触发写入。');
+        return;
+      }
+      plugState.apiEnabled = true;
+      await Promise.all([loadPlugConfig({ resetRouting: true, resetLanes: true }), loadPlugCatalog()]);
+    } catch (err) {
+      setPlugReadOnly(`检查 /api/health 失败（${err && err.message ? err.message : '网络异常'}），路由拔插保持只读态。`);
+    }
+  }
+
+  async function loadPlugConfig(opts = {}) {
+    plugState.loading = true;
+    try {
+      const res = await fetch('/api/routing-config', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (res.status === 404) {
+        setPlugReadOnly('GET /api/routing-config 返回 404，服务端未开启路由拔插接口，当前为只读态。');
+        return;
+      }
+      const view = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(view.message || view.code || view.error || `HTTP ${res.status}`);
+
+      plugState.apiEnabled = true;
+      plugState.csrfToken = view.csrf_token || '';
+      plugState.targets = {
+        routing: view.targets && view.targets.routing ? Core.deepClone(view.targets.routing) : { revision: view.routing_revision, sha256: view.routing_sha256, etag: view.routing_sha256 ? `"${view.routing_sha256}"` : '' },
+        lanes: view.targets && view.targets.lanes ? Core.deepClone(view.targets.lanes) : { revision: view.lanes_revision, sha256: view.lanes_sha256, etag: view.lanes_sha256 ? `"${view.lanes_sha256}"` : '' }
+      };
+      plugState.taskTypes = Array.isArray(view.task_types) ? view.task_types.slice() : ['implement', 'review', 'diagnose'];
+      plugState.efforts = Array.isArray(view.efforts) && view.efforts.length > 0 ? view.efforts.slice() : Core.EFFORT_OPTIONS.slice();
+      plugState.workKindsEnum = Array.isArray(view.work_kinds_enum) ? view.work_kinds_enum.slice() : [];
+      plugState.groups = view.groups && typeof view.groups === 'object' ? Core.deepClone(view.groups) : {};
+      plugState.coreDisabledModels = Array.isArray(view.core_disabled_models) ? view.core_disabled_models.slice() : [];
+      plugState.agentPlacementBans = Array.isArray(view.agent_placement_bans) ? Core.deepClone(view.agent_placement_bans) : [];
+      plugState.backups = {
+        routing: view.backups && Array.isArray(view.backups.routing) ? view.backups.routing.slice() : [],
+        lanes: view.backups && Array.isArray(view.backups.lanes) ? view.backups.lanes.slice() : []
+      };
+      plugState.latestBackups = {
+        routing: view.latest_backups ? view.latest_backups.routing : null,
+        lanes: view.latest_backups ? view.latest_backups.lanes : null
+      };
+      plugState.serverRatings = Array.isArray(view.ratings) ? Core.deepClone(view.ratings) : [];
+      plugState.serverDisabledModels = Array.isArray(view.disabled_models) ? Core.deepClone(view.disabled_models) : [];
+      plugState.serverLanes = Array.isArray(view.lanes) ? Core.deepClone(view.lanes) : [];
+
+      if (opts.resetRouting) {
+        plugState.draftRatings = Core.deepClone(plugState.serverRatings);
+        plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
+      }
+      if (opts.resetLanes) plugState.draftLaneStatus = {};
+      syncSelectedBackups();
+      byId('plug-readonly-banner').hidden = true;
+      byId('plug-workspace').hidden = false;
+      renderPlugWorkspace();
+    } catch (err) {
+      setPlugFeedback('err', '加载路由配置失败', err && err.message ? err.message : '请求异常', true);
+    } finally {
+      plugState.loading = false;
+    }
+  }
+
+  async function loadPlugCatalog() {
+    try {
+      const res = await fetch('/api/routing-config/catalog', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      const doc = await res.json().catch(() => ({}));
+      if (res.status === 503 || doc.error === 'catalog_unavailable' || doc.code === 'catalog_unavailable') {
+        plugState.catalogUnavailable = true;
+        plugState.catalogMessage = doc.message || '模型目录暂不可用，不影响既有评级与车道编辑。';
+        plugState.catalogModels = [];
+        plugState.catalogByModel = {};
+      } else if (!res.ok) {
+        plugState.catalogUnavailable = true;
+        plugState.catalogMessage = `获取模型目录失败（HTTP ${res.status}），不影响既有评级与车道编辑。`;
+      } else {
+        const models = Array.isArray(doc.models) ? doc.models : [];
+        plugState.catalogUnavailable = false;
+        plugState.catalogMessage = '';
+        plugState.catalogModels = models;
+        plugState.catalogByModel = {};
+        for (const row of models) if (row && row.model && !plugState.catalogByModel[row.model]) plugState.catalogByModel[row.model] = row;
+      }
+    } catch (_err) {
+      plugState.catalogUnavailable = true;
+      plugState.catalogMessage = '模型目录读取异常，不影响既有评级与车道编辑。';
+    }
+    renderCatalogBanner();
+    if (plugState.apiEnabled) renderPlugWorkspace();
+  }
+
+  function renderCatalogBanner() {
+    const banner = byId('plug-catalog-banner');
+    if (plugState.catalogUnavailable && plugState.apiEnabled) {
+      byId('plug-catalog-detail').textContent = plugState.catalogMessage || '模型目录暂不可用，不影响既有评级与车道编辑。';
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+  }
+
+  function syncSelectedBackups() {
+    for (const target of ['routing', 'lanes']) {
+      const list = plugState.backups[target] || [];
+      if (!plugState.selectedBackup[target] || !list.includes(plugState.selectedBackup[target])) {
+        plugState.selectedBackup[target] = plugState.latestBackups[target] || list[0] || '';
+      }
+    }
+  }
+
+  const findServerRating = (id) => plugState.serverRatings.find((r) => r.id === id) || null;
+  const isRatingDirty = (draft) => {
+    const orig = findServerRating(draft.id);
+    return Boolean(orig && (orig.priority !== draft.priority || !Core.sameEffort(orig.effort, draft.effort)));
+  };
+
+  function buildCleanRatingsPayload() {
+    const draftById = new Map(plugState.draftRatings.map((r) => [r.id, r]));
+    return plugState.serverRatings.map((orig) => {
+      const cloned = Core.deepClone(orig);
+      const draft = draftById.get(orig.id);
+      if (draft) {
+        if (typeof draft.priority === 'number' && Number.isFinite(draft.priority) && draft.priority >= 0) {
+          cloned.priority = Math.floor(draft.priority);
+        }
+        if (typeof draft.effort === 'string') {
+          cloned.effort = draft.effort;
+        } else if (draft.effort && typeof draft.effort === 'object') {
+          cloned.effort = { small: draft.effort.small, normal: draft.effort.normal, high: draft.effort.high };
+        }
+      }
+      for (const lockKey of Core.IMMUTABLE_RATING_KEYS) cloned[lockKey] = Core.deepClone(orig[lockKey]);
+      return cloned;
+    });
+  }
+
+  function computeRoutingDiff() {
+    const lines = [];
+    for (const draft of plugState.draftRatings) {
+      const orig = findServerRating(draft.id);
+      if (!orig) continue;
+      if (orig.priority !== draft.priority) lines.push(`rating ${draft.id}.priority: ${orig.priority} -> ${draft.priority}`);
+      if (!Core.sameEffort(orig.effort, draft.effort)) lines.push(`rating ${draft.id}.effort: ${Core.normalizeEffortDisplay(orig.effort)} -> ${Core.normalizeEffortDisplay(draft.effort)}`);
+    }
+    for (const row of plugState.draftDisabledModels) {
+      if (!isModelDisabledInList(plugState.serverDisabledModels, row.model)) lines.push(`disabled_models + {model: ${row.model}, source: ${row.source}}`);
+    }
+    for (const origDis of plugState.serverDisabledModels) {
+      if (!isModelDisabledInList(plugState.draftDisabledModels, origDis.model)) lines.push(`disabled_models - {model: ${origDis.model}}`);
+    }
+    return lines;
+  }
+
+  function computeLanesDiff() {
+    const lines = [];
+    for (const lane of plugState.serverLanes) {
+      const nextStatus = plugState.draftLaneStatus[lane.id];
+      if (nextStatus && nextStatus !== lane.status) lines.push(`lane ${lane.id}.status: ${lane.status} -> ${nextStatus}`);
+    }
+    return lines;
+  }
+
+  function collectAllKnownModels() {
+    const seen = new Set();
+    const names = [];
+    const add = (name) => {
+      if (typeof name !== 'string' || !name) return;
+      const key = name.toLowerCase();
+      if (!seen.has(key)) { seen.add(key); names.push(name); }
+    };
+    plugState.coreDisabledModels.forEach(add);
+    plugState.draftDisabledModels.forEach((d) => add(d.model));
+    plugState.serverRatings.forEach((r) => add(r.model));
+    plugState.catalogModels.forEach((m) => add(m.model));
+    return names;
+  }
+
+  function toggleModelDisabled(modelName) {
+    if (isCoreDisabledModel(modelName)) return;
+    const lower = String(modelName).toLowerCase();
+    if (isModelDisabledInList(plugState.draftDisabledModels, modelName)) {
+      plugState.draftDisabledModels = plugState.draftDisabledModels.filter((entry) => String(entry.model || '').toLowerCase() !== lower);
+    } else {
+      const origEntry = getDisabledEntry(plugState.serverDisabledModels, modelName);
+      plugState.draftDisabledModels.push({ model: modelName, source: origEntry && origEntry.source ? origEntry.source : 'ui-live-board' });
+    }
+    renderPlugWorkspace();
+  }
+
+  function renderPlugTargetMeta() {
+    const wrap = byId('plug-target-meta');
+    clearNode(wrap);
+    for (const name of ['routing', 'lanes']) {
+      const t = plugState.targets[name];
+      wrap.appendChild(createPill(`${name} rev ${t ? t.revision : '--'} · ${t && t.sha256 ? t.sha256.slice(0, 8) : '--'}`, 'info'));
+    }
+    const dirtyTotal = computeRoutingDiff().length + computeLanesDiff().length;
+    byId('tab-count-plug').textContent = dirtyTotal > 0 ? `${dirtyTotal} 待存` : '已同步';
+  }
+
+  function renderPlugRatings() {
+    const tabsWrap = byId('plug-task-tabs');
+    const listWrap = byId('plug-ratings-list');
+    clearNode(tabsWrap);
+    clearNode(listWrap);
+
+    for (const taskType of ['all', ...plugState.taskTypes]) {
+      const btn = el('button', { type: 'button', className: 'seg-btn', text: taskType === 'all' ? '全部任务类型' : taskType, attrs: { 'aria-pressed': plugState.selectedTaskType === taskType ? 'true' : 'false' } });
+      btn.addEventListener('click', () => { plugState.selectedTaskType = taskType; renderPlugRatings(); });
+      tabsWrap.appendChild(btn);
+    }
+
+    const q = (plugState.ratingQuery || '').trim().toLowerCase();
+    const filtered = plugState.draftRatings.filter((r) => {
+      if (plugState.selectedTaskType !== 'all' && r.task_type !== plugState.selectedTaskType) return false;
+      return !q || `${r.id || ''} ${r.agent || ''} ${r.model || ''} ${r.task_type || ''}`.toLowerCase().includes(q);
+    });
+    byId('plug-ratings-meta').textContent = `共 ${plugState.draftRatings.length} 条既有评级（显示 ${filtered.length} 条，按契约不增删条目）`;
+    if (filtered.length === 0) {
+      listWrap.appendChild(el('div', { className: 'empty-state', text: '没有匹配的评级条目。' }));
+      return;
+    }
+
+    for (const rating of filtered) {
+      const dirty = isRatingDirty(rating);
+      const modelOff = isModelDisabledInList(plugState.draftDisabledModels, rating.model);
+      const cat = plugState.catalogByModel[rating.model] || null;
+
+      const priorityInput = el('input', { type: 'number', className: 'input input-priority', value: rating.priority, attrs: { min: '0', step: '1', 'aria-label': `${rating.id} 优先级` } });
+      priorityInput.addEventListener('input', () => {
+        const parsed = Number(priorityInput.value);
+        if (priorityInput.value !== '' && Number.isFinite(parsed) && parsed >= 0 && Math.floor(parsed) === parsed) {
+          rating.priority = parsed;
+          renderPlugTargetMeta();
+          renderDiffAndCommitBar();
+        }
+      });
+      priorityInput.addEventListener('change', () => {
+        const parsed = Number(priorityInput.value);
+        if (priorityInput.value === '' || !Number.isFinite(parsed) || parsed < 0 || Math.floor(parsed) !== parsed) { priorityInput.value = String(rating.priority); return; }
+        rating.priority = parsed;
+        renderPlugWorkspace();
+      });
+
+      const isRiskMap = rating.effort && typeof rating.effort === 'object';
+      const effortControls = el('div', { className: 'effort-risk-grid' });
+      const modeSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} effort 模式` } });
+      fillSelect(modeSelect, [['string', '统一档位'], ['risk_map', '按风险映射']], isRiskMap ? 'risk_map' : 'string');
+      modeSelect.addEventListener('change', () => {
+        if (modeSelect.value === 'string') rating.effort = (rating.effort && rating.effort.normal) || 'high';
+        else { const base = typeof rating.effort === 'string' ? rating.effort : 'high'; rating.effort = { small: base, normal: base, high: base }; }
+        renderPlugWorkspace();
+      });
+      effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'effort 形态' }), modeSelect));
+
+      const effortOpts = plugState.efforts.map((o) => [o, o]);
+      if (isRiskMap) {
+        for (const tier of Core.RISK_TIERS) {
+          const tierSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} ${tier} effort` } });
+          fillSelect(tierSelect, effortOpts, rating.effort[tier] || 'high');
+          tierSelect.addEventListener('change', () => { rating.effort[tier] = tierSelect.value; renderPlugWorkspace(); });
+          effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: `effort.${tier}` }), tierSelect));
+        }
+      } else {
+        const singleSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} effort 档位` } });
+        fillSelect(singleSelect, effortOpts, typeof rating.effort === 'string' ? rating.effort : 'high');
+        singleSelect.addEventListener('change', () => { rating.effort = singleSelect.value; renderPlugWorkspace(); });
+        effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'effort' }), singleSelect));
+      }
+
+      const optionalMeta = [];
+      if (rating.launch_model) optionalMeta.push(`launch_model: ${rating.launch_model}`);
+      if (Array.isArray(rating.work_kinds) && rating.work_kinds.length > 0) optionalMeta.push(`work_kinds: ${rating.work_kinds.join(',')}`);
+      if (Array.isArray(rating.tiers) && rating.tiers.length > 0) optionalMeta.push(`tiers: ${rating.tiers.join(',')}`);
+      if (Array.isArray(rating.roles) && rating.roles.length > 0) optionalMeta.push(`roles: ${rating.roles.join(',')}`);
+      if (rating.metered === true) optionalMeta.push('metered');
+
+      listWrap.appendChild(el('article', { className: `rating-card${dirty ? ' is-dirty' : ''}${modelOff ? ' is-model-off' : ''}` },
+        el('div', { className: 'rating-head' },
+          el('div', { className: 'rating-identity' },
+            el('strong', { className: 'mono', text: rating.id }),
+            createPill(rating.task_type, 'info'),
+            el('span', { className: 'tag', text: `agent:${rating.agent}` }),
+            el('span', { className: 'tag', text: rating.model }),
+            el('span', { className: 'tag', text: `${rating.family} / ${rating.group}` })
+          ),
+          el('div', { className: 'topbar-meta' }, dirty ? createPill('已修改', 'info') : null, modelOff ? createPill('模型已禁用', 'err') : createPill('模型启用中', 'ok'))
+        ),
+        el('div', { className: 'rating-controls' }, el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'priority（非负整数）' }), priorityInput), effortControls),
+        el('div', { className: 'catalog-hint' }, el('span', { text: `source: ${rating.source || '--'}` }), optionalMeta.length > 0 ? el('span', { text: ` · ${optionalMeta.join(' · ')}` }) : null),
+        cat && cat.positioning ? el('div', { className: 'catalog-hint', text: `目录说明（${cat.vendor || cat.family || '--'}）：${cat.positioning}` }) : null
+      ));
+    }
+  }
+
+  function renderPlugModels() {
+    const grid = byId('plug-models-grid');
+    const bansWrap = byId('plug-bans-wrap');
+    clearNode(grid);
+    clearNode(bansWrap);
+
+    for (const modelName of collectAllKnownModels()) {
+      const coreLocked = isCoreDisabledModel(modelName);
+      const disabledEntry = getDisabledEntry(plugState.draftDisabledModels, modelName);
+      const isEnabled = !disabledEntry;
+      const btn = el('button', {
+        type: 'button', className: 'switch-btn', text: coreLocked ? '核心锁定' : (isEnabled ? '已启用' : '已禁用'), disabled: coreLocked,
+        attrs: { role: 'switch', 'aria-checked': isEnabled ? 'true' : 'false', 'aria-label': `切换模型 ${modelName} 启停状态` }
+      });
+      if (!coreLocked) btn.addEventListener('click', () => toggleModelDisabled(modelName));
+      const sourceText = coreLocked ? 'core_disabled_models（不可启用）' : (disabledEntry ? `source: ${disabledEntry.source}` : '未在 disabled_models 中');
+      grid.appendChild(el('div', { className: 'model-toggle-card' },
+        el('div', { className: 'model-toggle-info' }, el('span', { className: 'model-name', text: modelName }), el('span', { className: 'model-source', text: sourceText })),
+        btn
+      ));
+    }
+
+    if (plugState.agentPlacementBans.length > 0) {
+      bansWrap.appendChild(el('span', { className: 'section-meta', text: 'agent 平面禁用（只读展示）：' }));
+      for (const ban of plugState.agentPlacementBans) {
+        bansWrap.appendChild(el('span', { className: 'tag', text: `${ban.agent} !@ ${ban.placement}${ban.source ? ` (${ban.source})` : ''}` }));
+      }
+    }
+  }
+
+  function renderPlugLanes() {
+    const grid = byId('plug-lanes-grid');
+    clearNode(grid);
+    const lanes = plugState.serverLanes;
+    byId('plug-lanes-meta').textContent = `共 ${lanes.length} 条车道 · 可切换 ${lanes.filter((l) => l.toggleable).length} 条`;
+
+    for (const lane of lanes) {
+      const draftStatus = plugState.draftLaneStatus[lane.id];
+      const currentStatus = draftStatus || lane.status;
+      const isDirty = Boolean(draftStatus && draftStatus !== lane.status);
+      const isLive = currentStatus === 'live';
+      const tone = isLive ? 'ok' : (currentStatus === 'stopped' ? 'warn' : (currentStatus === 'forbidden' ? 'err' : 'muted'));
+
+      const toggleBtn = el('button', {
+        type: 'button', className: 'switch-btn', text: isLive ? 'live（运行）' : currentStatus, disabled: !lane.toggleable,
+        attrs: { role: 'switch', 'aria-checked': isLive ? 'true' : 'false', 'aria-label': `切换车道 ${lane.id} 状态` }
+      });
+      if (lane.toggleable) {
+        toggleBtn.addEventListener('click', () => {
+          const next = currentStatus === 'live' ? 'stopped' : 'live';
+          if (next === lane.status) delete plugState.draftLaneStatus[lane.id];
+          else plugState.draftLaneStatus[lane.id] = next;
+          renderPlugWorkspace();
+        });
+      }
+
+      const blockReasonText = !lane.toggleable && lane.toggle_block_reason ? (Core.LANE_BLOCK_REASONS[lane.toggle_block_reason] || lane.toggle_block_reason) : '';
+      grid.appendChild(el('article', { className: isDirty ? 'lane-card is-dirty' : 'lane-card' },
+        el('div', { className: 'lane-head' }, el('strong', { className: 'mono', text: lane.id }), createPill(currentStatus, tone)),
+        el('div', { className: 'run-tags' },
+          el('span', { className: 'tag', text: `agent:${lane.agent}` }),
+          el('span', { className: 'tag', text: `plane:${lane.placement}` }),
+          lane.account_lane ? el('span', { className: 'tag', text: `acct:${lane.account_lane}` }) : null,
+          lane.priority !== undefined ? el('span', { className: 'tag', text: `prio:${lane.priority}` }) : null,
+          isDirty ? createPill(`原值 ${lane.status}`, 'info') : null
+        ),
+        el('div', { className: 'commit-actions' }, toggleBtn, lane.paused ? createPill('已暂停', 'warn') : null),
+        blockReasonText
+          ? el('div', { className: 'catalog-hint', text: `不可切换原因：${blockReasonText}（${lane.toggle_block_reason}）` })
+          : el('div', { className: 'catalog-hint', text: `入口：${lane.entry || '--'}` })
+      ));
+    }
+  }
+
+  function renderTargetDiffBox(target, diffLines) {
+    const badge = byId(`diff-${target}-badge`);
+    const list = byId(`diff-${target}-list`);
+    const saveBtn = byId(`btn-save-${target}`);
+    const select = byId(`select-backup-${target}`);
+    const rollbackBtn = byId(`btn-rollback-${target}`);
+
+    clearNode(list);
+    if (diffLines.length === 0) {
+      badge.className = 'pill pill-muted';
+      badge.textContent = '无改动';
+      list.appendChild(el('li', { text: '当前草稿与服务端一致。' }));
+    } else {
+      badge.className = 'pill pill-info';
+      badge.textContent = `${diffLines.length} 项待保存`;
+      for (const line of diffLines) list.appendChild(el('li', { text: line }));
+    }
+
+    const busy = plugState.savingTarget !== null;
+    const hasMeta = Boolean(plugState.targets[target] && plugState.targets[target].etag);
+    saveBtn.disabled = busy || diffLines.length === 0 || !hasMeta;
+    saveBtn.textContent = plugState.savingTarget === target ? `提交 ${target} 中...` : `保存 ${target}`;
+
+    const backups = plugState.backups[target] || [];
+    if (backups.length === 0) {
+      fillSelect(select, [['', '暂无可回滚备份']], '');
+      select.disabled = true;
+      rollbackBtn.disabled = true;
+    } else {
+      fillSelect(select, backups.map((b) => [b, b]), plugState.selectedBackup[target] || backups[0]);
+      select.disabled = busy;
+      rollbackBtn.disabled = busy || !hasMeta;
+    }
+  }
+
+  function renderDiffAndCommitBar() {
+    renderTargetDiffBox('routing', computeRoutingDiff());
+    renderTargetDiffBox('lanes', computeLanesDiff());
+  }
+
+  function renderPlugWorkspace() {
+    renderPlugTargetMeta();
+    renderCatalogBanner();
+    renderPlugRatings();
+    renderPlugModels();
+    renderPlugLanes();
+    renderDiffAndCommitBar();
+  }
+
+  function buildWriteHeaders(target) {
+    return {
+      'Content-Type': 'application/json',
+      'X-Live-Board-CSRF': plugState.csrfToken,
+      'If-Match': plugState.targets[target] ? plugState.targets[target].etag : ''
+    };
+  }
+
+  function formatErrorDetails(doc) {
+    if (!doc || typeof doc !== 'object') return '';
+    const parts = [];
+    const code = doc.code || doc.error || '';
+    if (code) parts.push(`${Core.ERROR_CODE_LABELS[code] || code} [${code}]`);
+    if (doc.message) parts.push(doc.message);
+    const d = doc.details;
+    if (d && typeof d === 'object') {
+      if (Array.isArray(d.ratings) && d.ratings.length > 0) parts.push(`涉及评级：${d.ratings.join(', ')}`);
+      if (Array.isArray(d.task_types) && d.task_types.length > 0) parts.push(`缺覆盖任务：${d.task_types.join(', ')}`);
+      if (Array.isArray(d.checks) && d.checks.length > 0) parts.push(`doctor 检查项：${d.checks.join(', ')}`);
+      if (d.lane) parts.push(`车道：${d.lane}`);
+      if (d.reason) parts.push(`细分原因：${d.reason}`);
+      if (d.current_revision !== undefined) parts.push(`服务端当前 revision=${d.current_revision}`);
+    }
+    return parts.join(' · ');
+  }
+
+  async function handleWriteResult(target, actionLabel, status, doc) {
+    if (status === 200 && doc && doc.ok) {
+      setPlugFeedback('ok', `${actionLabel} ${target} 成功（revision ${doc.revision}）`, `新版本已生效，备份文件：${doc.backup || '--'}`, false);
+      await loadPlugConfig({ resetRouting: target === 'routing', resetLanes: target === 'lanes' });
+      fetchSnapshot(true);
+      return;
+    }
+    if (status === 409) {
+      // Preserve draftRatings, draftDisabledModels, and draftLaneStatus on conflict.
+      setPlugFeedback('warn', '版本冲突（HTTP 409），草稿已保留', `${formatErrorDetails(doc)}；请点击「重新加载配置」获取最新 revision 后再提交。`, true);
+      return;
+    }
+    if (status === 422) {
+      // Preserve draftRatings, draftDisabledModels, and draftLaneStatus on Stage-2 rejection.
+      setPlugFeedback('err', '三重门禁校验未通过（HTTP 422），草稿已保留', formatErrorDetails(doc) || '内置规则 / workro doctor / 路由 preflight 拒绝了本次变更，未写入线上文件。', false);
+      return;
+    }
+    if (status === 404) {
+      const code = doc && (doc.code || doc.error);
+      if (code === 'backup_missing') {
+        setPlugFeedback('warn', '回滚备份不存在（HTTP 404 backup_missing）', `${formatErrorDetails(doc)}；请重新加载以同步最新备份列表，当前草稿未丢失。`, true);
+      } else {
+        setPlugFeedback('err', '目标接口不存在（HTTP 404）', formatErrorDetails(doc) || '路由配置接口不可用。', false);
+      }
+      return;
+    }
+    setPlugFeedback('err', `${actionLabel}失败（HTTP ${status}），草稿已保留`, formatErrorDetails(doc) || '请求未通过服务端写入门禁。', status === 403);
+  }
+
+  async function submitSave(target) {
+    const targetInfo = plugState.targets[target];
+    if (!targetInfo || !targetInfo.etag || !targetInfo.sha256) {
+      setPlugFeedback('err', '缺少目标版本指纹', '请先重新加载配置后再保存。', true);
+      return;
+    }
+    let payload;
+    if (target === 'routing') {
+      payload = {
+        target: 'routing',
+        expected_version_sha256: plugState.targets[target].sha256,
+        expected_revision: plugState.targets[target].revision,
+        ratings: buildCleanRatingsPayload(),
+        disabled_models: Core.deepClone(plugState.draftDisabledModels)
+      };
+    } else if (target === 'lanes') {
+      const lanePatch = Object.assign({}, plugState.draftLaneStatus);
+      if (Object.keys(lanePatch).length === 0) return;
+      payload = {
+        target: 'lanes',
+        expected_version_sha256: plugState.targets[target].sha256,
+        expected_revision: plugState.targets[target].revision,
+        lane_status: lanePatch
+      };
+    } else {
+      return;
+    }
+
+    plugState.savingTarget = target;
+    renderDiffAndCommitBar();
+    try {
+      const res = await fetch('/api/routing-config/save', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildWriteHeaders(target),
+        body: JSON.stringify(payload)
+      });
+      const doc = await res.json().catch(() => ({}));
+      await handleWriteResult(target, '保存', res.status, doc);
+    } catch (err) {
+      setPlugFeedback('err', '保存请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false);
+    } finally {
+      plugState.savingTarget = null;
+      renderDiffAndCommitBar();
+    }
+  }
+
+  async function submitRollback(target) {
+    const backups = plugState.backups[target] || [];
+    const targetInfo = plugState.targets[target];
+    if (backups.length === 0 || !targetInfo || !targetInfo.etag || !targetInfo.sha256) return;
+    const chosen = plugState.selectedBackup[target] || backups[0];
+    const payload = {
+      target,
+      expected_version_sha256: plugState.targets[target].sha256,
+      expected_revision: plugState.targets[target].revision
+    };
+    if (chosen) payload.backup_name = chosen;
+
+    plugState.savingTarget = target;
+    renderDiffAndCommitBar();
+    try {
+      const res = await fetch('/api/routing-config/rollback', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildWriteHeaders(target),
+        body: JSON.stringify(payload)
+      });
+      const doc = await res.json().catch(() => ({}));
+      await handleWriteResult(target, '回滚', res.status, doc);
+    } catch (err) {
+      setPlugFeedback('err', '回滚请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false);
+    } finally {
+      plugState.savingTarget = null;
+      renderDiffAndCommitBar();
+    }
+  }
+
+  /* ========================================================================
+     Module 7: Event Binding & Bootstrap
+     ======================================================================== */
+  function bindControls() {
+    const pauseBtn = byId('btn-pause');
+    pauseBtn.addEventListener('click', () => {
+      snapState.paused = !snapState.paused;
+      pauseBtn.textContent = snapState.paused ? '继续' : '暂停';
+      pauseBtn.setAttribute('aria-pressed', snapState.paused ? 'true' : 'false');
+      pauseBtn.setAttribute('aria-label', snapState.paused ? '恢复自动轮询' : '暂停自动轮询');
+      if (snapState.paused) stopPolling();
+      else { fetchSnapshot(false); startPolling(); }
+      renderTopbar(snapState.snapshot || snapState.lastGoodSnapshot);
+    });
+
+    byId('btn-refresh').addEventListener('click', () => fetchSnapshot(true));
+    byId('btn-retry-snapshot').addEventListener('click', () => fetchSnapshot(true));
+    byId('btn-theme').addEventListener('click', () => { snapState.theme = Core.applyTheme(snapState.theme === 'dark' ? 'light' : 'dark', true); });
+
+    byId('filter-mainline-bot').addEventListener('change', (ev) => { snapState.mainlineFilter.bot = ev.target.value; if (snapState.snapshot) renderMainlineGroups(snapState.snapshot.mainline); });
+    byId('filter-mainline-query').addEventListener('input', (ev) => { snapState.mainlineFilter.query = ev.target.value; if (snapState.snapshot) renderMainlineGroups(snapState.snapshot.mainline); });
+    byId('filter-routing-plane').addEventListener('change', (ev) => { snapState.routingFilter.plane = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
+    byId('filter-routing-repo').addEventListener('change', (ev) => { snapState.routingFilter.repo = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
+    byId('filter-routing-scope').addEventListener('change', (ev) => { snapState.routingFilter.scope = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
+    byId('filter-routing-query').addEventListener('input', (ev) => { snapState.routingFilter.query = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
+    byId('plug-rating-query').addEventListener('input', (ev) => { plugState.ratingQuery = ev.target.value; renderPlugRatings(); });
+
+    const reloadPlug = () => { clearPlugFeedback(); loadPlugConfig({ resetRouting: true, resetLanes: true }); loadPlugCatalog(); };
+    byId('btn-plug-reload').addEventListener('click', reloadPlug);
+    byId('btn-plug-feedback-reload').addEventListener('click', reloadPlug);
+    byId('btn-plug-reset').addEventListener('click', () => {
+      plugState.draftRatings = Core.deepClone(plugState.serverRatings);
+      plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
+      plugState.draftLaneStatus = {};
+      clearPlugFeedback();
+      renderPlugWorkspace();
+    });
+
+    byId('btn-save-routing').addEventListener('click', () => submitSave('routing'));
+    byId('btn-save-lanes').addEventListener('click', () => submitSave('lanes'));
+    byId('select-backup-routing').addEventListener('change', (ev) => { plugState.selectedBackup.routing = ev.target.value; });
+    byId('select-backup-lanes').addEventListener('change', (ev) => { plugState.selectedBackup.lanes = ev.target.value; });
+    byId('btn-rollback-routing').addEventListener('click', () => submitRollback('routing'));
+    byId('btn-rollback-lanes').addEventListener('click', () => submitRollback('lanes'));
+  }
+
+  function bootstrap() {
+    snapState.theme = Core.applyTheme(snapState.theme, false);
+    bindTabs();
+    bindControls();
+    fetchSnapshot(false).then(() => startPolling());
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap);
+  else bootstrap();
+})();
+</script>
+</body>
+</html>
