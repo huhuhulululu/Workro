@@ -1,0 +1,14 @@
+VERDICT: APPROVE
+NONCE: fc45a9e6218cd443634ddf11
+SHA: 09944c49eaa1df87e538f57166c0727b5e4dcdea
+Task text vs original goal: identical; no added, omitted or changed requirement.
+Scope: the revision is one commit on 6f04eea4 touching only bin/aro (new, git mode 100755, regular file), README.md (+2 lines) and tests/test_aro_cli_alias.py (new). bin/workro, bin/workro-run, bin/workro-ship and src/workro/ are unchanged.
+bin/aro: #!/bin/sh with set -eu; the symlink-resolution block is byte-for-byte the one in bin/workro (command -v for bare names, ./ prefix for leading-dash, while [ -L ] loop with cd -P / pwd -P, quoted); ends with exec "$dir/workro" "$@", so no PATH lookup and arguments and exit status pass through.
+README.md: one paragraph naming aro as the brand, bin/aro as an alias forwarding to bin/workro, and 100% backward compatibility of the package, import and CLI; no new paths beyond bin/aro and bin/workro, no new subcommands or flags.
+Checks run (all pass): PYTHONPATH=src python3 -B -m unittest tests.test_aro_cli_alias (14 tests OK); PYTHONPATH=src python3 -B -m unittest tests.test_docs_cli tests.test_readme_paths tests.test_boundary (47 tests OK); python3 scripts/leak_scan.py (exit 0).
+NOTE: size is 206 added lines against the "about 90 lines" estimate; almost all of it is the test module.
+NOTE: the relative-symlink, multi-hop and PATH-decoy tests assert only exit code 0 (bare-name test also checks "usage"), not output parity with bin/workro; the decoy exits 42, so exit 0 still proves the sibling ran.
+NOTE: tests that override PATH use /usr/bin:/bin and so assume python3 is found there.
+NOTE: test_regular_executable_shell_script checks the owner execute bit only, not the full 0755; the goal allows either.
+NOTE: bin/aro and tests/test_aro_cli_alias.py have no trailing newline.
+NOTE: the commit message is Chinese with an author ping, no URL and no Co-Authored-By; it carries a tool-added Cursor-Task trailer and a tool author identity (message form only).
