@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 5e44434439f4bca214db0991
+SHA: 70fa010eecd0495c59e51e434dde05055834e4ea
+Task text matches the original goal; no added, omitted, or altered requirement.
+Diff is limited to the five allowed files. Card 2A files are unchanged, and scripts/live-board/index.html is absent.
+STAGE_COPY_ALLOWLIST stays at the original 10 names. Stage copies only a 0600 config.json containing vm_provider_cmd when that key is a non-empty string. Doctor receives the six grok-vm prerequisite variables; preflight still uses only PATH, HOME, LANG, LC_ALL, and TMPDIR.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_live_board_store tests.test_live_board_server tests.test_boundary -> 111 tests, OK, rc=0.
+Verify: bash scripts/live-board/live-board-ctl.sh smoke --ephemeral -> smoke ok, rc=0.
+Verify: python3 -B scripts/leak_scan.py -> rc=0.
+Note: the change is about 2612 lines against the ~1800 estimate; size is approximate, not a hard cap.
+Note: doctor_timeout_s remains the Card 2A 5s cap; grok-vm keychain lookup can take up to 3s. No timeout failure was reproduced.
