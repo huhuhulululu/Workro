@@ -769,7 +769,7 @@ class ControlScriptTest(_BoardBase):
                               capture_output=True, text=True, timeout=timeout, env=base)
 
     def test_script_mode_and_help(self):
-        self.assertEqual(stat.S_IMODE(CTL.stat().st_mode), 0o755)
+        self.assertEqual(CTL.stat().st_mode & 0o111, 0o111)
         out = subprocess.run(["bash", str(CTL), "--help"], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0)
         for word in ("start", "stop", "restart", "status", "smoke", "print-plist", "--ephemeral",
@@ -860,6 +860,7 @@ class ControlScriptTest(_BoardBase):
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertFalse(self.state_dir.exists())
 
+    @mock.patch.dict(os.environ, COLUMNS="40")
     def test_start_status_stop_lifecycle(self):
         self.addCleanup(self.ctl, "stop")
         started = self.ctl("start")

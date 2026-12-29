@@ -163,7 +163,7 @@ acquire_lock() {
 }
 
 pid_lstart() {
-  ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'
+  ps -ww -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'
 }
 
 # Print the recorded pid only when it is still our server: same script, same port, same start time.
@@ -172,7 +172,7 @@ verified_pid() {
   [ -f "$PID_FILE" ] || return 1
   { IFS= read -r pid; IFS= read -r port; IFS= read -r lstart; } <"$PID_FILE" || true
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
+  cmd=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
   case "$cmd " in
     *live_board_server.py*" --port $port "*) ;;
     *) return 1 ;;
