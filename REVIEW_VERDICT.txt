@@ -1,0 +1,24 @@
+VERDICT: APPROVE
+NONCE: d96973bee38a7f1da1b270a1
+SHA: cefff65d8c1b1bf0634f9bfc780b3fceed876719
+Security review of ac10042..cefff65 (2 commits, 5 files). No blocking finding.
+
+Task text vs original goal: compared section by section; no added, omitted or changed requirement, number, limit or order found.
+
+Checked and found in order:
+- Scope: diff touches exactly the 5 allowed files; live-board-ctl.sh is mode 0755; no index.html; tests/test_live_board_store.py untouched.
+- Targeted runs: leak_scan.py rc=0; live-board-ctl.sh smoke --ephemeral rc=0 with temp dir removed; tests.test_live_board_server 31 tests OK (24s). Full suite not rerun.
+- routing_config_store.py: STAGE_COPY_ALLOWLIST and _CHILD_ENV_KEEP unchanged; only _run_doctor gets the 6 named variables; _run_preflight still uses the base set; stage/config.json carries only vm_provider_cmd, read through _read_private_file + strict_json_loads (missing ignored, symlink / wrong mode fail closed).
+- Server: bind restricted to loopback (config and CLI override both validated); 5 security headers present on 200/403/404/405/400/414/501 responses including send_error; Host guard rejects bare suffix, wildcard, leading-hyphen label, trailing dot, port 0 / >65535, missing or duplicate Host; write path checks the 6 gates in the stated order, body is not read before gate 5, exact-path match sends ?/; variants to 405; Origin must be https for every non-loopback Host; CSRF compared with hmac.compare_digest; no CORS header is ever sent so the token from GET /api/routing-config is not readable cross-origin; backup_ts / backup_name are validated by the store (_backup_key) so no path traversal; child argv built as lists, cursor regex cannot start with '-', child env limited to the base set.
+- Redaction probe: synthetic token, email, home path, private IPv4/IPv6, private-suffix host, tilde dot path all replaced; goal.md, item description and ledger account are never read.
+- Commit messages: no host names, URLs, account names or secret shapes.
+
+Notes (not reasons to reject):
+1. live_board_server.py:839 _cross_site_allowed matches Sec-Fetch-Site by exact list element. A single header value "same-origin, cross-site" or "Cross-Site" on GET /api/health returns 200, while two separate headers return 403. Browsers send one lowercase token and page script cannot set this header, and a non-browser client can omit it, so this has no exploit path; a case-insensitive token split would make it stricter.
+2. live_board_server.py:847 An HTTP/0.9 style request line ("GET /" with no version) raises AttributeError in _handle (self.headers is not a message object); the connection closes with no response and a traceback goes to server.log. Nothing is disclosed to the client, but a guard returning 400 would be cleaner.
+3. live_board_server.py:800 Handler sets no socket timeout, so an idle local connection holds a thread indefinitely. Loopback only.
+4. live_board_server.py:698 routing_view passes ratings/groups/lanes through sanitize_json; a UI that posts the projected values back as a patch would write "[redacted]" where a value matched a redaction shape. Relevant for Card 2C.
+5. live_board_server.py:548 jobs are keyed "orca_items:<bot>"; the same bot name in local_bots and remote_bots would share one slot.
+6. live_board_server.py:96 the home-root names are assembled by string concatenation. The goal forbids this only for private suffix literals, which are taken from ops_config._PRIVATE_HOST_RE as required.
+7. Unknown methods (e.g. CONNECT) get 501 from the base class rather than 405; all listed methods return 405 + Allow.
+8. Diff is about 2600 lines against the estimated 1800; the commit message says so.
