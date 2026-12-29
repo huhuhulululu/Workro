@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 1fece2d81ce8f9ce22b2d9dd
+SHA: 40e877f15fa033f4df554dab05208e56ef8a8da3
+Task text matches the original goal. The revision stays within the five allowed files and does not add index.html.
+Card 2A interfaces are reused. STAGE_COPY_ALLOWLIST and _CHILD_ENV_KEEP are unchanged. Stage copies only a non-empty vm_provider_cmd from config.json; doctor receives the six grok-vm prerequisite variables; preflight keeps the base child environment.
+The live-board server is config-driven and fail-closed, binds loopback only, and applies the five security headers, Host/cross-site read guards, frozen v1 snapshot, and optional six-gate routing write API. The control script, README, and tests cover the stated Card 2B surface.
+Verify: PYTHONPATH=src python3 -B -m unittest tests.test_live_board_store tests.test_live_board_server tests.test_boundary -> 111 tests OK; bash scripts/live-board/live-board-ctl.sh smoke --ephemeral -> smoke ok; python3 -B scripts/leak_scan.py -> rc=0.
+Note: the change is about 2650 lines versus the ~1800 estimate.
