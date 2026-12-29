@@ -811,9 +811,21 @@ class ControlScriptTest(_BoardBase):
 
         real = plistlib.loads(plistlib.dumps(materialize(doc)))
         self.assertNotIn("$HOME", json.dumps(real))
-        self.assertTrue(all(os.path.isabs(part) for part in real["EnvironmentVariables"]["PATH"].split(":")))
+        real_path = real["EnvironmentVariables"]["PATH"]
+        parts = real_path.split(":")
+        self.assertTrue(all(os.path.isabs(part) for part in parts))
+        for required in (str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
+                         str(home / ".config/orca/cli/bin")):
+            self.assertIn(required, parts)
+        probe = _stub(home / ".config/orca/cli/bin" / "orca-synth-probe", "exit 0\n")
+        self.assertIsNone(shutil.which(probe.name, path=path))
+        self.assertEqual(shutil.which(probe.name, path=real_path), str(probe))
+        home_path = ":".join(part for part in parts if part == str(home) or part.startswith(str(home) + os.sep))
         for name, folder in tools.items():
-            self.assertEqual(shutil.which(name, path=real["EnvironmentVariables"]["PATH"]), str(home / folder / name))
+            self.assertEqual(shutil.which(name, path=home_path), str(home / folder / name))
+            found = shutil.which(name, path=real_path)
+            self.assertIsNotNone(found, name)
+            self.assertIn(os.path.dirname(found), parts[:parts.index(str(home / folder)) + 1], (name, found))
         on = self.ctl("print-plist", "--enable-routing-write", env={"HOME": str(home)})
         self.assertIn("--enable-routing-write", plistlib.loads(on.stdout.encode("utf-8"))["ProgramArguments"])
 
@@ -851,14 +863,24 @@ class ControlScriptTest(_BoardBase):
         self.assertFalse((BOARD_DIR / "index.html").exists())
         scratch = self.root / "scratch"
         scratch.mkdir()
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("LIVE_BOARD_")}
+        clean_env["TMPDIR"] = str(scratch)
         out = subprocess.run(["bash", str(CTL), "smoke", "--ephemeral"], capture_output=True, text=True, timeout=120,
-                             env={**os.environ, "TMPDIR": str(scratch)})
+                             env=clean_env)
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "smoke ok"), out.stderr)
         self.assertEqual(list(scratch.iterdir()), [])
         with_cfg = self.ctl("smoke", "--ephemeral", "--enable-routing-write", env={"TMPDIR": str(scratch)})
         self.assertEqual(with_cfg.returncode, 0, with_cfg.stderr)
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertFalse(self.state_dir.exists())
+
+    def assert_process_gone(self, pid: int) -> None:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        self.assertTrue(not state or state.startswith("Z"), f"pid {pid} still alive with state {state!r}")
 
     @mock.patch.dict(os.environ, COLUMNS="40")
     def test_start_status_stop_lifecycle(self):
@@ -879,8 +901,7 @@ class ControlScriptTest(_BoardBase):
         self.assertEqual(self.ctl("smoke").returncode, 0)
         stopped = self.ctl("stop")
         self.assertEqual((stopped.returncode, stopped.stdout.strip()), (0, "stopped"))
-        with self.assertRaises(OSError):
-            os.kill(pid, 0)
+        self.assert_process_gone(pid)
         self.assertEqual(self.ctl("status").returncode, 3)
         self.assertEqual(self.ctl("stop").stdout.strip(), "not running")
         self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["server.log"])

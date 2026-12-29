@@ -66,11 +66,12 @@ trap 'exit 143' TERM
 
 load_config() {
   local out
-  out=$(PYTHONPATH="$REPO_ROOT/src" python3 -B - "$WORKRO_CONFIG" <<'PY'
+  out=$(python3 -I -B -c '
 import sys
+sys.path.insert(0, sys.argv[1])
 from workro import ops_config
 try:
-    cfg = ops_config.load_live_board_config(config_dir=sys.argv[1] or None)
+    cfg = ops_config.load_live_board_config(config_dir=sys.argv[2] or None)
 except ops_config.OpsConfigError as exc:
     sys.stderr.write("live-board-ctl: config rejected: %s\n" % exc)
     sys.exit(2)
@@ -79,8 +80,7 @@ except Exception:
     sys.exit(2)
 for key in ("bind_host", "port", "state_dir", "launchd_label"):
     print(cfg[key])
-PY
-  ) || exit 2
+' "$REPO_ROOT/src" "$WORKRO_CONFIG") || exit 2
   local cfg_host cfg_port cfg_state
   { IFS= read -r cfg_host; IFS= read -r cfg_port; IFS= read -r cfg_state; IFS= read -r LABEL; } <<EOF
 $out
@@ -111,7 +111,7 @@ url_host() {
 }
 
 healthy() {
-  python3 -B - "http://$(url_host "$1"):$2/api/health" <<'PY' >/dev/null 2>&1
+  python3 -I -B - "http://$(url_host "$1"):$2/api/health" <<'PY' >/dev/null 2>&1
 import json, sys, urllib.request
 with urllib.request.urlopen(sys.argv[1], timeout=2) as response:
     sys.exit(0 if json.load(response).get("ok") is True else 1)
@@ -138,6 +138,14 @@ ensure_state_dir() {
   chmod 700 "$STATE_DIR"
 }
 
+pid_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  case "$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')" in
+    ''|Z*) return 1 ;;
+  esac
+  return 0
+}
+
 acquire_lock() {
   [ "$LOCK_HELD" = 1 ] && return 0
   local lock=$STATE_DIR/ctl.lock tries=0 owner
@@ -147,7 +155,7 @@ acquire_lock() {
       ''|*[!0-9]*) ;;
       *)
         # A holder that no longer exists left the lock behind.
-        if ! kill -0 "$owner" 2>/dev/null; then
+        if ! pid_alive "$owner"; then
           rm -rf "$lock"
           continue
         fi
@@ -208,7 +216,7 @@ cmd_start() {
   rm -f "$PID_FILE"
   touch "$LOG_FILE"
   chmod 600 "$LOG_FILE"
-  local args=(python3 -B "$SERVER_SCRIPT" --host "$HOST" --port "$PORT")
+  local args=(python3 -I -B "$SERVER_SCRIPT" --host "$HOST" --port "$PORT")
   [ -n "$WORKRO_CONFIG" ] && args+=(--workro-config "$WORKRO_CONFIG")
   [ "$ROUTING_WRITE" = 1 ] && args+=(--enable-routing-write)
   nohup "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null &
@@ -236,12 +244,20 @@ cmd_stop() {
     return 0
   fi
   kill -TERM "$pid" 2>/dev/null || true
-  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 50 ]; do
+  while pid_alive "$pid" && [ "$tries" -lt 50 ]; do
     tries=$((tries + 1))
     sleep 0.2
   done
   if pid=$(verified_pid); then
     kill -KILL "$pid" 2>/dev/null || true
+    tries=0
+    while pid_alive "$pid" && [ "$tries" -lt 25 ]; do
+      tries=$((tries + 1))
+      sleep 0.1
+    done
+    if pid=$(verified_pid); then
+      die "server pid=$pid did not exit after SIGKILL"
+    fi
   fi
   rm -f "$PID_FILE"
   echo "stopped"
@@ -261,7 +277,7 @@ cmd_status() {
 
 # The plist goes to stdout only; nothing is written to any system directory.
 cmd_print_plist() {
-  python3 -B - "$LABEL" "$HOST" "$PORT" "$STATE_DIR" "$SERVER_SCRIPT" "$WORKRO_CONFIG" "$ROUTING_WRITE" \
+  python3 -I -B - "$LABEL" "$HOST" "$PORT" "$STATE_DIR" "$SERVER_SCRIPT" "$WORKRO_CONFIG" "$ROUTING_WRITE" \
     "${HOME:-}" <<'PY'
 import plistlib
 import sys
@@ -276,7 +292,7 @@ def portable(path):
     return path
 
 
-args = ["/usr/bin/env", "python3", "-B", portable(script), "--host", host, "--port", port]
+args = ["/usr/bin/env", "python3", "-I", "-B", portable(script), "--host", host, "--port", port]
 if config_dir:
     args += ["--workro-config", portable(config_dir)]
 if routing_write == "1":
@@ -314,7 +330,7 @@ PY
 }
 
 make_synthetic_config() {
-  python3 -B - "$EPH_DIR" "$REPO_ROOT/config" <<'PY'
+  python3 -I -B - "$EPH_DIR" "$REPO_ROOT/config" <<'PY'
 import json
 import os
 import sys
@@ -367,7 +383,7 @@ PY
 
 # smoke_checks <host> <port> <require-page 0|1> [once-json-file]
 smoke_checks() {
-  python3 -B - "$SERVER_SCRIPT" "$@" <<'PY'
+  python3 -I -B - "$SERVER_SCRIPT" "$@" <<'PY'
 import http.client
 import importlib.util
 import json
@@ -466,11 +482,11 @@ cmd_smoke() {
   fi
   printf '%s\n' '<!doctype html>' '<html lang="en"><head><meta charset="utf-8"><title>live board</title></head>' \
     '<body><p>synthetic smoke page</p></body></html>' >"$EPH_DIR/index.html"
-  python3 -B "$SERVER_SCRIPT" --workro-config "$WORKRO_CONFIG" --once-json >"$EPH_DIR/once.json" \
+  python3 -I -B "$SERVER_SCRIPT" --workro-config "$WORKRO_CONFIG" --once-json >"$EPH_DIR/once.json" \
     || die "smoke failed: --once-json"
   local port
-  port=$(python3 -B -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  local args=(python3 -B "$SERVER_SCRIPT" --host 127.0.0.1 --port "$port" --workro-config "$WORKRO_CONFIG"
+  port=$(python3 -I -B -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  local args=(python3 -I -B "$SERVER_SCRIPT" --host 127.0.0.1 --port "$port" --workro-config "$WORKRO_CONFIG"
     --ui-file "$EPH_DIR/index.html")
   [ "$ROUTING_WRITE" = 1 ] && args+=(--enable-routing-write)
   "${args[@]}" >"$EPH_DIR/server.log" 2>&1 </dev/null &
