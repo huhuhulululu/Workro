@@ -1,0 +1,24 @@
+VERDICT: REJECT
+NONCE: a4f0437f4c6c835c2ca4b593
+SHA: f65cefeeee9b94742eba01bd502078a6f54dbed4
+Task text vs original goal: identical, no departure.
+
+FINDING 1 (BLOCK) src/workro/route.py:1795-1800 (_window_spec_for_account) - regression on non-DeepSeek subscription lanes.
+The new branch fires for every lane whose readings-map providers declare required_windows (subscription_provider_window_sets(lane) non-empty), not only for lane "deepseek", whenever routing has explicit account_windows (the committed config/routing.json does). It then requires _lane_subscription_spec() to succeed, i.e. the provider's required keys must be a literal subset of the global subscription keys, and returns None otherwise. The base code returned (req, global optional) for these lanes. Accounts that routed at base ac10042 are now excluded as capacity_unknown.
+Invariant: goal 1.5.2 only asks to pass the current account windows into subscription_required_windows and to keep the explicit account_windows subset constraint; goal section 0 limits behaviour changes to what the task requires.
+Reproducer (tests/_helpers_route build_env, one local lane, one account state=enough, implement risk=small, account_windows = {"subscription": {"required": ["5h","7d"], "optional": ["30d"]}, "paid": {"required": [], "optional": ["5h","7d","30d"]}}, readings_map = {"valid": true, "lanes": {}, "providers": {"prov-x": {"lane": L, "family": F, "group": F, "paid": false, "required_windows": R}}}):
+  a) L=cursor F=cursor model composer-2.5 R=["cursor_models"] windows={"cursor_models": 50}: base selects acct-a1; this revision returns no_legal_candidate with local-a/composer-2.5/acct-a1 capacity_unknown.
+  b) L=codex F=openai model gpt-6.2-sol R=["5h","weekly"] windows={"5h": 50, "7d": 40}: base selects acct-a1; this revision returns capacity_unknown.
+  Without account_windows in routing both cases still select acct-a1, and R=["5h","7d"] still selects, so the break is specific to the new branch. Direct call: route._remaining_window(account, <config/routing.json>, readings_map) returns None here and 50 / 40 at base.
+No test in the Verify lines covers a provider-declared required_windows on a non-DeepSeek lane together with explicit account_windows, so the suites stay green.
+
+NOTES
+- src/workro/route.py:1855 _remaining_window now returns None for state == "unknown". The only caller invokes it for state == "enough", so no routed behaviour changes; the direct-call result differs from base (base returned the minimum window).
+- src/workro/readings.py _accounts_from_gateway_snapshot: buckets are now keyed by raw channel too. Two channels that resolve to the same (lane, account, group) used to merge their windows and now yield two rows, each judged on its own windows (fail closed to unknown). The goal permits per-provider isolation; the duplicate identity rows are not covered by a test.
+- src/workro/readings.py _capacity_lane_row: an unparsable required 5h/7d segment now forces state unknown even when the status is paused/low (was exhausted). Both are unroutable.
+- src/workro/readings.py _resolve_channel_meta: paid is forced False for subscription lanes; load_readings_map already rejects paid=true there, so this only matters for an unvalidated map.
+- src/workro/route.py preflight_lanes_config: a deepseek rating with no account_lane="deepseek" lane is skipped when group_members == {} (needed because config/lanes.json is out of scope for this card).
+- deepseek_1214_version_evidence_ok is called with the resolved effort; the public template maps risk high to xhigh, which has no catalog entry, so that rating is rejected for high risk (it is excluded by tier there anyway).
+- Size: about 1550 changed lines against the stated estimate of about 520.
+
+Checks run: the three unittest Verify lines (44, 290, 70 tests) pass; scripts/leak_scan.py exits 0; docs/model-info.md is 98 lines; only the 10 allowed files changed; no private names found in the diff or commit messages.
