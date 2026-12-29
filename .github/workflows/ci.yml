@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      main_changed_24h: ${{ steps.main_activity.outputs.main_changed_24h }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +35,28 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: bash vendor/legacy/scripts/ci/decide-scope.sh --docs-only
+
+      - name: Check recent main activity
+        id: main_activity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME:-}" != "schedule" || "${GITHUB_REF:-}" != "refs/heads/main" ]]; then
+            printf 'main_changed_24h=true\n' >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+            exit 0
+          fi
+          now_epoch="$(date +%s)"
+          commit_epoch="$(git log -1 --format=%ct HEAD 2>/dev/null || true)"
+          if [[ "$commit_epoch" =~ ^[0-9]+$ && "$now_epoch" =~ ^[0-9]+$ ]]; then
+            cutoff=$((now_epoch - 86400))
+            if (( commit_epoch >= cutoff )); then
+              printf 'main_changed_24h=true\n' >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+            else
+              printf 'main_changed_24h=false\n' >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+            fi
+          else
+            printf 'main_changed_24h=true\n' >> "${GITHUB_OUTPUT:?missing GITHUB_OUTPUT}"
+          fi
 
   plan-py39:
     needs: plan
@@ -350,7 +373,8 @@ jobs:
         run: bash scripts/ci/merge_gate.sh
 
   test-macos:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: plan
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && (needs.plan.result != 'success' || needs.plan.outputs.main_changed_24h == 'true')))
     name: test (${{ matrix.label }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75

@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -434,7 +434,16 @@ def _claude_spec_document(dispatch: exec_local.DispatchRecord, start_sha: str, b
         if acceptance
         else ""
     )
-    goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}" if (ask_route and dispatch.node_type == "implement") else goal
+    if ask_route and dispatch.node_type == "implement":
+        # Keep acceptance adjacent to the goal. Without commands, keep the
+        # goal, question instructions and trailer together below the sample.
+        if preflight_gate.WRITER_SELF_CHECK_BLOCK not in goal:
+            if not acceptance and goal.startswith(SAMPLE_PREFIX):
+                header, _, body = goal.partition("\n")
+                goal = preflight_gate.append_writer_self_check(header) + "\n" + body.lstrip("\n")
+            else:
+                goal = preflight_gate.append_writer_self_check(goal).rstrip("\n")
+        goal = f"{goal}\n\n{CLAUDE_ASK_PARAGRAPH}"
     goal = f"{goal}\n\nCommit trailer (required): {CLAUDE_ATTEMPT_TRAILER_KEY}: {attempt_uuid}" if attempt_uuid else goal
     doc: Dict[str, Any] = {"repo": dispatch.target_repo_key, "model": dispatch.model, "sample": sample, "base": start_sha, "branch_out": branch, "goal": goal, "write": list(dispatch.owned_files if write_files is None else write_files), "agent": "claude"}
     if acceptance:
@@ -661,7 +670,7 @@ def _fetch_scratch_bare(
             if cred_err:
                 tmp.cleanup()
                 return None, cred_err
-            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "--bare", "-q", bare]
+            init_argv = [git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "init", "--bare", "-q", bare]
             init = accept._invoke_runner(
                 fn, init_argv, cwd=home, env=_git_env(home, scratch), timeout=retry_timeout() if retry_timeout else t,
             )
@@ -690,7 +699,7 @@ def _fetch_scratch_bare(
     try:
         def run(*a, _git_timeout=None):
             cmd_t = timeout if _git_timeout is None else _git_timeout
-            return accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", *a], cwd=home, env=_git_env(home, scratch), timeout=cmd_t)
+            return accept._invoke_runner(fn, [git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", *a], cwd=home, env=_git_env(home, scratch), timeout=cmd_t)
         yield bare, home, scratch, run, None
     finally:
         tmp.cleanup()
@@ -1900,6 +1909,8 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
                     prompt_text = f"{prompt_text}\n{task_section}{review_goal_block}{_CLOUD_REVIEW_GOAL_REJECT_SENTENCE}"
             else:
                 prompt_text = _compose_prompt(dispatch, handover, node, events)
+                if not claude and dispatch.node_type == "implement":
+                    prompt_text = preflight_gate.append_writer_self_check(prompt_text)
             if claude:
                 if review_spec is not None:
                     prompt_text = _claude_spec_document(dispatch, review_spec["receipt_sha"], expected_br, prompt_text, write_files=(review_spec["verdict_file"],))
