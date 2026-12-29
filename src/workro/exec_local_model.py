@@ -41,7 +41,13 @@ from workro import load_telemetry, orca_probe, readings, rule_bundle
 from workro.orca_probe import _is_canonical_str, _is_strict_int
 from workro.policy import ConfigFileError, read_config_object, resolve_config_dir
 from workro.scheduler import FORBIDDEN_OWNED_FILES, GraphError, is_needs_human_receipt, is_unconfirmed_writer_receipt, validate_owned_entry
-from workro.types import VALID_FAMILIES, parse_qualified_launch_model, valid_launch_model
+from workro.types import (
+    VALID_FAMILIES,
+    group_launch_model_matches,
+    is_group_launch_model,
+    parse_qualified_launch_model,
+    valid_launch_model,
+)
 
 LANE_IMPLEMENT = "local_orca_worker"
 LANE_AUDIT = "local_audit"
@@ -194,6 +200,7 @@ class LaneConfig:
     timeout_s: Optional[float] = None
     account_lane: Optional[str] = None
     key: Optional[str] = None
+    launch_model: Optional[str] = None
 
 
 @dataclass(frozen=True)

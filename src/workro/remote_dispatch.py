@@ -1871,10 +1871,25 @@ def _done(rec, status, reason=None, **kw):
     submitted, retryable, slot_kept = _DONE_FLAGS[status]
     return exec_local._result_from_dispatch(rec, status=status, submitted=kw.pop("submitted", submitted), retryable=kw.pop("retryable", retryable), slot_kept=kw.pop("slot_kept", slot_kept), reason=reason, **kw)
 def _launch_model_err(dispatch, config_dir):
-    if dispatch.launch_model is None: return None
-    if not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model): return "invalid_launch_model"
-    try: exec_local._validate_launch_model(dispatch.launch_model, dispatch.model, config_dir, lane=dispatch.lane)
-    except exec_local.ExecLocalError as exc: return exc.code
+    is_deepseek = exec_local._is_deepseek_dispatch(
+        model=dispatch.model, family=dispatch.family, lane=dispatch.lane,
+    )
+    if dispatch.launch_model is None and not is_deepseek:
+        return None
+    if not is_deepseek and not exec_local.valid_launch_model(dispatch.launch_model, dispatch.model):
+        return "invalid_launch_model"
+    try:
+        exec_local._validate_launch_model(
+            dispatch.launch_model,
+            dispatch.model,
+            config_dir,
+            lane=dispatch.lane,
+            agent=dispatch.agent,
+            family=dispatch.family,
+        )
+    except exec_local.ExecLocalError as exc:
+        return exc.code
+    return None
 def _gate_prefix(timeout, placement, block, handover, node, events, node_id):
     return ("invalid_timeout" if not vm_adapter._valid_timeout(timeout) else "invalid_remote_placement" if (not _valid_tok(placement) or placement == "local" or exec_local._contains_sensitive_ledger_value(placement)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if _is_restricted(handover, node, events, node_id) else None)
 def _gate_files(dispatch, eff_base, purpose, *, before_base=None, before_files=None):
@@ -2089,16 +2104,7 @@ def _append_terminal_rows(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, An
                 raise
 
 
-def _vm_receipt_writer_agent(family: Any) -> Optional[str]:
-    """The writer agent of a model family (openai -> codex), for a VM dispatch whose agent is the plane itself.
-
-    The VM runs the dispatch's model; its receipt names that model's writer agent so the existing
-    terminal receipt predicate binds it to its submit. None when the family has no single writer agent."""
-    from .exec_local_validate import _AGENT_COMPAT_FAMILIES
-    cands = sorted(a for a, fams in _AGENT_COMPAT_FAMILIES.items() if a in exec_local_config.VALID_AGENTS and family in fams)
-    exact = [a for a in cands if _AGENT_COMPAT_FAMILIES[a] == frozenset({family})]
-    pick = exact if exact else cands
-    return pick[0] if len(pick) == 1 else None
+from .exec_local_validate import _vm_receipt_writer_agent
 
 
 def _terminal_receipt_row(rec: Any, placement: str, ts: float, status: str, reason: Optional[str], *, exit_code: Optional[int], **extra: Any) -> Dict[str, Any]:
@@ -2469,6 +2475,24 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             return _done(dispatch, "rejected", "state_dir_inside_git_work_tree")
         except (ValueError, OSError):
             return _done(dispatch, "rejected", "vm_entry_failed")
+        expected_launch_group: Optional[str] = None
+        if exec_local._is_deepseek_dispatch(model=dispatch.model, family=dispatch.family, lane=dispatch.lane):
+            try:
+                lanes_map = exec_local.load_lanes_config(config_dir=config_dir)
+            except exec_local.ExecLocalError as exc:
+                return _done(dispatch, "rejected", exc.code)
+            lane_entry = lanes_map.get(dispatch.lane)
+            if (
+                lane_entry is None
+                or lane_entry.key != "gateway"
+                or lane_entry.account_lane != "deepseek"
+                or lane_entry.agent != dispatch.agent
+                or lane_entry.placement != placement
+                or not exec_local.is_group_launch_model(lane_entry.launch_model)
+                or not exec_local.group_launch_model_matches(dispatch.launch_model, lane_entry.launch_model)
+            ):
+                return _done(dispatch, "rejected", "invalid_launch_model")
+            expected_launch_group = lane_entry.launch_model
         try:
             writer_config = vm_writer_cmd.load_vm_writer_config(
                 lease.config_dir,
@@ -2476,6 +2500,8 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 expected_model=dispatch.model,
                 expected_family=dispatch.family,
                 require_expected=True,
+                launch_model=dispatch.launch_model,
+                expected_launch_group=expected_launch_group,
             )
         except ValueError as exc:
             return _done(dispatch, "rejected", str(exc))
@@ -2572,6 +2598,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                 owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
                 on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
                 expected_model=dispatch.model, expected_family=dispatch.family, require_identity=True,
+                launch_model=dispatch.launch_model,
             )
         except (OSError, ValueError):
             # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.

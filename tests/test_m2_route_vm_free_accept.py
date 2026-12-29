@@ -356,7 +356,7 @@ class FreeLaneAcceptDispatchTests(VMAcceptFixtureMixin, unittest.TestCase):
             "node": "other-vm-free",
             "node_type": "vm_accept",
             "placement": "vm_free",
-            "lane": "other-vm-lane",
+            "lane": "instabox-vm",
             "agent": "vm",
             "attempt": 1,
             "fence": 1,

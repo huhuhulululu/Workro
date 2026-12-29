@@ -47,6 +47,7 @@ from .schema import unique_object
 from .vm_writer_cmd import (
     VM_WRITER_IDENTITY_MISMATCH,
     VM_WRITER_IDENTITY_MISSING,
+    VM_WRITER_MODEL_NOT_ALLOWED,
     load_vm_writer_config,
     normalize_vm_writer_family,
     normalize_vm_writer_model,
@@ -2055,6 +2056,7 @@ class VMWriterAdapter:
         expected_model: Optional[str] = None,
         expected_family: Optional[str] = None,
         require_identity: bool = False,
+        launch_model: Optional[str] = None,
     ) -> VMWriterResult:
         attempt_err = validate_attempt(attempt)
         if attempt_err is not None:
@@ -2144,6 +2146,13 @@ class VMWriterAdapter:
 
             common_args = ["--task-id", vm_task_id, "--max-turns", str(self.turn_budget)]
             eff_expected_family = expected_family
+            if launch_model is not None and (
+                type(launch_model) is not str
+                or not launch_model
+                or launch_model != launch_model.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in launch_model)
+            ):
+                return _make_res("refused", VM_WRITER_MODEL_NOT_ALLOWED, fallthrough=True)
             if kind != "review":
                 try:
                     load_vm_writer_config(
@@ -2152,6 +2161,7 @@ class VMWriterAdapter:
                         expected_model=expected_model,
                         expected_family=expected_family,
                         require_expected=enforce_identity,
+                        launch_model=launch_model,
                     )
                 except ValueError as exc:
                     return _make_res("refused", str(exc), fallthrough=True)
@@ -2166,6 +2176,8 @@ class VMWriterAdapter:
                     "--expected-model", expected_model.strip(),
                     "--expected-family", eff_expected_family.strip().lower(),
                 ])
+            if launch_model is not None:
+                common_args.extend(["--launch-model", launch_model])
             acquire_args = list(common_args)
             if kind != "review":
                 acquire_args.append("--vm-writer")

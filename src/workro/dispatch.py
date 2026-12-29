@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import accept, cursor_cloud, engine_pin, exec_local, ledger as _ledger, orca_probe, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
+from . import accept, cursor_cloud, engine_pin, exec_local, exec_local_config, ledger as _ledger, orca_probe, policy, readings, remote_dispatch, route, rule_bundle, scheduler as _scheduler, shadow_route, slots, vm_adapter
 from . import host_busy, host_reservations
 from .ledger import Ledger
 from .scheduler import _resolve_claimed_and_model, classify_bound_receipt, is_unconfirmed_writer_receipt
@@ -223,7 +223,11 @@ def find_bound_submit_and_receipt(
     if wa_ev is not None and any(sub_ev.get(k) != wa_ev.get(k) for k in _CLAIM_SUBMIT_KEYS): return None, None, "submit_claim_mismatch"
     if sub_ev.get("graph") != task_id: return None, None, "missing_submit"
     if (require_write_ahead or sub_ev.get("node_type") == "implement" or sub_ev["placement"] == exec_local.LANE_IMPLEMENT) and not exec_local._is_valid_dispatch_id(sub_ev.get("sample_ref")): return None, None, "missing_submit"
-    pending = _rename(sub_ev, node="node", attempt="attempt", lane="placement", dispatch_id="sample_ref", node_type="node_type", fence="fence", repo="repo", sha="sha")
+    pending = _rename(
+        sub_ev, node="node", attempt="attempt", lane="placement", dispatch_id="sample_ref",
+        node_type="node_type", fence="fence", repo="repo", sha="sha",
+        submitted_lane="lane", submitted_agent="agent", submitted_family="family",
+    )
     latest_rec = None
     for _, ev in host_reservations.replay_activity(events, start=sub_idx + 1):
         if ev.get("node") != node_id: continue
@@ -288,6 +292,10 @@ def _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, ris
     match never authorizes a paid item.
     """
     mismatch = "route_launch_model_mismatch"
+    if exec_local._is_deepseek_dispatch(
+        model=consumed.get("model"), family=consumed.get("family"), lane=consumed.get("lane"),
+    ):
+        return mismatch
     group = consumed.get("group")
     if not exec_local._is_canonical_str(group): return mismatch
     matches = _rating_matches(ratings, consumed, node_type, risk, group)
@@ -299,16 +307,74 @@ def _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, ris
     lanes_doc, cfg_err = _policy_doc("lanes.json")
     if cfg_err is not None or not route._valid_lanes_config(lanes_doc): return "invalid_lanes_config"
     lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed["lane"]), None)
-    if lane is None or lane.get("agent") != consumed["agent"] or lane.get("key") == "oauth": return mismatch
+    if lane is None or lane.get("agent") != consumed["agent"] or lane.get("key") == "oauth" or lane.get("account_lane") == "deepseek": return mismatch
     lane_launch = route._paid_lane_launch_model(lane, consumed["model"], disabled)
     if lane_launch is None or route.parse_qualified_launch_model(lane_launch) is None: return mismatch
     return None if consumed.get("launch_model") == lane_launch else mismatch
 
 
-def _non_paid_launch_error(ratings, consumed, node_type, risk) -> Optional[str]:
+def _non_paid_launch_error(ratings, consumed, node_type, risk, *, routing=None) -> Optional[str]:
     """Authorize a non-paid route's launch_model, scoped by group when present."""
     group = consumed.get("group")
     matches = _rating_matches(ratings, consumed, node_type, risk, group=group)
+    if exec_local._is_deepseek_dispatch(
+        model=consumed.get("model"), family=consumed.get("family"), lane=consumed.get("lane"),
+    ):
+        if consumed.get("paid") is not False:
+            return "route_launch_model_mismatch"
+        if (
+            consumed.get("family") != "deepseek"
+            or not isinstance(consumed.get("model"), str)
+            or exec_local.infer_family_from_model(consumed["model"]) != "deepseek"
+            or not isinstance(routing, Mapping)
+            or not exec_local._is_canonical_str(group)
+        ):
+            return "route_launch_model_mismatch"
+        members = route._trusted_group_members(routing, group)
+        if members is None or consumed.get("account") not in members:
+            return "route_launch_model_mismatch"
+        if route._deepseek_in_paid_accounts(routing, group, consumed.get("account")):
+            return "route_launch_model_mismatch"
+        lanes_doc, cfg_err = _policy_doc("lanes.json")
+        if cfg_err is not None:
+            return "missing_lanes_config" if getattr(cfg_err, "kind", None) == "missing" else "invalid_lanes_config"
+        if not route._valid_lanes_config(lanes_doc):
+            return "invalid_lanes_config"
+        lane = next((row for row in lanes_doc["lanes"] if row.get("id") == consumed.get("lane")), None)
+        if (
+            lane is None
+            or lane.get("agent") != consumed.get("agent")
+            or lane.get("account_lane") != "deepseek"
+            or lane.get("key") != "gateway"
+            or not matches
+            or any(rating.get("metered") is True for rating in matches)
+        ):
+            return "route_launch_model_mismatch"
+        lane_lm = lane.get("launch_model")
+        if not exec_local.is_group_launch_model(lane_lm):
+            return "launch_model_unqualified"
+        if "launch_model" not in consumed:
+            return "launch_model_unqualified"
+        err = _rating_launch_error(matches, consumed)
+        if err is not None:
+            return err
+        if not (
+            exec_local.group_launch_model_matches(consumed["launch_model"], lane_lm)
+            and exec_local.valid_launch_model(
+                consumed["launch_model"], consumed["model"], allowed_groups=frozenset({lane_lm}),
+            )
+        ):
+            return (
+                "launch_model_unqualified"
+                if not exec_local.is_group_launch_model(consumed["launch_model"])
+                else "route_launch_model_mismatch"
+            )
+        catalog_entries = route._resolve_catalog_entries({})
+        if not route.deepseek_1214_version_evidence_ok(
+            catalog_entries, consumed.get("model"), consumed.get("effort"),
+        ):
+            return "deepseek_1214_evidence_required"
+        return None
     if consumed.get("agent") == "codex":
         lanes_doc, cfg_err = _policy_doc("lanes.json")
         if cfg_err is not None:
@@ -354,7 +420,7 @@ def _load_allowed_models_by_agent(consumed=None, node_type=None, *, risk="normal
         paid_err = _paid_lane_launch_error(routing, ratings, disabled, consumed, node_type, risk)
         if paid_err is not None: return None, paid_err
     elif consumed is not None:
-        rating_err = _non_paid_launch_error(ratings, consumed, node_type, risk)
+        rating_err = _non_paid_launch_error(ratings, consumed, node_type, risk, routing=routing)
         if rating_err is not None: return None, rating_err
     by_agent: Dict[str, set] = {}
     for rating in ratings:
@@ -591,6 +657,34 @@ def _resolve_inflight_entries(
         for idx, sub in enumerate(inflight):
             if sub["node"] == node and (sub["fence"] is None or ev.get("fence") == sub["fence"]): yield idx, sub
 
+    def _matches_sub_lane_agent(
+        ev: Mapping[str, Any],
+        sub: Mapping[str, Any],
+        *,
+        is_receipt: bool,
+        allow_override_omit: bool = False,
+    ) -> bool:
+        pending = {
+            "lane": sub.get("submitted_placement"),
+            "submitted_lane": sub.get("submitted_lane"),
+            "submitted_agent": sub.get("submitted_agent"),
+            "submitted_family": sub.get("submitted_family"),
+        }
+        if not exec_local_config._matches_pending_lane_and_agent(
+            ev, pending, is_receipt=is_receipt, allow_override_omit=allow_override_omit,
+        ):
+            return False
+        is_override = allow_override_omit and ev.get("status") == "operator_override"
+        if (
+            not is_override
+            and sub.get("submitted_lane") is None
+            and ev.get("lane") is not None
+            and sub.get("resolved_lane") is not None
+            and _strip_token(ev.get("lane")) != sub["resolved_lane"]
+        ):
+            return False
+        return True
+
     for _, ev in host_reservations.replay_activity(events):
         node = ev.get("node")
         if not isinstance(node, str) or not node: continue
@@ -625,6 +719,10 @@ def _resolve_inflight_entries(
             rpl, rlane = _route_info(node, fence)
             inflight.append({
                 "node": node, **_pick(ev, ("attempt",)), "fence": fence, **_pick(ev, ("sample_ref", "placement", "node_type")),
+                "submitted_lane": _strip_token(ev.get("lane")),
+                "submitted_placement": ev.get("placement"),
+                "submitted_agent": ev.get("agent"),
+                "submitted_family": ev.get("family"),
                 "resolved_placement": rpl or _normalize_event_placement(ev.get("placement")),
                 "resolved_lane": rlane or _strip_token(ev.get("lane")) or _strip_token(ev.get("placement")),
                 "failed_receipt_seen": False, "worker_release_seen": False,
@@ -633,9 +731,16 @@ def _resolve_inflight_entries(
         if etype == "receipt":
             for idx, sub in _bound(node, ev):
                 if classify_bound_receipt(ev, sub) is not None:
+                    if not _matches_sub_lane_agent(ev, sub, is_receipt=True):
+                        continue
                     inflight.pop(idx)
                     break
-                if ev.get("status") == "failed" and (sub["attempt"] is None or ev.get("attempt") == sub["attempt"]) and (sub["sample_ref"] is None or ev.get("sample_ref") == sub["sample_ref"]):
+                if (
+                    ev.get("status") == "failed"
+                    and (sub["attempt"] is None or ev.get("attempt") == sub["attempt"])
+                    and (sub["sample_ref"] is None or ev.get("sample_ref") == sub["sample_ref"])
+                    and _matches_sub_lane_agent(ev, sub, is_receipt=True)
+                ):
                     sub["failed_receipt_seen"] = True
                     if sub.get("worker_release_seen"): inflight.pop(idx)
                     break
@@ -644,6 +749,7 @@ def _resolve_inflight_entries(
             for idx, sub in _bound(node, ev):
                 if sub["attempt"] is not None and ev.get("attempt") is not None and ev.get("attempt") != sub["attempt"]: continue
                 if sub["sample_ref"] is not None and ev.get("sample_ref") != sub["sample_ref"]: continue
+                if not _matches_sub_lane_agent(ev, sub, is_receipt=False, allow_override_omit=True): continue
                 sub["worker_release_seen"] = True
                 if sub.get("failed_receipt_seen"): inflight.pop(idx)
                 break
@@ -2057,7 +2163,7 @@ def dispatch_node(
             branch=resolved_branch, rules_digest=computed_rules_digest,
             review_task_text=(accept.load_review_task_text(ledger.state_dir, node_id, initial_attempt, raw_spec)
                               if node_type == "review" and target_placement in cursor_cloud._CLOUD_ROWS else None),
-        ), allowed_models_by_agent=allowed_models)
+        ), allowed_models_by_agent=allowed_models, target_placement=target_placement)
     except exec_local.ExecLocalError as exc: return _refuse_dispatch(exc.code)
 
     tightest_data_level: List[Optional[str]] = [None]

@@ -1693,7 +1693,7 @@ class RouteBoundaryTest(unittest.TestCase):
         self.assertIn("gemini-app", by_id)
         self.assertEqual(by_id["gemini-app"]["status"], "forbidden")
 
-        allowed_example_placements = {"local", "remote-a", "agy_cloud", "cursor_cloud", "claude_cloud", "vm_pro"}
+        allowed_example_placements = {"local", "remote-a", "agy_cloud", "cursor_cloud", "claude_cloud", "vm_pro", "vm_free"}
         for lane in lanes:
             self.assertNotEqual(lane.get("status"), "live", "unprobed config lanes must not start live")
             self.assertTrue(isinstance(lane.get("source"), str) and lane["source"].strip(), f"missing source on {lane}")
