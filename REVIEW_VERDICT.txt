@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: fd6b72aeeb844971a75a3fd6
+SHA: eafc1ceaba6370d64f5096dce340e5ae4026e67b
+NOTE: Task text and original goal match; no goal departure.
+NOTE: Diff stays within the 10 allowed files; config/lanes.json is unchanged; PR 796 readings.snapshot(config_dir=...) passthrough is preserved.
+NOTE: Targeted verify commands passed: tests.test_deepseek_stage2_routing tests.test_model_info tests.test_config_boundary; tests.test_route tests.test_readings tests.test_launch_model tests.test_s9_bob_dispatch_wire; tests.test_model_lineage tests.test_route_implement_ranking tests.test_m3c_small_fast_lane tests.test_s9_parse_accounts_live; scripts/leak_scan.py.
+NOTE: Change size is about 1406 insertions versus the about-520-line estimate; size is not a reject reason.
+NOTE: deepseek_1214_version_evidence_ok checks current 1214 catalog rows and 1214 evidence; route() still applies is_allowed_rating_source on the rating source before that gate.
