@@ -997,16 +997,12 @@ def evaluate_account(
         }
 
     if channel == "claude":
-        common = tuple(w for w in ("5 hours", "weekly") if w in by_win)
-        if not common:
+        # Live output may report only one common window: require every one that is present, at least one.
+        required_wins = tuple(w for w in REQUIRED_WINDOWS["claude"] if w in by_win)
+        if not required_wins:
             return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
-        required_wins = common
-        eval_rows = {w: by_win[w] for w in common}
     else:
         required_wins = REQUIRED_WINDOWS.get(channel, ())
-        eval_rows = by_win
-        if not required_wins and not by_win:
-            return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
 
     for req in required_wins:
         req_row = by_win.get(req)
@@ -1016,12 +1012,12 @@ def evaluate_account(
     if not by_win:
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
 
-    # Evaluate minimum across ALL non-skipped present windows (required set for codex/claude)
+    # Evaluate minimum across ALL non-skipped present windows
     worst_rank = -1
     worst_status = "ok"
     blocked_rows: List[Mapping[str, Any]] = []
     has_stale = False
-    for r in eval_rows.values():
+    for r in by_win.values():
         if not _is_row_fresh(r, now_dt, max_age_sec):
             has_stale = True
             continue
@@ -1054,7 +1050,7 @@ def evaluate_account(
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
     return {
         "status": "ok",
-        "reset_at": _earliest_reset(eval_rows.values()),
+        "reset_at": _earliest_reset(by_win.values()),
         "summary_status": "ok",
         "groups": {},
         "cursor_classes": {},
@@ -1187,9 +1183,9 @@ def _format_account_detail(channel: str, rows: Sequence[Mapping[str, Any]], ev: 
             parts.append(f"{w} {format_pct(rem)}")
         else:
             parts.append(f"{w} -")
-    for req in REQUIRED_WINDOWS.get(channel, ()):
-        if req not in present:
-            parts.append(f"缺{req}")
+    missing = [req for req in REQUIRED_WINDOWS.get(channel, ()) if req not in present]
+    if channel != "claude" or len(missing) == len(REQUIRED_WINDOWS["claude"]):
+        parts.extend(f"缺{req}" for req in missing)
     return " · ".join(parts) if parts else "-"
 
 

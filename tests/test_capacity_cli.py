@@ -991,6 +991,41 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             "unknown",
         )
 
+    def test_claude_extra_window_low_or_held_still_fails_closed(self) -> None:
+        mod = _load_capacity_module()
+        now = datetime.now(timezone.utc)
+        now_s = _iso(now)
+        fut = _iso(now + timedelta(hours=4))
+        acct = gateway_snapshot.code("claude", "default")
+
+        def rows(extra: float, held: bool = False) -> list:
+            return [
+                gateway_snapshot.row("claude", acct, w, rem, None, h, now_s, "claude", kind="subscription")
+                for w, rem, h in (("5 hours", 0.9, False), ("weekly", 0.9, False), ("sub-bucket", extra, held))
+            ]
+
+        for extra, held, expected in ((0.0, True, "held"), (0.05, False, "low"), (0.9, False, "ok")):
+            with self.subTest(extra=extra):
+                got = mod.evaluate_account("claude", rows(extra, held), Decimal("20"), now, 3600)
+                self.assertEqual(got["status"], expected)
+
+        # Through the CLI: the only claude account has healthy common windows and one exhausted extra window.
+        for extra, ts, expected in ((0, 31, 3), (90, 32, 0)):
+            with self.subTest(cli_extra=extra):
+                self._install_default_stubs(
+                    remote_quota=[{
+                        "provider": "claude", "user": "c1", "readAt": now_s, "kind": "subscription",
+                        "windows": [
+                            {"name": "5 hours", "remaining": 90, "resetsAt": fut},
+                            {"name": "weekly", "remaining": 90, "resetsAt": fut},
+                            {"name": "sub-bucket", "remaining": extra, "resetsAt": fut},
+                        ],
+                    }],
+                    claude_doc={"type": "result", "is_error": True, "result": ""},
+                )
+                self._write_capacity_json(self._base_config(timeout_s=ts))
+                self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, expected)
+
     def test_codex_extra_low_window_missing_required_and_claude_missing_and_stale(self) -> None:
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
