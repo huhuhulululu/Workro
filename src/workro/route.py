@@ -1991,6 +1991,71 @@ def _account_source_matches_lane(trusted_oauth_lane, account):
     is_oauth_row = isinstance(account, Mapping) and account.get("account_source") == _ORCA_OAUTH_ACCOUNT_SOURCE
     return is_oauth_row if trusted_oauth_lane else not is_oauth_row
 
+def _index_raw_reading_rows(accounts):
+    """Map unique valid-identity (lane, account, group) keys to raw rows (None on duplicates)."""
+    indexed = {}
+    for row in accounts:
+        if _valid_reading_identity(row):
+            rkey = (row["lane"], row["account"], row["group"])
+            indexed[rkey] = None if rkey in indexed else row
+    return indexed
+
+def _oauth_shadow_lanes(rating_group, members, lane_list, parsed_accounts, raw_rows_by_key):
+    if not members or not parsed_accounts:
+        return frozenset()
+    trusted_oauth_lanes = frozenset(
+        lane_name
+        for lane in lane_list
+        if _is_trusted_local_oauth_lane(lane)
+        and lane.get("status") == "live"
+        and (lane_name := _norm_str(lane.get("account_lane", lane.get("agent")))) is not None
+    )
+    if not trusted_oauth_lanes:
+        return frozenset()
+    member_set = frozenset(members)
+    active = set()
+    for item in parsed_accounts:
+        if (item.group == rating_group and item.paid is False
+                and item.account in member_set and item.lane in trusted_oauth_lanes):
+            raw = raw_rows_by_key.get((item.lane, item.account, item.group))
+            if raw is not None and raw.get("account_source") == _ORCA_OAUTH_ACCOUNT_SOURCE:
+                active.add(item.lane)
+    return frozenset(active)
+
+def _is_oauth_shadow_row(row, rating_group, member_set, invalid_accounts, active_lanes):
+    return (bool(active_lanes) and _valid_reading_identity(row)
+            and row.get("group") == rating_group and row.get("paid") is False
+            and "account_source" not in row and row.get("lane") in active_lanes
+            and row.get("account") not in member_set and row.get("account") not in invalid_accounts)
+
+def _paid_gate_blocked(
+    paid_item, parsed_accounts, unread_rows, rating_group,
+    routing, paid_register, windows_spec, readings_map,
+    lane_list, invalid_accounts, raw_rows_by_key,
+):
+    members = _trusted_group_members(routing, rating_group)
+    active_lanes = _oauth_shadow_lanes(rating_group, members, lane_list, parsed_accounts, raw_rows_by_key)
+    if active_lanes:
+        member_set = frozenset(members)
+        eff_unread = tuple(
+            row for row in unread_rows
+            if not _is_oauth_shadow_row(row, rating_group, member_set, invalid_accounts, active_lanes)
+        )
+        eff_accounts = tuple(
+            item for item in parsed_accounts
+            if not ((raw := raw_rows_by_key.get((item.lane, item.account, item.group))) is not None
+                    and _is_oauth_shadow_row(raw, rating_group, member_set, invalid_accounts, active_lanes))
+        )
+    else:
+        eff_accounts, eff_unread = parsed_accounts, unread_rows
+    return (
+        any(_may_be_unread_subscription(row, rating_group) for row in eff_unread)
+        or not may_choose_paid(
+            paid_item, eff_accounts, members, paid_register, windows_spec,
+            routing.get("groups"), readings_map=readings_map,
+        )
+    )
+
 def _schema_view(raw, routing, readings_map):
     """Row as checked by the ACCOUNT schema: lane-allowed None windows and valid account_source are dropped, everything else as-is."""
     if not isinstance(raw, dict):
@@ -3078,6 +3143,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     allowed = snapshot.get("key_allow") if isinstance(snapshot.get("key_allow"), list) else []
     parsed_accounts, unread_rows = (
         _parse_accounts_by_row(accounts, invalid_accounts, routing, lanes_cfg, now, readings_map) if fresh else (None, ()))
+    raw_rows_by_key = _index_raw_reading_rows(accounts) if fresh else {}
     paid_readings = {(item.lane, item.account, item.group): item for item in parsed_accounts or ()}
     recovering_from_bad_identity = any(not _valid_reading_identity(row) for row in unread_rows)
     windows_spec = parse_windows_spec(routing)
@@ -3266,12 +3332,10 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "capacity_" + state if state != "enough" else None,
                     lambda: _key_exclusion_reason(key_match) if not key_ok else None,
                     lambda: "cooldown" if in_cooldown else None,
-                    lambda: "subscription_not_exhausted" if paid_val is True and (
-                        any(_may_be_unread_subscription(row, rating_group) for row in unread_rows)
-                        or not may_choose_paid(
-                            paid_readings.get(paid_key), parsed_accounts,
-                            _trusted_group_members(routing, rating_group),
-                            paid_register, windows_spec, routing.get("groups"), readings_map=readings_map)) else None,
+                    lambda: "subscription_not_exhausted" if paid_val is True and _paid_gate_blocked(
+                        paid_readings.get(paid_key), parsed_accounts, unread_rows, rating_group,
+                        routing, paid_register, windows_spec, readings_map,
+                        lane_list, invalid_accounts, raw_rows_by_key) else None,
                     lambda: "agy_claude_5h_threshold" if (
                         node_type == "review" and _is_agy_claude(rating, lane, account)
                         and not _agy_claude_5h_ok(account, config)) else None,
