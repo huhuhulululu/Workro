@@ -894,6 +894,98 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         self.assertEqual(r_all.returncode, 1)
         self.assertIn(fut[5:16], r_all.stderr)
 
+    def test_stable_agy_and_claude_account_codes_ignore_volatile_identifiers(self) -> None:
+        mod = _load_capacity_module()
+        done = datetime.now(timezone.utc)
+        fut = _iso(done + timedelta(hours=2))
+        expected_claude = gateway_snapshot.code("claude", "default")
+        expected_agy = gateway_snapshot.code("agy", "default")
+        weekly = "Current week (all models): 10% used\n"
+        for session_id in (
+            "00000000-0000-4000-8000-000000000001",
+            "11111111-1111-4111-8111-111111111111",
+        ):
+            with self.subTest(session_id=session_id):
+                doc = {
+                    "type": "result", "is_error": False, "session_id": session_id,
+                    "account": "should-not-affect-hash", "result": weekly,
+                }
+                rows = mod._parse_claude_output(json.dumps(doc), done)
+                self.assertTrue(rows)
+                self.assertEqual({r["account"] for r in rows}, {expected_claude})
+        agy_template = {
+            "status": "SUCCESS",
+            "session_id": "volatile", "user": "volatile", "account": "volatile",
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{"window": "5h", "remaining_fraction": 0.8, "reset_time": fut}],
+                    }],
+                },
+            },
+        }
+        for label in ("first", "second"):
+            with self.subTest(agy_call=label):
+                agy_doc = dict(agy_template)
+                agy_doc["session_id"] = f"id-{label}"
+                rows = mod._parse_agy_output(json.dumps(agy_doc), done)
+                self.assertTrue(rows)
+                self.assertEqual(rows[0]["account"], expected_agy)
+
+    def test_claude_common_window_select_exit_codes(self) -> None:
+        now = datetime.now(timezone.utc)
+        now_s = _iso(now)
+        fut = _iso(now + timedelta(hours=4))
+        old_s = _iso(now - timedelta(seconds=500))
+
+        cases = [
+            ("weekly_only_ok", {"readAt": now_s, "result": "Current week (all models): 10% used\n"}, {}, 0),
+            ("weekly_only_low", {"readAt": now_s, "result": "Current week (all models): 95% used\n"}, {}, 3),
+            ("weekly_only_stale", {"readAt": old_s, "result": "Current week (all models): 10% used\n"},
+             {"WF_CAPACITY_MAX_AGE_SEC": "60"}, 4),
+            ("both_5h_low", {
+                "readAt": now_s,
+                "result": "Current session: 95% used\nCurrent week (all models): 10% used\n",
+            }, {}, 3),
+            ("both_5h_stale", {
+                "readAt": old_s,
+                "result": "Current session: 10% used\nCurrent week (all models): 10% used\n",
+            }, {"WF_CAPACITY_MAX_AGE_SEC": "60"}, 4),
+        ]
+        ts = 40
+        for label, doc_extra, extra_env, expected in cases:
+            with self.subTest(case=label):
+                claude_doc = {"type": "result", "is_error": False, **doc_extra}
+                self._install_default_stubs(claude_doc=claude_doc)
+                self._write_capacity_json(self._base_config(timeout_s=ts))
+                ts += 1
+                self.assertEqual(
+                    self._run_capacity("select", "--require", "claude", extra_env=extra_env).returncode,
+                    expected,
+                )
+
+        self._install_default_stubs(remote_quota=[
+            {
+                "provider": "codex", "user": "c1", "readAt": now_s, "kind": "subscription",
+                "windows": [{"name": "5 hours", "remaining": 95, "resetsAt": fut}],
+            },
+        ])
+        self._write_capacity_json(self._base_config(timeout_s=ts))
+        self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
+
+        mod = _load_capacity_module()
+        no_common = [
+            gateway_snapshot.row(
+                "claude", gateway_snapshot.code("claude", "default"), "sub-bucket",
+                Decimal("0.9"), None, False, now_s, "claude", kind="subscription",
+            ),
+        ]
+        self.assertEqual(
+            mod.evaluate_account("claude", no_common, Decimal("0.20"), now, 3600)["status"],
+            "unknown",
+        )
+
     def test_codex_extra_low_window_missing_required_and_claude_missing_and_stale(self) -> None:
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
@@ -938,17 +1030,31 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             self._write_capacity_json(self._base_config(timeout_s=ts))
             self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
 
-        # 3. Claude missing either required window (or sub-bucket only) -> unknown (4)
-        claude_cases = [
+        # 3. Claude: one fresh common window above threshold is enough (weekly-only and 5h-only)
+        claude_ok_cases = [
             ("only_5h", "Current session: 10% used\n", 15),
             ("only_weekly", "Current week (all models): 10% used\n", 16),
-            ("subbucket_only", "Current session: 10% used\nCurrent week (Fable): 10% used\n", 17),
+            ("subbucket_plus_5h", "Current session: 10% used\nCurrent week (Fable): 10% used\n", 17),
         ]
-        for label, body, ts in claude_cases:
+        for label, body, ts in claude_ok_cases:
             with self.subTest(claude_case=label):
-                self._install_default_stubs(claude_doc={"type": "result", "is_error": False, "result": body})
+                self._install_default_stubs(claude_doc={
+                    "type": "result", "is_error": False, "readAt": now_s, "result": body,
+                })
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, 4)
+                self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, 0)
+
+        # Claude: no common window present in parsed quota rows -> unknown (4)
+        mod = _load_capacity_module()
+        bare_now = datetime.now(timezone.utc)
+        neither_rows = [
+            gateway_snapshot.row(
+                "claude", gateway_snapshot.code("claude", "default"), "sub-bucket",
+                Decimal("0.9"), None, False, _iso(bare_now), "claude", kind="subscription",
+            ),
+        ]
+        ev_neither = mod.evaluate_account("claude", neither_rows, Decimal("0.20"), bare_now, 3600)
+        self.assertEqual(ev_neither["status"], "unknown")
 
         # 4. Stale readings: age > WF_CAPACITY_MAX_AGE_SEC, missing readAt, or resets_at < now while read_at <= resets_at
         old_s = _iso(now - timedelta(seconds=500))

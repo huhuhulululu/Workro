@@ -410,15 +410,7 @@ def _parse_agy_output(stdout: str, done_dt: datetime) -> List[Dict[str, Any]]:
         read_at = gateway_snapshot.iso(done_dt)
     cmd = doc.get("command")
     data = cmd.get("data") if isinstance(cmd, dict) else None
-    ident = (
-        doc.get("account")
-        or doc.get("user")
-        or (data.get("account") if isinstance(data, dict) else None)
-        or (data.get("user") if isinstance(data, dict) else None)
-        or (data.get("email") if isinstance(data, dict) else None)
-        or "local"
-    )
-    acct = gateway_snapshot.code("agy", ident)
+    acct = gateway_snapshot.code("agy", "default")
     rows = gateway_snapshot.norm_agy_usage(doc, origin="agy", read_at=read_at or "", account=acct)
     if read_at is None:
         for r in rows:
@@ -439,8 +431,7 @@ def _parse_claude_output(stdout: str, done_dt: datetime) -> List[Dict[str, Any]]
     else:
         # No timestamp from the command: the reading is live as of the moment the command finished.
         read_at = gateway_snapshot.iso(done_dt)
-    ident = doc.get("account") or doc.get("user") or doc.get("email") or doc.get("session_id") or "local"
-    acct = gateway_snapshot.code("claude", ident)
+    acct = gateway_snapshot.code("claude", "default")
 
     found: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}
     for raw_line in result.splitlines():
@@ -1005,7 +996,19 @@ def evaluate_account(
             "cursor_classes": {fam: (st, rst)},
         }
 
-    for req in REQUIRED_WINDOWS.get(channel, ()):
+    if channel == "claude":
+        common = tuple(w for w in ("5 hours", "weekly") if w in by_win)
+        if not common:
+            return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
+        required_wins = common
+        eval_rows = {w: by_win[w] for w in common}
+    else:
+        required_wins = REQUIRED_WINDOWS.get(channel, ())
+        eval_rows = by_win
+        if not required_wins and not by_win:
+            return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
+
+    for req in required_wins:
         req_row = by_win.get(req)
         if req_row is None or not _is_row_fresh(req_row, now_dt, max_age_sec) or _numeric_remaining(req_row) is None:
             return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
@@ -1013,12 +1016,12 @@ def evaluate_account(
     if not by_win:
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
 
-    # Evaluate minimum across ALL non-skipped present windows
+    # Evaluate minimum across ALL non-skipped present windows (required set for codex/claude)
     worst_rank = -1
     worst_status = "ok"
     blocked_rows: List[Mapping[str, Any]] = []
     has_stale = False
-    for r in by_win.values():
+    for r in eval_rows.values():
         if not _is_row_fresh(r, now_dt, max_age_sec):
             has_stale = True
             continue
@@ -1051,7 +1054,7 @@ def evaluate_account(
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
     return {
         "status": "ok",
-        "reset_at": _earliest_reset(by_win.values()),
+        "reset_at": _earliest_reset(eval_rows.values()),
         "summary_status": "ok",
         "groups": {},
         "cursor_classes": {},
