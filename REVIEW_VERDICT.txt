@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 13d36ebd0bccda6ede47c453
+SHA: eecf9ac3e77e4770255c127b0e409b6d9a28e646
+Task text and original goal match; no BLOCK departure.
+Diff is limited to the ten allowed files. The eight carried files match commit 88af3e42454541ef9ecf04dbfb35a693bf04a531 byte for byte. config/lanes.json is unchanged.
+NEW WORK: _window_spec_for_account applies the former deepseek account_windows subset check when routing declares account_windows and either the lane is deepseek or the account required windows include 30d, total_credits, credits, or extra_credits. Other lanes keep the carried behaviour.
+New tests cover grok credits/total_credits refused when optional is only 30d, grok 30d refused when optional is only credits, grok credits selected when optional lists credits, and test_provider_required_windows_on_other_lanes_still_route is unchanged.
+Verify commands passed: the three unittest groups and scripts/leak_scan.py.
+Note: dual-provider fixture provider-alpha required_windows is ["5h","7d"] while summary and gateway rows still carry 30d, and the test asserts 30d is parsed. 30d is not declared required for provider-alpha.
+Note: extra_credits refusal on grok is additional coverage beyond the required credits/total_credits/30d cases.
