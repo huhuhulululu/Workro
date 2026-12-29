@@ -749,7 +749,7 @@
     "vendor": "xAI",
     "model": "grok-4.7",
     "effort": "xhigh",
-    "positioning": "Lower-ranked cross-family fallback (AA 35, ARC-AGI-2 61.4%, ARC-AGI-3 Standard 1.8%); light diagnosis and bounded-fix role is an extrapolation",
+    "positioning": "Lower-ranked cross-family fallback (AA 35, Terminal-Bench 4.1 25.3%, ARC-AGI-2 61.4%, ARC-AGI-3 Standard 1.8%); trails deepseek-v4.1-flash-sg (1214) on terminal fixes",
     "best_for": [
       "diagnose",
       "bounded_fix"
@@ -767,6 +767,13 @@
         "checked": "2026-12-10"
       },
       {
+        "benchmark": "Terminal-Bench 4.1",
+        "metric": "resolution_rate_pct",
+        "value": 25.3,
+        "url": "https://www.tbench.ai/",
+        "checked": "2026-12-29"
+      },
+      {
         "benchmark": "ARC-AGI-2",
         "metric": "accuracy_pct",
         "value": 61.4,
@@ -782,7 +789,7 @@
       }
     ],
     "gaps": [
-      "ARC-AGI-2 and ARC-AGI-3: page does not state the effort level",
+      "ARC-AGI-2, ARC-AGI-3, and Terminal-Bench 4.1: pages do not state the effort level",
       "ARC-AGI-3 Provider adapter column lists 10.0% for grok-4.7; catalogue records Standard column 1.8%",
       "Artificial Analysis Coding Agent Index (56), SWE-Atlas-QnA (63%), Terminal-Bench sub-item (33%), and AA-Omniscience hallucination rate (29%) exist only inside script-rendered charts; removed from evidence",
       "DesignArena Full-Stack Elo (1326) removed: designarena.ai redirected to intelligence.ai without Elo on the main leaderboard",
@@ -790,7 +797,7 @@
       "CodeReviewBench does not list grok-4.7",
       "Vectara Hallucination Leaderboard does not list grok-4.7",
       "METR Time Horizon v1.1 does not cover grok-4.7",
-      "Remaining public evidence trails frontier models; diagnose and bounded_fix fallback routing is an extrapolation"
+      "Terminal-Bench 4.1 (25.3%) and AA (35) trail frontier models and deepseek-v4.1-flash-sg 1214 (53.0%); diagnose and bounded_fix fallback routing stays low-priority"
     ],
     "status": "current"
   },
@@ -889,7 +896,8 @@
     "vendor": "DeepSeek",
     "model": "deepseek-v4.1-flash-sg",
     "effort": "high",
-    "positioning": "Unlisted DeepSeek tier with no retained public benchmark evidence; bounded-fix and light diagnosis fit is an operational extrapolation",
+    "checkpoint": "1214",
+    "positioning": "S-tier bounded-fix and light diagnosis tier backed by Terminal-Bench 4.1 53.0% on checkpoint 1214 (above grok-4.7 at 25.3%); kept off block_impl and review",
     "best_for": [
       "bounded_fix",
       "diagnose"
@@ -898,18 +906,30 @@
       "block_impl",
       "review"
     ],
-    "evidence": [],
-    "gaps": [
-      "No retained public benchmark evidence for deepseek-v4.1-flash-sg high; bounded_fix and diagnose routing is an operational extrapolation"
+    "evidence": [
+      {
+        "benchmark": "Terminal-Bench 4.1",
+        "metric": "resolution_rate_pct",
+        "value": 53.0,
+        "checkpoint": "1214",
+        "url": "https://www.tbench.ai/",
+        "checked": "2026-12-29"
+      }
     ],
-    "status": "unlisted"
+    "gaps": [
+      "Terminal-Bench 4.1 (53.0%) records checkpoint 1214 without splitting effort tiers",
+      "Not listed on Artificial Analysis Intelligence Index, MacroscopeBench, CodeReviewBench, ARC-AGI-2/3, Vectara Hallucination Leaderboard, or METR Time Horizon v1.1",
+      "Kept at S tier for bounded_fix and non-high-risk diagnose; excluded from block_impl, review, and high-risk diagnose"
+    ],
+    "status": "current"
   },
   {
     "family": "deepseek",
     "vendor": "DeepSeek",
     "model": "deepseek-v4.1-flash-sg",
     "effort": "medium",
-    "positioning": "Unlisted mid-effort DeepSeek tier with no retained public benchmark evidence; bounded-fix and light diagnosis fit is an operational extrapolation",
+    "checkpoint": "1214",
+    "positioning": "Mid-effort S-tier bounded-fix and light diagnosis tier on checkpoint 1214; suitability is extrapolated from high-effort Terminal-Bench 4.1 (53.0%)",
     "best_for": [
       "bounded_fix",
       "diagnose"
@@ -920,8 +940,9 @@
     ],
     "evidence": [],
     "gaps": [
-      "No retained public benchmark evidence for deepseek-v4.1-flash-sg medium; bounded_fix and diagnose routing is an operational extrapolation"
+      "No separate medium-effort public benchmark row for deepseek-v4.1-flash-sg checkpoint 1214; bounded_fix and diagnose routing is extrapolated from the high-effort Terminal-Bench 4.1 (53.0%) evidence",
+      "Not listed on Artificial Analysis Intelligence Index, MacroscopeBench, CodeReviewBench, ARC-AGI-2/3, Vectara Hallucination Leaderboard, or METR Time Horizon v1.1"
     ],
-    "status": "unlisted"
+    "status": "current"
   }
 ]

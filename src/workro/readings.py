@@ -24,13 +24,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SUPPORTED_LANES = ("codex", "grok", "cursor", "agy", "claude", "gemini", "openai", "anthropic")
+SUPPORTED_LANES = ("codex", "grok", "cursor", "agy", "claude", "deepseek", "gemini", "openai", "anthropic")
 SUPPORTED_LANE_SET = frozenset(SUPPORTED_LANES)
-SUBSCRIPTION_LANES = frozenset({"codex", "grok", "cursor", "agy", "claude"})
+SUBSCRIPTION_LANES = frozenset({"codex", "grok", "cursor", "agy", "claude", "deepseek"})
 KNOWN_AGY_GROUP_WINDOWS = frozenset({
     "Gemini Models/5h", "Gemini Models/weekly", "Claude and GPT models/5h", "Claude and GPT models/weekly",
 })
-VALID_REQUIRED_WINDOWS = frozenset({"5h", "7d", "weekly", "balance", "cursor_models"}) | KNOWN_AGY_GROUP_WINDOWS
+VALID_REQUIRED_WINDOWS = (
+    frozenset({"5h", "7d", "30d", "weekly", "balance", "cursor_models", "total_credits", "credits", "extra_credits"})
+    | KNOWN_AGY_GROUP_WINDOWS
+)
 
 # Real lane->group/provider mappings live outside the repo in
 # WORKRO_CONFIG_DIR/readings-map.json; with no local map, group is 'unknown'.
@@ -41,6 +44,7 @@ LANE_META: Dict[str, Tuple[str, str, bool]] = {
     "cursor": ("cursor", "unknown", False),
     "agy": ("google", "unknown", False),
     "claude": ("anthropic", "unknown", False),
+    "deepseek": ("deepseek", "unknown", False),
     "gemini": ("google", "unknown", True),
     "openai": ("openai", "unknown", True),
     "anthropic": ("anthropic", "unknown", True),
@@ -89,6 +93,20 @@ _WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re
 _WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
 _WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
+_WIN_30D_SEG_RE = re.compile(r"^(?:30\s*days?|30d)(?:\s*:\s*|\s+)(\S+)$", re.I)
+_WIN_TOTAL_CREDITS_SEG_RE = re.compile(r"^total[\s_]+credits(?:\s*:\s*|\s+)(\S+)$", re.I)
+_WIN_CREDITS_SEG_RE = re.compile(r"^credits(?:\s*:\s*|\s+)(\S+)$", re.I)
+_WIN_EXTRA_CREDITS_SEG_RE = re.compile(r"^extra[\s_]+credits(?:\s*:\s*|\s+)(\S+)$", re.I)
+_WINDOW_SEG_PATTERNS: Dict[str, re.Pattern] = {
+    "5h": _WIN_5H_SEG_RE,
+    "7d": _WIN_7D_SEG_RE,
+    "30d": _WIN_30D_SEG_RE,
+    "total_credits": _WIN_TOTAL_CREDITS_SEG_RE,
+    "credits": _WIN_CREDITS_SEG_RE,
+    "extra_credits": _WIN_EXTRA_CREDITS_SEG_RE,
+}
+_EXTRA_SEGMENT_WINDOWS = ("30d", "total_credits", "credits", "extra_credits")
+_ZERO_KEY_WINDOWS = ("5h", "7d", "30d", "cursor_models", "total_credits", "credits")
 _CLAUDE_PROBE_WEEK_ALL_HEAD_RE = re.compile(
     r"^Current\s+week\s*\(\s*all\s+models\s*\)\s*:\s*(?P<rest>.+)$",
     re.IGNORECASE,
@@ -468,31 +486,96 @@ def load_readings_map(readings_map_path: Optional[Path] = None) -> Dict[str, Any
     return {"lanes": lanes, "providers": providers, "valid": True}
 
 
+def _provider_required_window_sets(
+    lane: str,
+    readings_map: Optional[Dict[str, Any]],
+    *,
+    paid: bool = False,
+) -> Tuple[Tuple[str, ...], ...]:
+    seen: List[Tuple[str, ...]] = []
+    for spec in _as_dict(readings_map, "providers").values():
+        if (
+            isinstance(spec, dict)
+            and spec.get("lane") == lane
+            and spec.get("paid") is paid
+            and "required_windows" in spec
+        ):
+            tup = _window_tuple(spec["required_windows"])
+            if tup is not None and tup not in seen:
+                seen.append(tup)
+    return tuple(seen)
+
+
+def subscription_provider_window_sets(
+    lane: str,
+    readings_map: Optional[Dict[str, Any]] = None,
+) -> Tuple[Tuple[str, ...], ...]:
+    rmap = readings_map if readings_map is not None else {"lanes": {}, "providers": {}, "valid": True}
+    if not isinstance(rmap, dict) or not rmap.get("valid"):
+        return ()
+    return _provider_required_window_sets(lane, rmap, paid=False)
+
+
+def _req_window_present(windows: Mapping[str, Any], key: str) -> bool:
+    if key in windows and windows[key] is not None:
+        return True
+    std = _std_window_key(key)
+    if std is not None and std in windows and windows[std] is not None:
+        return True
+    if isinstance(key, str):
+        norm = _GATEWAY_WINDOW_KEYS.get(key.strip().lower())
+        if norm is not None and norm in windows and windows[norm] is not None:
+            return True
+    return False
+
+
 def _lookup_lane_required_windows(
-    lane: str, readings_map: Optional[Dict[str, Any]], *, paid: bool = False,
+    lane: str,
+    readings_map: Optional[Dict[str, Any]],
+    *,
+    paid: bool = False,
+    windows: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Tuple[str, ...]]:
     lanes_cfg = _as_dict(readings_map, "lanes")
     lcfg = lanes_cfg.get(lane) if isinstance(lanes_cfg.get(lane), dict) else {}
     if "required_windows" in lcfg:
         return _window_tuple(lcfg["required_windows"])
-    for spec in _as_dict(readings_map, "providers").values():
-        if isinstance(spec, dict) and spec.get("lane") == lane and spec.get("paid") is paid and "required_windows" in spec:
-            return _window_tuple(spec["required_windows"])
+    candidates = _provider_required_window_sets(lane, readings_map, paid=paid)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    if not isinstance(windows, Mapping):
+        return None
+    matched = [cand for cand in candidates if all(_req_window_present(windows, key) for key in cand)]
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return matched[0]
+    max_len = max(len(set(cand)) for cand in matched)
+    best = [cand for cand in matched if len(set(cand)) == max_len]
+    if len(best) == 1 and all(set(other).issubset(set(best[0])) for other in matched):
+        return best[0]
     return None
 
 
 def subscription_required_windows(
     lane: str,
     readings_map: Optional[Dict[str, Any]] = None,
+    windows: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Tuple[str, ...]]:
     rmap = readings_map if readings_map is not None else {"lanes": {}, "providers": {}, "valid": True}
     if not rmap.get("valid"):
         return None
-    return _lookup_lane_required_windows(lane, rmap)
+    return _lookup_lane_required_windows(lane, rmap, windows=windows)
 
 
 def _parse_lane_required_windows(lane: str, paid: bool, readings_map: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
-    rw = _lookup_lane_required_windows(lane, readings_map) if isinstance(readings_map, dict) and readings_map.get("valid") else None
+    rw = (
+        _lookup_lane_required_windows(lane, readings_map, paid=paid)
+        if isinstance(readings_map, dict) and readings_map.get("valid")
+        else None
+    )
     return rw if rw else (("balance",) if paid else ())
 
 
@@ -1044,16 +1127,52 @@ def _parse_agy_row(
     return results
 
 
+def _is_finite_num(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _parse_window_segment_pct(detail: str, key: str) -> Optional[Any]:
+    pat = _WINDOW_SEG_PATTERNS.get(key)
+    if pat is None:
+        return None
+    vals = []
+    for seg in detail.split("·"):
+        m = pat.match(seg.strip())
+        if m is None:
+            continue
+        parsed = _pct_token(m.group(1))
+        if parsed is not None:
+            vals.append(parsed)
+    return min(vals) if vals else None
+
+
 def _parse_standard_windows(detail: str) -> Dict[str, Optional[Any]]:
     return {"5h": _min_pct(_WIN_5H_RE, detail), "7d": _min_pct(_WIN_7D_RE, detail)}
 
 
 def _has_unparsable_window_segment(detail: str, key: str) -> bool:
-    pat = _WIN_5H_SEG_RE if key == "5h" else _WIN_7D_SEG_RE
+    pat = _WINDOW_SEG_PATTERNS.get(key)
+    if pat is None:
+        return False
     return any(
         (m := pat.match(seg.strip())) is not None and _pct_token(m.group(1)) is None
         for seg in detail.split("·")
     )
+
+
+def _has_positive_primary_credit(windows: Mapping[str, Any]) -> bool:
+    for key in ("total_credits", "credits"):
+        val = windows.get(key)
+        if _is_finite_num(val) and val > 0:
+            return True
+    return False
+
+
+def _extra_credits_zero_exhausts(windows: Mapping[str, Any], req_windows: Sequence[str] = ()) -> bool:
+    val = windows.get("extra_credits")
+    if not (_is_finite_num(val) and val == 0):
+        return False
+    return ("extra_credits" in req_windows) or (not _has_positive_primary_credit(windows))
 
 
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
@@ -1090,8 +1209,22 @@ def _apply_paid_balance_window(
                 windows.pop(key, None)
 
 
-def _has_zero_key_window(lane: str, detail: str, windows: Dict[str, Optional[Any]]) -> bool:
-    if windows.get("5h") == 0 or windows.get("7d") == 0 or windows.get("cursor_models") == 0:
+def _has_zero_key_window(
+    lane: str,
+    detail: str,
+    windows: Dict[str, Optional[Any]],
+    req_windows: Sequence[str] = (),
+) -> bool:
+    for key in _ZERO_KEY_WINDOWS:
+        val = windows.get(key)
+        if _is_finite_num(val) and val == 0:
+            return True
+    for req in req_windows:
+        key = _std_window_key(req) or req
+        val = windows.get(key)
+        if _is_finite_num(val) and val <= 0:
+            return True
+    if _extra_credits_zero_exhausts(windows, req_windows):
         return True
     if lane == "cursor" and _CURSOR_TOTAL_ZERO_RE.search(detail):
         return True
@@ -1100,7 +1233,7 @@ def _has_zero_key_window(lane: str, detail: str, windows: Dict[str, Optional[Any
     cm = windows.get("cursor_models")
     if cm is None:
         cm = _parse_cursor_models_pct(detail)
-    return cm == 0
+    return _is_finite_num(cm) and cm == 0
 
 
 def _norm_agy_win_name(win: str) -> str:
@@ -1144,17 +1277,27 @@ def _configured_window_ok(
 ) -> bool:
     key = _std_window_key(req)
     if key:
-        return windows.get(key) is not None and (key in probed_keys or not _has_unparsable_window_segment(detail, key))
+        val = windows.get(key)
+        return (
+            _is_finite_num(val) and val > 0
+            and (key in probed_keys or not _has_unparsable_window_segment(detail, key))
+        )
+    if req in _EXTRA_SEGMENT_WINDOWS:
+        val = windows.get(req)
+        return (
+            _is_finite_num(val) and val > 0
+            and not _has_unparsable_window_segment(detail, req)
+        )
     if req == "cursor_models":
         cursor = windows.get("cursor_models")
         cursor = _parse_cursor_models_pct(detail) if cursor is None else cursor
-        return cursor is not None and cursor > 0
+        return _is_finite_num(cursor) and cursor > 0
     if req == "balance":
         balance = _parse_balance_value(detail)
-        return balance is not None and balance > 0
+        return _is_finite_num(balance) and balance > 0
     if req in KNOWN_AGY_GROUP_WINDOWS:
         pct = _parse_agy_named_window_pct(detail, req)
-        return pct is not None and pct > 0
+        return _is_finite_num(pct) and pct > 0
     return False
 
 
@@ -1249,13 +1392,23 @@ def parse_capacity_summary(
     return accounts
 
 
-def _channel_meta_row(lane: str, family: str, group: str, paid: bool, readings_map: Any) -> Dict[str, Any]:
+def _channel_meta_row(
+    lane: str,
+    family: str,
+    group: str,
+    paid: bool,
+    readings_map: Any,
+    *,
+    required_windows: Optional[Tuple[str, ...]] = None,
+) -> Dict[str, Any]:
+    if required_windows is None:
+        required_windows = _parse_lane_required_windows(lane, paid, readings_map)
     return {
         "lane": lane,
         "family": family,
         "group": group,
         "paid": paid,
-        "required_windows": _parse_lane_required_windows(lane, paid, readings_map),
+        "required_windows": required_windows,
     }
 
 
@@ -1264,10 +1417,25 @@ def _resolve_channel_meta(
     readings_map: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     rmap = readings_map or {}
+    rmap_valid = isinstance(readings_map, dict) and bool(readings_map.get("valid"))
     providers = _as_dict(rmap, "providers")
     if raw_channel in providers:
         spec = providers[raw_channel]
-        return _channel_meta_row(spec["lane"], spec["family"], spec["group"], spec["paid"], rmap)
+        lane = spec["lane"]
+        paid = False if lane in SUBSCRIPTION_LANES else spec["paid"]
+        req: Optional[Tuple[str, ...]] = None
+        if rmap_valid and "required_windows" in spec:
+            req = _window_tuple(spec["required_windows"])
+        if req is None and rmap_valid:
+            lanes_cfg = _as_dict(rmap, "lanes")
+            lcfg = lanes_cfg.get(lane) if isinstance(lanes_cfg.get(lane), dict) else {}
+            if "required_windows" in lcfg:
+                req = _window_tuple(lcfg["required_windows"])
+        if req is None:
+            req = ("balance",) if paid else ()
+        return _channel_meta_row(
+            lane, spec["family"], spec["group"], paid, rmap, required_windows=req,
+        )
     if raw_channel not in SUPPORTED_LANE_SET:
         return None
     lanes_cfg = _as_dict(rmap, "lanes")
@@ -1618,6 +1786,10 @@ def _capacity_lane_row(
             windows["7d"] = probed_7d
             probed_keys = frozenset({"7d"})
     req_windows = meta["required_windows"]
+    for extra_key in _EXTRA_SEGMENT_WINDOWS:
+        parsed_extra = _parse_window_segment_pct(detail, extra_key)
+        if parsed_extra is not None:
+            windows[extra_key] = parsed_extra
     if "cursor_models" in req_windows:
         cursor_models = _parse_cursor_models_pct(detail)
         if cursor_models is not None:
@@ -1625,7 +1797,7 @@ def _capacity_lane_row(
     if (lane in SUBSCRIPTION_LANES or not paid) and "balance" in req_windows:
         req_windows = ()
     balance = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
-    zero = _has_zero_key_window(lane, detail, windows) or (balance is not None and balance <= 0)
+    zero = _has_zero_key_window(lane, detail, windows, req_windows=req_windows) or (balance is not None and balance <= 0)
     if paid and "balance" in req_windows:
         _apply_paid_balance_window(windows, req_windows, balance)
     eff_status = (
@@ -2095,7 +2267,12 @@ def _build_key_allow(
 
 _GATEWAY_WINDOW_KEYS = {
     "5h": "5h", "5 hour": "5h", "5 hours": "5h", "7d": "7d", "7 day": "7d", "7 days": "7d", "weekly": "7d",
-    "30d": "30d", "30 days": "30d", "cursor_models": "cursor_models", "cursor models": "cursor_models", "balance": "balance",
+    "30d": "30d", "30 day": "30d", "30 days": "30d",
+    "cursor_models": "cursor_models", "cursor models": "cursor_models",
+    "total_credits": "total_credits", "total credits": "total_credits",
+    "credits": "credits",
+    "extra_credits": "extra_credits", "extra credits": "extra_credits",
+    "balance": "balance",
 }
 
 
@@ -2228,21 +2405,22 @@ def _accounts_from_gateway_snapshot(
 
     sources = snap.get("sources") if isinstance(snap, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
-    grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    grouped: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     read_times: List[datetime] = []
     fresh_times: List[datetime] = []
     if isinstance(rows, list) and (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
         for row in rows:
             if not isinstance(row, dict) or row.get("source") != "measured":
                 continue
-            meta = _resolve_channel_meta(str(row.get("channel") or ""), readings_map)
+            raw_channel = str(row.get("channel") or "")
+            meta = _resolve_channel_meta(raw_channel, readings_map)
             account = None if meta is None else _normalize_account_handle(str(row.get("account") or ""))
             if meta is None or account is None:
                 continue
             read_at = gateway_snapshot.parse_time(row.get("read_at"))
             key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
             group = gname or meta["group"]
-            bucket = grouped.setdefault((meta["lane"], account, group), {
+            bucket = grouped.setdefault((meta["lane"], account, group, raw_channel), {
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False, "times": [],
                 "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
             })
@@ -2266,10 +2444,22 @@ def _accounts_from_gateway_snapshot(
             _note_read(bucket["reads"], key, read_at)
     accounts: List[Dict[str, Any]] = []
     stale: List[Dict[str, Any]] = []
-    for (lane, account, group), bucket in grouped.items():
+    for (lane, account, group, _channel), bucket in grouped.items():
         windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
         req_ok = bool(req)
-        nonpositive = bucket["held"] or any(value == 0 for value in windows.values())
+        req_keys: List[str] = []
+        for name in req:
+            wkey, _gname = _gateway_key(name, group)
+            if wkey is not None:
+                req_keys.append(wkey)
+        nonpositive = (
+            bucket["held"]
+            or any(
+                key != "extra_credits" and _is_finite_num(value) and value == 0
+                for key, value in windows.items()
+            )
+            or _extra_credits_zero_exhausts(windows, req_keys)
+        )
         for name in req:
             wkey, _gname = _gateway_key(name, group)
             val = None if wkey is None else windows.get(wkey)
@@ -2284,9 +2474,10 @@ def _accounts_from_gateway_snapshot(
         if bucket.get("negative_balance"):
             # A finite negative paid balance is a known fact: the row is exhausted and never routable.
             state, windows = "exhausted", {}
+        paid = False if lane in SUBSCRIPTION_LANES else bucket["meta"]["paid"]
         built = _make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
-            paid=bucket["meta"]["paid"], windows=windows,
+            paid=paid, windows=windows,
             reset_at=_iso_utc(min(bucket["resets"])) if bucket["resets"] else None,
         )
         if state != "enough":
