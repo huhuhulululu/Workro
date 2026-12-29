@@ -369,6 +369,23 @@ class DeepSeekDualProviderReadingsTests(unittest.TestCase):
         expired = self._gateway_account(rmap, [("Credits", 80), ("Extra credits", 0)], until="2026-12-28T00:00:00Z")
         self.assertEqual(expired["state"], "exhausted")
 
+    def test_credits_only_subscription_routes_without_time_window_placeholders(self):
+        rmap = _dual_provider_readings_map()
+        del rmap["providers"]["provider-alpha"]
+        rmap["providers"]["provider-beta"]["required_windows"] = ["credits"]
+        for row in self._credit_rows(rmap, [("Credits", 80), ("Extra credits", 0)]):
+            with self.subTest(account=row["account"]):
+                cfg, snap = _deepseek_env(acct_name=row["account"], readings_map=rmap)
+                snap["accounts"] = [row]
+                routing = cfg["routing"]
+                routing["account_windows"] = _load_public_routing()["account_windows"]
+                routing["account_windows"]["subscription"] = {
+                    "required": ["credits"], "optional": ["extra_credits"],
+                }
+                self.assertEqual(route._remaining_window(row, routing, rmap), 80, row)
+                self.assertEqual(route.route(_impl_node(), cfg, snap, NOW_ISO)["account"], row["account"])
+                self.assertEqual(row["windows"], {"credits": 80, "extra_credits": 0})
+
     def test_null_duplicate_row_of_required_window_by_lane_and_window(self) -> None:
         cases = (
             ("grok", ["5h", "7d"], [("5h", 80), ("5h", None), ("7d", 70)], "enough"),
@@ -403,7 +420,7 @@ class DeepSeekDualProviderReadingsTests(unittest.TestCase):
                 with self.subTest(key=key, account=row["account"]):
                     self.assertEqual(row["state"], "exhausted", row)
         rmap["providers"]["provider-beta"]["required_windows"] = ["credits"]
-        for bad in (-1, "NaN", "bad"):
+        for bad in (-1, -0.004, "NaN", "bad"):
             for row in self._credit_rows(rmap, [("Credits", 80), ("Extra credits", bad)]):
                 with self.subTest(bad=bad, account=row["account"]):
                     cfg, snap = _deepseek_env(acct_name=row["account"], readings_map=rmap)

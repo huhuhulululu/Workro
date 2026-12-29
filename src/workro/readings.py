@@ -1141,6 +1141,10 @@ def _merge_segment_windows(
 ) -> bool:
     """Merge minima and flag invalid observations even when a duplicate parsed successfully."""
     required = {_std_window_key(req) or req for req in req_windows}
+    if lane == "deepseek" or not required.isdisjoint(_EXTRA_SEGMENT_WINDOWS):
+        for key in ("5h", "7d"):
+            if key not in required and windows.get(key) is None:
+                windows.pop(key, None)
     invalid = False
     for segment in detail.split("·"):
         segment = segment.strip()
@@ -2441,6 +2445,11 @@ def _accounts_from_gateway_snapshot(
                 bucket["times"].append(read_at)
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
                 bucket["blocked"] = True
+            # norm_quota can round a small negative percentage to -0.0.
+            if (key == "extra_credits" and key not in bucket["required"]
+                    and row.get("remaining") == 0 and math.copysign(1, row["remaining"]) < 0):
+                bucket["blocked"] = True
+                continue
             # norm_quota also marks a zero window held. Evaluate that case against
             # the primary credits after all windows have been collected.
             zero_extra = (key == "extra_credits" and row.get("kind") == "subscription"
