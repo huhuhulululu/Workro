@@ -2125,21 +2125,77 @@ def _extract_pytest_targets(args: Sequence[str]) -> List[str]:
     return targets
 
 
-def _unittest_target_candidates(target: str) -> List[str]:
+def _module_top_level_names(source: str) -> Optional[Set[str]]:
+    """Names bound at module level, read with ast only; None means "cannot tell"."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return set()
+    names: Set[str] = set()
+
+    def _bind(node: ast.AST) -> None:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name):
+                names.add(sub.id)
+
+    def _walk(body: Sequence[ast.stmt]) -> bool:
+        for node in body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _bind(tgt)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                _bind(node.target)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name == "*":
+                        return False
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+            else:
+                for field in ("body", "orelse", "finalbody"):
+                    if not _walk(getattr(node, field, None) or ()):
+                        return False
+                for handler in getattr(node, "handlers", None) or ():
+                    if not _walk(handler.body):
+                        return False
+        return True
+
+    return names if _walk(tree.body) else None
+
+
+def _unittest_target_resolves(target: str, root: Path, combined_allowed: Sequence[str]) -> bool:
+    """True when a unittest target maps to a module file, a package, or a name in a package.
+
+    Every dotted prefix is tried as ``<prefix>.py`` and ``<prefix>/__init__.py`` under the
+    root and under ``src/``.  A package ``__init__.py`` that already exists accepts a
+    remaining ``Case`` / ``Case.test_x`` tail only when it binds that name at module level
+    (read with ``ast``, never imported), so ``tests.test_missing`` is still refused when
+    only ``tests/__init__.py`` exists.
+    """
+    from workro.accept import path_within_owned_files
+
     if target.endswith(".py") or "/" in target or "\\" in target:
-        return [target]
+        return _candidate_exists_or_allowed([target], root, combined_allowed)
     parts = [seg for seg in target.split(".") if seg]
-    if not parts:
-        return []
-    candidates: List[str] = []
-    full = "/".join(parts)
-    candidates.append(f"{full}/__init__.py")
-    candidates.append(f"src/{full}/__init__.py")
     for end in range(len(parts), 0, -1):
         prefix = "/".join(parts[:end])
-        candidates.append(f"{prefix}.py")
-        candidates.append(f"src/{prefix}.py")
-    return candidates
+        if _candidate_exists_or_allowed([f"{prefix}.py", f"src/{prefix}.py"], root, combined_allowed):
+            return True
+        for init in (f"{prefix}/__init__.py", f"src/{prefix}/__init__.py"):
+            if not _candidate_exists_or_allowed([init], root, combined_allowed):
+                continue
+            if end == len(parts) or not _candidate_exists_or_allowed([init], root, ()):
+                return True
+            if combined_allowed and path_within_owned_files(init, combined_allowed):
+                return True  # also owned by this task or a predecessor: the writer may add it
+            try:
+                bound = _module_top_level_names((root / init).read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if bound is None or parts[end] in bound:
+                return True
+    return False
 
 
 def validate_verify_commands_for_checkout(
@@ -2189,8 +2245,7 @@ def validate_verify_commands_for_checkout(
                     continue
                 if target == "unittest":
                     for ut_target in _extract_unittest_targets(rest):
-                        candidates = _unittest_target_candidates(ut_target)
-                        if not _candidate_exists_or_allowed(candidates, root, combined_allowed, allow_dir=False):
+                        if not _unittest_target_resolves(ut_target, root, combined_allowed):
                             _raise_missing(pos, ut_target)
                 else:
                     for pt_target in _extract_pytest_targets(rest):

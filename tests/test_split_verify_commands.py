@@ -454,6 +454,36 @@ class SplitVerifyCommandsTests(unittest.TestCase):
             )
         self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
 
+    def test_gate_a_unittest_class_or_method_inside_package_init(self) -> None:
+        (self.checkout / "src").mkdir()
+        (self.checkout / "tests" / "pkg").mkdir(parents=True)
+        (self.checkout / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.checkout / "tests" / "pkg" / "__init__.py").write_text(
+            "import unittest\n\n\nclass Case(unittest.TestCase):\n    def test_a(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        (self.checkout / "src" / "lib").mkdir()
+        (self.checkout / "src" / "lib" / "__init__.py").write_text("class SrcCase:\n    pass\n", encoding="utf-8")
+
+        def check(cmd: str, **kw) -> None:
+            plan_check.validate_verify_commands_for_checkout("task-init", [cmd], checkout=self.checkout, **kw)
+
+        for target in ("tests.pkg", "tests.pkg.Case", "tests.pkg.Case.test_a", "lib.SrcCase"):
+            with self.subTest(accepted=target):
+                check(f"PYTHONPATH=src python3 -B -m unittest {target}")
+        # A package __init__.py owned by the task (or a predecessor) but not yet written.
+        check("PYTHONPATH=src python3 -m unittest tests.newpkg.Case.test_a", allowed_files=["tests/newpkg/__init__.py"])
+        check("PYTHONPATH=src python3 -m unittest tests.newpkg.Case", predecessor_allowed_files=["tests/newpkg/__init__.py"])
+        # An existing __init__.py the task owns may gain the name.
+        check("PYTHONPATH=src python3 -m unittest tests.pkg.Later", allowed_files=["tests/pkg/__init__.py"])
+        # An existing package does not hide a missing module or an unbound name.
+        for target in ("tests.test_missing", "tests.pkg.Absent", "tests.pkg.Absent.test_a", "tests.nopkg.Case"):
+            with self.subTest(refused=target):
+                with self.assertRaises(ValueError) as ctx:
+                    check(f"PYTHONPATH=src python3 -B -m unittest {target}")
+                self.assertEqual(getattr(ctx.exception, "code", None), "verify_target_missing")
+                self.assertIn(repr(target), str(ctx.exception))
+
     def test_emit_strict_verify_and_preflight_checkout_opt_in_without_size_cap(self) -> None:
         (self.checkout / "src" / "pkg").mkdir(parents=True)
         (self.checkout / "tests").mkdir()
