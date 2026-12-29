@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: c575ff56c0f283968827934d
+SHA: 5d6a680cb9314c375744e1f531c73f26e170606f
+NOTE: Task text and original goal match; no added, omitted, or altered requirement.
+NOTE: Revision stays within the 17 allowed files and implements Stage 2B group-handle pass-through, identity isolation, DeepSeek four-way binding, and VM lane/agent settlement including inflight-cap closure.
+NOTE: Diff is about 1942 insertions versus the stated size of about 620 lines including tests; this is a planning estimate, not a hard cap.
+NOTE: dispatch.py _matches_sub_lane_agent repeats the same non-VM resolved_lane check twice; behavior is unchanged.
+NOTE: dispatch_node keeps a TypeError fallback that retries validate_dispatch without target_placement; this revision's validate_dispatch accepts target_placement, so the fallback is unused.
+NOTE: _non_paid_launch_error adds a Codex three-segment shortcut inside the DeepSeek branch; DeepSeek lanes use agent vm/grok, and validate_dispatch still requires a group launch_model for DeepSeek.
+Verify: tests.test_deepseek_stage2_vm_free tests.test_vm_writer_identity tests.test_s9_vm_writer_shared tests.test_m2_validate_vm_free: 81 tests OK.
+Verify: tests.test_config_boundary tests.test_route tests.test_dispatch_placement_cap tests.test_s9_bob_dispatch_wire tests.test_launch_model tests.test_vm_adapter: 285 tests OK.
+Verify: tests.test_doctor tests.test_cli tests.test_s9_doctor_paid_config tests.test_s9_capacity_script_config tests.test_m2_vm_free_breaker tests.test_m2_route_vm_free_accept tests.test_s9_last_resort_two_seat: 228 tests OK.
+Verify: python3 -B scripts/leak_scan.py: exit 0.
