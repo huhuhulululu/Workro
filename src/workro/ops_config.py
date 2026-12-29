@@ -534,40 +534,14 @@ def load_capacity_config(
 # ---------------------------------------------------------------------------
 
 ALLOWED_LIVE_BOARD_KEYS: FrozenSet[str] = frozenset({
-    "version",
-    "host_label",
-    "bind_host",
-    "port",
-    "state_dir",
-    "launchd_label",
-    "workro_bin",
-    "orca_cmd",
-    "local_bots",
-    "remote_bots",
-    "bot_repo_map",
-    "plane_labels",
-    "allowed_hosts",
-    "allowed_host_suffixes",
-    "cache_ttl_s",
-    "collection_budget_s",
+    "version", "host_label", "bind_host", "port", "state_dir", "launchd_label", "workro_bin",
+    "orca_cmd", "local_bots", "remote_bots", "bot_repo_map", "plane_labels", "allowed_hosts",
+    "allowed_host_suffixes", "cache_ttl_s", "collection_budget_s",
 })
-
 ALLOWED_REMOTE_BOT_KEYS: FrozenSet[str] = frozenset({"bot", "environment"})
+CANONICAL_PLANE_IDS = ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "remote-a", "vm_free", "vm_pro")
 
-CANONICAL_PLANE_IDS: Tuple[str, ...] = (
-    "local",
-    "claude_cloud",
-    "cursor_cloud",
-    "agy_cloud",
-    "remote-a",
-    "vm_free",
-    "vm_pro",
-)
-
-_LOOPBACK_V4 = ".".join(("127", "0", "0", "1"))
-_LOOPBACK_V6 = "::1"
-_LOOPBACK_NAME = "localhost"
-_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({_LOOPBACK_V4, _LOOPBACK_V6, _LOOPBACK_NAME})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _MAX_LABEL_CHARS = 64
 _MAX_HOST_CHARS = 253
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -576,9 +550,17 @@ _DNS_SUFFIX_RE = re.compile(r"^" + _DNS_LABEL + r"(?:\." + _DNS_LABEL + r")+$")
 _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
+def _live_board_text(value: Any, *, filename: str, field: str) -> str:
+    text = _check_clean_string(value, filename=filename, field=field)
+    # Reject C1 controls and lone JSON surrogates before filesystem or UTF-8 encoding.
+    if re.search(r"[\x80-\x9f\ud800-\udfff]", text):
+        raise OpsConfigError("control_char_rejected", filename=filename, field=field)
+    return text
+
+
 def _live_board_display(value: Any, *, filename: str, field: str) -> str:
     """Display text: 1..64 chars, Unicode allowed, no control chars, padding, or shell metacharacters."""
-    text = _check_clean_string(value, filename=filename, field=field)
+    text = _live_board_text(value, filename=filename, field=field)
     if len(text) > _MAX_LABEL_CHARS:
         raise OpsConfigError("too_long", filename=filename, field=field)
     if has_shell_meta(text):
@@ -603,7 +585,7 @@ def _live_board_alias(value: Any, *, filename: str, field: str, reason: str) -> 
 
 
 def _live_board_command(value: Any, *, check_exec: bool, filename: str, field: str) -> str:
-    cmd = _check_clean_string(value, filename=filename, field=field)
+    cmd = _live_board_text(value, filename=filename, field=field)
     if has_shell_meta(cmd) or not keyallow._is_strict_command(cmd):
         raise OpsConfigError("forbidden_or_invalid_command", filename=filename, field=field)
     if check_exec:
@@ -699,7 +681,7 @@ def validate_live_board_config(
     bind_raw = doc["bind_host"]
     if type(bind_raw) is not str:
         raise OpsConfigError("expected_string", filename=filename, field="bind_host")
-    bind_host = _LOOPBACK_NAME if bind_raw.lower() == _LOOPBACK_NAME else bind_raw
+    bind_host = bind_raw.lower()
     if bind_host not in _LOOPBACK_HOSTS:
         raise OpsConfigError("bind_host_not_loopback", filename=filename, field="bind_host")
 
@@ -709,7 +691,7 @@ def validate_live_board_config(
     if not (1 <= port <= 65535):
         raise OpsConfigError("out_of_range", filename=filename, field="port")
 
-    state_dir = _check_clean_string(doc["state_dir"], filename=filename, field="state_dir")
+    state_dir = _live_board_text(doc["state_dir"], filename=filename, field="state_dir")
     _check_no_symlink_ancestors_and_target(state_dir, filename=filename, field="state_dir", require_dir_if_exists=True)
 
     launchd_label = _live_board_alias(

@@ -12,16 +12,17 @@ Reads never write to disk. A failed check leaves the live file untouched.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import selectors
-import shutil
 import signal
 import stat
 import subprocess
@@ -31,46 +32,30 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
+# Stage 2a uses the bundled engine. Only the isolated preflight loads operator-selected code.
+_RELEASE_ROOT = Path(__file__).resolve().parents[2]
+if str(_RELEASE_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_RELEASE_ROOT / "src"))
+
+from workro import route, schema
+
 TARGET_FILES: Dict[str, str] = {"routing": "routing.json", "lanes": "lanes.json"}
 
 ALLOWED_ROUTING_TOP_KEYS: FrozenSet[str] = frozenset({
-    "ratings",
-    "groups",
-    "group_members",
-    "paid_accounts",
-    "account_windows",
-    "group_sources",
-    "disabled_models",
-    "agent_placement_bans",
-    "tier_table",
-    "paid_allow",
-    "model_family",
-    "shadow_routing",
-    "native_cloud_local_ban",
-    "state_machine_paths",
-    "model_tiers",
+    "ratings", "groups", "group_members", "paid_accounts", "account_windows", "group_sources",
+    "disabled_models", "agent_placement_bans", "tier_table", "paid_allow", "model_family",
+    "shadow_routing", "native_cloud_local_ban", "state_machine_paths", "model_tiers",
 })
-REQUIRED_ROUTING_TOP_KEYS: FrozenSet[str] = frozenset({"ratings", "groups", "group_members"})
-ALLOWED_LANES_TOP_KEYS: FrozenSet[str] = frozenset({"stages", "lanes"})
 
-CORE_DISABLED_MODELS: Tuple[str, ...] = ("auto", "fast", "default", "inherit")
-IMMUTABLE_RATING_FIELDS: Tuple[str, ...] = ("id", "source", "task_type", "agent", "family", "group", "model")
-REQUIRED_TASK_TYPES: Tuple[str, ...] = ("implement", "review", "diagnose")
-LANE_STATUSES: FrozenSet[str] = frozenset({"live", "stopped", "entry_present_unprobed", "forbidden"})
-LANE_CONTRACT_TEXT_FIELDS: Tuple[str, ...] = ("entry", "submit_point", "probe")
+CORE_DISABLED_MODELS = ("auto", "fast", "default", "inherit")
+IMMUTABLE_RATING_FIELDS = ("id", "source", "task_type", "agent", "family", "group", "model")
+REQUIRED_TASK_TYPES = ("implement", "review", "diagnose")
+LANE_CONTRACT_TEXT_FIELDS = ("entry", "submit_point", "probe")
 
-# Only these files are copied into the staged directory. Credentials and .env files never are.
-STAGE_COPY_ALLOWLIST: Tuple[str, ...] = (
-    "routing.json",
-    "lanes.json",
-    "limits.json",
-    "readings-map.json",
-    "keyallow-map.json",
-    "local-exec.json",
-    "repo-policy.json",
-    "deploy.json",
-    "capacity.json",
-    "live-board.json",
+# No directory globbing: credentials and .env files must never reach the stage.
+STAGE_COPY_ALLOWLIST = (
+    "routing.json", "lanes.json", "limits.json", "readings-map.json", "keyallow-map.json",
+    "local-exec.json", "repo-policy.json", "deploy.json", "capacity.json", "live-board.json",
 )
 
 MAX_BACKUPS = 20
@@ -89,10 +74,13 @@ _CHILD_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
 _PREFLIGHT_SCRIPT = r"""
 import json, sys
+from pathlib import Path
 src, cfg, catalog = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, src)
 try:
     from workro import route
+    if Path(route.__file__).resolve() != (Path(src) / "workro" / "route.py").resolve():
+        sys.exit(3)
 except BaseException:
     sys.exit(3)
 try:
@@ -131,16 +119,21 @@ def _rejected(code: str, message: str, details: Optional[Dict[str, Any]] = None)
 
 
 def _unique_object(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise RoutingConfigError(400, "duplicate_json_key", "JSON object repeats a key")
-        out[key] = value
-    return out
+    try:
+        return schema.unique_object(pairs)
+    except ValueError:
+        raise _bad_request("duplicate_json_key", "JSON object repeats a key") from None
 
 
 def _reject_constant(_name: str) -> Any:
     raise RoutingConfigError(400, "non_finite_number", "JSON contains NaN or Infinity")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_constant(token)
+    return value
 
 
 def strict_json_loads(raw: Union[str, bytes, bytearray], *, require_object: bool = True) -> Any:
@@ -157,9 +150,8 @@ def strict_json_loads(raw: Union[str, bytes, bytearray], *, require_object: bool
     if len(text) > MAX_CONFIG_BYTES:
         raise RoutingConfigError(413, "payload_too_large", "payload exceeds the size limit")
     try:
-        doc = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-    except RoutingConfigError:
-        raise
+        doc = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+                         parse_float=_finite_float)
     except (ValueError, RecursionError):
         raise _bad_request("invalid_json", "payload is not valid JSON") from None
     if require_object and type(doc) is not dict:
@@ -170,9 +162,12 @@ def strict_json_loads(raw: Union[str, bytes, bytearray], *, require_object: bool
 def _serialize(doc: Dict[str, Any]) -> bytes:
     try:
         text = json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False)
+        data = (text + "\n").encode("utf-8")
     except (TypeError, ValueError, RecursionError):
         raise _bad_request("invalid_json", "document cannot be written as strict JSON") from None
-    return (text + "\n").encode("utf-8")
+    if len(data) > MAX_CONFIG_BYTES:
+        raise RoutingConfigError(413, "payload_too_large", "formatted document exceeds the size limit")
+    return data
 
 
 def _sha256(data: bytes) -> str:
@@ -182,10 +177,6 @@ def _sha256(data: bytes) -> str:
 # ---------------------------------------------------------------------------
 # Source discovery
 # ---------------------------------------------------------------------------
-
-def _release_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
 
 def _bin_roots(workro_bin: Optional[Union[str, Path]]) -> List[Path]:
     if not workro_bin:
@@ -218,7 +209,7 @@ def discover_workro_src(
     raw = environ.get("WORKRO_SRC")
     if isinstance(raw, str) and raw.strip():
         return Path(raw.strip())
-    for root in [_release_root()] + _bin_roots(workro_bin):
+    for root in [_RELEASE_ROOT] + _bin_roots(workro_bin):
         if _has_route(root / "src"):
             return root / "src"
     return None
@@ -236,7 +227,7 @@ def discover_catalog_file(
     raw = environ.get("WORKRO_CATALOG_FILE")
     if isinstance(raw, str) and raw.strip():
         return Path(raw.strip())
-    for root in [_release_root()] + _bin_roots(workro_bin):
+    for root in [_RELEASE_ROOT] + _bin_roots(workro_bin):
         candidate = root / "catalog" / "model-info.json"
         if candidate.is_file():
             return candidate
@@ -247,90 +238,22 @@ def discover_catalog_file(
 # Built-in checks (Stage 2a)
 # ---------------------------------------------------------------------------
 
-def _text(value: Any) -> bool:
-    return type(value) is str and bool(value) and value == value.strip()
-
-
-def _norm(value: Any) -> Optional[str]:
-    return value.strip() if type(value) is str and value.strip() else None
-
-
-def _disabled_set(routing: Mapping[str, Any]) -> FrozenSet[str]:
-    out = set()
-    for item in routing.get("disabled_models") or ():
-        if isinstance(item, dict) and _norm(item.get("model")):
-            out.add(item["model"].strip().lower())
-    return frozenset(out)
-
-
 def _check_routing_shape(doc: Dict[str, Any]) -> None:
-    unknown = set(doc) - ALLOWED_ROUTING_TOP_KEYS
-    if unknown:
+    if set(doc) - ALLOWED_ROUTING_TOP_KEYS:
         raise _rejected("unknown_routing_key", "routing.json has a top-level key that is not allowed")
-    if REQUIRED_ROUTING_TOP_KEYS - set(doc):
-        raise _rejected("schema_invalid", "routing.json is missing a required top-level key")
-    ratings = doc["ratings"]
-    if type(ratings) is not list or type(doc["groups"]) is not dict or type(doc["group_members"]) is not dict:
-        raise _rejected("schema_invalid", "routing.json ratings, groups, or group_members has the wrong type")
-    seen = set()
-    for rating in ratings:
-        if type(rating) is not dict or not all(_text(rating.get(name)) for name in IMMUTABLE_RATING_FIELDS):
-            raise _rejected("schema_invalid", "a rating is missing a required text field")
-        priority = rating.get("priority")
-        if type(priority) is not int or priority < 0 or "effort" not in rating:
-            raise _rejected("schema_invalid", "a rating has an invalid priority or no effort")
-        if "launch_model" in rating and not _text(rating["launch_model"]):
-            raise _rejected("schema_invalid", "a rating launch_model is not clean text")
-        if rating["id"] in seen:
-            raise _rejected("schema_invalid", "two ratings share one id")
-        seen.add(rating["id"])
-    disabled = doc.get("disabled_models", [])
-    if type(disabled) is not list or any(
-        type(item) is not dict or set(item) != {"model", "source"}
-        or not _text(item["model"]) or not _text(item["source"])
-        for item in disabled
-    ):
-        raise _rejected("schema_invalid", "disabled_models must list {model, source} objects")
-    for name in ("agent_placement_bans", "tier_table", "paid_allow", "model_family", "state_machine_paths"):
-        if name in doc and type(doc[name]) is not list:
-            raise _rejected("schema_invalid", "a routing.json list field has the wrong type")
-    for name in ("paid_accounts", "account_windows", "group_sources", "native_cloud_local_ban", "model_tiers"):
-        if name in doc and type(doc[name]) is not dict:
-            raise _rejected("schema_invalid", "a routing.json object field has the wrong type")
-
-
-def _check_lanes_shape(doc: Dict[str, Any]) -> None:
-    if set(doc) != ALLOWED_LANES_TOP_KEYS:
-        raise _rejected("schema_invalid", "lanes.json must hold exactly stages and lanes")
-    stages, lanes = doc["stages"], doc["lanes"]
-    if type(stages) is not list or not stages or type(lanes) is not list or not lanes:
-        raise _rejected("schema_invalid", "lanes.json stages and lanes must be non-empty lists")
-    if any(type(stage) is not dict or not _text(stage.get("name")) for stage in stages):
-        raise _rejected("schema_invalid", "a stage has no name")
-    seen = set()
-    for lane in lanes:
-        if (type(lane) is not dict or not all(_text(lane.get(name)) for name in ("id", "agent", "placement"))
-                or lane.get("status") not in LANE_STATUSES):
-            raise _rejected("schema_invalid", "a lane is missing id, agent, placement, or a known status")
-        if "paused" in lane and type(lane["paused"]) is not bool:
-            raise _rejected("schema_invalid", "a lane paused flag is not a boolean")
-        if lane["id"] in seen:
-            raise _rejected("schema_invalid", "two lanes share one id")
-        seen.add(lane["id"])
+    _, ban_error = route.parse_native_cloud_local_ban(doc)
+    if ban_error:
+        raise _rejected("preflight_rejected", "invalid local placement ban", {"reason": ban_error})
+    if not schema.validate(doc, route._EXTENDED_ROUTING) or route._seen_duplicate(doc["ratings"], "id"):
+        raise _rejected("schema_invalid", "routing.json does not match the routing schema")
 
 
 def _lane_has_contract(lane: Mapping[str, Any]) -> bool:
-    codes = lane.get("reject_codes")
-    return (all(_norm(lane.get(name)) is not None for name in LANE_CONTRACT_TEXT_FIELDS)
-            and type(codes) is list and bool(codes))
+    return (all(schema.validate(lane.get(name), schema.TEXT) for name in LANE_CONTRACT_TEXT_FIELDS)
+            and schema.validate(lane.get("reject_codes"), schema.REJECT_CODES))
 
 
-def _lane_active(lane: Mapping[str, Any]) -> bool:
-    return lane.get("status") == "live" and lane.get("paused") is not True
-
-
-def _check_routing_rules(routing: Dict[str, Any]) -> None:
-    disabled = _disabled_set(routing)
+def _check_routing_rules(routing: dict, lanes: dict, disabled: FrozenSet[str]) -> None:
     if any(model not in disabled for model in CORE_DISABLED_MODELS):
         raise _rejected("core_disabled_model_locked", "auto, fast, default, and inherit must stay disabled")
     hits = []
@@ -339,8 +262,8 @@ def _check_routing_rules(routing: Dict[str, Any]) -> None:
         if launch is None or rating["model"].lower() in disabled:
             continue
         names = {launch.lower()}
-        parts = launch.split("/")
-        if len(parts) == 3:
+        parts = route.parse_qualified_launch_model(launch)
+        if parts is not None:
             names.add(parts[2].lower())
         if names & disabled:
             hits.append(rating["id"])
@@ -351,18 +274,21 @@ def _check_routing_rules(routing: Dict[str, Any]) -> None:
             {"ratings": hits},
         )
 
+    invalid, unqualified = route._partition_launch_models(routing, lanes)
+    if invalid or unqualified:
+        reason = "invalid_launch_model" if invalid else "launch_model_unqualified"
+        raise _rejected("preflight_rejected", "invalid launch model", {"reason": reason})
 
-def _check_coverage(routing: Mapping[str, Any], lanes: Mapping[str, Any]) -> None:
-    disabled = _disabled_set(routing)
-    live_agents = {lane["agent"] for lane in lanes["lanes"] if lane.get("status") == "live"}
-    missing = [
-        task_type for task_type in REQUIRED_TASK_TYPES
-        if not any(
-            rating["task_type"] == task_type and rating["model"].lower() not in disabled
-            and rating["agent"] in live_agents
-            for rating in routing["ratings"]
-        )
-    ]
+
+def _check_coverage(routing: dict, lanes: dict, disabled: FrozenSet[str]) -> None:
+    now = datetime.now(timezone.utc)
+    live_agents = {lane["agent"] for lane in lanes["lanes"]
+                   if lane["status"] == "live" and not route._lane_paused(lane, now)}
+    if not live_agents:
+        raise _rejected("last_live_lane", "the last active live lane cannot be stopped")
+    covered = {rating["task_type"] for rating in routing["ratings"]
+               if rating["agent"] in live_agents and route._normalize_model(rating["model"], disabled)}
+    missing = [task for task in REQUIRED_TASK_TYPES if task not in covered]
     if missing:
         raise _rejected(
             "task_type_coverage",
@@ -372,40 +298,42 @@ def _check_coverage(routing: Mapping[str, Any], lanes: Mapping[str, Any]) -> Non
 
 
 def _check_rating_transition(old: Mapping[str, Any], new: Mapping[str, Any]) -> None:
-    before = {r.get("id"): r for r in old.get("ratings") or () if isinstance(r, dict)}
-    changed = [
-        rating["id"] for rating in new["ratings"]
-        if rating["id"] in before
-        and any(before[rating["id"]].get(name) != rating.get(name) for name in IMMUTABLE_RATING_FIELDS)
-    ]
+    before = _by_id(old, "ratings")
+    after = _by_id(new, "ratings")
+    changed = sorted(key for key in before.keys() | after.keys()
+                     if key not in before or key not in after
+                     or any(before[key].get(k) != after[key].get(k) for k in IMMUTABLE_RATING_FIELDS))
     if changed:
         raise _rejected("immutable_rating_field", "a locked rating field was changed", {"ratings": changed})
 
 
+def _by_id(doc: Mapping[str, Any], field: str) -> Dict[str, dict]:
+    rows = doc.get(field)
+    if type(rows) is not list or not rows or any(
+        type(row) is not dict or type(row.get("id")) is not str for row in rows
+    ):
+        raise _rejected("schema_invalid", "expected records with string ids")
+    return {row["id"]: row for row in rows}
+
+
 def _check_lane_transition(old: Mapping[str, Any], new: Mapping[str, Any]) -> None:
-    before = {l.get("id"): l for l in old.get("lanes") or () if isinstance(l, dict)}
-    for lane in new["lanes"]:
-        prior = before.get(lane["id"])
-        was, now = (prior.get("status") if prior else None), lane["status"]
-        if was == now:
+    # Report locked transitions even if the proposed status also invalidates the contract.
+    before = _by_id(old, "lanes")
+    after = _by_id(new, "lanes")
+    for key in sorted(before.keys() | after.keys()):
+        prior, lane = before.get(key, {}), after.get(key, {})
+        was, now = prior.get("status"), lane.get("status")
+        if was == now == "live" and prior.get("probe") and "probe" not in lane:
+            raise _rejected("lane_contract_missing", "a live lane must keep its contract", {"lane": key})
+        if (was == now and prior.get("paused", False) == lane.get("paused", False)
+                and prior.get("paused_until") == lane.get("paused_until")):
             continue
         if "forbidden" in (was, now):
-            raise _rejected("lane_forbidden_locked", "a forbidden lane cannot be toggled", {"lane": lane["id"]})
+            raise _rejected("lane_forbidden_locked", "a forbidden lane cannot be toggled", {"lane": key})
         if "entry_present_unprobed" in (was, now):
-            raise _rejected("lane_unprobed_locked", "an unprobed lane cannot be toggled", {"lane": lane["id"]})
-        if now == "live" and not _lane_has_contract(lane):
-            raise _rejected("lane_contract_missing", "a lane without a full contract cannot go live", {"lane": lane["id"]})
-    for lane_id, prior in before.items():
-        if prior.get("status") == "forbidden" and all(lane["id"] != lane_id for lane in new["lanes"]):
-            raise _rejected("lane_forbidden_locked", "a forbidden lane cannot be removed", {"lane": lane_id})
-
-
-def _check_live_lane_kept(old: Optional[Mapping[str, Any]], new: Mapping[str, Any]) -> None:
-    if any(_lane_active(lane) for lane in new["lanes"]):
-        return
-    if any(lane.get("status") == "live" and not _lane_has_contract(lane) for lane in new["lanes"]):
-        raise _rejected("lane_contract_missing", "a live lane has no full contract")
-    raise _rejected("last_live_lane", "the last active live lane cannot be stopped")
+            raise _rejected("lane_unprobed_locked", "an unprobed lane cannot be toggled", {"lane": key})
+        if (now == "live" and not _lane_has_contract(lane)) or (prior and not _lane_has_contract(prior)):
+            raise _rejected("lane_contract_missing", "a lane without a full contract cannot be toggled", {"lane": key})
 
 
 def validate_builtin(
@@ -414,22 +342,20 @@ def validate_builtin(
     other: Dict[str, Any],
     previous: Optional[Dict[str, Any]],
 ) -> None:
-    """Stage 2a. ``previous`` is the live document for a save and None for a rollback."""
-    if target == "routing":
-        routing, lanes = candidate, other
-    else:
-        routing, lanes = other, candidate
+    """Validate both staged documents and enforce the same field locks on save and rollback."""
+    routing, lanes = (candidate, other) if target == "routing" else (other, candidate)
     _check_routing_shape(routing)
-    _check_lanes_shape(lanes)
-    if target == "routing":
-        _check_routing_rules(routing)
-        if previous is not None:
-            _check_rating_transition(previous, routing)
-    else:
-        if previous is not None:
-            _check_lane_transition(previous, lanes)
-        _check_live_lane_kept(previous, lanes)
-    _check_coverage(routing, lanes)
+    valid_lanes = route._valid_lanes_config(lanes)
+    if valid_lanes:
+        disabled = route._disabled_model_set(routing)
+        _check_routing_rules(routing, lanes, disabled)
+        _check_coverage(routing, lanes, disabled)
+    if target == "lanes" and previous is not None:
+        _check_lane_transition(previous, lanes)
+    if not valid_lanes:
+        raise _rejected("schema_invalid", "lanes.json does not match the lanes schema")
+    if target == "routing" and previous is not None:
+        _check_rating_transition(previous, routing)
 
 
 # ---------------------------------------------------------------------------
@@ -528,12 +454,10 @@ def _read_private_file(directory: Path, name: str, *, missing_status: int = 404)
             raise _bad_request("file_mode_invalid", f"{name} must have mode 0600")
         if st.st_size > MAX_CONFIG_BYTES:
             raise RoutingConfigError(413, "payload_too_large", f"{name} exceeds the size limit")
-        data = b""
-        while len(data) <= MAX_CONFIG_BYTES:
-            chunk = os.read(fd, 1 << 16)
-            if not chunk:
-                break
-            data += chunk
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(data) > MAX_CONFIG_BYTES:
+            raise RoutingConfigError(413, "payload_too_large", f"{name} exceeds the size limit")
         return data
     except OSError:
         raise RoutingConfigError(500, "config_unreadable", f"{name} cannot be read") from None
@@ -603,7 +527,9 @@ class RoutingConfigStore:
         self.catalog_file = discover_catalog_file(catalog_file, self._env, workro_bin)
         self._on_change = on_change
         self._lock_timeout_s = float(lock_timeout_s)
-        self._doctor_timeout_s = float(doctor_timeout_s)
+        if not math.isfinite(self._lock_timeout_s) or self._lock_timeout_s < 0:
+            raise ValueError("lock_timeout_s must be finite and nonnegative")
+        self._doctor_timeout_s = min(DOCTOR_TIMEOUT_S, float(doctor_timeout_s))
         self._preflight_timeout_s = float(preflight_timeout_s)
         self._clock = clock
         self._python_bin = python_bin or sys.executable or "python3"
@@ -756,29 +682,6 @@ class RoutingConfigStore:
         env["WORKRO_CONFIG_DIR"] = stage_dir
         return env
 
-    def _make_stage_dir(self, target: str, candidate_bytes: bytes) -> str:
-        base = Path(tempfile.gettempdir()).resolve()
-        stage = tempfile.mkdtemp(prefix="routing-stage-", dir=str(base))
-        try:
-            os.chmod(stage, 0o700)
-            if os.path.realpath(stage) != stage:
-                raise _rejected("stage_unavailable", "staging directory is not symlink-free")
-            for name in STAGE_COPY_ALLOWLIST:
-                if name == TARGET_FILES[target]:
-                    data = candidate_bytes
-                else:
-                    try:
-                        data = _read_private_file(self.config_dir, name)
-                    except RoutingConfigError as exc:
-                        if exc.code == "config_missing":
-                            continue
-                        raise
-                _write_private_file(Path(stage) / name, data)
-        except BaseException:
-            shutil.rmtree(stage, ignore_errors=True)
-            raise
-        return stage
-
     def _run_doctor(self, stage_dir: str) -> None:
         if not self.workro_bin:
             raise _rejected("doctor_rejected", "workro doctor is unavailable", {"reason": "workro_bin_unset"})
@@ -805,7 +708,8 @@ class RoutingConfigStore:
         if src is None or catalog is None or not _has_route(src) or not Path(catalog).is_file():
             raise _rejected("preflight_unavailable", "the workro source or catalog cannot be loaded")
         state, returncode, stdout = run_bounded(
-            [self._python_bin, "-I", "-B", "-c", _PREFLIGHT_SCRIPT, str(src), stage_dir, str(catalog)],
+            [self._python_bin, "-I", "-B", "-c", _PREFLIGHT_SCRIPT,
+             str(src.absolute()), stage_dir, str(catalog.absolute())],
             env=self._child_env(stage_dir), cwd=stage_dir, timeout_s=self._preflight_timeout_s,
         )
         if state != "ok" or returncode != 0:
@@ -821,16 +725,30 @@ class RoutingConfigStore:
             raise _rejected("preflight_rejected", "the routing preflight refused this config", {"reason": reason})
 
     def _stage_two(
-        self, target: str, candidate: Dict[str, Any], candidate_bytes: bytes,
-        other: Dict[str, Any], previous: Optional[Dict[str, Any]],
+        self, target: str, candidate: Dict[str, Any], candidate_bytes: bytes, previous: Dict[str, Any],
     ) -> None:
-        validate_builtin(target, candidate, other, previous)
-        stage = self._make_stage_dir(target, candidate_bytes)
-        try:
+        # All three checks must see the same bytes, including the file we are not changing.
+        other = "lanes" if target == "routing" else "routing"
+        other_bytes, other_doc, _, _ = self._read_target(other)
+        snapshot = {TARGET_FILES[target]: candidate_bytes, TARGET_FILES[other]: other_bytes}
+        base = Path(tempfile.gettempdir()).resolve()
+        with tempfile.TemporaryDirectory(prefix="routing-stage-", dir=str(base)) as stage:
+            os.chmod(stage, 0o700)
+            if os.path.realpath(stage) != stage:
+                raise _rejected("stage_unavailable", "staging directory is not symlink-free")
+            validate_builtin(target, candidate, other_doc, previous)
+            for name in STAGE_COPY_ALLOWLIST:
+                data = snapshot.get(name)
+                if data is None:
+                    try:
+                        data = _read_private_file(self.config_dir, name)
+                    except RoutingConfigError as exc:
+                        if exc.code == "config_missing":
+                            continue
+                        raise
+                _write_private_file(Path(stage) / name, data)
             self._run_doctor(stage)
             self._run_preflight(stage)
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
 
     # -- stage 3 ----------------------------------------------------------
 
@@ -852,9 +770,8 @@ class RoutingConfigStore:
 
     def _prune_backups(self, target: str, keep: str) -> List[str]:
         removed = []
-        for name in self.list_backups(target)[MAX_BACKUPS:]:
-            if name == keep:
-                continue
+        older = [name for name in self.list_backups(target) if name != keep]
+        for name in older[MAX_BACKUPS - 1:]:
             try:
                 os.unlink(str(self.config_dir / name))
                 removed.append(name)
@@ -894,17 +811,18 @@ class RoutingConfigStore:
 
     def _apply(
         self, target: str, wanted: Tuple[Optional[str], Optional[str], Optional[int]],
-        build: Callable[[], Tuple[Dict[str, Any], bytes]], *, transition: bool,
+        build: Callable[[], Tuple[Dict[str, Any], bytes]],
     ) -> Dict[str, Any]:
         self._check_dir()
         lock_fd = self._acquire_lock()
         try:
             live_bytes, live_doc, sha, revision = self._read_target(target)
             self._check_preconditions(wanted, sha, revision)
-            other_target = "lanes" if target == "routing" else "routing"
-            _, other_doc, _, _ = self._read_target(other_target)
             candidate, candidate_bytes = build()
-            self._stage_two(target, candidate, candidate_bytes, other_doc, live_doc if transition else None)
+            try:
+                self._stage_two(target, candidate, candidate_bytes, live_doc)
+            except OSError:
+                raise _rejected("stage_unavailable", "could not stage the change") from None
             try:
                 return self._commit(target, live_bytes, candidate_bytes)
             except OSError:
@@ -927,11 +845,12 @@ class RoutingConfigStore:
         self._require_target(target)
         wanted = self._parse_preconditions(if_match, expected_version_sha256, expected_revision)
         if type(payload) is dict:
-            candidate = strict_json_loads(_serialize(payload))
+            candidate_bytes = _serialize(payload)
+            candidate = strict_json_loads(candidate_bytes)
         else:
             candidate = strict_json_loads(payload)
-        candidate_bytes = _serialize(candidate)
-        return self._apply(target, wanted, lambda: (candidate, candidate_bytes), transition=True)
+            candidate_bytes = _serialize(candidate)
+        return self._apply(target, wanted, lambda: (candidate, candidate_bytes))
 
     def rollback(
         self,
@@ -944,8 +863,7 @@ class RoutingConfigStore:
     ) -> Dict[str, Any]:
         """Restore one backup written by this store. The live file is backed up first, so this is reversible.
 
-        The backup passes the same Stage-2 checks as a save, except the old-versus-new field
-        locks: a backup is an earlier live state, not an edit of the current one.
+        A backup is untrusted input and passes all the same checks as a save.
         """
         self._require_target(target)
         wanted = self._parse_preconditions(if_match, expected_version_sha256, expected_revision)
@@ -964,4 +882,4 @@ class RoutingConfigStore:
             except RoutingConfigError as exc:
                 raise _rejected("backup_invalid", "backup is not strict JSON", {"cause": exc.code}) from None
 
-        return self._apply(target, wanted, build, transition=False)
+        return self._apply(target, wanted, build)

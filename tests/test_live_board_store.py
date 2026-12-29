@@ -254,6 +254,12 @@ class LiveBoardConfigTest(_TmpBase):
         for bad in (True, "18030", 18030.0, None):
             self.assert_rejects(self.doc(port=bad), "expected_integer", "port")
 
+    def test_control_and_surrogate_errors_never_echo_values(self):
+        for bad in ("bad\x85label", "bad\ud800label"):
+            for field in ("host_label", "state_dir", "workro_bin", "orca_cmd"):
+                value = "/opt/workro-example/" + bad
+                self.assert_rejects(self.doc(**{field: value}), "control_char_rejected", field, secret=value)
+
     def test_host_label_rules(self):
         for bad, reason in (("", "empty_string"), (" pad", "surrounding_whitespace_rejected"),
                             ("a\tb", "control_char_rejected"), ("x" * 65, "too_long"),
@@ -746,6 +752,85 @@ class StoreSaveTest(_StoreBase):
 class StoreStageTwoTest(_StoreBase):
     def reject(self, code, target, doc, store=None):
         return self.assert_fails(422, code, lambda: self.save(target, doc, store=store))
+
+    def test_nested_schema_is_checked_before_doctor_on_save_and_rollback(self):
+        from workro import route, schema
+        # A passing doctor and real preflight alone do not validate group values.
+        doc = self.bumped()
+        doc["groups"]["openai"] = "not-a-list"
+        self.assertFalse(schema.validate(doc, route._EXTENDED_ROUTING))
+        name = "routing.json.bak-ui-20200101T000000Z"
+        _write_private(self.cfg_dir / name, doc)
+        _stub(self.doctor, 'touch "' + str(self.record) + '"\n' + _DOCTOR_OK)
+        self.reject("schema_invalid", "routing", doc)
+        self.assert_fails(422, "schema_invalid", lambda: self.store.rollback(
+            "routing", name, if_match=self.etag("routing")))
+        _write_private(self.cfg_dir / "routing.json", doc)
+        self.reject("schema_invalid", "lanes", self.lanes)
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.changes, [])
+
+    def test_engine_validates_nested_ratings_extensions_and_lanes(self):
+        for change in ({"effort": "invalid"}, {"roles": [1]}, {"extra": True},
+                       {"last_resort": 1}, {"model_tier": "unknown"}):
+            with self.subTest(change=change):
+                doc = self.bumped()
+                doc["ratings"][0].update(change)
+                self.reject("schema_invalid", "routing", doc)
+        for change in ({"group_members": {"group": {"accounts": []}}},
+                       {"state_machine_paths": [False]}, {"model_tiers": {"model": 2}},
+                       {"agent_placement_bans": [{}]}, {"account_windows": {}}):
+            with self.subTest(change=change):
+                self.reject("schema_invalid", "routing", {**self.routing, **change})
+        for change in ({"reject_codes": [True]}, {"extra": 0}, {"status": []}, {"paused_until": 1}):
+            with self.subTest(change=change):
+                self.reject("schema_invalid", "lanes", self.lanes_with("agy-remote", **change))
+        self.reject("schema_invalid", "lanes", {**self.lanes, "stages": [{"name": "build"}]})
+
+    def test_valid_engine_extensions_survive_save(self):
+        doc = self.bumped()
+        doc["ratings"][0].update(model_tier="M", last_resort=False)
+        doc.update(state_machine_paths=["src/example.py"], model_tiers={doc["ratings"][0]["model"]: "M"})
+        self.save("routing", doc)
+        self.assertEqual(json.loads(self.live("routing")), doc)
+        lanes = self.lanes_with("agy-remote", paused_until=None)
+        self.save("lanes", lanes)
+        self.assertEqual(json.loads(self.live("lanes")), lanes)
+
+    def test_locks_apply_to_save_and_rollback(self):
+        renamed = self.bumped()
+        renamed["ratings"][0]["id"] = "renamed"
+        for target, doc, code in (
+            ("routing", renamed, "immutable_rating_field"),
+            ("lanes", self.lanes_with("gemini-app", status="stopped"), "lane_forbidden_locked"),
+            ("lanes", self.lanes_with("instabox-vm", status="live"), "lane_unprobed_locked"),
+            ("lanes", self.lanes_with("spare-stopped", status="live"), "lane_contract_missing"),
+        ):
+            with self.subTest(code=code):
+                self.reject(code, target, doc)
+                name = target + ".json.bak-ui-20200101T000000Z"
+                _write_private(self.cfg_dir / name, doc)
+                self.assert_fails(422, code, lambda: self.store.rollback(target, name, if_match=self.etag(target)))
+
+    def test_pauses_remove_task_coverage_and_last_active_lane(self):
+        doc = copy.deepcopy(self.lanes)
+        for lane in doc["lanes"]:
+            if lane["status"] == "live" and lane["agent"] in {"codex", "grok"}:
+                lane["paused"] = True
+        exc = self.reject("task_type_coverage", "lanes", doc)
+        self.assertEqual(exc.details, {"task_types": ["diagnose"]})
+        for lane in doc["lanes"]:
+            if lane["status"] == "live":
+                lane["paused_until"] = "9999-01-01T00:00:00Z"
+        self.reject("last_live_lane", "lanes", doc)
+
+    def test_overflowing_number_never_reaches_disk(self):
+        raw = json.dumps(self.routing)[:-1] + ', "shadow_routing": 1e999}'
+        self.assert_fails(400, "non_finite_number", lambda: self.save("routing", raw))
+        name = "routing.json.bak-ui-20200101T000000Z"
+        _write_private(self.cfg_dir / name, raw)
+        self.assert_fails(422, "backup_invalid", lambda: self.store.rollback(
+            "routing", name, if_match=self.etag("routing")))
 
     def test_core_disabled_models_stay_locked(self):
         for core in store_mod.CORE_DISABLED_MODELS:
