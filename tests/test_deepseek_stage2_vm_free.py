@@ -1121,6 +1121,42 @@ class DeepSeekVMFreeEndToEndAndConcurrencyTests(CliFlowMixin, unittest.TestCase)
         code_cx, doc_cx = self._run_dispatch(ledger_cx, "impl-cx", spec_cx)
         self.assertEqual((code_cx, doc_cx["dispatched"], doc_cx["reason"]), (1, False, "launch_model_unqualified"), doc_cx)
 
+    def test_non_paid_launch_error_codex_deepseek_gateway_lane_keeps_group_and_1214_binding(self) -> None:
+        codex_lane = {
+            "id": "deepseek-codex-gw", "agent": "codex", "account_lane": "deepseek", "placement": "local",
+            "priority": 0, "key": "gateway", "launch_model": GROUP_HANDLE, "status": "live",
+            "entry": "orca orchestration worker-start", "submit_point": "dispatch accepted",
+            "reject_codes": [17], "probe": "fixture probe", "source": "fixture",
+        }
+
+        def check(model: str, launch_model: str):
+            routing = _deepseek_routing(ratings=[{
+                "id": "impl-ds-codex", "source": "owner line", "task_type": "implement",
+                "agent": "codex", "family": "deepseek", "group": "deepseek-free",
+                "model": model, "effort": "high", "launch_model": launch_model, "priority": 0,
+            }])
+            self._write_base_configs(
+                routing=routing,
+                lanes={"stages": [{"name": "build", "placement_constraint": "any"}], "lanes": [codex_lane]},
+            )
+            consumed = {
+                "agent": "codex", "family": "deepseek", "model": model, "effort": "high",
+                "lane": "deepseek-codex-gw", "placement": "local", "account": DS_ACCOUNT,
+                "group": "deepseek-free", "paid": False, "launch_model": launch_model,
+            }
+            with patch.dict(os.environ, {"WORKRO_CONFIG_DIR": str(self.config_dir)}):
+                return workro_dispatch._non_paid_launch_error(
+                    routing["ratings"], consumed, "implement", "normal", routing=routing,
+                )
+
+        self.assertEqual(
+            check("deepseek-v4.1-flash-1017", "gw-a/ds/deepseek-v4.1-flash-1017"), "launch_model_unqualified",
+        )
+        self.assertEqual(check(DS_MODEL, f"gw-a/ds/{DS_MODEL}"), "launch_model_unqualified")
+        self.assertEqual(check(DS_MODEL, "group/pool-other"), "route_launch_model_mismatch")
+        self.assertEqual(check("deepseek-v4.1-flash-1017", GROUP_HANDLE), "deepseek_1214_evidence_required")
+        self.assertIsNone(check(DS_MODEL, GROUP_HANDLE))
+
     def test_inflight_cap_and_settlement_reject_cross_lane_placement_agent_spoofing(self) -> None:
         # Negative (5): dispatch.py:624-649,696,2018-2022 & exec_local_config settlement closure.
         self._write_base_configs()

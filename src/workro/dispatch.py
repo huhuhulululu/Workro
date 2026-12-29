@@ -350,14 +350,6 @@ def _non_paid_launch_error(ratings, consumed, node_type, risk, *, routing=None) 
             or any(rating.get("metered") is True for rating in matches)
         ):
             return "route_launch_model_mismatch"
-        # Preserve the qualified gateway handle guard for Codex routes.
-        if consumed.get("agent") == "codex" and lane.get("key") == "gateway":
-            err = _rating_launch_error(matches, consumed)
-            if err is not None:
-                return err
-            if route.parse_qualified_launch_model(consumed.get("launch_model")) is None:
-                return "launch_model_unqualified"
-            return None
         lane_lm = lane.get("launch_model")
         if not exec_local.is_group_launch_model(lane_lm):
             return "launch_model_unqualified"
