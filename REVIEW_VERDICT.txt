@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 1395c7930de0e2870dec611b
+SHA: 3f2bd4bca1615246db4b5d79c918a424063b0b33
+Task text and original goal match; no BLOCK from that comparison.
+Diff vs 6f04eea4cffeccf506c47272dd73b5c398f53164 touches only bin/aro, README.md, and tests/test_aro_cli_alias.py. bin/workro, bin/workro-run, bin/workro-ship, and src/workro/ are unchanged.
+bin/aro is git mode 100755, a regular file with #!/bin/sh and set -eu, and mirrors the bin/workro symlink-resolution loop before exec "$dir/workro" "$@".
+README.md names aro as the brand, documents bin/aro as a CLI alias to bin/workro, and keeps workro package/CLI compatibility; existing headings, paths, and workro status/collect examples remain.
+tests/test_aro_cli_alias.py covers file type/mode, --help and unknown-subcommand parity, absolute/PATH/relative/multi-hop-with-spaces symlink invocation, PATH decoy sibling pinning, argv/exit 17 fidelity, import workro, and README mentions.
+Verify passed: PYTHONPATH=src python3 -B -m unittest tests.test_aro_cli_alias (14 tests OK); PYTHONPATH=src python3 -B -m unittest tests.test_docs_cli tests.test_readme_paths tests.test_boundary (47 tests OK); python3 scripts/leak_scan.py (exit 0).
+Notes: change is about 209 lines versus the about-90 size estimate; bin/aro and the test module omit a trailing newline; implementation commit trailers/form are notes only.
