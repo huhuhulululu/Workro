@@ -1,0 +1,15 @@
+VERDICT: APPROVE
+NONCE: fef25e87d12d171a9db1ff22
+SHA: 5d6a680cb9314c375744e1f531c73f26e170606f
+Task text vs original goal: compared section by section; no added, omitted or changed requirement found.
+Scope: BASE..SHA changes exactly the 17 allowed files (2 commits, author/committer Workro).
+Checks run on SHA (all pass): the three Verify unittest groups (81 + 285 + 228 tests OK), scripts/leak_scan.py exit 0.
+Extra targeted regression probes outside Verify (all OK): tests.test_deepseek_stage2_routing, test_lane_caps, test_s9_unknown_seat, test_dispatch_placement_cap_e2e, test_writer_next_attempt, test_s9_confirmed_stop (148 tests), tests.test_remote_dispatch + tests.test_dispatch (159 tests). tests.test_exec_local was not completed within the local time limit; the hosted CI covers it.
+No blocking finding. Notes:
+NOTE 1 src/workro/dispatch.py _non_paid_launch_error (DeepSeek branch, "agent == codex and key == gateway" sub-branch): returns None after only the three-segment check, skipping the group binding (3) and the 1214 evidence check (4). Not exploitable as far as traced: validate_dispatch then calls _validate_launch_model, which requires a group/<id> handle for any DeepSeek dispatch and rejects codex with a deepseek family, so the route fails closed. The original Codex gateway guard below it is unchanged. Consider removing the sub-branch.
+NOTE 2 src/workro/dispatch.py _resolve_inflight_entries._matches_sub_lane_agent: the resolved_lane comparison block is duplicated verbatim (dead second copy).
+NOTE 3 src/workro/dispatch.py dispatch_node: the "except TypeError ... unexpected keyword argument 'target_placement'" fallback re-calls validate_dispatch without target_placement. The real validate_dispatch accepts the keyword, so this only serves patched stand-ins; it is unneeded and would hide the placement binding if ever taken.
+NOTE 4 src/workro/vm_writer_cmd.py extract_vm_writer_receipt_identity: the new expected_launch_model parameter has no production caller (only tests); the live exemption path is keyless_entry._resolve_report_identity. Behaviour with the default None is unchanged.
+NOTE 5 src/workro/vm_adapter.py execute: --launch-model is appended for kind == "review" too, where keyless_entry rejects it without --vm-writer (fails closed; no current caller passes launch_model for a review).
+NOTE 6 Size: about 1940 changed lines (1262 in the new test file) against the stated estimate of about 620.
+NOTE 7 Commit message form: the second commit names the two m2 test modules rather than the individual test names, and neither commit carries a Workro-Attempt-UUID trailer; form only.
