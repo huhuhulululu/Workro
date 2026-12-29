@@ -98,15 +98,17 @@ class TestPRSelection(unittest.TestCase):
         plan = jobs["plan"]
         self.assertIn("    runs-on: ubuntu-latest\n", plan)
         self.assertIn("      docs_only: ${{ steps.scope.outputs.docs_only }}\n", plan)
+        self.assertIn("      main_changed_24h: ${{ steps.activity.outputs.main_changed_24h }}\n", plan)
         self.assertNotIn("macos", plan.lower())
 
         macos = jobs["test-macos"]
         # The job condition is the only one: no step is conditional.
         self.assertEqual(
             [(indent, line) for indent, line in _prepare_yaml_lines(macos) if line.startswith("if:")],
-            [(4, "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'")],
+            [(4, "if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && (needs.plan.result != 'success' || needs.plan.outputs.main_changed_24h == 'true')))")],
         )
-        for text in ("needs:", "pull_request", "RUNNER_OS", "docs_only"):
+        self.assertIn("    needs: plan\n", macos)
+        for text in ("pull_request", "RUNNER_OS", "docs_only"):
             self.assertNotIn(text, macos)
         self.assertIn(name, macos)
 
@@ -134,6 +136,65 @@ class TestPRSelection(unittest.TestCase):
             "    - cron: '23 7 * * *'\n"
             "  workflow_dispatch:\n"
         ))
+
+    def test_plan_main_changed_24h_step_logic_on_synthetic_commits(self):
+        import time
+        jobs = workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        plan = jobs["plan"]
+        marker = "      - name: Check whether main changed in the last 24 hours\n"
+        self.assertIn(marker, plan)
+        script = textwrap.dedent(plan.split(marker, 1)[1].split("        run: |\n", 1)[1])
+
+        with tempfile.TemporaryDirectory(prefix="workro-ci-24h-") as tmp:
+            base = Path(os.path.realpath(tmp))
+            home = base / "home"
+            home.mkdir()
+            now_epoch = int(time.time())
+
+            def run_step(repo_dir: Path, *, event: str, ref: str) -> str:
+                gh_out = base / f"out-{event}-{ref.replace('/', '_')}-{repo_dir.name}"
+                gh_out.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(home),
+                    "GITHUB_EVENT_NAME": event,
+                    "GITHUB_REF": ref,
+                    "GITHUB_OUTPUT": str(gh_out),
+                }
+                proc = subprocess.run(["bash", "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return gh_out.read_text(encoding="utf-8").strip()
+
+            def make_repo(name: str, commit_epoch: int) -> Path:
+                repo = base / name
+                repo.mkdir()
+                git_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(home),
+                    "GIT_AUTHOR_NAME": "Workro Test",
+                    "GIT_AUTHOR_EMAIL": "workro-test.invalid",
+                    "GIT_COMMITTER_NAME": "Workro Test",
+                    "GIT_COMMITTER_EMAIL": "workro-test.invalid",
+                    "GIT_AUTHOR_DATE": f"{commit_epoch} +0000",
+                    "GIT_COMMITTER_DATE": f"{commit_epoch} +0000",
+                }
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
+                (repo / "README.md").write_text("hi\n", encoding="utf-8")
+                subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "commit"], cwd=repo, env=git_env, check=True)
+                return repo
+
+            recent_repo = make_repo("recent", now_epoch - 3600)
+            stale_repo = make_repo("stale", now_epoch - 90000)
+            empty_dir = base / "not-a-repo"
+            empty_dir.mkdir()
+
+            self.assertEqual(run_step(recent_repo, event="schedule", ref="refs/heads/main"), "main_changed_24h=true")
+            self.assertEqual(run_step(stale_repo, event="schedule", ref="refs/heads/main"), "main_changed_24h=false")
+            self.assertEqual(run_step(stale_repo, event="workflow_dispatch", ref="refs/heads/main"), "main_changed_24h=true")
+            self.assertEqual(run_step(stale_repo, event="pull_request", ref="refs/heads/main"), "main_changed_24h=true")
+            self.assertEqual(run_step(stale_repo, event="schedule", ref="refs/heads/feature"), "main_changed_24h=true")
+            self.assertEqual(run_step(empty_dir, event="schedule", ref="refs/heads/main"), "main_changed_24h=true")
 
     def select(self, changed, **kwargs):
         result = run_selector(changed, **kwargs)

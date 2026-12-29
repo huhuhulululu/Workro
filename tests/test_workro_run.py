@@ -1157,17 +1157,22 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         review_state.write_text(json.dumps({
             "writer_attempt": 1, "spent": 10.0, "writer_expires": time.time() - 5.0, "writer_expiry_attempt": 2,
         }), encoding="utf-8")
+        (self.writer_wt / "note.txt").write_text("round two\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "synthetic round two"], cwd=self.writer_wt, env=env, check=True)
+        round_two_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.writer_wt,
+                                                env=env, text=True).strip()
         self._write_stubs(workro_overrides={
             "track_attempts": True,
             "attempt_base": 2,
             "impl_placement": "local",
+            "tip_sha": round_two_tip,
             "review_verdict": "approve",
         })
         resumed = self._run_driver(["--retry-failed", "--timeout", "60"])
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         final_state = json.loads(review_state.read_text(encoding="utf-8"))
         self.assertEqual(final_state["writer_expiry_attempt"], 3)
-        self.assertEqual(final_state["approved_tip"], TIP_SHA)
+        self.assertEqual(final_state["approved_tip"], round_two_tip)
 
         # 3. Conversely, if a crashed driver left a long stale writer_expires after attempt 2 failed,
         #    pre-submit coordination for attempt 3 must still trip REVIEW_STOP_LOSS (not wait out writer_expires).
@@ -1228,7 +1233,8 @@ class WorkroRunDriverReviewTests(_WorkroRunDriverBase, unittest.TestCase):
         def git(*args):
             return subprocess.check_output(["git", "-C", str(self.writer_wt), *args], env=env, text=True).strip()
         git("clone", "-q", str(self.repo_dir), ".")
-        git("commit", "--allow-empty", "-m", "synthetic writer")
+        (self.writer_wt / "note.txt").write_text("synthetic writer update\n", encoding="utf-8")
+        git("commit", "-qam", "synthetic writer")
         tip = git("rev-parse", "HEAD")
         self._write_stubs(workro_overrides={"tip_sha": tip, "review_placement": "remote-a",
             "fail_at": {"cmd": "dispatch", "node": "t1-rev", "body": {"reason": "review_started"}}})
@@ -1586,15 +1592,17 @@ class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.Test
 
     def test_remote_writer_out_of_scope_refused_before_pr(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
-        tip = self._init_remote_branch("workro/remote-oos", extra_files={"extra.txt": "not allowed\n"})
+        tip = self._init_remote_branch("workro/remote-oos", extra_files={"extra.txt": "not allowed\n", "CLOUD_ASK.md": "Should not be fetched.\n"})
         self._write_stubs(workro_overrides=workro_remote(remote_branch="workro/remote-oos", tip_sha=tip))
         proc = self._run_driver()
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("remote accept guard refused t1-impl: out_of_scope_file", proc.stderr)
+        self.assertIn("static preflight refused t1-impl: out_of_scope_file", proc.stderr)
         self.assertNotIn("extra.txt", proc.stderr)
+        self.assertNotIn("CLOUD_ASK.md", proc.stderr)
         self.assertEqual(self._read_log(self.gh_log), [])
+        self.assertFalse(any("t1-rev" in c for c in self._read_log(self.workro_log)))
         evs = [e for e in ledger.Ledger(str(self.state_dir)).read_events() if e.get("node") == "t1-impl" and e["type"] in ("accept", "reject")]
-        self.assertEqual([(e["type"], e["reason"]) for e in evs], [("reject", "remote_accept_out_of_scope_file")])
+        self.assertEqual(evs, [])
 
     def test_cursor_cloud_writer_keeps_spec_facts_once(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
@@ -1668,9 +1676,12 @@ class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.Test
             with self.subTest(case=label):
                 self.tearDown()
                 self.setUp()
+                extra_ov = dict(extra)
                 if seed_branch:
                     self._init_remote_branch(seed_branch)
-                self._write_stubs(workro_overrides=workro_remote(remote_branch=branch, **extra))
+                elif label in ("tip_mismatch", "review_nogo"):
+                    extra_ov["tip_sha"] = self._init_remote_branch(branch)
+                self._write_stubs(workro_overrides=workro_remote(remote_branch=branch, **extra_ov))
                 proc = self._run_driver(extra_args=["--no-rework"] if nogo else None)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(needle, proc.stderr)
