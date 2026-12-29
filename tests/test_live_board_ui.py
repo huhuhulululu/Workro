@@ -427,5 +427,274 @@ class LiveBoardUiContractTest(unittest.TestCase):
         self.assertIn('--ui-file "$ui_file"', ctl_text)
 
 
+NODE_PLUG_HARNESS = r"""
+const assert = require('assert');
+class FakeNode {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.style = {};
+    this.hidden = false; this.disabled = false; this.className = ''; this.value = ''; this.type = ''; this.ownText = '';
+    const classes = new Set();
+    this.classList = { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) };
+  }
+  get textContent() { return this.ownText + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = []; this.ownText = String(v); }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) { this.children.splice(this.children.indexOf(c), 1); return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  focus() {}
+  fire(type) { if (this.disabled) return; for (const fn of this.listeners[type] || []) fn({ target: this, key: '', preventDefault() {} }); }
+}
+const nodesById = {};
+global.document = {
+  readyState: 'complete', documentElement: new FakeNode('html'), addEventListener() {},
+  getElementById: (id) => (nodesById[id] = nodesById[id] || new FakeNode('div')),
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (text) => { const n = new FakeNode('#text'); n.textContent = text; return n; }
+};
+global.window = {
+  location: { search: '' }, localStorage: { getItem() { return null; }, setItem() {} },
+  matchMedia: () => ({ matches: false }), setInterval: () => 1, clearInterval() {}
+};
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const rating = (id, model, priority, effort) => ({ id, source: 'fixture', task_type: 'implement', agent: 'agent-a', family: 'fam-a', group: 'group-a', model, priority, effort });
+const lane = (id, status) => ({ id, status, toggleable: true, agent: 'agent-a', placement: 'local', entry: 'entry-a' });
+const server = {
+  routing: { revision: 1, ratings: [rating('r-a', 'model-a', 5, 'high'), rating('r-b', 'model-b', 3, 'medium'), rating('r-c', 'model-c', 1, 'low')], disabled: [{ model: 'model-x', source: 'ops' }] },
+  lanes: { revision: 1, lanes: [lane('lane-a', 'live'), lane('lane-b', 'stopped'), lane('lane-c', 'live')] },
+  failLoads: 0
+};
+const sha = (t) => `${t}-sha-${server[t].revision}`;
+const bump = (t) => { server[t].revision += 1; };
+const version = (t) => ({ revision: server[t].revision, sha256: sha(t), etag: `"${sha(t)}"` });
+const serverRating = (id) => server.routing.ratings.find((r) => r.id === id);
+const serverLane = (id) => server.lanes.lanes.find((l) => l.id === id);
+const posts = [];
+const reply = (status, doc) => ({ ok: status >= 200 && status < 300, status, json: async () => clone(doc) });
+global.fetch = async (url, init = {}) => {
+  if (url === '/api/health') return reply(200, { ok: true, routing_config_api: true });
+  if (url === '/api/routing-config/catalog') return reply(503, { error: 'catalog_unavailable' });
+  if (url === '/api/routing-config') {
+    if (server.failLoads > 0) { server.failLoads -= 1; return reply(500, { message: 'load failed' }); }
+    return reply(200, {
+      ok: true, csrf_token: 'csrf-fixture', targets: { routing: version('routing'), lanes: version('lanes') },
+      ratings: server.routing.ratings, disabled_models: server.routing.disabled, lanes: server.lanes.lanes,
+      task_types: ['implement'], efforts: ['low', 'medium', 'high', 'xhigh'], core_disabled_models: [],
+      backups: { routing: ['routing-backup-1'], lanes: ['lanes-backup-1'] }
+    });
+  }
+  if (url === '/api/routing-config/save' || url === '/api/routing-config/rollback') {
+    const body = JSON.parse(init.body);
+    const t = body.target;
+    posts.push({ url, body, ifMatch: init.headers['If-Match'] });
+    if (init.headers['If-Match'] !== `"${sha(t)}"` || body.expected_version_sha256 !== sha(t) || body.expected_revision !== server[t].revision) {
+      return reply(409, { error: 'version_conflict', code: 'version_conflict' });
+    }
+    if (url.endsWith('/save') && t === 'routing') { server.routing.ratings = body.ratings; server.routing.disabled = body.disabled_models; }
+    if (url.endsWith('/save') && t === 'lanes') for (const [id, status] of Object.entries(body.lane_status)) serverLane(id).status = status;
+    bump(t);
+    return reply(200, { ok: true, revision: server[t].revision, backup: `${t}-backup-2` });
+  }
+  return reply(503, {});
+};
+const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r)); };
+const byId = (id) => document.getElementById(id);
+const walk = (node, pred) => { if (pred(node)) return node; for (const c of node.children) { const hit = walk(c, pred); if (hit) return hit; } return null; };
+const control = (rootId, label) => { const n = walk(byId(rootId), (x) => x.attrs['aria-label'] === label); assert.ok(n, `missing control ${label}`); return n; };
+const click = async (id) => { byId(id).fire('click'); await settle(); };
+const setPriority = async (rid, value) => { const n = control('plug-ratings-list', `${rid} 优先级`); n.value = String(value); n.fire('change'); await settle(); };
+const toggleLane = async (lid) => { control('plug-lanes-grid', `切换车道 ${lid} 状态`).fire('click'); await settle(); };
+const toggleModel = async (m) => { control('plug-models-grid', `切换模型 ${m} 启停状态`).fire('click'); await settle(); };
+const diff = (t) => byId(`diff-${t}-list`).children.map((li) => ({ text: li.textContent, cls: li.className }));
+const diffTexts = (t) => diff(t).map((x) => x.text);
+const lastPost = () => posts[posts.length - 1];
+const SYNCED = ['当前草稿与服务端一致。'];
+"""
+
+
+class LiveBoardRoutingDraftRuntimeTest(unittest.TestCase):
+    """Run the page's own scripts in node against a stub document and a stub routing-config server."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node_bin = shutil.which("node")
+        cls.page_js = "\n".join(extract_non_json_scripts(INDEX_HTML.read_text(encoding="utf-8")))
+
+    def run_scenario(self, body: str) -> None:
+        if self.node_bin is None:
+            self.skipTest("node is not available on PATH")
+        probe = (
+            NODE_PLUG_HARNESS + "\n" + self.page_js
+            + "\n(async () => {\n  await settle();\n  await click('tab-plug');\n" + body
+            + "\n})().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });\n"
+        )
+        with tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir())) as tmp_dir:
+            real_dir = os.path.realpath(tmp_dir)
+            tmp_js = Path(real_dir) / "plug_probe.js"
+            tmp_js.write_text(probe, encoding="utf-8")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": real_dir, "TMPDIR": real_dir}
+            result = subprocess.run([self.node_bin, str(tmp_js)], capture_output=True, text=True,
+                                    timeout=60, cwd=real_dir, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_routing_draft_keeps_its_version_across_lanes_save(self) -> None:
+        self.run_scenario(r"""
+  await setPriority('r-a', 9);
+  serverRating('r-b').priority = 8; bump('routing');
+  await toggleLane('lane-a');
+  await click('btn-save-lanes');
+  assert.strictEqual(server.lanes.revision, 2);
+  assert.deepStrictEqual(diffTexts('lanes'), SYNCED);
+  assert.deepStrictEqual(diffTexts('routing'), ['rating r-a.priority: 5 -> 9']);
+  await click('btn-save-routing');
+  const post = lastPost();
+  assert.strictEqual(post.body.target, 'routing');
+  assert.strictEqual(post.body.expected_revision, 1);
+  assert.strictEqual(post.body.expected_version_sha256, 'routing-sha-1');
+  assert.strictEqual(post.ifMatch, '"routing-sha-1"');
+  assert.strictEqual(server.routing.revision, 2);
+  assert.strictEqual(serverRating('r-b').priority, 8);
+  assert.ok(byId('plug-feedback-title').textContent.includes('409'));
+  assert.strictEqual(byId('btn-plug-feedback-reload').hidden, false);
+""")
+
+    def test_lanes_draft_keeps_its_version_across_routing_save(self) -> None:
+        self.run_scenario(r"""
+  await toggleLane('lane-a');
+  serverLane('lane-b').status = 'live'; bump('lanes');
+  await setPriority('r-a', 9);
+  await click('btn-save-routing');
+  assert.strictEqual(server.routing.revision, 2);
+  assert.strictEqual(serverRating('r-a').priority, 9);
+  assert.deepStrictEqual(diffTexts('routing'), SYNCED);
+  assert.deepStrictEqual(diffTexts('lanes'), ['lane lane-a.status: live -> stopped']);
+  await click('btn-save-lanes');
+  const post = lastPost();
+  assert.strictEqual(post.body.target, 'lanes');
+  assert.strictEqual(post.body.expected_revision, 1);
+  assert.strictEqual(post.body.expected_version_sha256, 'lanes-sha-1');
+  assert.strictEqual(post.ifMatch, '"lanes-sha-1"');
+  assert.strictEqual(server.lanes.revision, 2);
+  assert.strictEqual(serverLane('lane-a').status, 'live');
+""")
+
+    def test_target_without_draft_follows_server_after_rollback(self) -> None:
+        self.run_scenario(r"""
+  serverRating('r-b').priority = 8; bump('routing');
+  await click('btn-rollback-lanes');
+  assert.strictEqual(server.lanes.revision, 2);
+  assert.ok(byId('plug-target-meta').textContent.includes('routing rev 2'));
+  await setPriority('r-a', 9);
+  await click('btn-save-routing');
+  assert.strictEqual(lastPost().body.expected_revision, 2);
+  assert.strictEqual(server.routing.revision, 3);
+  assert.strictEqual(serverRating('r-a').priority, 9);
+  assert.strictEqual(serverRating('r-b').priority, 8);
+""")
+
+    def test_conflict_reload_keeps_edits_and_takes_untouched_server_values(self) -> None:
+        self.run_scenario(r"""
+  await setPriority('r-a', 9);
+  await toggleModel('model-b');
+  await toggleLane('lane-a');
+  serverRating('r-a').effort = 'xhigh'; serverRating('r-b').priority = 8; server.routing.disabled = []; bump('routing');
+  serverLane('lane-b').status = 'live'; bump('lanes');
+  await click('btn-save-routing');
+  assert.strictEqual(server.routing.revision, 2);
+  const sentBefore = posts.length;
+  await click('btn-plug-feedback-reload');
+  assert.strictEqual(posts.length, sentBefore);
+  assert.deepStrictEqual(diff('routing'), [
+    { text: 'rating r-a.priority: 5 -> 9', cls: '' },
+    { text: 'disabled_models + {model: model-b, source: ui-live-board}', cls: '' }
+  ]);
+  assert.deepStrictEqual(diff('lanes'), [{ text: 'lane lane-a.status: live -> stopped', cls: '' }]);
+  await click('btn-save-routing');
+  const post = lastPost();
+  assert.strictEqual(post.body.expected_revision, 2);
+  assert.strictEqual(post.ifMatch, '"routing-sha-2"');
+  const sent = Object.fromEntries(post.body.ratings.map((r) => [r.id, r]));
+  assert.strictEqual(sent['r-a'].priority, 9);
+  assert.strictEqual(sent['r-a'].effort, 'xhigh');
+  assert.strictEqual(sent['r-b'].priority, 8);
+  assert.deepStrictEqual(post.body.disabled_models.map((d) => d.model), ['model-b']);
+  assert.strictEqual(server.routing.revision, 3);
+  await click('btn-save-lanes');
+  assert.strictEqual(lastPost().body.expected_revision, 2);
+  assert.deepStrictEqual(lastPost().body.lane_status, { 'lane-a': 'stopped' });
+  assert.strictEqual(serverLane('lane-b').status, 'live');
+  assert.strictEqual(server.lanes.revision, 3);
+""")
+
+    def test_same_field_changed_on_both_sides_is_marked_conflict(self) -> None:
+        self.run_scenario(r"""
+  await setPriority('r-a', 9);
+  await toggleLane('lane-a');
+  serverRating('r-a').priority = 7; bump('routing');
+  serverLane('lane-a').status = 'unprobed'; bump('lanes');
+  await click('btn-save-routing');
+  await click('btn-plug-feedback-reload');
+  const routing = diff('routing');
+  assert.strictEqual(routing.length, 1);
+  assert.strictEqual(routing[0].cls, 'diff-conflict');
+  for (const part of ['rating r-a.priority', '原基线 5', '服务端现值 7', '草稿 9']) assert.ok(routing[0].text.includes(part), routing[0].text);
+  assert.ok(byId('diff-routing-badge').textContent.includes('冲突'));
+  const lanes = diff('lanes');
+  assert.strictEqual(lanes.length, 1);
+  assert.strictEqual(lanes[0].cls, 'diff-conflict');
+  for (const part of ['lane lane-a.status', '原基线 live', '服务端现值 unprobed', '草稿 stopped']) assert.ok(lanes[0].text.includes(part), lanes[0].text);
+  await click('btn-save-routing');
+  assert.strictEqual(lastPost().body.expected_revision, 2);
+  assert.strictEqual(serverRating('r-a').priority, 9);
+""")
+
+    def test_removed_rating_or_lane_is_named_and_not_sent(self) -> None:
+        self.run_scenario(r"""
+  await setPriority('r-a', 9);
+  await setPriority('r-c', 4);
+  await toggleLane('lane-a');
+  await toggleLane('lane-c');
+  server.routing.ratings = server.routing.ratings.filter((r) => r.id !== 'r-c'); bump('routing');
+  server.lanes.lanes = server.lanes.lanes.filter((l) => l.id !== 'lane-c'); bump('lanes');
+  await click('btn-save-lanes');
+  assert.strictEqual(server.lanes.revision, 2);
+  await click('btn-plug-feedback-reload');
+  const notes = (t) => diff(t).filter((x) => x.cls === 'diff-note').map((x) => x.text);
+  assert.deepStrictEqual(notes('routing'), ['rating r-c 已不在服务端，草稿改动不会提交']);
+  assert.deepStrictEqual(notes('lanes'), ['lane lane-c 已不在服务端，草稿改动不会提交']);
+  await click('btn-save-routing');
+  assert.deepStrictEqual(lastPost().body.ratings.map((r) => r.id), ['r-a', 'r-b']);
+  assert.strictEqual(serverRating('r-a').priority, 9);
+  await click('btn-save-lanes');
+  assert.deepStrictEqual(lastPost().body.lane_status, { 'lane-a': 'stopped' });
+  assert.strictEqual(server.lanes.revision, 3);
+""")
+
+    def test_general_reload_and_reset_drop_drafts_failed_load_keeps_them(self) -> None:
+        self.run_scenario(r"""
+  await setPriority('r-a', 9);
+  await toggleLane('lane-a');
+  serverRating('r-b').priority = 8; bump('routing');
+  server.failLoads = 1;
+  await click('btn-plug-reload');
+  assert.ok(byId('plug-feedback-title').textContent.includes('加载路由配置失败'));
+  assert.deepStrictEqual(diffTexts('routing'), ['rating r-a.priority: 5 -> 9']);
+  assert.deepStrictEqual(diffTexts('lanes'), ['lane lane-a.status: live -> stopped']);
+  assert.ok(byId('plug-target-meta').textContent.includes('routing rev 1'));
+  await click('btn-plug-reload');
+  assert.deepStrictEqual(diffTexts('routing'), SYNCED);
+  assert.deepStrictEqual(diffTexts('lanes'), SYNCED);
+  assert.strictEqual(byId('btn-save-routing').disabled, true);
+  assert.ok(byId('plug-target-meta').textContent.includes('routing rev 2'));
+  await setPriority('r-a', 9);
+  await toggleLane('lane-a');
+  await click('btn-plug-reset');
+  assert.deepStrictEqual(diffTexts('routing'), SYNCED);
+  assert.deepStrictEqual(diffTexts('lanes'), SYNCED);
+  assert.strictEqual(posts.length, 0);
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
