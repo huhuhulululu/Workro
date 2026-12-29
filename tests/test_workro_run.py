@@ -1513,6 +1513,19 @@ class WorkroRunDriverFlowTests(_WorkroRunDriverBase, unittest.TestCase):
 
 
 class WorkroRunDriverRemoteAndPreflightTests(_WorkroRunDriverBase, unittest.TestCase):
+    def test_policy_verify_without_pythonpath_src_refused_before_any_writer(self) -> None:
+        self._commit_files({"src/pkg_neutral/__init__.py": ""})
+        (self.cfg_dir / "accept-policy.json").write_text(json.dumps({"verify_commands": [
+            "PYTHONPATH=src python3 -B -m unittest tests.test_alpha", "python3 -B -m unittest tests.test_alpha"]}), encoding="utf-8")
+        cmd = [str(self.driver), "--task-file", str(self.task_file), "--repo", REPO_KEY, "--allowed-file", "note.txt",
+               "--data-level", "normal", "--title", "feat: synthetic note update", "--state-dir", str(self.state_dir),
+               "--run-id", "t1", "--poll-interval", "0.01", "--timeout", "30"]
+        proc = subprocess.run(cmd, env=self._fixture_env(HOME=str(self.home_dir)), text=True, capture_output=True, timeout=120)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("workro-run: preflight: verify command at position 2 refused (verify_missing_pythonpath_src)", proc.stderr)
+        self.assertEqual(self._read_log(self.workro_log), [])
+        self.assertFalse(any(c[:2] == ["orchestration", "worker-start"] and "--help" not in c for c in self._read_log(self.orca_log)))
+
     def test_remote_writer_local_review_happy_path(self) -> None:
         self._write_local_exec(extra={"remote_dispatch": {"wait_timeout_s": 5400}})
         tip = self._init_remote_branch("workro/remote-t1")

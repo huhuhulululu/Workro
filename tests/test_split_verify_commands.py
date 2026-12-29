@@ -349,5 +349,122 @@ class SplitVerifyCommandsTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
 
+
+class VerifyPythonpathSrcTests(unittest.TestCase):
+    """Start-time refusal of unittest/pytest verify commands without PYTHONPATH=src."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="workro-verify-src-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.env = _git_env(str(self.root))
+        self.env.update({"GIT_AUTHOR_EMAIL": "fixture.invalid", "GIT_COMMITTER_EMAIL": "fixture.invalid"})
+        self.repo = self.root / "repo"
+        (self.repo / "src" / "pkg").mkdir(parents=True)
+        (self.repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        self._git("init", "-q")
+        self.with_src = self._commit("with src")
+        self._git("rm", "-q", "-r", "src")
+        (self.repo / "note.txt").write_text("neutral\n", encoding="utf-8")
+        self.without_src = self._commit("without src")
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def _commit(self, message: str) -> str:
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
+        return self._git("rev-parse", "HEAD")
+
+    def _check(self, commands: list[str], base: str | None = None, git_cmd: str = "git"):
+        pinned = (self.root / "accept-policy.json", "0" * 64, commands)
+        result = plan_check.check_verify_commands(pinned, git_cmd, str(self.repo), base or self.with_src, self.env)
+        self.assertIs(result, pinned)
+
+    def _assert_refused(self, commands: list[str], position: int, base: str | None = None) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            self._check(commands, base)
+        self.assertEqual(getattr(ctx.exception, "code", None), "verify_missing_pythonpath_src")
+        self.assertIn("verify_missing_pythonpath_src", str(ctx.exception))
+        self.assertIn(f"position {position}", str(ctx.exception))
+
+    def test_refuses_commands_without_src_entry(self) -> None:
+        for cmd in (
+            "python3 -B -m unittest tests.test_alpha",
+            "python -m unittest",
+            "FOO=bar python3 -u -B -m unittest tests.test_alpha",
+            "'PYTHONPATH=src ' python3 -B -m unittest tests.test_alpha",
+            "PYTHONPATH=lib python3 -B -m unittest tests.test_alpha",
+            "PYTHONPATH=lib:tests python3 -m unittest tests.test_alpha",
+            "PYTHONPATH=src PYTHONPATH=lib python3 -m unittest tests.test_alpha",
+            "python3 -m pytest tests/test_alpha.py",
+            "'PYTHONPATH=src ' python3 -m pytest -q",
+            "PYTHONPATH=lib python3 -m pytest -q",
+            "/usr/bin/python3.12 -B -m unittest tests.test_alpha",
+            "'PYTHONPATH=src ' /usr/bin/python3.12 -m pytest",
+            "PYTHONPATH=lib ./venv/bin/python3.9 -m unittest tests.test_alpha",
+        ):
+            with self.subTest(cmd=cmd):
+                self._assert_refused([cmd], 1)
+
+    def test_names_one_based_position_of_first_refused_command(self) -> None:
+        self._assert_refused(["PYTHONPATH=src python3 -m unittest tests.test_alpha", "python3 --version",
+                              "python3 -m unittest tests.test_alpha", "python3 -m pytest"], 3)
+
+    def test_accepts_commands_that_follow_the_rule(self) -> None:
+        self._check([
+            "PYTHONPATH=src python3 -B -m unittest tests.test_alpha",
+            "PYTHONPATH=./src python3 -m unittest tests.test_alpha",
+            "PYTHONPATH=src/ python3 -m pytest -q",
+            "PYTHONPATH=lib:src python3 -u -m unittest tests.test_alpha",
+            "FOO=bar PYTHONPATH=tests:./src:lib /usr/bin/python3.12 -B -u -m pytest tests",
+        ])
+
+    def test_passes_commands_outside_the_shape_unread(self) -> None:
+        self._check([
+            "bash -c 'python3 -m unittest tests.test_alpha'",
+            "bash scripts/run_tests.sh",
+            "nice -n 15 python3 -m unittest tests.test_alpha",
+            "env python3 -m unittest tests.test_alpha",
+            "pypy3 -m unittest tests.test_alpha",
+            "python2 -m unittest tests.test_alpha",
+            "python3.12t -m unittest tests.test_alpha",
+            "python3 -W error -m unittest tests.test_alpha",
+            "python3 -Bu -m unittest tests.test_alpha",
+            "python3 -I -m pytest",
+            "python3 -m unittest.mock",
+            "python3 -m coverage run -m unittest",
+            "python3 tests/test_alpha.py",
+            "python3 -c 'import unittest'",
+            "python3 -m",
+            "python3",
+            "python3 -m unittest 'tests.test_alpha",
+            "",
+        ])
+
+    def test_base_commit_without_src_accepts_everything(self) -> None:
+        self._check(["python3 -B -m unittest tests.test_alpha", "python3 -m pytest"], self.without_src)
+
+    def test_src_only_in_working_tree_does_not_count(self) -> None:
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "module_neutral.py").write_text("", encoding="utf-8")
+        self._check(["python3 -B -m unittest tests.test_alpha"], self.without_src)
+
+    def test_src_only_in_base_commit_counts(self) -> None:
+        self.assertFalse((self.repo / "src").exists())
+        self._assert_refused(["python3 -B -m unittest tests.test_alpha"], 1, self.with_src)
+
+    def test_src_that_is_a_file_in_base_commit_does_not_count(self) -> None:
+        (self.repo / "src").write_text("not a folder\n", encoding="utf-8")
+        self._check(["python3 -B -m unittest tests.test_alpha"], self._commit("src file"))
+
+    def test_passes_when_git_cannot_answer(self) -> None:
+        cmd = ["python3 -B -m unittest tests.test_alpha"]
+        self._check(cmd, "0" * 40)
+        self._check(cmd, git_cmd=str(self.root / "no-such-git"))
+        self._check(cmd, git_cmd="false")
+
+
 if __name__ == "__main__":
     unittest.main()
