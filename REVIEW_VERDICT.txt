@@ -1,0 +1,6 @@
+VERDICT: REJECT
+NONCE: 53a507deea998271b477d772
+SHA: 4b936350afbfdaeee865d0b38b764fd4861fbe58
+FINDING: Gate A unittest mapping omits <prefix>/__init__.py after stripping Class.method suffixes. Invariant: "map each target (either a .py path or dotted module/class/method prefix such as tests.test_foo.Case.test_bar) to candidate repo-relative files (<prefix>.py or <prefix>/__init__.py, checking both root and src/ prefixes)". Location: src/workro/plan_check.py _unittest_target_candidates prefix loop. Reproducer: checkout contains src/pkg_mod/__init__.py with Case.test_x; PYTHONPATH=src python3 -B -m unittest pkg_mod.Case.test_x loads and passes, but validate_verify_commands_for_checkout refuses with verify_target_missing. The same checkout accepts target pkg_mod. Passing allowed_files=("src/pkg_mod/__init__.py",) still refuses.
+NOTE: Task text and original goal match.
+NOTE: Listed Verify commands passed. Revision size is about 1843 changed lines versus the goal size of about 450 lines including tests.
