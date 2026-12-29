@@ -630,6 +630,7 @@ class _WorkroRunDriverBase:
         env["HOME"] = str(self.home_dir)
         env["TMPDIR"] = str(self.scratch_tmp)
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
+        env["WORKRO_EARLY_PR"] = "off"  # The fake gh of these fixtures has no gh api.
         if extra_env:
             for k, v in extra_env.items():
                 if v is None:
@@ -673,7 +674,7 @@ class _WorkroRunDriverBase:
     def _fixture_env(self, **extra):
         return {**self._git_env(), "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
                 "TMPDIR": str(self.scratch_tmp),
-                "WORKRO_CONFIG_DIR": str(self.cfg_dir), **extra}
+                "WORKRO_CONFIG_DIR": str(self.cfg_dir), "WORKRO_EARLY_PR": "off", **extra}
 
     def _assert_batch_refused(self, diagnostic, *changes):
         proc = subprocess.run(self._batch_cmd(*changes), env=self._fixture_env(),
@@ -2590,6 +2591,7 @@ class _WorkroRunRealEndToEndBase:
         env["FAKE_LOG"] = str(self.fake_dispatch_log)
         # The local_audit lane dispatches through Orca worker-start, so the driver preflight needs a (synthetic) Orca session.
         env.update(ORCA_AGENT_SESSION_ID="synthetic-e2e-session", ORCA_AGENT_SESSION_SPAWN_TOKEN="synthetic-e2e-token")
+        env["WORKRO_EARLY_PR"] = "off"  # The fake gh of these fixtures has no gh api.
         if extra_env:
             env.update(extra_env)
         return env

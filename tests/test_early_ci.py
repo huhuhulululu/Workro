@@ -24,7 +24,7 @@ EARLY = "workro/r-impl-pr"
 # One JSON file holds the branches the engine wrote, the pull requests, the calls and the faults to inject.
 # Engine branches are mirrored to the bare remote, because the driver also reads them with git.
 FAKE_GH = '''#!{python}
-import fcntl, json, subprocess, sys
+import fcntl, json, subprocess, sys, urllib.parse
 from pathlib import Path
 
 state_path, bare, orca_log = Path({state!r}), {bare!r}, Path({orca_log!r})
@@ -53,7 +53,7 @@ def row(pull):
     repo = {{"full_name": pull["repo"]}}
     return dict(number=pull["number"], node_id=f"PR_{{pull['number']}}", state=pull["state"], html_url=pull["url"],
                 title=pull["title"], body=pull["body"], draft=pull["draft"],
-                head=dict(ref=pull["head"], sha=head(pull["head"]), repo=repo),
+                head=dict(ref=pull["head"], sha="1" * 40 if "stale_head" in state["faults"] else head(pull["head"]), repo=repo),
                 base=dict(ref=pull["base"], repo=repo))
 
 def opened(repo, branch):
@@ -63,7 +63,7 @@ def create(repo, branch, base, title, body, draft=False):
     if opened(repo, branch) or not head(branch):
         done(error="a pull request already exists or the head is missing (HTTP 422)", rc=1)
     number = len(state["pulls"]) + 1
-    state["pulls"].append(dict(number=number, repo=repo, head=branch, base=base, title=title, body=body, draft=draft,
+    state["pulls"].append(dict(number=number, repo=repo, head=branch, base=base, title=title, body=body, draft=draft, labels=[],
                                state="open", url=f"https://github.com/{{repo}}/pull/{{number}}", reviews=reviews))
     return state["pulls"][-1]
 
@@ -119,7 +119,10 @@ for flag, value in zip(args, args[1:]):
         key, _, value = value.partition("=")
         if flag == "-F":
             value = Path(value[1:]).read_text(encoding="utf-8") if value[:1] == "@" else json.loads(value)
-        fields[key] = value
+        if key.endswith("[]"):
+            fields.setdefault(key, []).append(value)
+        else:
+            fields[key] = value
 _, owner, name, endpoint = args[1].split("/", 3)
 repo, method = owner + "/" + name, option("--method", "GET")
 call.update(endpoint=endpoint, method=method, fields=fields)
@@ -153,9 +156,36 @@ if endpoint == "git/refs" or endpoint.startswith("git/refs/heads/"):
     done(dict(object=dict(sha=fields["sha"])))
 if endpoint == "pulls" and method == "GET":
     rows = [row(p) for p in opened(repo, fields["head"].split(":", 1)[1]) if fields.get("base", p["base"]) == p["base"]]
+    drift = state.get("drift")
+    if drift and reviews >= drift["reviews"]:
+        # The branch moves right after this answer, which still shows the old head.
+        for p in opened(repo, fields["head"].split(":", 1)[1]):
+            state["branches"][p["head"]] = drift["sha"]
+            git("update-ref", "refs/heads/" + p["head"], drift["sha"]).check_returncode()
     done([rows] if "--slurp" in args else rows)
 if endpoint == "pulls":
     done(row(create(repo, fields["head"], fields["base"], fields["title"], fields["body"], fields.get("draft", False))))
+if endpoint == "labels":
+    if fields["name"] in state["labels"]:
+        done(error="already_exists (HTTP 422)", rc=1)
+    state["labels"].append(fields["name"])
+    done(dict(name=fields["name"]))
+if endpoint.startswith("issues/"):
+    _, number, _, *rest = endpoint.split("/")
+    held = next(p for p in state["pulls"] if p["number"] == int(number))["labels"]
+    if rest:
+        label = urllib.parse.unquote(rest[0])
+        if "unlabel" in faults:
+            done(error="server error (HTTP 502)", rc=1)
+        if label not in held:
+            done(error="Label does not exist (HTTP 404)", rc=1)
+        held.remove(label)
+    else:
+        wanted = fields["labels[]"]
+        if "label" in faults or ("missing_labels" in faults and set(wanted) - set(state["labels"])):
+            done(error="Validation Failed (HTTP 422)", rc=1)
+        held.extend(label for label in wanted if label not in held)
+    done([dict(name=label) for label in held])
 pull = next(p for p in state["pulls"] if p["number"] == int(endpoint.split("/")[1]))
 pull.update((key, value) for key, value in fields.items() if key in ("body", "state"))
 done(row(pull))
@@ -163,12 +193,11 @@ done(row(pull))
 
 
 class _FakeGitHubBase(driver_tests._WorkroRunRealEndToEndBase):
-    observe = "once"
-
     def setUp(self) -> None:
         super().setUp()
         self.hub = self.tmp / "github.json"
-        self.hub.write_text(json.dumps({"branches": {}, "pulls": [], "calls": [], "faults": [], "red": {}}), encoding="utf-8")
+        self.hub.write_text(json.dumps({"branches": {}, "pulls": [], "calls": [], "faults": [], "red": {},
+                                        "labels": list(early_ci.LABELS)}), encoding="utf-8")
 
     def _install_operator(self, **kwargs) -> None:
         super()._install_operator(**kwargs)
@@ -178,8 +207,18 @@ class _FakeGitHubBase(driver_tests._WorkroRunRealEndToEndBase):
     def _github(self) -> dict:
         return json.loads(self.hub.read_text(encoding="utf-8"))
 
-    def _set_faults(self, *names: str) -> None:
-        self.hub.write_text(json.dumps(dict(self._github(), faults=names)), encoding="utf-8")
+    def _set_faults(self, *names: str, **state) -> None:
+        self.hub.write_text(json.dumps(dict(self._github(), faults=names, **state)), encoding="utf-8")
+
+    def _gh_api(self, endpoint: str, *fields: str) -> None:
+        subprocess.run([str(self.stub_bin / "gh"), "api", f"repos/{REPO_KEY}/{endpoint}", "--method", "POST", *fields],
+                       check=True, capture_output=True)
+
+    def _seed_draft(self, tip: str, branch: str = EARLY) -> None:
+        """An open draft pull request of the engine branch at tip, as an earlier process could have left it."""
+        self._gh_api("git/refs", "-f", f"ref=refs/heads/{branch}", "-f", f"sha={tip}")
+        self._gh_api("pulls", "-f", "title=draft", "-f", f"head={branch}", "-f", "base=main", "-f", "body=draft",
+                     "-F", "draft=true")
 
     def _writes(self, prefix: str, method: str) -> list[dict]:
         return [call["fields"] for call in self._github()["calls"]
@@ -217,9 +256,11 @@ class _EarlyDriverBase(_FakeGitHubBase):
 
     def _e2e_env(self, extra_env=None) -> dict[str, str]:
         env = super()._e2e_env(extra_env)
+        # Neither variable is set: the early pull request is on by default.
         env.pop("WORKRO_CI_OBSERVE", None)
-        if self.observe is not None:
-            env["WORKRO_CI_OBSERVE"] = self.observe
+        env.pop("WORKRO_EARLY_PR", None)
+        if self.early_pr is not None:
+            env["WORKRO_EARLY_PR"] = self.early_pr
         return env
 
     def _paused(self) -> list[float]:
@@ -229,7 +270,7 @@ class _EarlyDriverBase(_FakeGitHubBase):
         return [row for row in ledger.Ledger(str(self.state_dir)).read_events() if row.get("type") == "pr_opened"]
 
     def _assert_delivered(self, pull: dict, tip: str, branch: str = EARLY, *, run_id: str = "r") -> None:
-        self.assertEqual((pull["state"], pull["head"], pull["draft"]), ("open", branch, False))
+        self.assertEqual((pull["state"], pull["head"], pull["draft"], pull["labels"]), ("open", branch, False, []))
         body_file = self.state_dir / "runs" / run_id / f"{run_id}-impl-pr-body.md"
         self.assertEqual(pull["body"], body_file.read_text(encoding="utf-8"))
         self.assertIn(tip, pull["body"])
@@ -237,6 +278,16 @@ class _EarlyDriverBase(_FakeGitHubBase):
         self.assertEqual([(row["pr_number"], row["sha"]) for row in self._pr_rows()], [(pull["number"], tip)])
 
     flagged = False
+    early_pr = None
+
+    def _assert_stopped_unconfirmed(self, proc) -> None:
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("is not confirmed", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self._pr_rows(), [])
+        self.assertFalse(any(call["argv"][:2] == ["pr", "create"] for call in self._github()["calls"]))
+        self.assertFalse(any("state" in fields for fields in self._writes("pulls/", "PATCH")))
+        self.assertEqual(sum(self._paused()), 4)
 
     def _forbid_self_merge(self) -> None:
         _, doc = policy_docs(REPO_KEY)
@@ -294,6 +345,8 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
         self.assertEqual(proc.returncode, 20, proc.stderr)
         self.assertIn("needs_human:", proc.stderr)
         self.assertEqual([(pull["head"], pull["state"]) for pull in self._github()["pulls"]], [(EARLY, "closed")])
+        self.assertEqual(self._github()["pulls"][0]["labels"], list(early_ci.LABELS))
+        self.assertEqual(len(self._writes("issues/1/labels", "POST")), 3)
         self.assertEqual(self._pr_rows(), [])
 
     def test_resume_takes_the_open_pull_request_over_and_a_further_start_leaves_it_open(self) -> None:
@@ -332,14 +385,42 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
     def test_unread_branch_at_the_accepted_commit_keeps_and_delivers_the_pull_request(self) -> None:
         tips = self._setup_attempts(["one\n"], ["approve"])
         self._set_faults("read_after_review")
-        proc = self._run_with_verify("r", tips[1], VERIFY)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        stopped = self._run_with_verify("r", tips[1], VERIFY)
+        self._assert_stopped_unconfirmed(stopped)
+        self.assertEqual(stopped.stderr.count("early pull request: read branch failed:"), 1)
+        self.assertEqual([(pull["state"], pull["labels"]) for pull in self._github()["pulls"]],
+                         [("open", list(early_ci.LABELS))])
+
+        self._set_faults()
+        resumed = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
         pulls = self._github()["pulls"]
         self.assertEqual(len(pulls), 1)
         self._assert_delivered(pulls[0], tips[1])
-        self.assertFalse(any("state" in fields for fields in self._writes("pulls/", "PATCH")))
-        self.assertEqual(proc.stderr.count("early pull request: read branch failed:"), 1)
-        self.assertEqual(sum(self._paused()), 4)
+        self.assertEqual(len(self._writer_dispatches()), 1)
+
+    def test_unread_branch_never_takes_a_draft_pull_request_over(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        self._seed_draft(tips[1])
+        seeded = len(self._github()["calls"])
+        self._set_faults("read")
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self._assert_stopped_unconfirmed(proc)
+        github = self._github()
+        # One read before the review and three on delivery, and nothing else reaches GitHub.
+        self.assertEqual([call["endpoint"] for call in github["calls"][seeded:]], ["git/ref/heads/" + EARLY] * 4)
+        self.assertEqual([(pull["state"], pull["draft"], pull["labels"]) for pull in github["pulls"]], [("open", True, [])])
+
+    def test_draft_pull_request_is_closed_and_the_writer_branch_delivers(self) -> None:
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        self._seed_draft(tips[1])
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        draft, delivered = self._github()["pulls"]
+        self.assertEqual((draft["head"], draft["state"], draft["draft"], draft["labels"]), (EARLY, "closed", True, []))
+        self._assert_delivered(delivered, tips[1], "workro/r-impl")
+        self.assertEqual(proc.stderr.count("open pull request failed: existing pull request is draft"), 2)
+        self.assertEqual(self._paused(), [])
 
     def test_batch_resume_delivers_the_same_accept_after_all_ref_reads_failed(self) -> None:
         tips = self._setup_attempts(["one\n"], ["approve"], run_id="r-1")
@@ -356,11 +437,8 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
 
         self._set_faults("read")
         stopped = drive()
-        self.assertEqual(stopped.returncode, 1, stopped.stderr)
-        self.assertIn("remote_branch_missing", stopped.stderr)
+        self._assert_stopped_unconfirmed(stopped)
         self.assertEqual(self._github()["pulls"], [])
-        self.assertEqual(sum(self._paused()), 4)
-        self.assertEqual(self._pr_rows(), [])
 
         self._set_faults()
         resumed = drive()
@@ -371,7 +449,7 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
         events = ledger.Ledger(str(self.state_dir)).read_events()
         self.assertEqual([row["type"] for row in events if row.get("node") == "r-1-impl"
                           and row["type"] in ("accept", "pr_open_failed", "pr_opened")],
-                         ["accept", "pr_open_failed", "pr_opened"])
+                         ["accept", "pr_opened"])
         self.assertEqual(len(self._writer_dispatches()), 1)
         self.assertIn("already_accepted", drive().stderr)
         self.assertEqual(self._github(), github)
@@ -408,25 +486,49 @@ class EarlyPullRequestDriverTests(_EarlyDriverBase, unittest.TestCase):
     def test_human_stop_closes_the_pull_request_after_a_head_mismatch_voids_accept(self) -> None:
         tips = self._setup_attempts(["one\n", "two\n", "three\n"], ["reject:", "reject:", "approve"])
         self._set_faults("read_after_review")
+        unread = self._run_with_verify("r", tips[1], VERIFY)
+        self._assert_stopped_unconfirmed(unread)
+        self.assertNotIn("remote_branch_sha_mismatch", unread.stderr)
+        self.assertEqual(self._github()["branches"], {EARLY: tips[1]})
+        self.assertEqual([p["state"] for p in self._github()["pulls"]], ["open"])
+
+        # The branch is read again and moves back right after the delivery confirmed its pull request.
+        self._set_faults(drift={"reviews": 3, "sha": tips[1]})
         stopped = self._run_with_verify("r", tips[1], VERIFY)
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         self.assertIn("remote_branch_sha_mismatch", stopped.stderr)
         self.assertEqual(self._github()["branches"], {EARLY: tips[1]})
         self.assertEqual([p["state"] for p in self._github()["pulls"]], ["open"])
+        self.assertEqual(self._pr_rows(), [])
 
-        self._set_faults()
+        self._set_faults(drift=None)
         resumed = self._run_with_verify("r", tips[1], VERIFY)
         self.assertEqual(resumed.returncode, 20, resumed.stderr)
         self.assertIn("needs_human:", resumed.stderr)
         self.assertEqual([(p["head"], p["state"]) for p in self._github()["pulls"]], [(EARLY, "closed")])
         self.assertEqual(self._pr_rows(), [])
 
-    def test_no_early_pull_request_without_the_observe_value(self) -> None:
-        self.observe = None
+    def test_early_pull_request_by_default_without_the_observe_value(self) -> None:
+        env = self._e2e_env()
+        self.assertNotIn("WORKRO_CI_OBSERVE", env)
+        self.assertNotIn("WORKRO_EARLY_PR", env)
+        tips = self._setup_attempts(["one\n"], ["approve"])
+        proc = self._run_with_verify("r", tips[1], VERIFY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        github = self._github()
+        self.assertEqual([(pull["reviews"], pull["draft"]) for pull in github["pulls"]], [(0, False)])
+        self.assertEqual([fields["draft"] for fields in self._writes("pulls", "POST")], [False])
+        self._assert_delivered(github["pulls"][0], tips[1])
+        self.assertEqual(self._writes("issues/1/labels", "POST"), [{"labels[]": list(early_ci.LABELS)}])
+        self.assertEqual([call["endpoint"] for call in github["calls"] if call.get("method") == "DELETE"],
+                         ["issues/1/labels/workro%3Areview-in-progress", "issues/1/labels/DO%20NOT%20MERGE"])
+
+    def test_no_early_pull_request_when_the_switch_is_off(self) -> None:
+        self.early_pr = "off"
         self._assert_no_early_pull_request()
 
-    def test_no_early_pull_request_with_another_observe_value(self) -> None:
-        self.observe = "ONCE"
+    def test_no_early_pull_request_when_the_switch_is_empty(self) -> None:
+        self.early_pr = ""
         self._assert_no_early_pull_request()
 
     def test_no_early_pull_request_when_the_product_bot_merges(self) -> None:
@@ -544,10 +646,23 @@ class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def _early(self, *, repo=REPO_KEY, policy=None, allowed=("note.txt",)) -> early_ci.EarlyPullRequest:
+    def _early(self, *, repo=REPO_KEY, policy=None, allowed=("note.txt",), env=None, **level) -> early_ci.EarlyPullRequest:
+        level.setdefault("data_level", "normal")
         return early_ci.EarlyPullRequest(
-            {"WORKRO_CI_OBSERVE": "once"}, policy or {"repos": {repo: {}}}, repo=repo, base_branch="main", title="task",
-            allowed_files=list(allowed), state_dir=str(self.state_dir), writer="r-impl")
+            {} if env is None else env, policy or policy_docs(repo)[1], repo=repo, base_branch="main", title="task",
+            allowed_files=list(allowed), state_dir=str(self.state_dir), writer="r-impl", **level)
+
+    @staticmethod
+    def _signed(entries, legacy=None) -> dict:
+        """A signed policy of normal repositories, with further keys per entry and in every legacy entry."""
+        normal = {"local_only": False, "repo_class": "normal"}
+        doc = {"version": 1, "repos": {repo: {**normal, **extra} for repo, extra in entries.items()},
+               "legacy_policy": {"repos": {repo: {**normal, **(legacy or {})} for repo in entries}}}
+        doc["sha256"] = policy_digest(doc)
+        return doc
+
+    def _labels(self) -> list[list[str]]:
+        return [pull["labels"] for pull in self._github()["pulls"]]
 
     def _states(self) -> list[tuple[str, str]]:
         return [(pull["repo"], pull["state"]) for pull in self._github()["pulls"]]
@@ -556,16 +671,181 @@ class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
         ledger.Ledger(str(self.state_dir)).append({"node": "r-impl", **row})
 
     def test_policy_entry_decides_and_not_the_document(self) -> None:
-        policy = {"repos": {"org-x/product": {"no_self_merge": True}, REPO_KEY: {"local_only": False}}}
+        policy = self._signed({"org-x/product": {"no_self_merge": True}, REPO_KEY: {}})
         for repo in policy["repos"]:
             self._early(repo=repo, policy=policy).before_review(True, self.tip)
         self.assertEqual(self._states(), [(REPO_KEY, "open")])
         for entry in ({REPO_KEY: {"no_self_merge": False}}, {}):
-            self.assertFalse(self._early(policy={"repos": entry}).enabled)
+            self.assertFalse(self._early(policy=self._signed(entry)).enabled)
         calls = self._github()["calls"]
         self._record(type="route", placement="agy_cloud")
-        self._early(policy={"repos": {REPO_KEY: {"no_self_merge": True}}}).stop()
+        self._early(policy=self._signed({REPO_KEY: {"no_self_merge": True}})).stop()
         self.assertEqual(self._github()["calls"], calls)
+
+    def test_switch_is_on_by_default_and_any_other_set_value_turns_it_off(self) -> None:
+        self.assertTrue(self._early(env={"WORKRO_CI_OBSERVE": "off"}).enabled)
+        for value in ("on", "1", "true", " ON ", "True"):
+            self.assertTrue(self._early(env={"WORKRO_EARLY_PR": value}).enabled, value)
+        for value in ("off", "0", "false", "", " ", "OFF", "yes", "once", "2", None, 1, True):
+            with self.subTest(value=value):
+                early = self._early(env={"WORKRO_EARLY_PR": value, "WORKRO_CI_OBSERVE": "once"})
+                self.assertFalse(early.enabled)
+                early.before_review(True, self.tip)
+        self.assertEqual(self._github()["calls"], [])
+
+    def test_only_a_normal_run_in_a_normal_repository_opens_early(self) -> None:
+        self.assertTrue(self._early(policy=self._signed({REPO_KEY: {}})).enabled)
+        unsigned = policy_docs(REPO_KEY)[1]
+        del unsigned["sha256"]
+        incomplete = policy_docs(REPO_KEY)[1]
+        del incomplete["legacy_policy"]
+        incomplete["sha256"] = policy_digest(incomplete)
+        policies = {
+            "local_only flag": policy_docs(REPO_KEY, local_only=True)[1],
+            "local_only class": policy_docs(REPO_KEY, repo_class="local_only")[1],
+            "legacy local_only flag": self._signed({REPO_KEY: {}}, {"local_only": True}),
+            "phi class": policy_docs(REPO_KEY, repo_class="phi")[1],
+            "workro phi class": self._signed({REPO_KEY: {"repo_class": "phi"}}),
+            "legacy phi class": self._signed({REPO_KEY: {}}, {"repo_class": "PHI"}),
+            "workro phi source": self._signed({REPO_KEY: {"source": "phi"}}),
+            "legacy phi source": self._signed({REPO_KEY: {}}, {"source": "phi"}),
+            "unsigned": unsigned,
+            "incomplete": incomplete,
+            "other repository": policy_docs("org-x/other")[1],
+        }
+        for name, policy in policies.items():
+            with self.subTest(policy=name):
+                self.assertFalse(self._early(policy=policy).enabled)
+        self.assertFalse(early_ci.EarlyPullRequest(
+            {}, None, repo=REPO_KEY, base_branch="main", title="task", allowed_files=["note.txt"],
+            state_dir=str(self.state_dir), writer="r-impl", data_level="normal").enabled)
+        for level in ("local_only", "phi", None, "NORMAL", " normal"):
+            with self.subTest(data_level=level):
+                self.assertFalse(self._early(data_level=level).enabled)
+        early = early_ci.EarlyPullRequest(
+            {}, policy_docs(REPO_KEY)[1], repo=REPO_KEY, base_branch="main", title="task", allowed_files=["note.txt"],
+            state_dir=str(self.state_dir), writer="r-impl")
+        self.assertFalse(early.enabled)
+        early.before_review(True, self.tip)
+        self.assertEqual(early.deliver("workro/r-impl", self.tip), "workro/r-impl")
+        self.assertEqual(self._github()["calls"], [])
+
+    def test_review_labels_stay_once_over_revisions_and_come_off_on_delivery(self) -> None:
+        early, body = self._early(), self.tmp / "body.md"
+        body.write_text("delivered\n", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            early.before_review(True, self.tip)
+            early.before_review(True, self.tip)
+            early.before_review(True, self.child)
+            self.assertEqual(self._labels(), [list(early_ci.LABELS)])
+            self.assertEqual(early.deliver("workro/r-impl-attempt-2", self.child), EARLY)
+            self.assertEqual(len(self._writes("issues/1/labels", "POST")), 3)
+            self.assertEqual(self._labels(), [list(early_ci.LABELS)])
+            url = self._github()["pulls"][0]["url"]
+            early.finish(EARLY, url, body)
+            self.assertEqual((self._labels(), self._github()["pulls"][0]["body"]), ([[]], "delivered\n"))
+            # A label that is already off answers HTTP 404, which counts as removed.
+            early.finish(EARLY, url, body)
+            calls = len(self._github()["calls"])
+            early.finish("workro/r-impl-attempt-2", url, body)
+            self.assertEqual(len(self._github()["calls"]), calls)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_finish_never_calls_github_for_an_unreadable_pull_request_number(self) -> None:
+        early = self._early()
+        early.before_review(True, self.tip)
+        calls = self._github()["calls"]
+        for url in ("https://github.com/org-x/repo/pull/", "https://github.com/org-x/repo/pull/0", "pull/-1",
+                    "pull/1?x", "pull/\u0661", "pull/1 ", None):
+            err = io.StringIO()
+            with self.subTest(url=url), redirect_stderr(err):
+                early.finish(EARLY, url, self.tmp / "body.md")
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertEqual(self._github()["calls"], calls)
+
+    def test_missing_labels_are_created_and_set_on_the_second_try(self) -> None:
+        self._set_faults("missing_labels", labels=[early_ci.LABELS[1]])
+        early, err = self._early(), io.StringIO()
+        with redirect_stderr(err):
+            early.before_review(True, self.tip)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(early.number, 1)
+        self.assertEqual(self._labels(), [list(early_ci.LABELS)])
+        self.assertEqual(self._github()["labels"], [early_ci.LABELS[1], early_ci.LABELS[0]])
+        self.assertEqual([fields["name"] for fields in self._writes("labels", "POST")], list(early_ci.LABELS))
+        self.assertEqual(len(self._writes("issues/1/labels", "POST")), 2)
+
+    def test_label_failure_prints_one_line_and_keeps_the_pull_request(self) -> None:
+        self._set_faults("label", "unlabel")
+        early, err = self._early(), io.StringIO()
+        with redirect_stderr(err):
+            early.before_review(True, self.tip)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn("label pull request failed:", err.getvalue())
+        self.assertEqual((early.number, self._states(), self._labels()), (1, [(REPO_KEY, "open")], [[]]))
+        self.assertEqual(early.deliver("workro/r-impl", self.tip), EARLY)
+        # A label that cannot be taken off prints one line each and the delivery stands.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            body = self.tmp / "body.md"
+            body.write_text("delivered\n", encoding="utf-8")
+            early.finish(EARLY, self._github()["pulls"][0]["url"], body)
+        self.assertEqual(err.getvalue().count("remove pull request label failed:"), 2)
+        self.assertEqual(len(err.getvalue().splitlines()), 2)
+        self.assertEqual(self._states(), [(REPO_KEY, "open")])
+
+    def test_draft_pull_request_is_never_reused(self) -> None:
+        self._seed_draft(self.tip)
+        early, err = self._early(), io.StringIO()
+        with redirect_stderr(err):
+            early.before_review(True, self.tip)
+            self.assertIsNone(early.number)
+            self.assertEqual(self._states(), [(REPO_KEY, "open")])
+            self.assertEqual(early.deliver("workro/r-impl", self.tip), "workro/r-impl")
+        self.assertIsNone(early.number)
+        self.assertEqual(err.getvalue().count("open pull request failed: existing pull request is draft"), 2)
+        self.assertEqual([(pull["state"], pull["draft"], pull["labels"]) for pull in self._github()["pulls"]],
+                         [("closed", True, [])])
+        self.assertEqual(self.pauses, [])
+
+    def test_pull_request_with_another_head_is_never_reused(self) -> None:
+        early, err = self._early(), io.StringIO()
+        early.before_review(True, self.tip)
+        self.assertEqual(early.number, 1)
+        self._set_faults("stale_head")
+        with redirect_stderr(err):
+            early.before_review(True, self.tip)
+            self.assertIsNone(early.number)
+            self.assertEqual(self._states(), [(REPO_KEY, "open")])
+            self.assertEqual(self.pauses, [])
+            self.assertEqual(early.deliver("workro/r-impl", self.tip), "workro/r-impl")
+        self.assertIsNone(early.number)
+        self.assertEqual(err.getvalue().count(f"verify pull request head failed: expected {self.tip}, got {'1' * 40}"), 2)
+        self.assertEqual(self._states(), [(REPO_KEY, "closed")])
+        self.assertEqual(sum(self.pauses), 4)
+        self.assertEqual(len(self._writes("issues/1/labels", "POST")), 1)
+
+    def test_late_head_of_the_pull_request_is_seen_on_a_later_try(self) -> None:
+        early = self._early()
+        early.before_review(True, self.tip)
+        self._set_faults("stale_head")
+        with mock.patch.object(early_ci, "pause", lambda seconds: (self.pauses.append(seconds), self._set_faults())):
+            self.assertEqual(early.deliver("workro/r-impl", self.tip), EARLY)
+        self.assertEqual((early.number, self.pauses, self._states()), (1, [1.0], [(REPO_KEY, "open")]))
+
+    def test_unread_branch_stops_the_delivery_and_closes_nothing(self) -> None:
+        early = self._early()
+        early.before_review(True, self.tip)
+        self._set_faults("read")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(accept.ReviewRejected):
+            early.deliver("workro/r-impl", self.tip)
+        self.assertIsNone(early.number)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertEqual(self._states(), [(REPO_KEY, "open")])
+        self.assertEqual(sum(self.pauses), 4)
+
 
     def test_patterns_that_cover_a_workflow_file(self) -> None:
         for pattern in (".github/workflows/ci.yml", ".github/workflows", ".github/**", "**", "**/*.yml",
@@ -633,6 +913,29 @@ class EarlyPullRequestStepTests(_FakeGitHubBase, unittest.TestCase):
             self._early().before_review(True, self.tip)
         self.assertEqual(len(err.getvalue().splitlines()), 1)
         self.assertIn("read branch failed:", err.getvalue())
+
+
+class GoDriveSwitchTests(unittest.TestCase):
+    def test_go_drive_keeps_the_switch_of_the_operator_and_observes_once(self) -> None:
+        from workro import cli, intake_split
+
+        info = mock.Mock(checkout=Path("engine"), commit="c" * 40)
+        journal = {"repo": REPO_KEY, "state_dir": "state", "base_sha": "b" * 40, "risk": "normal"}
+        for given, expected in (("off", "off"), ("", ""), (None, "on")):
+            deps = object.__new__(cli._GoDeps)
+            deps.env = {} if given is None else {"WORKRO_EARLY_PR": given}
+            done = subprocess.CompletedProcess([], 0, "", "")
+            with self.subTest(given=given), \
+                    mock.patch.object(cli._GoDeps, "_bind"), \
+                    mock.patch.object(cli._GoDeps, "_children_from_ledger", side_effect=[None, []]), \
+                    mock.patch.object(cli._GoDeps, "_prepare_launch", return_value=(info, {"WORKRO_EARLY_PR": "on"})), \
+                    mock.patch.object(cli._GoDeps, "resume_command", return_value=""), \
+                    mock.patch.object(intake_split, "_derive_split_data_level", return_value=("normal", None)), \
+                    mock.patch.object(cli, "resolve_config_dir", return_value=Path("config")), \
+                    mock.patch.object(cli.subprocess, "run", return_value=done) as run:
+                self.assertEqual(deps.drive("r", [], journal), [])
+                env = run.call_args.kwargs["env"]
+                self.assertEqual((env["WORKRO_CI_OBSERVE"], env["WORKRO_EARLY_PR"]), ("once", expected))
 
 
 if __name__ == "__main__":

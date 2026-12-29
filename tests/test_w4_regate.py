@@ -618,6 +618,7 @@ class W4RealEntrypointTests(unittest.TestCase):
         driver_env["WORKRO_STATE_DIR"] = str(state_dir)
         driver_env["WORKRO_CAPACITY_SCRIPT"] = str(cap_script)
         driver_env["PYTHONPATH"] = str(SRC_DIR)
+        driver_env["WORKRO_EARLY_PR"] = "off"  # The fake gh of this fixture has no gh api.
         driver_env["FAKE_DISPATCH_MODE"] = "ok"
         driver_env["FAKE_LOG"] = str(tmp / "fake-dispatch.log")
         # Hermetic fake-Orca harness sets synthetic Orca session values consistently with other driver e2e suites.
