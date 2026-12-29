@@ -1,0 +1,7 @@
+VERDICT: APPROVE
+NONCE: 82b949896ca931e5d6e5c0c6
+SHA: 57fdfb1faee343850304b67257680dc25ee1fb0f
+Task text matches the original goal; no added, omitted, or altered requirement.
+Revision stays within the 17 allowed files and implements the Stage 2B group-handle, identity, settlement, and inflight-cap bindings.
+Targeted Verify groups and leak_scan passed: 81+285+228 tests OK.
+Note: delivered size is larger than the ~620-line estimate because tests/test_deepseek_stage2_vm_free.py carries the required positive and negative cases.
