@@ -359,6 +359,7 @@ class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
         env["PATH"] = f"{self.stub_bin}{os.pathsep}{env.get('PATH', '')}"
         env["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         env["PYTHONPATH"] = str(SRC_DIR)
+        env["WORKRO_EARLY_PR"] = "off"  # The fake gh of these fixtures has no gh api.
         return env
 
     def _write_spec(self, name: str, payload: dict) -> Path:
@@ -638,6 +639,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         env["WORKRO_CAPACITY_SCRIPT"] = str(self.cap_script)
         env["PYTHONPATH"] = str(SRC_DIR)
         env["FAKE_LOG"] = str(self.dispatch_log)
+        env["WORKRO_EARLY_PR"] = "off"  # The fake gh of these fixtures has no gh api.
         if extra:
             env.update(extra)
         return env

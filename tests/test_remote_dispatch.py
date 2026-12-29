@@ -5719,6 +5719,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
             # remote-a lanes dispatch through (fake) Orca worker-start, so the driver preflight needs a synthetic Orca session.
             "ORCA_AGENT_SESSION_ID": "synthetic-orca-session",
             "ORCA_AGENT_SESSION_SPAWN_TOKEN": "synthetic-orca-token",
+            "WORKRO_EARLY_PR": "off",  # The fake gh of this fixture has no gh api.
         }
         return env, "true"
 

@@ -2455,6 +2455,7 @@ class _GoDeps:
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
         drive_env = dict(launch_env, WORKRO_CI_OBSERVE="once",
                          WORKRO_KNOWN_STOP="" if self.known_stop is None else str(self.known_stop))
+        if "WORKRO_EARLY_PR" in self.env: drive_env["WORKRO_EARLY_PR"] = self.env["WORKRO_EARLY_PR"]
         proc = subprocess.run(cmd, cwd=str(info.checkout), env=drive_env, capture_output=True, text=True, check=False)
         children = self._children_from_ledger(run, specs, journal)
         if proc.stderr:

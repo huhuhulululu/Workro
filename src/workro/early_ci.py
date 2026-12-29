@@ -7,13 +7,15 @@ from __future__ import annotations
 import json
 import sys
 import time
+import urllib.parse
 
-from . import accept, dispatch
+from . import accept, dispatch, policy
 from .ledger import Ledger, LedgerError
 
 WORKFLOWS = ".github/workflows/"
 DELIVERY_PAUSES_S = (1.0, 3.0)  # between the three tries of a delivery
 BODY = "评审仍在进行，任何人都不得合并这个 PR。\n\nThe reviews still run. Nobody may merge this pull request.\n"
+LABELS = ("workro:review-in-progress", "DO NOT MERGE")  # on the pull request while its reviews run
 _READ = "read branch"
 pause = time.sleep
 
@@ -50,21 +52,34 @@ def _gh(*args):
 
 
 def _pull(row):
-    """Return (number, head commit) of a pull request, or None when the row is malformed."""
+    """Return (number, head commit, draft) of a pull request, or None when the row is malformed."""
     try:
-        number, head = row["number"], accept._normalize_git_sha(row["head"]["sha"])
+        number, head, draft = row["number"], accept._normalize_git_sha(row["head"]["sha"]), row["draft"]
     except (KeyError, TypeError):
         return None
-    return (number, head) if type(number) is int and number > 0 and head else None
+    return (number, head, draft) if type(number) is int and number > 0 and head and type(draft) is bool else None
+
+
+def _early_pr_env_enabled(env):
+    """On unless WORKRO_EARLY_PR is set. A set value turns it on only as on, 1 or true."""
+    if "WORKRO_EARLY_PR" not in env:
+        return True
+    val = env["WORKRO_EARLY_PR"]
+    return isinstance(val, str) and val.strip().lower() in ("on", "1", "true")
 
 
 class EarlyPullRequest:
     """The one early pull request of a run."""
 
-    def __init__(self, env, policy, *, repo, base_branch, title, allowed_files, state_dir, writer):
-        entry = (policy.get("repos") or {}).get(repo)
-        self.enabled = (env.get("WORKRO_CI_OBSERVE") == "once" and isinstance(entry, dict)
-                        and "no_self_merge" not in entry and not covers_workflows(allowed_files))
+    def __init__(self, env, policy_doc, *, repo, base_branch, title, allowed_files, state_dir, writer, data_level=None):
+        # The commit leaves the machine early only when the run and the repository policy are both normal.
+        self.enabled = False
+        if _early_pr_env_enabled(env) and data_level == "normal":
+            decision = policy.classify_repo_policy(repo, policy_doc)
+            if decision.ok and decision.policy_level == "normal":
+                entry = policy_doc["repos"].get(repo)
+                self.enabled = (isinstance(entry, dict) and "no_self_merge" not in entry
+                                and not covers_workflows(allowed_files))
         self.repo, self.base_branch, self.title = repo, base_branch, title
         self.state_dir, self.writer = state_dir, writer
         self.branch = dispatch.default_branch_for_node(writer) + "-pr"
@@ -80,7 +95,7 @@ class EarlyPullRequest:
             return
         rows = self._unopened_rows()
         if rows is not None and not any(row.get("type") == "accept" for row in rows):
-            self._publish(tip)
+            self._publish(tip, apply_labels=True)
 
     def stop(self):
         """Close an undelivered remote PR on a local handoff or a stop for a person."""
@@ -114,19 +129,33 @@ class EarlyPullRequest:
         """Return the branch whose pull request delivers the accepted commit."""
         if not self.enabled:
             return writer_branch
-        if self._publish(tip, DELIVERY_PAUSES_S) is False:
+        at_tip = self._publish(tip, DELIVERY_PAUSES_S, apply_labels=False)
+        if self.number is not None:
+            return self.branch
+        if at_tip is False:
             self._close()
             return writer_branch
-        # An unread branch may hold the accepted commit. Closing would cancel its CI and block the commit for good.
-        return self.branch
+        # An unread branch may hold the accepted commit, so it stays open. Its pull request is not confirmed, so
+        # the delivery must not take it over either: it could be a draft, which CI skips.
+        raise accept.ReviewRejected(f"early pull request of {self.writer} is not confirmed; "
+                                    "delivery stopped with the branch and the pull request untouched")
 
     def finish(self, branch, pr_url, body_file):
-        """Replace the fixed text with the generated delivery text."""
-        if self.enabled and branch == self.branch:
-            _, error = _gh(f"repos/{self.repo}/pulls/{pr_url.rsplit('/', 1)[-1]}", "--method", "PATCH",
-                           "-F", f"body=@{body_file}")
-            if error:
-                _report("update pull request text", error)
+        """Replace the fixed text with the generated delivery text and take the review labels off."""
+        if not self.enabled or branch != self.branch:
+            return
+        number = pr_url.rsplit("/", 1)[-1] if isinstance(pr_url, str) else ""
+        if not (number.isascii() and number.isdecimal() and int(number) > 0):
+            _report("update pull request text", "unreadable pull request number")
+            return
+        _, error = _gh(f"repos/{self.repo}/pulls/{number}", "--method", "PATCH", "-F", f"body=@{body_file}")
+        if error:
+            _report("update pull request text", error)
+        for label in LABELS:
+            _, error = _gh(f"repos/{self.repo}/issues/{number}/labels/{urllib.parse.quote(label, safe='')}",
+                           "--method", "DELETE")
+            if error and "HTTP 404" not in error:  # 404: the label is already off
+                _report("remove pull request label", error)
 
     def _unopened_rows(self):
         """The writer's ledger rows until delivery records a PR, or None after that or when unreadable."""
@@ -141,27 +170,52 @@ class EarlyPullRequest:
     def _had_remote_writer(rows):
         return any(row.get("type") == "route" and row.get("placement") not in (None, "", "local") for row in rows)
 
-    def _publish(self, tip, pauses=()):
-        """Bring the branch to tip and make sure that it has an open pull request.
+    def _publish(self, tip, pauses=(), *, apply_labels=False):
+        """Bring the branch to tip and make sure that it has an open pull request that is no draft.
 
-        Return True when the branch is at tip, False when it is known not to be, and None when that is unknown."""
-        tip, at_tip, failure = accept._normalize_git_sha(tip), None, None
+        Set self.number only for such a pull request at tip. Return True when the branch is at tip, False when the
+        branch or its pull request is known to be unusable, and None when that is unknown."""
+        tip, at_tip, failure, stale = accept._normalize_git_sha(tip), None, None, False
         for wait in (0, *pauses):
             if wait:
                 pause(wait)
+            self.number, stale = None, False
             moved, failure = self._advance(tip)
             if moved:
                 at_tip = True
                 found, failure = self._find_or_open()
-                self.number = found[0] if found else None
-                if found and found[1] == tip:
+                if not found:
+                    continue
+                if found[2]:  # CI skips a draft.
+                    at_tip, failure = False, ("open pull request", "existing pull request is draft")
+                    break
+                if found[1] == tip:
+                    self.number, failure = found[0], None
+                    if apply_labels:
+                        self._apply_labels(found[0])
                     break
                 # GitHub shows a moved head on the pull request a little later, so a delivery looks again.
+                stale, failure = True, ("verify pull request head", f"expected {tip}, got {found[1]}")
             elif at_tip is not True and (moved is False or failure[0] != _READ):
                 at_tip = moved
+        if stale:
+            at_tip = False
         if failure:
             _report(*failure)
         return at_tip
+
+    def _apply_labels(self, number):
+        """Put the review labels on the pull request. A failure prints one line and changes nothing else."""
+        def add():
+            return _gh(f"repos/{self.repo}/issues/{number}/labels", "--method", "POST",
+                       *(arg for label in LABELS for arg in ("-f", f"labels[]={label}")))[1]
+        error = add()
+        if error:
+            for label in LABELS:  # A label that already exists answers HTTP 422, and the second try decides.
+                _gh(f"repos/{self.repo}/labels", "--method", "POST", "-f", f"name={label}")
+            error = add()
+        if error:
+            _report("label pull request", error)
 
     def _advance(self, tip):
         """One try. Return (at tip, failure), with None in place of a bool when the commit of the branch is unknown."""
@@ -204,7 +258,8 @@ class EarlyPullRequest:
         if error:
             return None, error
         try:
-            rows = [row for row in rows if row["state"] == "open" and row["head"]["ref"] == self.branch]
+            rows = [row for row in rows if row["state"] == "open" and row["head"]["ref"] == self.branch
+                    and row["base"]["ref"] == self.base_branch]
         except (KeyError, TypeError):
             return None, "unreadable answer"
         if not rows:
