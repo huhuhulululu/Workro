@@ -877,7 +877,8 @@ def deepseek_1214_version_evidence_ok(catalog_entries, model, effort=None):
         if _norm_str(entry.get("model")) != norm_model:
             continue
         entry_effort = entry.get("effort")
-        if not validate(entry_effort, EFFORT):
+        if not validate(entry_effort, EFFORT) or not is_allowed_rating_source(
+                f"{CATALOG_RATING_SOURCE_PREFIX}{norm_model}/{entry_effort}", norm_model, entry_effort):
             continue
         entry_checkpoint = entry.get("checkpoint")
         if type(entry_checkpoint) is str and "1017" in entry_checkpoint:
@@ -1785,15 +1786,20 @@ def _window_spec_for_account(account, routing, readings_map=None):
             return _routing_window_spec(routing, "subscription")
         if isinstance(readings_map, dict) and not readings_map.get("valid"):
             return None
-        from .readings import subscription_required_windows
+        from .readings import subscription_provider_window_sets, subscription_required_windows
 
-        req = subscription_required_windows(lane, readings_map=readings_map, windows=account.get("windows"))
-        if not req:
+        global_spec = _routing_window_spec(routing, "subscription")
+        if global_spec is None:
             return None
-        opt_spec = _routing_window_spec(routing, "subscription")
-        if opt_spec is None:
-            return None
-        return req, opt_spec[1]
+        windows = account.get("windows")
+        if (isinstance(routing, dict) and "account_windows" in routing
+                and (lane == "deepseek" or subscription_provider_window_sets(lane, readings_map))):
+            spec = _lane_subscription_spec(lane, global_spec, readings_map, windows)
+            if spec is None or not isinstance(windows, dict) or not windows.keys() <= set(spec[0] + spec[1]):
+                return None
+            return spec
+        req = subscription_required_windows(lane, readings_map=readings_map, windows=windows)
+        return (req, global_spec[1]) if req else None
     return _routing_window_spec(routing, "paid") if paid is True else None
 
 def _lane_subscription_spec(lane, global_spec, readings_map, windows=None):
@@ -1846,6 +1852,8 @@ def _exhausted_empty_paid(raw, windows, required):
 
 def _remaining_window(account, routing=None, readings_map=None, *, recovering_from_bad_identity=False):
     """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
+    if account.get("state") == "unknown":
+        return None
     windows = account.get("windows")
     spec = _window_spec_for_account(account, routing, readings_map=readings_map)
     if not isinstance(windows, dict) or not windows or spec is None:
@@ -2604,6 +2612,13 @@ def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placemen
             continue
         agent = _norm_str(rating.get("agent"))
         matching = [lane for lane in lanes_list if _norm_str(lane.get("agent")) == agent] if agent else []
+        if rating.get("family") == "deepseek":
+            matching = [lane for lane in matching if lane.get("account_lane", agent) == "deepseek"]
+            # The public pool has neither registered accounts nor a dedicated lane.
+            if (not matching and routing_doc.get("group_members") == {}
+                    and is_group_launch_model(rating.get("launch_model"))
+                    and infer_family_from_model(rating.get("model")) == "deepseek"):
+                continue
         live_matching = [lane for lane in matching if lane.get("status") == "live"]
         if not live_matching:
             if matching:
@@ -3102,7 +3117,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         )
         rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         tier_excess = 0
-        below_min_tier = avoided
+        below_min_tier = avoided or (deepseek_rating and node_type == "review")
         if not avoided and enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
             if rating_model_tier is not None:
                 if rating_model_tier < effective_min_tier:
@@ -3669,6 +3684,9 @@ def _bundle_filter_role_tier(legal_candidates, tier, role):
     excluded, kept = [], []
     for raw in legal_candidates:
         if not _bundle_list_has(raw, "roles", role):
+            continue
+        if role == "reviewer" and raw.get("family") == "deepseek":
+            excluded.append(_row(_bundle_cand_id(raw), "below_min_tier"))
             continue
         if not _bundle_list_has(raw, "tiers", tier):
             excluded.append(_row(_bundle_cand_id(raw), "tier_mismatch"))

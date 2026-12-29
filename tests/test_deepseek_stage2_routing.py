@@ -317,59 +317,107 @@ class DeepSeekDualProviderReadingsTests(unittest.TestCase):
                 self.assertEqual(row["windows"]["credits"], 88 - idx)
                 self.assertEqual(row["windows"]["extra_credits"], 0)
 
-    def test_extra_credits_zero_end_to_end_summary_gateway_and_route(self) -> None:
-        rmap = {
-            "lanes": {},
-            "providers": {
-                "provider-wb": {
-                    "lane": "deepseek",
-                    "family": "deepseek",
-                    "group": "deepseek",
-                    "paid": False,
-                    "required_windows": ["credits"],
-                },
-            },
-            "valid": True,
-        }
-        # Capacity summary
-        summary_text = (
+    def _gateway_account(self, rmap, windows, **entry):
+        quota = [{
+            "provider": "provider-beta", "user": "acct-ds-6", "readAt": NOW_ISO,
+            "windows": [{"name": name, "remaining": value} for name, value in windows],
+            **entry,
+        }]
+
+        def gateway(argv, timeout_s, max_output_bytes, env):
+            return (0, json.dumps(quota), None) if "quota" in argv else (1, "", "unused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plant_json(root, "limits.json", limits())
+            plant_json(root, "config.json", {"gateway_cmd": str(plant_executable(root, "quota-bin"))})
+            plant_json(root, "readings-map.json", {"providers": rmap["providers"]})
+            snap = readings.snapshot(
+                now=NOW_DT, config_dir=root, gateway_runner=gateway, include_remote_load=False,
+                run_cmd=capacity_ps_worker_runner(capacity_out="", workers_json=workers_payload([])),
+                key_allow_provider=lambda accounts: [],
+            )
+        self.assertTrue(snap.get("capacity_fresh"), snap)
+        row, = snap["accounts"]
+        return row
+
+    def _credit_rows(self, rmap, windows):
+        detail = " · ".join(f"{name} {value}%" for name, value in windows)
+        summary = (
             f"实时余量（阈值 10%，生成于 {NOW_ISO}）\n"
-            "通道         账户       余量详情                                    状态   重置时间        来源\n"
-            "provider-wb  acct-ds-6  Credits 80% · Extra credits 0%             可用   12-31T00:00Z  实测/wb\n"
+            "通道           账户       余量详情                         状态   重置时间        来源\n"
+            f"provider-beta  acct-ds-6  {detail}  可用   12-31T00:00Z  实测/beta\n"
         )
-        sum_rows = readings.parse_capacity_summary(summary_text, now=NOW_DT, freshness_s=600, readings_map=rmap)
-        self.assertEqual(len(sum_rows), 1)
-        self.assertEqual(sum_rows[0]["state"], "enough")
-        self.assertEqual(sum_rows[0]["windows"]["credits"], 80)
-        self.assertEqual(sum_rows[0]["windows"]["extra_credits"], 0)
+        row, = readings.parse_capacity_summary(summary, now=NOW_DT, freshness_s=600, readings_map=rmap)
+        self.assertEqual(row["account"], "acct-ds-6")
+        return row, self._gateway_account(rmap, windows)
 
-        # Gateway snapshot
-        gw_snap = {
-            "sources": {"quota": {"status": "ok"}},
-            "quota": [
-                {"source": "measured", "channel": "provider-wb", "account": "acct-ds-6",
-                 "window": "credits", "remaining": 0.80, "read_at": NOW_ISO, "resets_at": "2026-12-31T00:00:00Z"},
-                {"source": "measured", "channel": "provider-wb", "account": "acct-ds-6",
-                 "window": "extra credits", "remaining": 0.0, "read_at": NOW_ISO, "resets_at": "2026-12-31T00:00:00Z"},
-            ],
-        }
-        gw_rows, _gen, fresh = readings._accounts_from_gateway_snapshot(gw_snap, rmap, NOW_DT, 600)
-        self.assertTrue(fresh)
-        self.assertEqual(gw_rows[0]["state"], "enough")
-
-        for source_name, acct_row in (("summary", sum_rows[0]), ("gateway", gw_rows[0])):
-            with self.subTest(source=source_name):
-                cfg, snap = _deepseek_env(
-                    acct_name="acct-ds-6",
-                    acct_windows=acct_row["windows"],
-                    readings_map=rmap,
-                    group_members={"deepseek": ["acct-ds-6"]},
-                )
-                self.assertEqual(route._remaining_window(acct_row, cfg["routing"], readings_map=rmap), 80)
-                snap["accounts"] = [acct_row]
+    def test_extra_credits_zero_end_to_end_summary_gateway_and_route(self) -> None:
+        rmap = _dual_provider_readings_map()
+        rmap["providers"]["provider-beta"]["required_windows"] = ["credits"]
+        for row in self._credit_rows(rmap, [("Credits", 80), ("Extra credits", 0)]):
+            with self.subTest(account=row["account"]):
+                self.assertEqual(row["state"], "enough", row)
+                self.assertEqual(row["windows"]["credits"], 80)
+                self.assertEqual(row["windows"]["extra_credits"], 0)
+                cfg, snap = _deepseek_env(acct_name=row["account"], readings_map=rmap)
+                self.assertEqual(route._remaining_window(row, cfg["routing"], rmap), 80)
+                snap["accounts"] = [row]
                 res = route.route(_impl_node(est_lines=20), cfg, snap, NOW_ISO)
                 self.assertEqual((res["model"], res["account"], res["launch_model"], res["paid"]),
-                                 (DS_MODEL, "acct-ds-6", DS_GROUP_LM, False), res)
+                                 (DS_MODEL, row["account"], DS_GROUP_LM, False), res)
+        expired = self._gateway_account(rmap, [("Credits", 80), ("Extra credits", 0)], until="2026-12-28T00:00:00Z")
+        self.assertEqual(expired["state"], "exhausted")
+
+    def test_invalid_and_negative_credit_observations_before_aggregation(self):
+        rmap = _dual_provider_readings_map()
+        for key, required in (("Credits", "credits"), ("Total credits", "total_credits"),
+                              ("Extra credits", "extra_credits"), ("30 days", "30d"),
+                              ("5h", "5h"), ("7d", "7d"), ("Cursor Models", "cursor_models")):
+            rmap["providers"]["provider-beta"]["required_windows"] = [required]
+            for bad in (None, "NaN", "bad"):
+                pair = [(key, 80), (key, bad)]
+                for windows in (pair, pair[::-1]):
+                    for row in self._credit_rows(rmap, windows):
+                        with self.subTest(windows=windows, account=row["account"]):
+                            self.assertEqual(row["state"], "unknown", row)
+                            self.assertIsNone(route._remaining_window(row, {}, rmap))
+            for row in self._credit_rows(rmap, [(key, -1)]):
+                with self.subTest(key=key, account=row["account"]):
+                    self.assertEqual(row["state"], "exhausted", row)
+        rmap["providers"]["provider-beta"]["required_windows"] = ["credits"]
+        for bad in (-1, "NaN", "bad"):
+            for row in self._credit_rows(rmap, [("Credits", 80), ("Extra credits", bad)]):
+                with self.subTest(bad=bad, account=row["account"]):
+                    cfg, snap = _deepseek_env(acct_name=row["account"], readings_map=rmap)
+                    snap["accounts"] = [row]
+                    self.assertEqual(row["state"], "unknown", row)
+                    self.assertIsNone(route._remaining_window(row, cfg["routing"], rmap))
+                    result = route.route(_impl_node(), cfg, snap, NOW_ISO)
+                    self.assertEqual(result["reason"], "no_legal_candidate", result)
+                    self.assertIn("capacity_unknown", [item["reason"] for item in result["excluded"]])
+
+    def test_provider_windows_cannot_extend_explicit_subscription_keys(self):
+        rmap = _dual_provider_readings_map()
+        rmap["providers"]["provider-beta"]["required_windows"] = ["credits"]
+        row = self._gateway_account(rmap, [("Credits", 80)])
+        cfg, snap = _deepseek_env(acct_name=row["account"], readings_map=rmap)
+        snap["accounts"] = [row]
+        routing = cfg["routing"]
+        routing["account_windows"] = _load_public_routing()["account_windows"]
+        spec = routing["account_windows"]["subscription"]
+        spec["optional"] = ["30d"]
+        self.assertIsNone(route.parse_accounts([row], routing, cfg["lanes"], readings_map=rmap))
+        self.assertIsNone(route._remaining_window(row, routing, rmap))
+        self.assertEqual(route.route(_impl_node(), cfg, snap, NOW_ISO)["reason"], "no_legal_candidate")
+        spec["optional"].append("credits")
+        self.assertIsNotNone(route.parse_accounts([row], routing, cfg["lanes"], readings_map=rmap))
+        self.assertEqual(route._remaining_window(row, routing, rmap), 80)
+        self.assertEqual(route.route(_impl_node(), cfg, snap, NOW_ISO)["account"], row["account"])
+        row["windows"]["30d"] = 90
+        spec["optional"].remove("30d")
+        self.assertIsNone(route.parse_accounts([row], routing, cfg["lanes"], readings_map=rmap))
+        self.assertIsNone(route._remaining_window(row, routing, rmap))
 
     def test_negative_readings_and_extra_credits_both_paths(self) -> None:
         rmap_credits = {
@@ -734,6 +782,42 @@ class DeepSeekRankingEscalationAndGuardTests(unittest.TestCase):
         res_writer = route.route(node_ds_writer, cfg, snap, NOW_ISO, required_reviewer_families=1)
         self.assertEqual(res_writer["reason"], "no_legal_candidate", res_writer)
         self.assertIn({"cand": f"deepseek-local/{DS_MODEL}", "reason": "writer_family"}, res_writer["excluded"])
+
+    def test_bundle_dual_role_cannot_make_deepseek_a_reviewer(self):
+        cfg, snap = self._public_env_with_deepseek_and_grok(include_codex_local=True)
+        routing = cfg["routing"]
+        routing["tier_table"] = _load_public_routing()["tier_table"]
+        ratings = {r["id"]: r for r in routing["ratings"]}
+        ds, codex = ratings["implement-deepseek"], ratings["implement-codex"]
+        routing["ratings"] = [ds, codex]
+        ds.update(roles=["writer", "reviewer"], tiers=["bounded_fix"])
+        codex.update(roles=["writer"], tiers=["bounded_fix"])
+        node = _impl_node(bundle_assign=True, size={"estimate_lines": 30})
+        refused = route.route(node, cfg, snap, NOW_ISO)
+        self.assertEqual(refused.get("reason"), "insufficient_reviewers", refused)
+        codex["roles"].append("reviewer")
+        picked = route.route(node, cfg, snap, NOW_ISO)
+        self.assertEqual(picked["writer"]["family"], "deepseek", picked)
+        self.assertEqual([r["family"] for r in picked["reviewers"]], ["openai"])
+
+    def test_preflight_distinguishes_unconfigured_pool_from_inactive_lane(self):
+        cfg, _ = _deepseek_env()
+        routing, lanes = cfg["routing"], cfg["lanes"]
+        routing["group_members"] = {}
+        other = lane("spare-vm", agent="vm", account_lane="other", placement="vm_free")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plant_json(root, "routing.json", routing)
+            pool = lanes["lanes"].pop()
+            lanes["lanes"].append(other)
+            plant_json(root, "lanes.json", lanes)
+            self.assertIsNone(route.preflight_lanes_config(root))
+            routing["group_members"] = {"deepseek": ["acct-ds-1"]}
+            plant_json(root, "routing.json", routing)
+            self.assertEqual(route.preflight_lanes_config(root), "rated_lane_not_live (implement-deepseek)")
+            lanes["lanes"].append(dict(pool, status="stopped"))
+            plant_json(root, "lanes.json", lanes)
+            self.assertEqual(route.preflight_lanes_config(root), "rated_lane_not_live (deepseek-vm:stopped)")
 
     def test_guardrail_deepseek_local_with_orca_agent_claude_blocked_by_native_cloud_local_ban(self) -> None:
         cfg, snap = _deepseek_env(

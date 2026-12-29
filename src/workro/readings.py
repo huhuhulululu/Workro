@@ -93,17 +93,15 @@ _WIN_7D_RE = re.compile(r"(?:^|·)\s*" + _WIN_7D_LABEL + r"(\d+(?:\.\d+)?)%", re
 _WIN_WEEKLY_SUBBUCKET_RE = re.compile(r"(?:^|·)\s*weekly\s*\([^)]*\)\s*:?\s+(\d+(?:\.\d+)?)%", re.I)
 _WIN_5H_SEG_RE = re.compile(r"^(?:5\s*hours?|5h)\s+(\S+)$", re.I)
 _WIN_7D_SEG_RE = re.compile(r"^" + _WIN_7D_LABEL + r"(\S+)(?:\s+used)?$", re.I)
-_WIN_30D_SEG_RE = re.compile(r"^(?:30\s*days?|30d)(?:\s*:\s*|\s+)(\S+)$", re.I)
-_WIN_TOTAL_CREDITS_SEG_RE = re.compile(r"^total[\s_]+credits(?:\s*:\s*|\s+)(\S+)$", re.I)
-_WIN_CREDITS_SEG_RE = re.compile(r"^credits(?:\s*:\s*|\s+)(\S+)$", re.I)
-_WIN_EXTRA_CREDITS_SEG_RE = re.compile(r"^extra[\s_]+credits(?:\s*:\s*|\s+)(\S+)$", re.I)
+_SEGMENT_VALUE = r"(?:(?:\s*:\s*|\s+)(.*))?$"
 _WINDOW_SEG_PATTERNS: Dict[str, re.Pattern] = {
     "5h": _WIN_5H_SEG_RE,
     "7d": _WIN_7D_SEG_RE,
-    "30d": _WIN_30D_SEG_RE,
-    "total_credits": _WIN_TOTAL_CREDITS_SEG_RE,
-    "credits": _WIN_CREDITS_SEG_RE,
-    "extra_credits": _WIN_EXTRA_CREDITS_SEG_RE,
+    "30d": re.compile(r"^(?:30\s*days?|30d)" + _SEGMENT_VALUE, re.I),
+    "total_credits": re.compile(r"^total[\s_]+credits" + _SEGMENT_VALUE, re.I),
+    "credits": re.compile(r"^credits" + _SEGMENT_VALUE, re.I),
+    "extra_credits": re.compile(r"^extra[\s_]+credits" + _SEGMENT_VALUE, re.I),
+    "cursor_models": re.compile(r"^cursor\s+models\s+(\S+)$", re.I),
 }
 _EXTRA_SEGMENT_WINDOWS = ("30d", "total_credits", "credits", "extra_credits")
 _ZERO_KEY_WINDOWS = ("5h", "7d", "30d", "cursor_models", "total_credits", "credits")
@@ -645,7 +643,7 @@ def _sanitize_handle(raw: str) -> str:
     return text
 
 
-def _parse_pct_number(raw: str) -> Optional[Any]:
+def _parse_pct_number(raw: str, *, clamp_negative: bool = False) -> Optional[Any]:
     text = (raw or "").strip().rstrip("%")
     if not text or text == "-":
         return None
@@ -653,8 +651,10 @@ def _parse_pct_number(raw: str) -> Optional[Any]:
         val = float(text)
     except ValueError:
         return None
-    if val < 0 or val > 100:
+    if not math.isfinite(val) or val > 100:
         return None
+    if val < 0:
+        return 0 if clamp_negative else None
     return int(val) if val.is_integer() else val
 
 
@@ -994,9 +994,9 @@ def _infer_agy_family(group_name: str) -> str:
     return "google"
 
 
-def _pct_token(raw: str) -> Optional[Any]:
+def _pct_token(raw: str, *, clamp_negative: bool = False) -> Optional[Any]:
     text = (raw or "").strip()
-    return _parse_pct_number(text) if text.endswith("%") else None
+    return _parse_pct_number(text, clamp_negative=clamp_negative) if text.endswith("%") else None
 
 
 def _min_pct(pattern: re.Pattern, detail: str) -> Optional[Any]:
@@ -1131,19 +1131,31 @@ def _is_finite_num(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def _parse_window_segment_pct(detail: str, key: str) -> Optional[Any]:
-    pat = _WINDOW_SEG_PATTERNS.get(key)
-    if pat is None:
-        return None
-    vals = []
-    for seg in detail.split("·"):
-        m = pat.match(seg.strip())
-        if m is None:
-            continue
-        parsed = _pct_token(m.group(1))
-        if parsed is not None:
-            vals.append(parsed)
-    return min(vals) if vals else None
+def _negative_exhausts(lane: str, key: str) -> bool:
+    # Legacy subscription windows treat a negative measurement as unreadable.
+    return lane == "deepseek" or key in _EXTRA_SEGMENT_WINDOWS
+
+
+def _merge_segment_windows(
+    lane: str, detail: str, windows: Dict[str, Any], req_windows: Sequence[str], probed_keys: AbstractSet[str],
+) -> bool:
+    """Merge minima and flag invalid observations even when a duplicate parsed successfully."""
+    required = {_std_window_key(req) or req for req in req_windows}
+    invalid = False
+    for segment in detail.split("·"):
+        segment = segment.strip()
+        for key, pattern in _WINDOW_SEG_PATTERNS.items():
+            match = pattern.match(segment)
+            if not match or key in probed_keys or (key == "cursor_models" and key not in required):
+                continue
+            value = _pct_token(match.group(1), clamp_negative=key in required and _negative_exhausts(lane, key))
+            if value is None:
+                if key in required or key == "extra_credits":
+                    invalid = True
+            elif key in _EXTRA_SEGMENT_WINDOWS or value == 0:
+                _note_min(windows, key, value)
+            break
+    return invalid
 
 
 def _parse_standard_windows(detail: str) -> Dict[str, Optional[Any]]:
@@ -1786,14 +1798,11 @@ def _capacity_lane_row(
             windows["7d"] = probed_7d
             probed_keys = frozenset({"7d"})
     req_windows = meta["required_windows"]
-    for extra_key in _EXTRA_SEGMENT_WINDOWS:
-        parsed_extra = _parse_window_segment_pct(detail, extra_key)
-        if parsed_extra is not None:
-            windows[extra_key] = parsed_extra
+    invalid = _merge_segment_windows(lane, detail, windows, req_windows, probed_keys)
     if "cursor_models" in req_windows:
         cursor_models = _parse_cursor_models_pct(detail)
         if cursor_models is not None:
-            windows["cursor_models"] = cursor_models
+            _note_min(windows, "cursor_models", cursor_models)
     if (lane in SUBSCRIPTION_LANES or not paid) and "balance" in req_windows:
         req_windows = ()
     balance = _parse_balance_value(detail) if (paid and "balance" in req_windows) else None
@@ -1805,7 +1814,9 @@ def _capacity_lane_row(
         if lane == "claude" and status == "未知" and _probe_supplied_required_windows(req_windows, probed_keys)
         else status
     )
-    if zero or eff_status in ("暂停", "余量低"):
+    if invalid:
+        state = "unknown"
+    elif zero or eff_status in ("暂停", "余量低"):
         state = "exhausted"
     elif eff_status == "可用":
         state = "enough" if _required_windows_satisfied(req_windows, detail, windows, probed_keys=probed_keys) else "unknown"
@@ -2424,11 +2435,18 @@ def _accounts_from_gateway_snapshot(
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False, "times": [],
                 "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
             })
+            if "required" not in bucket:
+                bucket["required"] = tuple(_gateway_key(name, group)[0] for name in meta["required_windows"])
             if read_at is not None:
                 bucket["times"].append(read_at)
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
                 bucket["blocked"] = True
-            bucket["held"] = bucket["held"] or row.get("held") is True
+            # norm_quota also marks a zero window held. Evaluate that case against
+            # the primary credits after all windows have been collected.
+            zero_extra = (key == "extra_credits" and row.get("kind") == "subscription"
+                          and row.get("remaining") == 0 and not row.get("held_why"))
+            if row.get("held") is True and not zero_extra:
+                bucket["held"] = True
             bucket["until"] = bucket["until"] or row.get("held_why") == "until"
             reset = gateway_snapshot.parse_time(row.get("resets_at"))
             if reset is not None:
@@ -2438,20 +2456,24 @@ def _accounts_from_gateway_snapshot(
                 # Only a fresh negative balance is a known fact; an untimed or stale one stays unknown.
                 bucket["negative_balance"] = True
             number = _gateway_number(row, key)
+            required = key is not None and key in bucket["required"]
+            if (number is None and required and _negative_exhausts(meta["lane"], key)
+                    and _finite_negative(row.get("remaining"))):
+                number = 0
             if number is None:
+                if required or key == "extra_credits":
+                    bucket["blocked"] = True
                 continue
             _note_min(bucket["windows"], key, number)
             _note_read(bucket["reads"], key, read_at)
     accounts: List[Dict[str, Any]] = []
     stale: List[Dict[str, Any]] = []
     for (lane, account, group, _channel), bucket in grouped.items():
-        windows, req = bucket["windows"], bucket["meta"].get("required_windows") or ()
-        req_ok = bool(req)
-        req_keys: List[str] = []
-        for name in req:
-            wkey, _gname = _gateway_key(name, group)
-            if wkey is not None:
-                req_keys.append(wkey)
+        windows, req_keys = bucket["windows"], bucket["required"]
+        req_ok = bool(req_keys) and all(
+            key in windows and _is_fresh_at(bucket["reads"].get(key), now_dt, freshness_s)
+            for key in req_keys
+        )
         nonpositive = (
             bucket["held"]
             or any(
@@ -2460,15 +2482,6 @@ def _accounts_from_gateway_snapshot(
             )
             or _extra_credits_zero_exhausts(windows, req_keys)
         )
-        for name in req:
-            wkey, _gname = _gateway_key(name, group)
-            val = None if wkey is None else windows.get(wkey)
-            moment = None if wkey is None else bucket["reads"].get(wkey)
-            if val is None or not _is_fresh_at(moment, now_dt, freshness_s):
-                req_ok = False
-                break
-            if val <= 0:
-                nonpositive = True
         # A missing, untimed, or stale required reading stays unknown and cannot borrow another account's clock.
         state = "unknown" if bucket["blocked"] or not req_ok else ("exhausted" if nonpositive else "enough")
         if bucket.get("negative_balance"):
