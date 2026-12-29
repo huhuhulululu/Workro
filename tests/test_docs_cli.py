@@ -1000,5 +1000,15 @@ class DocsCliReadmeTests(unittest.TestCase):
         self.assertEqual(self._errors(text), [])
 
 
+class GoMdLocalPrSelectionTests(unittest.TestCase):
+    """docs/go.md documents local PR test narrowing via existing CI selectors."""
+
+    def test_go_md_local_pr_test_selection_section_and_scripts(self) -> None:
+        text = (DOCS_DIR / "go.md").read_text(encoding="utf-8")
+        self.assertIn("## Local PR test selection", text)
+        self.assertIn("select_pr_tests.py", text)
+        self.assertIn("changed_paths.py", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -794,7 +794,7 @@ class PreflightGateDriverAndPromptTests(_WorkroRunDriverBase, unittest.TestCase)
 
     def test_unified_writer_self_check_across_all_four_paths_and_absent_on_review(self) -> None:
         block = preflight_gate.WRITER_SELF_CHECK_BLOCK
-        self.assertEqual(len(block.splitlines()), 5)
+        self.assertEqual(len(block.splitlines()), 6)
         for banned in _BANNED_UPPER:
             self.assertNotRegex(block, rf"\b{banned}\b")
 

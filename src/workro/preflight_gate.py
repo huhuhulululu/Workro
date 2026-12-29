@@ -22,6 +22,7 @@ WRITER_SELF_CHECK_BLOCK = "\n".join(
         "3. Outside the Verify lines spend at most ten minutes on tests.",
         "4. Check changed Python files parse cleanly and contain no secrets, hostnames, emails, or personal paths.",
         "5. Keep your delivery to a single clean branch update without pushing main or opening a pull request.",
+        "6. Before committing, trim your diff: drop filler comments, emoji, and AI-style boilerplate the task did not request, without adding files beyond the allowed list.",
     )
 )
 
