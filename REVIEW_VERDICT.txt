@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 53fbfe31d51849d269259c20
+SHA: cefff65d8c1b1bf0634f9bfc780b3fceed876719
+Task text and original goal match; no added, omitted, or changed requirement for this card.
+Diff against ac100426 is limited to the five allowed files; STAGE_COPY_ALLOWLIST stays at the original 10 names; empty config.json still stays out of the stage.
+routing_config_store.py stages only a 0600 config.json with vm_provider_cmd, fails closed on symlink or non-0600 config.json, keeps _CHILD_ENV_KEEP unchanged, and passes the six grok-vm doctor env names only to doctor.
+live_board_server.py loads live-board.json fail-closed, binds loopback only, applies the five security headers, Host/cross-site read guards, frozen v1 snapshot keys, default-off routing write API, and the six write gates in order.
+live-board-ctl.sh is mode 0755, loads config fail-closed, verifies pid/port/lstart before stop, prints a $HOME plist, and smoke --ephemeral works without index.html.
+Notes: the change is about 2613 lines versus the ~1800 estimate; the follow-up commit relaxed the ctl mode assertion from exact 0755 to executable bits while the file remains 0755; 428/409/400 write cases are covered sequentially rather than with concurrent writers; unimplemented methods such as BREW still return 501 from the stdlib handler.
