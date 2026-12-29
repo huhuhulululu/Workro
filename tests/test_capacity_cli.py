@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -489,6 +490,16 @@ class OpsConfigValidationTests(_CapacityFixtureBase):
         validated = ops_config.validate_capacity_config(ok_doc, check_exec=True)
         self.assertEqual(validated["local_argv"], [str(self.stub_gw), "--profile", "readonly"])
 
+    def test_readonly_options_consume_only_their_own_values(self) -> None:
+        base = self._base_config()
+        for field in ("local_argv", "agy_argv", "claude_argv"):
+            for tail in (["create"], ["--create"], ["--json", "create"], ["--profile", "readonly", "create"],
+                         ["--profile=readonly", "create"], ["--profile"], ["--profile", "--write"]):
+                with self.subTest(field=field, tail=tail), self.assertRaises(ops_config.OpsConfigError):
+                    ops_config.validate_capacity_config({**base, field: base[field] + tail}, check_exec=False)
+            argv = base[field] + ["--profile=readonly", "--no-color"]
+            self.assertEqual(ops_config.validate_readonly_argv(argv, check_exec=False), argv)
+
     def test_cli_exits_2_on_bad_config_without_spawning_stubs(self) -> None:
         marker = self.root / "must-not-spawn.marker"
         for stub in (self.stub_ssh, self.stub_gw, self.stub_agy, self.stub_claude):
@@ -501,6 +512,26 @@ class OpsConfigValidationTests(_CapacityFixtureBase):
 
 class GlobalDeadlineAndConcurrencyTests(_CapacityFixtureBase):
     """2. Global deadline & concurrency negative test."""
+
+    def test_deadline_expires_during_argv_validation(self) -> None:
+        mod = _load_capacity_module()
+        log = self.root / "ssh.log"
+        self._install_default_stubs(ssh_log=log)
+        cfg = ops_config.validate_capacity_config(self._base_config())
+        cache = mod._prepare_cache_root(cfg)
+        build = mod._build_and_verify_argv
+        with patch.object(mod, "time") as clock:
+            clock.monotonic.return_value = 0
+
+            def delayed_validation(*args, **kwargs):
+                argv = build(*args, **kwargs)
+                clock.monotonic.return_value = 2
+                return argv
+
+            with patch.object(mod, "_build_and_verify_argv", delayed_validation):
+                result = mod.fetch_route("remote", cfg, cache, deadline=1, now_dt=datetime.now(timezone.utc))
+        self.assertFalse(log.exists())
+        self.assertEqual(result["error"], "timeout")
 
     def test_global_deadline_kills_slow_child_and_preserves_fast_routes(self) -> None:
         self._install_default_stubs()
@@ -567,6 +598,7 @@ class AllowlistAndDeepScrubbingTests(_CapacityFixtureBase):
         secret_email = mail_address("alice", "corp.invalid")
         secret_mac = macos_home_path("alice", "private", "key")
         secret_lin = linux_home_path("alice", "private", "key")
+        system_home = "/root/synthetic/notes"
         secret_tilde = tilde_home_path(".ssh", "id_secret")
         secret_tailnet = tailnet_host("node1", "tail42")
 
@@ -600,7 +632,7 @@ class AllowlistAndDeepScrubbingTests(_CapacityFixtureBase):
             "token": _SYNTH_GHP,
             "result": (
                 f"Current session: 10% used · resets {secret_email} {secret_mac} {secret_lin} "
-                f"{secret_tilde} {secret_tailnet} {_SYNTH_SK} synth-gw-host synth-gw-box gw-primary\n"
+                f"{secret_tilde} {secret_tailnet} {_SYNTH_SK} --synth-gw-host synth-gw-box gw-primary {system_home}\n"
                 "Current week (all models): 20% used · resets 2026-12-31T00:00:00Z\n"
             ),
         }
@@ -616,7 +648,7 @@ class AllowlistAndDeepScrubbingTests(_CapacityFixtureBase):
 
         forbidden_keys = {"user", "email", "name", "org", "token", "cookie", "headers", "raw", "host", "url", "request_id"}
         sensitive_needles = (
-            secret_email, secret_mac, secret_lin, secret_tilde, secret_tailnet,
+            secret_email, secret_mac, secret_lin, secret_tilde, secret_tailnet, system_home,
             _SYNTH_SK, _SYNTH_GHP, "synth-gw-host", "synth-gw-box", "gw-primary", "req-secret-999",
         )
 
@@ -942,6 +974,38 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 self._write_capacity_json(self._base_config(timeout_s=ts))
                 self.assertEqual(self._run_capacity("select", "--require", "codex", extra_env=extra_env).returncode, 4)
 
+    def test_balance_cannot_replace_required_windows(self) -> None:
+        balances = [{"provider": ch, "user": "sample", "readAt": _iso(datetime.now(timezone.utc)),
+                     "kind": "balance", "balance": 25} for ch in ("codex", "claude")]
+        self._install_default_stubs(remote_quota=balances, claude_doc={"is_error": True})
+        self._write_capacity_json(self._base_config())
+        summary = self._run_capacity("summary")
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        for ch in ("codex", "claude"):
+            with self.subTest(channel=ch):
+                self.assertEqual(self._run_capacity("select", "--require", ch).returncode, 4)
+                self.assertRegex(summary.stdout, rf"(?m)^{ch}\s+[a-f0-9]{{6}}\s+.*未知")
+
+    def test_duplicate_window_prefers_fresh_then_lowest_at_equal_time(self) -> None:
+        now = datetime.now(timezone.utc)
+        windows = [{"name": "5 hours", "remaining": 90}, {"name": "7 days", "remaining": 80}]
+        entry = {"provider": "codex", "user": "sample", "readAt": _iso(now), "windows": windows}
+        for index, values in enumerate(((99, 1), (1, 99), (99, 0))):
+            with self.subTest(order=values):
+                extras = [{"name": "extra", "remaining": n} for n in values]
+                self._install_default_stubs(remote_quota=[{**entry, "windows": windows + extras}])
+                self._write_capacity_json(self._base_config(timeout_s=30 + index))
+                self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 3)
+                self.assertNotIn("extra 99%", self._run_capacity("summary").stdout)
+
+        future = {**entry, "readAt": _iso(now + timedelta(days=1))}
+        for index, (remote, local) in enumerate(((future, entry), (entry, future))):
+            with self.subTest(future_route=index):
+                self._install_default_stubs(remote_quota=[remote], local_quota=[local])
+                self._write_capacity_json(self._base_config(timeout_s=40 + index))
+                self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 0)
+                self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^codex\s+.*可用")
+
     def test_idle_deny_models_latest_two_parse_models_and_fail_closed_routing(self) -> None:
         now_s = _iso(datetime.now(timezone.utc))
         legacy_frags = [
@@ -965,6 +1029,8 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             "  openai/custom-model@200k",
             "  openai/custom-model",
             "  openai/blocked-str-model",
+            "  openai/custom-model-2",
+            "  openai/blocked-str-model-3:high",
             "  openai/auto@100k",
             "  openai/default:high",
             "  openai/inherit",
@@ -986,11 +1052,18 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         self._write_capacity_json(self._base_config())
 
         # Positive routing.json with object entries (model + source) and string entries
+        self._write_routing_json({"disabled_models": []})
+        baseline = self._run_capacity("select", "block", "--idle")
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertIn("openai/custom-model-2", baseline.stdout)
+        self.assertIn("openai/blocked-str-model-3:high", baseline.stdout)
         self._write_routing_json({
             "disabled_models": [
                 {"model": "auto", "source": "P-023"},
                 {"model": "custom-model@200k", "source": "ops"},
                 "blocked-str-model",
+                {"model": "custom-model-2@200k", "source": "ops"},
+                "blocked-str-model-3",
             ]
         })
         res = self._run_capacity("select", "block", "--idle")
@@ -1300,6 +1373,26 @@ class ReadAtArgumentErrorAndCacheRaceTests(_CapacityFixtureBase):
         path = self.cache_dir / "v1" / loaded["config_digest"] / f"{route}.json"
         return json.loads(path.read_text(encoding="utf-8"))["rows"]
 
+    def test_freshness_is_evaluated_after_all_routes_finish(self) -> None:
+        mod = _load_capacity_module()
+        self._install_default_stubs()
+        self._write_capacity_json(self._base_config())
+        collect = mod.collect
+        start = datetime.now(timezone.utc)
+        env = {"WORKRO_CONFIG_DIR": str(self.cfg_dir), "WF_CAPACITY_MAX_AGE_SEC": "2"}
+        with patch.dict(os.environ, env), patch.object(mod, "datetime", wraps=datetime) as clock:
+            def delayed_collect(*args, **kwargs):
+                result = collect(*args, **kwargs)
+                clock.now.return_value = start + timedelta(seconds=3)
+                return result
+
+            for args, expected in ((["select", "--require", "claude"], 4), (["summary"], 0)):
+                with self.subTest(args=args), patch.object(mod, "collect", delayed_collect), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out, patch("sys.stderr", io.StringIO()):
+                    clock.now.return_value = start
+                    self.assertEqual(mod.main(args), expected)
+                    self.assertRegex(out.getvalue(), r"(?m)^\s*claude\s+.*未知")
+
     def test_agy_claude_read_at_is_command_finish_time_and_cache_keeps_it(self) -> None:
         self._install_default_stubs()
         agy_file = self.fixtures_dir / "agy.json"
@@ -1394,7 +1487,11 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
         home_val = linux_home_path("alice", "private", "notes")
         mail_val = mail_address("alice", "corp.invalid")
         host_val = "synth-gw-host"
+        system_home = "/root/synthetic/notes"
         cases = [
+            ("summary", system_home),
+            ("summary", "--" + host_val),
+            ("summary", "--prefix_" + host_val),
             (home_val,),
             ("collect", home_val, mail_val, host_val),
             ("select", f"--bogus={mail_val}"),
@@ -1409,7 +1506,7 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
                 self.assertTrue(res.stderr.startswith("ERROR: usage: "), res.stderr)
                 self.assertIn("[redacted]", res.stderr)
                 self.assertEqual(len(res.stderr.splitlines()), 1)
-                for secret in (home_val, mail_val, host_val, "alice"):
+                for secret in (home_val, mail_val, host_val, "alice", system_home):
                     self.assertNotIn(secret, res.stderr)
         missing = self._run_capacity("select", "--require")
         self.assertEqual(missing.returncode, 2)
@@ -1457,12 +1554,12 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
             return fake
 
         for kind in ("valid", "symlink", "wrong_mode"):
-            for level in ("version", "digest"):
+            for level in ("base", "version", "digest"):
                 with self.subTest(kind=kind, level=level):
                     base = self.root / f"race-{kind}-{level}"
                     cfg = {"cache_dir": str(base), "version": 1, "config_digest": "0123456789abcdef"}
                     digest_dir = base / "v1" / cfg["config_digest"]
-                    target = digest_dir if level == "digest" else base / "v1"
+                    target = {"base": base, "version": base / "v1", "digest": digest_dir}[level]
                     with patch.object(os, "mkdir", side_effect=racing_mkdir(kind, target)):
                         if kind == "valid":
                             self.assertEqual(mod._prepare_cache_root(cfg), digest_dir)

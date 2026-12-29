@@ -44,53 +44,11 @@ _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SAFE_CANONICAL_ARG_VAL_RE = re.compile(r"^[A-Za-z0-9._:/+-]+$")
-_SAFE_SHORT_OPT_RE = re.compile(r"^-[A-Za-z]$")
-_SAFE_LONG_OPT_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9._-]*(?:=[A-Za-z0-9._:/+-]+)?$")
-
 _SHELL_META_RE = re.compile(r"[;|&$><(){}\\*?!\n\r'\"`]")
 
-_FORBIDDEN_ARGV_FLAGS: FrozenSet[str] = frozenset({
-    "-c",
-    "-e",
-    "-f",
-    "-i",
-    "-o",
-    "-w",
-    "-y",
-    "--apply",
-    "--auth",
-    "--command",
-    "--config-write",
-    "--delete",
-    "--edit",
-    "--eval",
-    "--exec",
-    "--force",
-    "--in-place",
-    "--install",
-    "--login",
-    "--logout",
-    "--modify",
-    "--out",
-    "--output",
-    "--remove",
-    "--rm",
-    "--save",
-    "--set",
-    "--uninstall",
-    "--update",
-    "--write",
-    "--yes",
-})
-
-_FORBIDDEN_ARGV_FLAG_PREFIXES: Tuple[str, ...] = (
-    "--dangerously-",
-    "--delete-",
-    "--eval-",
-    "--exec-",
-    "--set-",
-    "--write-",
-)
+# Only named options may consume a following token. No positional commands.
+_READONLY_SWITCHES = frozenset({"--json", "--no-color", "--quiet", "--read-only", "--verbose"})
+_READONLY_VALUE_OPTIONS = frozenset({"--profile", "--config", "--format", "--model", "--timeout"})
 
 _FORBIDDEN_ARGV_SUBCMDS: FrozenSet[str] = frozenset({
     "apply",
@@ -98,6 +56,7 @@ _FORBIDDEN_ARGV_SUBCMDS: FrozenSet[str] = frozenset({
     "bash",
     "clear",
     "config-write",
+    "create",
     "del",
     "delete",
     "edit",
@@ -271,35 +230,6 @@ def verify_local_executable(path_str: str, *, filename: str, field: str) -> None
         raise OpsConfigError("resolved_executable_forbidden", filename=filename, field=field)
 
 
-def _validate_readonly_arg_token(token: str, *, filename: str, field: str) -> None:
-    if has_shell_meta(token):
-        raise OpsConfigError("shell_metachar_rejected", filename=filename, field=field)
-    if any(ch.isspace() for ch in token):
-        raise OpsConfigError("whitespace_in_argv_token_rejected", filename=filename, field=field)
-    if token == ".." or ".." in Path(token).parts:
-        raise OpsConfigError("path_traversal_rejected", filename=filename, field=field)
-    low = token.lower()
-    head = low.split("=", 1)[0]
-    if head in _FORBIDDEN_ARGV_FLAGS or any(head.startswith(p) for p in _FORBIDDEN_ARGV_FLAG_PREFIXES):
-        raise OpsConfigError("mutating_or_shell_flag_rejected", filename=filename, field=field)
-    if low in _FORBIDDEN_ARGV_SUBCMDS or head in _FORBIDDEN_ARGV_SUBCMDS:
-        raise OpsConfigError("mutating_or_shell_subcommand_rejected", filename=filename, field=field)
-    if token.startswith("--"):
-        if _SAFE_LONG_OPT_RE.fullmatch(token) is None:
-            raise OpsConfigError("invalid_readonly_option", filename=filename, field=field)
-        if "=" in token:
-            val_part = token.split("=", 1)[1]
-            if val_part == ".." or ".." in Path(val_part).parts:
-                raise OpsConfigError("path_traversal_rejected", filename=filename, field=field)
-        return
-    if token.startswith("-"):
-        if _SAFE_SHORT_OPT_RE.fullmatch(token) is None:
-            raise OpsConfigError("invalid_readonly_option", filename=filename, field=field)
-        return
-    if _SAFE_CANONICAL_ARG_VAL_RE.fullmatch(token) is None:
-        raise OpsConfigError("invalid_readonly_arg_value", filename=filename, field=field)
-
-
 def validate_readonly_argv(
     raw: Any, *, check_exec: bool = True, filename: str = "capacity.json", field: str = "argv",
 ) -> List[str]:
@@ -319,8 +249,21 @@ def validate_readonly_argv(
         raise OpsConfigError("forbidden_or_invalid_command", filename=filename, field=field)
     if check_exec:
         verify_local_executable(cleaned[0], filename=filename, field=field)
-    for tok in cleaned[1:]:
-        _validate_readonly_arg_token(tok, filename=filename, field=field)
+    tail = iter(cleaned[1:])
+    for tok in tail:
+        if tok in _READONLY_SWITCHES:
+            continue
+        option, sep, value = tok.partition("=")
+        if option not in _READONLY_VALUE_OPTIONS:
+            raise OpsConfigError("invalid_readonly_option", filename=filename, field=field)
+        if not sep:
+            value = next(tail, "")
+        if (
+            not _SAFE_CANONICAL_ARG_VAL_RE.fullmatch(value) or value.startswith("-")
+            or value.lower() in _FORBIDDEN_ARGV_SUBCMDS or ".." in Path(value).parts
+        ):
+            raise OpsConfigError("invalid_readonly_arg_value", filename=filename, field=field)
+        _check_clean_string(value, filename=filename, field=field)
     return cleaned
 
 

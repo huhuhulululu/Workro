@@ -71,6 +71,7 @@ MODEL_ROW_ALLOWLIST = frozenset({"provider", "model"})
 USAGE_ROW_ALLOWLIST = frozenset({"id", "t", "p", "m", "rp", "ok", "c", "auto"})
 
 SKIP_WINDOWS = frozenset({"Image generation", "Free usage"})
+REQUIRED_WINDOWS = {"codex": ("5 hours", "7 days"), "claude": ("5 hours", "weekly")}
 TOTAL_WINDOW = "Total"
 
 PURPOSES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
@@ -106,6 +107,7 @@ _EMAIL_SCRUB_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+
 _USERS_SEG = "Us" + "ers"
 _HOME_SEG = "ho" + "me"
 _ABS_HOME_SCRUB_RE = re.compile(
+    r"/root(?:/[^\s\x00\"'<>]*)?(?![A-Za-z0-9_.-])|"
     r"(?:/(?:" + _USERS_SEG + r"|" + _HOME_SEG + r")/[^/\s\x00\"'<>]+(?:/[^\s\x00\"'<>]*)?)"
     r"|(?:[A-Za-z]:\\" + _USERS_SEG + r"\\[^\s\x00\"'<>]+)"
 )
@@ -176,7 +178,7 @@ def _build_cfg_redact_re(cfg: Optional[Mapping[str, Any]]) -> Optional[re.Patter
     if not uniq:
         return None
     return re.compile(
-        r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(t) for t in uniq) + r")(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(t) for t in uniq) + r")(?![A-Za-z0-9_])",
         re.IGNORECASE,
     )
 
@@ -262,7 +264,7 @@ def parse_env_settings(env: Mapping[str, str]) -> Tuple[Decimal, int]:
     return thr, max_age
 
 
-def _check_raced_cache_dir(path: Path) -> None:
+def _check_cache_dir(path: Path) -> None:
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ops_config.OpsConfigError("cache_dir_symlink_or_not_dir", filename="capacity.json", field="cache_dir")
@@ -287,7 +289,7 @@ def _ensure_secure_dir(path: Path) -> None:
                 os.mkdir(cur, 0o700)
             except FileExistsError:
                 # Another command created it at the same moment: check it like any existing cache dir.
-                _check_raced_cache_dir(cur)
+                _check_cache_dir(cur)
             else:
                 os.chmod(cur, 0o700)
             continue
@@ -301,13 +303,7 @@ def _prepare_cache_root(cfg: Mapping[str, Any]) -> Path:
     digest_dir = ver_dir / cfg["config_digest"]
     _ensure_secure_dir(digest_dir)
     for d in (base, ver_dir, digest_dir):
-        st = os.lstat(d)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise ops_config.OpsConfigError("cache_dir_invalid", filename="capacity.json", field="cache_dir")
-        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            raise ops_config.OpsConfigError("cache_dir_owner_invalid", filename="capacity.json", field="cache_dir")
-        if stat.S_IMODE(st.st_mode) != 0o700:
-            os.chmod(d, 0o700)
+        _check_cache_dir(d)
     return digest_dir
 
 
@@ -611,10 +607,6 @@ def fetch_route(
         if err_doc is not None and err_age is not None and 0 <= err_age <= ERROR_CACHE_TTL_S and isinstance(err_doc.get("error"), str):
             return fail_result(err_doc["error"])
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return fail_result("timeout")
-
         usage_win = "24h"
         prior_usage_rows: List[Dict[str, Any]] = []
         if route == "usage" and cached is not None and isinstance(cached.get("rows"), list) and age is not None and 0 <= age < 86400:
@@ -630,6 +622,9 @@ def fetch_route(
             _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
             return fail_result(clean)
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return fail_result("timeout")
         rc, stdout, run_err = gateway_snapshot._run_bounded(
             argv, remaining, int(cfg["max_output_bytes"]), env=env
         )
@@ -875,6 +870,8 @@ def evaluate_account(
     model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluate one (channel, account) group of quota rows."""
+    if channel in REQUIRED_WINDOWS:
+        rows = [r for r in rows if r.get("kind") != "balance"]
     if not rows:
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
 
@@ -1008,18 +1005,10 @@ def evaluate_account(
             "cursor_classes": {fam: (st, rst)},
         }
 
-    # Required-window channels: codex and claude
-    required_windows: Tuple[str, ...] = ()
-    if channel == "codex":
-        required_windows = ("5 hours", "7 days")
-    elif channel == "claude":
-        required_windows = ("5 hours", "weekly")
-
-    if required_windows:
-        for req in required_windows:
-            req_row = by_win.get(req)
-            if req_row is None or not _is_row_fresh(req_row, now_dt, max_age_sec) or _numeric_remaining(req_row) is None:
-                return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
+    for req in REQUIRED_WINDOWS.get(channel, ()):
+        req_row = by_win.get(req)
+        if req_row is None or not _is_row_fresh(req_row, now_dt, max_age_sec) or _numeric_remaining(req_row) is None:
+            return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
 
     if not by_win:
         return {"status": "unknown", "reset_at": None, "summary_status": "unknown", "groups": {}, "cursor_classes": {}}
@@ -1071,8 +1060,17 @@ def evaluate_account(
 
 def _group_quota_rows(
     collected: Mapping[str, Mapping[str, Any]],
+    now_dt: datetime,
+    max_age_sec: int,
 ) -> Tuple[Dict[Tuple[str, str], List[Dict[str, Any]]], List[Dict[str, Any]]]:
     """Group measured quota rows by (channel, account), keeping freshest per window; also return unknown/failed rows."""
+    def priority(row: Mapping[str, Any]) -> tuple:
+        # Prefer valid readings over invalid clocks. At equal times keep the stricter limit.
+        stamp = gateway_snapshot.parse_time(row.get("read_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        pct = _numeric_remaining(row)
+        return (_is_row_fresh(row, now_dt, max_age_sec), stamp, row.get("held") is True,
+                pct is None, -pct if pct is not None else 0)
+
     by_acct_win: Dict[Tuple[str, str], Dict[Tuple[str, str], Dict[str, Any]]] = {}
     acct_order: List[Tuple[str, str]] = []
     failed_rows: List[Dict[str, Any]] = []
@@ -1096,13 +1094,8 @@ def _group_quota_rows(
                 acct_order.append(key)
             wkey = (str(r.get("kind") or "subscription"), str(r.get("window") or ""))
             prev = by_acct_win[key].get(wkey)
-            if prev is None:
+            if prev is None or priority(r) > priority(prev):
                 by_acct_win[key][wkey] = r
-            else:
-                prev_dt = gateway_snapshot.parse_time(prev.get("read_at"))
-                cur_dt = gateway_snapshot.parse_time(r.get("read_at"))
-                if cur_dt is not None and (prev_dt is None or cur_dt > prev_dt):
-                    by_acct_win[key][wkey] = r
 
     grouped = {key: list(by_acct_win[key].values()) for key in acct_order}
     return grouped, failed_rows
@@ -1142,6 +1135,8 @@ def _evaluate_channel(
 
 
 def _format_account_detail(channel: str, rows: Sequence[Mapping[str, Any]], ev: Mapping[str, Any]) -> str:
+    if channel in REQUIRED_WINDOWS:
+        rows = [r for r in rows if r.get("kind") != "balance"]
     if any(r.get("kind") == "balance" for r in rows):
         row = next(r for r in rows if r.get("kind") == "balance")
         bal = row.get("balance")
@@ -1189,14 +1184,9 @@ def _format_account_detail(channel: str, rows: Sequence[Mapping[str, Any]], ev: 
             parts.append(f"{w} {format_pct(rem)}")
         else:
             parts.append(f"{w} -")
-    if channel == "claude":
-        for req in ("5 hours", "weekly"):
-            if req not in present:
-                parts.append(f"缺{req}")
-    elif channel == "codex":
-        for req in ("5 hours", "7 days"):
-            if req not in present:
-                parts.append(f"缺{req}")
+    for req in REQUIRED_WINDOWS.get(channel, ()):
+        if req not in present:
+            parts.append(f"缺{req}")
     return " · ".join(parts) if parts else "-"
 
 
@@ -1213,7 +1203,7 @@ def render_summary(
         f"实时余量（阈值 {thr_str}%，生成于 {now_iso}）",
         "通道       账户      关键窗口剩余                                   状态     重置/恢复             来源",
     ]
-    grouped, failed_rows = _group_quota_rows(collected)
+    grouped, failed_rows = _group_quota_rows(collected, now_dt, max_age_sec)
     anomalies: List[str] = []
 
     balance_providers: Set[str] = set()
@@ -1511,7 +1501,7 @@ def run_select(
     want_idle = bool(args.idle)
 
     if purpose is not None and purpose not in PURPOSES:
-        sys.stderr.write(f"ERROR: unknown purpose: {scrub_text(purpose, _build_cfg_redact_re(cfg))}\n")
+        sys.stderr.write("ERROR: unknown purpose: [redacted]\n")
         return 2
     if require is not None and _SAFE_CHANNEL_RE.fullmatch(require) is None:
         sys.stderr.write("ERROR: invalid --require channel\n")
@@ -1522,7 +1512,8 @@ def run_select(
 
     routes = ALL_ROUTES if want_idle else QUOTA_ROUTES
     collected = collect(routes, cfg, cache_root, deadline=deadline, now_dt=now_dt, env=env)
-    grouped, _failed = _group_quota_rows(collected)
+    now_dt = datetime.now(timezone.utc)
+    grouped, _failed = _group_quota_rows(collected, now_dt, max_age_sec)
     thr_str = format_threshold(threshold_dec)
     now_iso = gateway_snapshot.iso(now_dt) or ""
 
@@ -1590,7 +1581,10 @@ class _ScrubbedParser(argparse.ArgumentParser):
     """Parser whose usage errors never reach stderr unscrubbed (sub-parsers inherit this class)."""
 
     def error(self, message: str) -> None:  # type: ignore[override]
-        raise _UsageError(message)
+        # argparse can embed arbitrary argument text, including escaped paths, in diagnostics.
+        if message in ("argument --require: expected one argument", "argument --model: expected one argument"):
+            raise _UsageError(message)
+        raise _UsageError(f"{self.prog}: 参数无效 [redacted]，请用 --help 查看用法")
 
 
 def _usage_redact_re(env: Mapping[str, str]) -> Optional[re.Pattern]:
@@ -1619,8 +1613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         args = parser.parse_args(argv)
     except _UsageError as exc:
-        text = "".join(c if c.isprintable() else " " for c in str(exc))
-        clean = scrub_text(" ".join(text.split()), _usage_redact_re(dict(os.environ)))
+        clean = scrub_text(str(exc), _usage_redact_re(os.environ))
         sys.stderr.write(f"ERROR: usage: {clean}\n")
         return 2
     except SystemExit as exc:
@@ -1662,7 +1655,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "summary":
         collected = collect(ALL_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
-        sys.stdout.write(render_summary(collected, cfg, threshold_dec, now_dt, max_age_sec) + "\n")
+        sys.stdout.write(render_summary(collected, cfg, threshold_dec, datetime.now(timezone.utc), max_age_sec) + "\n")
         return 0
 
     return run_select(args, cfg, cache_root, threshold_dec, now_dt, max_age_sec, global_deadline, env)
