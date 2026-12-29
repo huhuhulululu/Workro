@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: a8222fc80c631fcf27b9c76a
+SHA: eafc1ceaba6370d64f5096dce340e5ae4026e67b
+Task text vs original goal: identical; no added, omitted or changed requirement.
+Scope: diff ac10042..eafc1ce touches exactly the 10 allowed files; config/lanes.json untouched; routing.json SHA in tests/test_config_boundary.py matches the committed bytes.
+Checks run on eafc1ce (all four Verify lines): 40 tests OK; 290 tests OK; 70 tests OK; scripts/leak_scan.py exit 0. docs/model-info.md is 98 lines.
+Probed by hand: is_group_launch_model / group_launch_model_matches / valid_launch_model(allowed_groups=) behave as specified and the default path is unchanged; deepseek_1214_version_evidence_ok accepts high/medium on the committed catalogue and rejects xhigh, a 1017 model name, a non-deepseek model, missing 1214 evidence, and a deprecated high entry; subscription_required_windows returns None for two different provider window sets without windows, the matching set with windows, and None when both sets match without one containing the other.
+No blocking findings. Notes:
+NOTE 1 (src/workro/route.py deepseek_1214_version_evidence_ok): the helper does not call is_allowed_rating_source itself; the route path enforces it separately through the existing invalid_rating check, so routing is fail-closed, but a later direct caller (Card 2B dispatch) must check the rating source on its own.
+NOTE 2 (src/workro/readings.py _accounts_from_gateway_snapshot): buckets are now keyed by raw channel as well. This is the isolation the task allows, but one account handle reported through two channels of the same lane and group now yields two rows with the same (lane, account, group) instead of one merged row. No committed config or test does this.
+NOTE 3 (src/workro/readings.py _capacity_lane_row): the 30d / Total credits / Credits / Extra credits segments are parsed for every lane, not only deepseek, so a zero "Credits 0%" segment on another lane's summary line would now mark that row exhausted. No existing fixture has such a segment.
+NOTE 4: the diff is about 1400 lines (798 in the new test file) against the stated size of about 520.
+NOTE 5: the commit message lists the tests/test_route.py change as a constant (VALID_FAMILIES) rather than a test name; form only.
