@@ -2034,10 +2034,10 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
         self.assertFalse(rec["would_change"])
 
         # Join the late daemon worker and prove it NEVER writes a duplicate/stale record.
+        self.assertTrue(router_finished.wait(timeout=10.0))
         self.assertEqual(len(router_threads), 1)
         router_threads[0].join(timeout=10.0)
         self.assertFalse(router_threads[0].is_alive())
-        self.assertTrue(router_finished.is_set())
         records = _read_shadow_records(state_dir / shadow_route.SHADOW_LOG_FILENAME)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["reason_code"], "shadow_timeout")
