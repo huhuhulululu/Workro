@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""Loopback-only read-only board for Workro runs, seats, and bot items (Python 3.9+ stdlib only).
+
+Every setting comes from WORKRO_CONFIG_DIR/live-board.json; a missing or invalid file stops the
+start. The optional routing config API is off unless --enable-routing-write is given.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+import copy
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import stat
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import parse_qs
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_RELEASE_ROOT = _SCRIPT_DIR.parents[1]
+for _entry in (str(_RELEASE_ROOT / "src"), str(_SCRIPT_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from workro import ops_config, policy, schema  # noqa: E402
+import routing_config_store as rcs  # noqa: E402
+
+SCHEMA_VERSION = 1
+SECURITY_HEADERS = (
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+     "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+)
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+CSRF_HEADER = "X-Live-Board-CSRF"
+SAVE_PATH = "/api/routing-config/save"
+ROLLBACK_PATH = "/api/routing-config/rollback"
+MAX_BODY_BYTES = 262144
+MAX_UI_BYTES = 4 * 1024 * 1024
+MAX_SOURCE_BYTES = 4 * 1024 * 1024
+MAX_JOURNAL_BYTES = 1024 * 1024
+LEDGER_TAIL_BYTES = 512 * 1024
+MAX_RECENT_RUNS = 30
+MAX_ORCA_PAGES = 10
+REMOTE_BOT_TIMEOUT_S = 2.5
+MIN_REFRESH_INTERVAL_S = 0.5
+DAY_S = 86400
+
+SEAT_STARVATION_S = 1800
+FILES_LOCK_S = 900
+REWORK_CHURN_ROUNDS = 3
+STALE_WAITING_S = DAY_S
+NEEDS_YOU_OVERDUE_S = 4 * 3600
+
+DEFAULT_PLANE_LABELS = {
+    "local": "本机", "claude_cloud": "Claude 云端", "cursor_cloud": "Cursor 云端", "agy_cloud": "AGY 云端",
+    "remote-a": "远端节点", "vm_free": "免费虚拟机", "vm_pro": "专业虚拟机",
+}
+EFFORTS = ("low", "medium", "high", "xhigh")
+CATALOG_FIELDS = ("model", "family", "vendor", "effort", "status", "positioning", "best_for", "avoid_for")
+SAVE_KEYS = frozenset({
+    "target", "doc", "ratings", "disabled_models", "lane_status", "expected_version_sha256", "expected_revision",
+})
+ROLLBACK_KEYS = frozenset({"target", "backup_name", "backup_ts", "expected_version_sha256", "expected_revision"})
+PATCH_KEYS = {"routing": ("ratings", "disabled_models"), "lanes": ("lane_status",)}
+
+_NEEDS_YOU = frozenset({"needs_you", "needs_input", "blocked_on_you", "awaiting_you"})
+_IN_PROGRESS = frozenset({"in_progress", "running", "active", "started", "doing"})
+_WAITING = frozenset({"waiting", "blocked", "paused", "on_hold"})
+_PLANNED = frozenset({"planned", "todo", "backlog", "queued", "open", "ready"})
+
+# ---------------------------------------------------------------------------
+# Redaction
+# ---------------------------------------------------------------------------
+
+REDACTED = "[redacted]"
+_PATH_TAIL = r"[^\s\"'<>,;)\]]*"
+_HOME_ROOTS = "|".join(("Us" + "ers", "ho" + "me"))
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_REDACTIONS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|$)"),
+    ops_config._CREDENTIAL_SHAPE_RE,
+    ops_config._CRED_KV_RE,
+    ops_config._EMAIL_RE,
+    re.compile(r"(?<![A-Za-z0-9])acct-[A-Za-z0-9_-]+"),
+    re.compile(r"(?i)(?<![A-Za-z0-9])MRN[\s:#-]*\d{4,}"),
+    re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"),
+    re.compile(r"(?:/private)?/(?:" + _HOME_ROOTS + r")/" + _PATH_TAIL),
+    re.compile(r"(?:/private)?/(?:tmp|var/tmp|var/folders)/" + _PATH_TAIL),
+    re.compile(r"(?<![A-Za-z0-9_])~[^/\s]*/\." + _PATH_TAIL),
+    re.compile(
+        r"(?<![A-Za-z0-9.])(?:10(?:\." + _OCTET + r"){3}|172\.(?:1[6-9]|2\d|3[01])(?:\." + _OCTET + r"){2}"
+        r"|192\.168(?:\." + _OCTET + r"){2}|169\.254(?:\." + _OCTET + r"){2})(?::\d{1,5})?"
+        r"(?![A-Za-z0-9]|\.[A-Za-z0-9.])"),
+    re.compile(r"(?i)(?<![0-9a-z:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])(?::[0-9a-f]{0,4}){1,7}"),
+    ops_config._PRIVATE_HOST_RE,
+)
+_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,8}$")
+_PR_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,8})$")
+_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CURSOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=+/-]{0,255}$")
+
+
+def _redact_entropy(match: "re.Match[str]") -> str:
+    return REDACTED if ops_config._is_high_entropy_token(match.group()) else match.group()
+
+
+def sanitize_text(value: Any, limit: int = 240) -> str:
+    """Drop control characters and replace secret, identity, path, and private-network shapes."""
+    if type(value) is not str:
+        return ""
+    text = "".join(" " if ch in "\t\r\n" else ch for ch in value
+                   if ch in "\t\r\n" or not (ord(ch) < 32 or 127 <= ord(ch) < 160 or 0xD800 <= ord(ch) <= 0xDFFF))
+    for pattern in _REDACTIONS:
+        text = pattern.sub(REDACTED, text)
+    text = ops_config._HIGH_ENTROPY_SEG_RE.sub(_redact_entropy, text).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def sanitize_json(value: Any) -> Any:
+    if type(value) is str:
+        return sanitize_text(value, 2000)
+    if type(value) is list:
+        return [sanitize_json(item) for item in value]
+    if type(value) is dict:
+        return {sanitize_text(key, 200) if type(key) is str else key: sanitize_json(item)
+                for key, item in value.items()}
+    return value
+
+
+def safe_pr_url(value: Any) -> Optional[str]:
+    """Accept only a plain GitHub pull request URL that redaction leaves untouched."""
+    if type(value) is not str or _PR_URL_RE.fullmatch(value) is None or sanitize_text(value, 400) != value:
+        return None
+    return value
+
+
+def _item_pr_url(raw: Mapping[str, Any]) -> Optional[str]:
+    links = raw.get("links")
+    if type(links) is not list:
+        return None
+    for entry in reversed(links):
+        if type(entry) is not dict or entry.get("kind") != "pr":
+            continue
+        ref = entry.get("ref")
+        match = _PR_REF_RE.fullmatch(ref) if type(ref) is str else None
+        if match is None or any(part in (".", "..") for part in match.group(1).split("/")):
+            return None
+        return safe_pr_url(f"https://github.com/{match.group(1)}/pull/{match.group(2)}")
+    return None
+
+
+def _epoch(value: Any) -> Optional[float]:
+    if type(value) in (int, float):
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            return None
+        return number / 1000.0 if number > 1e11 else number
+    if type(value) is str and value:
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    if epoch is None:
+        return None
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _age(now: float, epoch: Optional[float]) -> Optional[int]:
+    return None if epoch is None else max(0, int(now - epoch))
+
+
+# ---------------------------------------------------------------------------
+# Request guards
+# ---------------------------------------------------------------------------
+
+_HOST_HEADER_RE = re.compile(r"^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$")
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_ORIGIN_RE = re.compile(r"^(https?)://([^/?#@\s]+)$")
+_CONTENT_TYPE_RE = re.compile(r"^application/json(?:\s*;\s*charset\s*=\s*\"?utf-8\"?)?$", re.IGNORECASE)
+
+
+def validate_loopback_bind(host: Any) -> str:
+    """Return the normalized bind host, or raise ValueError for anything that is not loopback."""
+    name = host.strip().lower() if type(host) is str else ""
+    if name not in LOOPBACK_HOSTS:
+        raise ValueError("bind_host_not_loopback")
+    return name
+
+
+def match_host(values: Sequence[str], allowed_hosts: Sequence[str], allowed_suffixes: Sequence[str]) -> Optional[str]:
+    """Return the lowercase host name of one acceptable Host header, else None."""
+    if len(values) != 1:
+        return None
+    match = _HOST_HEADER_RE.fullmatch(values[0])
+    if match is None or (match.group(2) and int(match.group(2)) > 65535):
+        return None
+    name = match.group(1).lower()
+    if name == "[::1]":
+        return "::1"
+    if name.startswith("[") or len(name) > 253:
+        return None
+    if name in LOOPBACK_HOSTS or name in allowed_hosts:
+        return name
+    for suffix in allowed_suffixes:
+        if name.endswith("." + suffix):
+            head = name[:-len(suffix) - 1]
+            if head and all(_LABEL_RE.fullmatch(label) for label in head.split(".")):
+                return name
+    return None
+
+
+def origin_matches(values: Sequence[str], raw_host: str, host_name: str) -> bool:
+    """One Origin with no path, query, fragment, or userinfo, equal to Host; https unless loopback."""
+    if len(values) != 1:
+        return False
+    match = _ORIGIN_RE.fullmatch(values[0])
+    if match is None or match.group(2).lower() != raw_host.lower():
+        return False
+    return host_name in LOOPBACK_HOSTS or match.group(1) == "https"
+
+
+# ---------------------------------------------------------------------------
+# Collection
+# ---------------------------------------------------------------------------
+
+class CollectError(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _read_regular(path: Path, limit: int, *, tail: bool = False) -> Optional[bytes]:
+    """Read one regular file without following a symlink. None when it is absent or refused."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_size > limit and not tail):
+            return None
+        cut = st.st_size > limit
+        if cut:
+            os.lseek(fd, st.st_size - limit, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit)
+        return data.split(b"\n", 1)[-1] if cut else data
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _unique(values: List[str], value: Any, limit: int = 64) -> None:
+    text = sanitize_text(value, limit)
+    if text and text not in values:
+        values.append(text)
+
+
+def _ledger_facts(path: Path) -> Dict[str, Any]:
+    """Whitelisted facts from one run ledger tail. The account field is never read."""
+    facts: Dict[str, Any] = {"nodes": [], "placements": [], "agents": [], "models": [], "rework_rounds": 0,
+                             "pr_number": None, "last_event": None, "last_event_at": None, "started_at": None}
+    data = _read_regular(path, LEDGER_TAIL_BYTES, tail=True)
+    for line in (data or b"").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if type(event) is not dict or type(event.get("type")) is not str:
+            continue
+        kind = event["type"]
+        _unique(facts["nodes"], event.get("node"), 96)
+        if kind in ("route", "submit"):
+            _unique(facts["placements"], event.get("placement"))
+            _unique(facts["agents"], event.get("agent"))
+            _unique(facts["models"], event.get("model"))
+        elif kind == "reject":
+            facts["rework_rounds"] += 1
+        elif kind == "pr_opened":
+            number = event.get("pr_number", event.get("pr"))
+            if type(number) is int and number > 0:
+                facts["pr_number"] = number
+        stamp = _epoch(event.get("timestamp"))
+        if stamp is not None and facts["started_at"] is None:
+            facts["started_at"] = stamp
+        facts["last_event"], facts["last_event_at"] = sanitize_text(kind, 32), stamp
+    return facts
+
+
+class Collector:
+    """Builds the frozen v1 snapshot behind a TTL cache with single-flight collection."""
+
+    def __init__(self, cfg: Mapping[str, Any], config_dir: Path, *, clock: Callable[[], float] = time.time) -> None:
+        self.cfg = cfg
+        self.config_dir = Path(config_dir)
+        self.state_root = self.config_dir / "state"
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache: Optional[Dict[str, Any]] = None
+        self._cache_at = -math.inf
+        self._last_start = -math.inf
+        self._generation = 0
+        self._flight: Optional[threading.Event] = None
+        self.collections = 0
+        self._env = {name: os.environ[name] for name in rcs._CHILD_ENV_KEEP if name in os.environ}
+        self._env.setdefault("PATH", "/usr/bin:/bin")
+        self._env["WORKRO_CONFIG_DIR"] = str(self.config_dir)
+
+    # -- cache ------------------------------------------------------------
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._cache = None
+
+    def _cached(self, now: float) -> Dict[str, Any]:
+        out = dict(self._cache or {})
+        out["cached"] = True
+        out["cache_age_ms"] = max(0, int((now - self._cache_at) * 1000)) if math.isfinite(self._cache_at) else 0
+        return out
+
+    def snapshot(self, force: bool = False) -> Dict[str, Any]:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if self._cache is not None:
+                    fresh = now - self._cache_at < float(self.cfg["cache_ttl_s"])
+                    throttled = now - self._last_start < MIN_REFRESH_INTERVAL_S
+                    if (fresh and not force) or (force and throttled):
+                        return self._cached(now)
+                flight = self._flight
+                if flight is None:
+                    flight = self._flight = threading.Event()
+                    self._last_start = now
+                    generation = self._generation
+                    break
+            if flight.wait(float(self.cfg["collection_budget_s"]) + 5.0):
+                force = False
+        try:
+            snap = self.collect()
+            with self._lock:
+                if generation == self._generation:
+                    self._cache = snap
+                    self._cache_at = time.monotonic()
+        finally:
+            with self._lock:
+                self._flight = None
+            flight.set()
+        return dict(snap)
+
+    # -- sources ----------------------------------------------------------
+
+    def _run_json(self, argv: Sequence[str], timeout_s: float) -> Any:
+        if timeout_s <= 0:
+            raise CollectError("timeout")
+        state, returncode, stdout = rcs.run_bounded(
+            argv, env=self._env, cwd="/", timeout_s=timeout_s, max_bytes=MAX_SOURCE_BYTES)
+        if state != "ok":
+            raise CollectError(state)
+        if returncode != 0:
+            raise CollectError("exit_nonzero")
+        try:
+            return rcs.strict_json_loads(stdout, require_object=False)
+        except rcs.RoutingConfigError:
+            raise CollectError("bad_output") from None
+
+    def _occupancy(self, deadline: float) -> Dict[str, Any]:
+        doc = self._run_json(
+            [self.cfg["workro_bin"], "--state-dir", str(self.state_root), "occupancy", "show"],
+            deadline - time.monotonic())
+        hosts = doc.get("hosts") if type(doc) is dict else None
+        if type(hosts) is not dict or doc.get("ok") is not True:
+            raise CollectError("bad_output")
+        return hosts
+
+    def _bot_items(self, bot: str, environment: Optional[str], deadline: float) -> List[Dict[str, Any]]:
+        if environment:
+            deadline = min(deadline, time.monotonic() + REMOTE_BOT_TIMEOUT_S)
+        rows: List[Dict[str, Any]] = []
+        seen: set = set()
+        cursor: Optional[str] = None
+        for _ in range(MAX_ORCA_PAGES):
+            argv = [self.cfg["orca_cmd"], "bot", "item", "list", "--bot", bot, "--json"]
+            if environment:
+                argv += ["--environment", environment]
+            if cursor:
+                argv += ["--cursor", cursor]
+            doc = self._run_json(argv, deadline - time.monotonic())
+            if type(doc) is dict:
+                if "ok" in doc and doc["ok"] is not True:
+                    raise CollectError("bad_output")
+                box = doc["result"] if type(doc.get("result")) is dict else doc
+                page = box.get("items")
+                cursor = box.get("nextCursor") or box.get("next_cursor")
+            else:
+                page = doc
+                cursor = None
+            if type(page) is not list:
+                raise CollectError("bad_output")
+            rows.extend(row for row in page if type(row) is dict)
+            if type(cursor) is not str or _CURSOR_RE.fullmatch(cursor) is None or cursor in seen:
+                break
+            seen.add(cursor)
+        return rows
+
+    def _runs(self, now: float, deadline: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Run cards from journal.json and the ledger tail. goal.md is never opened."""
+        runs_dir = self.state_root / "entry"
+        try:
+            names = [name for name in os.listdir(str(runs_dir)) if _RUN_ID_RE.fullmatch(name)]
+        except FileNotFoundError:
+            return [], [], 0
+        except OSError:
+            raise CollectError("runs_unreadable") from None
+        stamped = []
+        for name in names:
+            if time.monotonic() >= deadline:
+                raise CollectError("timeout")
+            try:
+                st = os.lstat(str(runs_dir / name / "journal.json"))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                stamped.append((st.st_mtime, name))
+        active, recent = [], []
+        total_24h = 0
+        for mtime, name in sorted(stamped, reverse=True):
+            if time.monotonic() >= deadline:
+                raise CollectError("timeout")
+            raw = _read_regular(runs_dir / name / "journal.json", MAX_JOURNAL_BYTES)
+            try:
+                journal = json.loads(raw) if raw is not None else None
+            except ValueError:
+                journal = None
+            if type(journal) is not dict:
+                continue
+            in_day = now - mtime < DAY_S
+            if in_day:
+                total_24h += 1
+            if journal.get("status") in ("running", "waiting"):
+                cards = active
+            elif in_day and len(recent) < MAX_RECENT_RUNS:
+                cards = recent
+            else:
+                continue
+            facts = _ledger_facts(runs_dir / name / "engine" / "ledger.jsonl")
+            repo = journal.get("repo") if type(journal.get("repo")) is str else ""
+            repo = repo if _OWNER_REPO_RE.fullmatch(repo) and sanitize_text(repo) == repo else ""
+            number = facts["pr_number"]
+            wave = journal.get("wave")
+            cards.append({
+                "run_id": sanitize_text(name, 128),
+                "repo": repo,
+                "risk": sanitize_text(journal.get("risk"), 16),
+                "phase": sanitize_text(journal.get("phase"), 32),
+                "status": sanitize_text(journal.get("status"), 32),
+                "reason": sanitize_text(journal.get("reason"), 160),
+                "wave": wave if type(wave) is int else None,
+                "started_at": _iso(facts["started_at"]),
+                "updated_at": _iso(mtime),
+                "age_s": _age(now, mtime),
+                "nodes": len(facts["nodes"]),
+                "rework_rounds": facts["rework_rounds"],
+                "placements": facts["placements"],
+                "agents": facts["agents"],
+                "models": facts["models"],
+                "pr_number": number,
+                "pr_url": safe_pr_url(f"https://github.com/{repo}/pull/{number}") if repo and number else None,
+                "last_event": facts["last_event"],
+                "last_event_at": _iso(facts["last_event_at"]),
+            })
+        return active, recent, total_24h
+
+    # -- assembly ---------------------------------------------------------
+
+    def _item_card(self, raw: Mapping[str, Any], bot: str, now: float) -> Optional[Dict[str, Any]]:
+        """One item card. The description field is never read."""
+        status = raw.get("status", raw.get("state"))
+        status = status.strip().lower().replace("-", "_").replace(" ", "_") if type(status) is str else ""
+        if raw.get("needsYou") is True or raw.get("needs_you") is True or status in _NEEDS_YOU:
+            bucket = "needs_you"
+        elif status in _IN_PROGRESS:
+            bucket = "in_progress"
+        elif status in _WAITING:
+            bucket = "waiting"
+        elif status in _PLANNED:
+            bucket = "planned"
+        else:
+            return None
+        updated = _epoch(raw.get("updatedAt", raw.get("updated_at"))) or _epoch(
+            raw.get("createdAt", raw.get("created_at")))
+        ident = raw.get("number")
+        if type(ident) is not int:
+            ident = raw.get("id")
+        return {
+            "id": sanitize_text(ident if type(ident) is str else str(ident) if type(ident) is int else "", 64),
+            "bot": bot,
+            "repo": self.cfg["bot_repo_map"].get(bot, ""),
+            "title": sanitize_text(raw.get("title"), 160),
+            "status": sanitize_text(status, 32),
+            "bucket": bucket,
+            "updated_at": _iso(updated),
+            "age_s": _age(now, updated),
+            "pr_url": _item_pr_url(raw),
+        }
+
+    def _planes(self, hosts: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        labels = self.cfg["plane_labels"]
+        planes = []
+        for plane in ops_config.CANONICAL_PLANE_IDS:
+            mine = [host for host in (hosts or {}).values()
+                    if type(host) is dict and type(host.get("placements")) is list and plane in host["placements"]]
+            seats = []
+            for host in mine:
+                for seat in host.get("engine_seats") or []:
+                    if type(seat) is dict and seat.get("placement") == plane:
+                        age = seat.get("age_s")
+                        seats.append({
+                            "node": sanitize_text(seat.get("node"), 96), "placement": plane,
+                            "kind": sanitize_text(seat.get("kind"), 16),
+                            "age_s": age if type(age) is int else None,
+                        })
+
+            def total(key: str) -> int:
+                return sum(host[key] for host in mine if type(host.get(key)) is int)
+
+            full = any(host.get("full") is True for host in mine)
+            heavy_full = any(host.get("heavy_full") is True for host in mine)
+            if hosts is None:
+                status = "unknown"
+            elif not mine:
+                status = "unmapped"
+            else:
+                status = "full" if full else "busy" if seats else "idle"
+            placements = [p for p in ops_config.CANONICAL_PLANE_IDS
+                          if any(p in host["placements"] for host in mine)] or [plane]
+            planes.append({
+                "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": placements,
+                "inflight": len(seats), "cap": total("max_total"),
+                "heavy_inflight": sum(1 for seat in seats if seat["kind"] == "heavy"), "heavy_cap": total("max_heavy"),
+                "full": full, "heavy_full": heavy_full, "status": status, "seats": seats,
+            })
+        return planes
+
+    def collect(self) -> Dict[str, Any]:
+        """Collect every source in its own slot under one overall budget. Never raises."""
+        self.collections += 1
+        now = self._clock()
+        deadline = time.monotonic() + float(self.cfg["collection_budget_s"])
+        bots = [(bot, None) for bot in self.cfg["local_bots"]]
+        bots += [(row["bot"], row["environment"]) for row in self.cfg["remote_bots"]]
+        pool = ThreadPoolExecutor(max_workers=2 + len(bots), thread_name_prefix="live-board")
+        try:
+            jobs = {"workro": pool.submit(self._runs, now, deadline), "occupancy": pool.submit(self._occupancy, deadline)}
+            for bot, environment in bots:
+                jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
+            results: Dict[str, Any] = {}
+            errors: List[Dict[str, str]] = []
+            for name, job in jobs.items():
+                try:
+                    results[name] = job.result(timeout=max(0.0, deadline - time.monotonic()))
+                except FutureTimeout:
+                    errors.append({"source": name, "reason": "timeout"})
+                except CollectError as exc:
+                    errors.append({"source": name, "reason": exc.reason})
+                except Exception:
+                    errors.append({"source": name, "reason": "failed"})
+        finally:
+            pool.shutdown(wait=False)
+
+        active, recent, total_24h = results.get("workro", ([], [], 0))
+        planes = self._planes(results.get("occupancy"))
+
+        needs_you: List[Dict[str, Any]] = []
+        groups = []
+        failed = []
+        for bot, environment in bots:
+            rows = results.get("orca_items:" + bot)
+            if rows is None:
+                failed.append(bot)
+            cards = [card for card in (self._item_card(row, bot, now) for row in rows or []) if card]
+            needs_you += [card for card in cards if card["bucket"] == "needs_you"]
+            groups.append({
+                "bot": bot, "repo": self.cfg["bot_repo_map"].get(bot, ""), "remote": environment is not None,
+                "ok": rows is not None,
+                **{bucket: [card for card in cards if card["bucket"] == bucket]
+                   for bucket in ("in_progress", "waiting", "planned")},
+            })
+        needs_you.sort(key=lambda card: -(card["age_s"] or 0))
+
+        anomalies: List[Dict[str, Any]] = []
+
+        def flag(kind: str, subject: str, detail: str, age: Optional[int] = None, severity: str = "warn") -> None:
+            anomalies.append({"kind": kind, "severity": severity, "subject": subject, "detail": detail, "age_s": age})
+
+        for plane in planes:
+            oldest = max((seat["age_s"] or 0 for seat in plane["seats"]), default=0)
+            if plane["full"] and oldest >= SEAT_STARVATION_S:
+                flag("seat_full_starvation", plane["id"], "every seat is taken and the oldest has not moved", oldest)
+        for run in active:
+            age = run["age_s"] or 0
+            if run["reason"] == "awaiting_files":
+                if age >= FILES_LOCK_S:
+                    flag("awaiting_files_lock", run["run_id"], "run is waiting for files held by another run", age)
+            elif run["status"] == "waiting" and age >= STALE_WAITING_S:
+                flag("stale_waiting", run["run_id"], "run has been waiting for over a day", age)
+            if run["rework_rounds"] >= REWORK_CHURN_ROUNDS:
+                flag("rework_churn", run["run_id"], f"{run['rework_rounds']} rejected rounds", age)
+        for group in groups:
+            for card in group["waiting"]:
+                if (card["age_s"] or 0) >= STALE_WAITING_S:
+                    flag("stale_waiting", card["id"], "item has been waiting for over a day", card["age_s"])
+        for card in needs_you:
+            if (card["age_s"] or 0) >= NEEDS_YOU_OVERDUE_S:
+                flag("needs_you_overdue", card["id"], "item has needed a person for hours", card["age_s"], "error")
+        for error in errors:
+            flag("source_degraded", error["source"], error["reason"], None, "error")
+
+        def count(bucket: str) -> int:
+            return sum(len(group[bucket]) for group in groups)
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": _iso(now),
+            "cached": False,
+            "cache_age_ms": 0,
+            "read_only": True,
+            "host": self.cfg["host_label"],
+            "summary": {
+                "needs_you_total": len(needs_you), "in_progress_items": count("in_progress"),
+                "waiting_items": count("waiting"), "planned_items": count("planned"),
+                "workro_active_runs": len(active),
+                "workro_24h_runs": total_24h,
+                "anomalies_count": len(anomalies),
+            },
+            "planes": planes,
+            "anomalies": anomalies,
+            "mainline": {"bots_queried": len(bots), "bots_failed": failed, "needs_you": needs_you, "groups": groups},
+            "routing": {"active_runs": active, "recent_runs": recent},
+            "sources": {
+                "workro_ok": "workro" in results, "occupancy_ok": "occupancy" in results,
+                "orca_items_ok": not failed, "errors": errors,
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# Routing config API
+# ---------------------------------------------------------------------------
+
+def _bad(code: str, message: str) -> rcs.RoutingConfigError:
+    return rcs.RoutingConfigError(400, code, message)
+
+
+def _lane_view(lane: Mapping[str, Any]) -> Dict[str, Any]:
+    status = lane.get("status")
+    reason = None
+    if status == "forbidden":
+        reason = "lane_forbidden_locked"
+    elif status == "entry_present_unprobed":
+        reason = "lane_unprobed_locked"
+    elif not rcs._lane_has_contract(lane):
+        reason = "lane_contract_missing"
+    return {**lane, "toggleable": reason is None, "toggle_block_reason": reason}
+
+
+class BoardApp:
+    """Everything one server instance needs: config, collector, and the optional routing store."""
+
+    def __init__(
+        self, cfg: Mapping[str, Any], config_dir: Path, *, ui_file: Optional[Path] = None,
+        enable_routing_write: bool = False, workro_src: Optional[str] = None, catalog_file: Optional[str] = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.cfg = cfg
+        self.ui_file = Path(ui_file) if ui_file else _SCRIPT_DIR / "index.html"
+        self.collector = Collector(cfg, config_dir, clock=clock)
+        self.started = time.monotonic()
+        self.quiet = False
+        self.store: Optional[rcs.RoutingConfigStore] = None
+        self.csrf_token = ""
+        if enable_routing_write:
+            self.store = rcs.RoutingConfigStore(
+                config_dir, workro_bin=cfg["workro_bin"], workro_src=workro_src, catalog_file=catalog_file,
+                on_change=lambda _target, _result: self.collector.invalidate_cache(),
+            )
+            self.csrf_token = secrets.token_hex(32)
+
+    def health(self) -> Dict[str, Any]:
+        return {
+            "ok": True, "read_only": True, "schema_version": SCHEMA_VERSION,
+            "routing_config_api": self.store is not None,
+            "uptime_s": round(time.monotonic() - self.started, 3), "host": self.cfg["host_label"],
+        }
+
+    def routing_view(self) -> Dict[str, Any]:
+        assert self.store is not None
+        files = self.store.get_state()["files"]
+        routing, lanes = files["routing"]["doc"], files["lanes"]["doc"]
+        ratings = routing.get("ratings") if type(routing.get("ratings")) is list else []
+        seen = [r.get("task_type") for r in ratings if type(r) is dict and type(r.get("task_type")) is str]
+        task_types = list(rcs.REQUIRED_TASK_TYPES) + sorted(set(seen) - set(rcs.REQUIRED_TASK_TYPES))
+        combined = hashlib.sha256((files["routing"]["sha256"] + files["lanes"]["sha256"]).encode()).hexdigest()
+        view = sanitize_json({
+            "task_types": task_types,
+            "efforts": list(EFFORTS),
+            "work_kinds_enum": sorted(schema.ALLOWED_WORK_KINDS),
+            "groups": routing.get("groups", {}),
+            "core_disabled_models": list(rcs.CORE_DISABLED_MODELS),
+            "disabled_models": routing.get("disabled_models", []),
+            "agent_placement_bans": routing.get("agent_placement_bans", []),
+            "ratings": ratings,
+            "lanes": [_lane_view(lane) for lane in lanes.get("lanes", []) if type(lane) is dict],
+        })
+        view.update({
+            "ok": True, "schema_version": SCHEMA_VERSION, "csrf_token": self.csrf_token,
+            "version_sha256": combined,
+            "routing_sha256": files["routing"]["sha256"], "lanes_sha256": files["lanes"]["sha256"],
+            "routing_revision": files["routing"]["revision"], "lanes_revision": files["lanes"]["revision"],
+            "targets": {name: {key: entry[key] for key in ("revision", "sha256", "etag")}
+                        for name, entry in files.items()},
+            "backups": {name: entry["backups"] for name, entry in files.items()},
+            "latest_backups": {name: (entry["backups"] or [None])[0] for name, entry in files.items()},
+        })
+        return view
+
+    def catalog_view(self) -> Dict[str, Any]:
+        assert self.store is not None
+        path = self.store.catalog_file
+        raw = _read_regular(Path(path), MAX_SOURCE_BYTES) if path else None
+        if raw is None:
+            raise rcs.RoutingConfigError(503, "catalog_unavailable", "the model catalog cannot be read")
+        rows = rcs.strict_json_loads(raw, require_object=False)
+        if type(rows) is not list:
+            raise rcs.RoutingConfigError(503, "catalog_unavailable", "the model catalog is not a list")
+        models = [sanitize_json({key: row[key] for key in CATALOG_FIELDS if key in row})
+                  for row in rows if type(row) is dict]
+        return {"ok": True, "schema_version": SCHEMA_VERSION, "models": models}
+
+    def _preconditions(self, body: Mapping[str, Any], if_match: Optional[str]) -> Dict[str, Any]:
+        return {"if_match": if_match, "expected_version_sha256": body.get("expected_version_sha256"),
+                "expected_revision": body.get("expected_revision")}
+
+    def save(self, body: Dict[str, Any], if_match: Optional[str]) -> Dict[str, Any]:
+        assert self.store is not None
+        if set(body) - SAVE_KEYS:
+            raise _bad("unknown_key", "request has a key that is not allowed")
+        target = body.get("target")
+        if type(target) is not str or target not in rcs.TARGET_FILES:
+            raise _bad("invalid_target", "target must be routing or lanes")
+        wanted = self._preconditions(body, if_match)
+        patch = [key for key in ("ratings", "disabled_models", "lane_status") if key in body]
+        if "doc" in body:
+            if type(body["doc"]) is not dict or patch:
+                raise _bad("invalid_payload", "send either one complete doc object or a patch")
+            return self.store.save(target, body["doc"], **wanted)
+        if not patch or any(key not in PATCH_KEYS[target] for key in patch):
+            raise _bad("invalid_payload", "the patch does not belong to this target")
+        current = self.store.get_state()["files"][target]
+        doc = copy.deepcopy(current["doc"])
+        if target == "routing":
+            for key in patch:
+                if type(body[key]) is not list:
+                    raise _bad("invalid_payload", "ratings and disabled_models must be lists")
+                doc[key] = body[key]
+        else:
+            changes = body["lane_status"]
+            lanes = {lane.get("id"): lane for lane in doc.get("lanes", []) if type(lane) is dict}
+            if type(changes) is not dict or not changes or any(type(v) is not str for v in changes.values()):
+                raise _bad("invalid_payload", "lane_status must map lane ids to a status")
+            for lane_id, status in changes.items():
+                if lane_id not in lanes:
+                    raise _bad("unknown_lane", "lane_status names a lane that does not exist")
+                lanes[lane_id]["status"] = status
+        # The patch was merged into the bytes read above, so the save must apply to exactly those bytes.
+        if wanted["expected_version_sha256"] is None and any(value is not None for value in wanted.values()):
+            wanted["expected_version_sha256"] = current["sha256"]
+        return self.store.save(target, doc, **wanted)
+
+    def rollback(self, body: Dict[str, Any], if_match: Optional[str]) -> Dict[str, Any]:
+        assert self.store is not None
+        if set(body) - ROLLBACK_KEYS:
+            raise _bad("unknown_key", "request has a key that is not allowed")
+        target = body.get("target")
+        if type(target) is not str or target not in rcs.TARGET_FILES:
+            raise _bad("invalid_target", "target must be routing or lanes")
+        name, stamp = body.get("backup_name"), body.get("backup_ts")
+        if name is not None and stamp is not None:
+            raise _bad("invalid_payload", "send backup_name or backup_ts, not both")
+        if stamp is not None:
+            if type(stamp) is not str:
+                raise _bad("invalid_backup_name", "backup_ts must be text")
+            name = rcs.TARGET_FILES[target] + rcs.BACKUP_MARK + stamp
+        elif name is None:
+            backups = self.store.list_backups(target)
+            if not backups:
+                raise rcs.RoutingConfigError(404, "backup_missing", "there is no backup to restore")
+            name = backups[0]
+        return self.store.rollback(target, name, **self._preconditions(body, if_match))
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "live-board"
+    sys_version = ""
+
+    def end_headers(self) -> None:
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+        super().end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        if not getattr(self.server.app, "quiet", False):
+            sys.stderr.write("live-board: " + sanitize_text(format % args, 200) + "\n")
+
+    def _send(self, status: int, body: bytes, content_type: str, headers: Sequence[Tuple[str, str]] = ()) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD":
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    def _json(self, status: int, doc: Mapping[str, Any], headers: Sequence[Tuple[str, str]] = ()) -> None:
+        body = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8", headers)
+
+    def _error(self, status: int, code: str, message: str, headers: Sequence[Tuple[str, str]] = ()) -> None:
+        self.close_connection = True
+        self._json(status, {"ok": False, "error": code, "code": code, "message": message}, headers)
+
+    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
+        self._error(code, "http_error", "request rejected")
+
+    def _cross_site_allowed(self, path: str, is_read: bool) -> bool:
+        site = self.headers.get_all("Sec-Fetch-Site") or []
+        if len(site) <= 1 and not any("cross-site" in value.lower() for value in site):
+            return True
+        return (is_read and path in ("/", "/index.html") and site == ["cross-site"]
+                and self.headers.get_all("Sec-Fetch-Mode") == ["navigate"]
+                and self.headers.get_all("Sec-Fetch-Dest") == ["document"])
+
+    def _handle(self) -> None:
+        app = self.server.app
+        host = match_host(self.headers.get_all("Host") or [], app.cfg["allowed_hosts"],
+                          app.cfg["allowed_host_suffixes"])
+        if host is None:
+            return self._error(403, "forbidden_host", "this Host is not allowed")
+        if self.command == "POST" and self.path in (SAVE_PATH, ROLLBACK_PATH):
+            return self._write(host)
+        path, _, query = self.path.partition("?")
+        is_read = self.command in ("GET", "HEAD")
+        if not self._cross_site_allowed(path, is_read):
+            return self._error(403, "cross_site_forbidden", "cross-site requests are refused")
+        if not is_read:
+            return self._error(405, "method_not_allowed", "only GET and HEAD are allowed", [("Allow", "GET, HEAD")])
+        if path in ("/", "/index.html"):
+            body = _read_regular(app.ui_file, MAX_UI_BYTES)
+            if body is None:
+                return self._error(404, "ui_missing", "the page file is not installed")
+            return self._send(200, body, "text/html; charset=utf-8")
+        if path == "/api/health":
+            return self._json(200, app.health())
+        if path == "/api/snapshot":
+            refresh = parse_qs(query).get("refresh", [""])[-1].lower() in ("1", "true", "yes")
+            return self._json(200, app.collector.snapshot(force=refresh))
+        if app.store is not None and path in ("/api/routing-config", "/api/routing-config/catalog"):
+            try:
+                view = app.routing_view() if path == "/api/routing-config" else app.catalog_view()
+            except rcs.RoutingConfigError as exc:
+                return self._store_error(exc)
+            return self._json(200, view)
+        return self._error(404, "not_found", "no such resource")
+
+    def _store_error(self, exc: rcs.RoutingConfigError) -> None:
+        self.close_connection = True
+        self._json(exc.http_status, sanitize_json({**exc.to_dict(), "error": exc.code}))
+
+    def _write(self, host: str) -> None:
+        app, headers = self.server.app, self.headers
+        if app.store is None:
+            return self._error(403, "routing_config_disabled", "the routing config API is not enabled")
+        mode = headers.get_all("Sec-Fetch-Mode") or []
+        if (headers.get_all("Sec-Fetch-Site") != ["same-origin"] or len(mode) > 1
+                or (mode and mode[0] not in ("cors", "same-origin"))):
+            return self._error(403, "cross_site_forbidden", "writes must come from this page")
+        if not origin_matches(headers.get_all("Origin") or [], headers.get_all("Host")[0], host):
+            return self._error(403, "origin_mismatch", "Origin does not match Host")
+        if headers.get_all("Transfer-Encoding"):
+            return self._error(411, "length_required", "Transfer-Encoding is refused")
+        content_type = headers.get_all("Content-Type") or []
+        if len(content_type) != 1 or _CONTENT_TYPE_RE.fullmatch(content_type[0].strip()) is None:
+            return self._error(415, "unsupported_media_type", "Content-Type must be application/json")
+        lengths = headers.get_all("Content-Length") or []
+        if not lengths:
+            return self._error(411, "length_required", "Content-Length is required")
+        if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,12}", lengths[0]) is None or int(lengths[0]) == 0:
+            return self._error(400, "invalid_content_length", "Content-Length is not valid")
+        if int(lengths[0]) > MAX_BODY_BYTES:
+            return self._error(413, "payload_too_large", "request body is too large")
+        token = headers.get_all(CSRF_HEADER) or []
+        if len(token) != 1 or not hmac.compare_digest(token[0].encode("utf-8"), app.csrf_token.encode("utf-8")):
+            return self._error(403, "csrf_invalid", "the CSRF token is missing or wrong")
+        raw = self.rfile.read(int(lengths[0]))
+        if len(raw) != int(lengths[0]):
+            return self._error(400, "incomplete_body", "request body is shorter than Content-Length")
+        if_match = headers.get_all("If-Match") or []
+        try:
+            body = rcs.strict_json_loads(raw, require_object=True)
+            if len(if_match) > 1:
+                raise _bad("invalid_if_match", "send at most one If-Match header")
+            action = app.save if self.path == SAVE_PATH else app.rollback
+            result = action(body, if_match[0] if if_match else None)
+        except rcs.RoutingConfigError as exc:
+            return self._store_error(exc)
+        self._json(200, result, [("ETag", result["etag"])])
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = _handle
+
+
+def make_server(app: BoardApp, host: str, port: int) -> ThreadingHTTPServer:
+    bind = validate_loopback_bind(host)
+    family = socket.AF_INET6 if bind == "::1" else socket.AF_INET
+    cls = type("LiveBoardServer", (ThreadingHTTPServer,), {"address_family": family, "daemon_threads": True})
+    server = cls((bind, port), Handler)
+    server.app = app
+    return server
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Loopback-only read-only Workro live board.")
+    parser.add_argument("--host", "--bind", dest="host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--allowed-hosts", help="comma-separated exact Host names, replacing the configured list")
+    parser.add_argument("--workro-config", help="config directory holding live-board.json")
+    parser.add_argument("--workro-bin")
+    parser.add_argument("--orca-cmd")
+    parser.add_argument("--ui-file")
+    parser.add_argument("--cache-ttl", type=float)
+    parser.add_argument("--collection-budget", type=float)
+    parser.add_argument("--catalog-file")
+    parser.add_argument("--workro-src")
+    parser.add_argument("--once-json", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--enable-routing-write", action="store_true", default=False)
+    return parser
+
+
+def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
+    """CLI overrides pass the same checks as the file. Raises ValueError naming only the option."""
+    if args.host is not None:
+        cfg["bind_host"] = validate_loopback_bind(args.host)
+    if args.port is not None:
+        if not 1 <= args.port <= 65535:
+            raise ValueError("--port out of range")
+        cfg["port"] = args.port
+    if args.allowed_hosts is not None:
+        hosts = [item for item in args.allowed_hosts.split(",") if item]
+        if any(len(host) > 253 or host not in LOOPBACK_HOSTS and not all(
+                _LABEL_RE.fullmatch(label) for label in host.split(".")) for host in hosts):
+            raise ValueError("--allowed-hosts has an invalid host")
+        cfg["allowed_hosts"] = hosts
+    for option, key in (("workro_bin", "workro_bin"), ("orca_cmd", "orca_cmd")):
+        value = getattr(args, option)
+        if value is not None:
+            try:
+                ops_config.verify_local_executable(value, filename="cli", field=key)
+            except ops_config.OpsConfigError as exc:
+                raise ValueError(f"--{key.replace('_', '-')} {exc.reason}") from None
+            cfg[key] = value
+    for option, key, high in (("cache_ttl", "cache_ttl_s", 60.0), ("collection_budget", "collection_budget_s", 30.0)):
+        value = getattr(args, option)
+        if value is not None:
+            if not (math.isfinite(value) and 0.5 <= value <= high):
+                raise ValueError(f"--{option.replace('_', '-')} out of range")
+            cfg[key] = value
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        cfg = ops_config.load_live_board_config(config_dir=args.workro_config)
+        _apply_overrides(cfg, args)
+        validate_loopback_bind(cfg["bind_host"])
+    except ops_config.OpsConfigError as exc:
+        print(f"live-board: config rejected: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"live-board: option rejected: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        print("live-board: config could not be loaded", file=sys.stderr)
+        return 2
+    config_dir = policy.resolve_config_dir(config_dir=args.workro_config).expanduser().absolute()
+    app = BoardApp(cfg, config_dir, ui_file=args.ui_file, enable_routing_write=args.enable_routing_write,
+                   workro_src=args.workro_src, catalog_file=args.catalog_file)
+    if args.once_json:
+        json.dump(app.collector.snapshot(), sys.stdout, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return 0
+    try:
+        server = make_server(app, cfg["bind_host"], cfg["port"])
+    except OSError:
+        print("live-board: cannot bind the configured loopback port", file=sys.stderr)
+        return 1
+
+    def stop(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    print(f"live-board: listening on port {server.server_address[1]}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
