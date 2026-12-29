@@ -2749,6 +2749,11 @@ class OrcaOAuthAccountsProbeTests(unittest.TestCase):
 
     def test_passed_reset_and_bad_status_emit_unknown_and_empty_gateway_keeps_freshness(self):
         payload = self._envelope(
+            accounts=[
+                {"id": "raw-codex-active-1"},
+                {"id": "raw-codex-inactive-2"},
+                {"id": "raw-codex-ok-3"},
+            ],
             active_rl={
                 "status": "ok",
                 "session": {"usedPercent": 100, "resetsAt": self.PAST_5H_MS},
@@ -2783,6 +2788,145 @@ class OrcaOAuthAccountsProbeTests(unittest.TestCase):
         self.assertEqual(len(snap["accounts"]), 3)
         states = sorted(r["state"] for r in snap["accounts"])
         self.assertEqual(states, ["enough", "unknown", "unknown"])
+
+    def test_inactive_unmanaged_and_system_default_accounts_filtered(self):
+        payload = self._envelope(
+            accounts=[
+                {"id": "raw-codex-active-1"},
+                {"id": "codex-system-default"},
+                {"id": "SYSTEM"},
+            ],
+            active_id="raw-codex-active-1",
+            active_rl={
+                "status": "ok",
+                "session": {"usedPercent": 20, "resetsAt": self.FUTURE_5H_MS},
+                "weekly": {"usedPercent": 35, "resetsAt": self.FUTURE_7D_MS},
+            },
+            inactive=[
+                {
+                    "accountId": "codex-system-default",
+                    "rateLimits": {"status": "error", "message": "api key fallback"},
+                },
+                {
+                    "accountId": "CODEX-SYSTEM-DEFAULT",
+                    "rateLimits": {"status": "error"},
+                },
+                {
+                    "accountId": "system",
+                    "rateLimits": {"status": "error"},
+                },
+                {
+                    "accountId": "raw-unmanaged-99",
+                    "rateLimits": {
+                        "status": "error",
+                        "session": {"usedPercent": 10, "resetsAt": self.FUTURE_5H_MS},
+                        "weekly": {"usedPercent": 10, "resetsAt": self.FUTURE_7D_MS},
+                    },
+                },
+            ],
+        )
+        snap = self._gateway_snap(
+            "[]",
+            lambda *a: (0, payload, None),
+            config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+        )
+        self.assertTrue(snap["capacity_fresh"])
+        self.assertEqual(len(snap["accounts"]), 1)
+        expected_handle = readings._normalize_account_handle("orca_oauth/raw-codex-active-1")
+        self.assertEqual(snap["accounts"][0]["account"], expected_handle)
+        self.assertEqual(snap["accounts"][0]["state"], "enough")
+
+        # Also verify activeAccountId="codex-system-default" or "system" is excluded.
+        sys_payload = self._envelope(
+            accounts=[{"id": "codex-system-default"}, {"id": "system"}],
+            active_id="codex-system-default",
+            inactive=[{"accountId": "codex-system-default", "rateLimits": {"status": "error"}}],
+        )
+        sys_snap = self._gateway_snap(
+            "[]",
+            lambda *a: (0, sys_payload, None),
+            config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+        )
+        self.assertEqual(sys_snap["accounts"], [])
+
+    def test_exhausted_managed_oauth_with_errored_system_default_allows_paid_fallback(self):
+        from tests._helpers_route import build_env, make_lane, make_node, make_rating
+        from workro import route
+
+        payload = self._envelope(
+            accounts=[
+                {"id": "raw-codex-active-1"},
+                {"id": "raw-codex-inactive-2"},
+            ],
+            active_id="raw-codex-active-1",
+            active_rl={
+                "status": "ok",
+                "session": {"usedPercent": 100, "resetsAt": self.FUTURE_5H_MS},
+                "weekly": {"usedPercent": 50, "resetsAt": self.FUTURE_7D_MS},
+            },
+            inactive=[
+                {
+                    "accountId": "raw-codex-inactive-2",
+                    "rateLimits": {
+                        "status": "ok",
+                        "session": {"usedPercent": 100, "resetsAt": self.FUTURE_5H_MS},
+                        "weekly": {"usedPercent": 60, "resetsAt": self.FUTURE_7D_MS},
+                    },
+                },
+                {
+                    "accountId": "codex-system-default",
+                    "rateLimits": {"status": "error"},
+                },
+            ],
+        )
+        snap = self._gateway_snap(
+            "[]",
+            lambda *a: (0, payload, None),
+            config_extra={"orca_oauth_accounts_argv": self.ORCA_ARGV},
+        )
+        self.assertTrue(snap["capacity_fresh"])
+        self.assertEqual(len(snap["accounts"]), 2)
+        self.assertTrue(all(r["state"] == "exhausted" for r in snap["accounts"]))
+
+        h1 = readings._normalize_account_handle("orca_oauth/raw-codex-active-1")
+        h2 = readings._normalize_account_handle("orca_oauth/raw-codex-inactive-2")
+        paid_acct = "acct-p1"
+        accounts = list(snap["accounts"]) + [{
+            "lane": "openai", "account": paid_acct, "family": "openai", "group": "openai-synth",
+            "paid": True, "state": "enough", "windows": {"balance": 25},
+            "cooldown_until": None, "reset_at": None,
+        }]
+        rating = make_rating(
+            "impl-codex", task_type="implement", agent="codex", family="openai",
+            group="openai-synth", model="gpt-5.4", effort="high", priority=0, source="owner line",
+        )
+        rating["launch_model"] = "gw-sub/prov-a/gpt-5.4"
+        paid_lane = make_lane("openai-paid-local", agent="codex", account_lane="openai", priority=1, key="key-gw")
+        paid_lane["launch_model"] = "gw-paid/prov-a/gpt-5.4-high"
+        lanes = [
+            make_lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", priority=0, key="oauth"),
+            paid_lane,
+        ]
+        now_iso = self.NOW.isoformat().replace("+00:00", "Z")
+        cfg, route_snap = build_env(
+            [rating],
+            lanes,
+            accounts,
+            groups={"openai-synth": ["openai"]},
+            group_members={"openai-synth": [h1, h2]},
+            paid_accounts={"openai-synth": [paid_acct]},
+            account_windows={
+                "subscription": {"required": ["5h", "7d"], "optional": []},
+                "paid": {"required": ["balance"], "optional": []},
+            },
+            key_allow=[{"key": "key-gw", "account": paid_acct, "model": "gpt-5.4", "allowed": True}],
+            taken_at=now_iso,
+        )
+        node = dict(make_node(task_type="implement", stage="work", risk="normal"), owned_files=["src/app.py"], est_lines=40)
+        res = route.route(node, cfg, route_snap, now_iso)
+        self.assertEqual(res["lane_id"], "openai-paid-local", res)
+        self.assertEqual(res["account"], paid_acct, res)
+        self.assertIs(res["paid"], True, res)
 
     def test_probe_failure_preserves_existing_freshness_and_skips_when_primary_failed(self):
         grok_quota = json.dumps([{

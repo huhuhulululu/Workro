@@ -453,8 +453,12 @@ class TrustedOAuthAndGroupScopingDispatchTests(CliFlowMixin, unittest.TestCase):
         Ledger(self.state).append(base)
 
     def test_dispatch_accepts_trusted_local_oauth_omitted_launch_model_even_with_gateway_rating(self):
+        from workro import exec_local, readings
+
         self._set_codex_lane(key="oauth", placement="local")
+        oauth_handle = readings._normalize_account_handle("orca_oauth/raw-codex-1")
         snap = self.fresh_snapshot()
+        snap["accounts"][0]["account"] = oauth_handle
         snap["accounts"][0]["account_source"] = "orca_oauth"
         self.intake_plan_claim()
         with patch("workro.cli.readings.snapshot", return_value=snap):
@@ -462,11 +466,28 @@ class TrustedOAuthAndGroupScopingDispatchTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(code, 0, (rows, err))
         self.assertNotIn("launch_model", rows[0]["decision"])
 
-        code, row, started = self._dispatch()
+        base_runner, base_calls = self.make_runner()
+        seq = []
+
+        def oauth_runner(argv, cwd=None, env=None, timeout=None):
+            cmd = list(argv)
+            seq.append(cmd)
+            if cmd == ["orca", "account", "list", "--agent", "codex", "--json"]:
+                return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"accounts": [{"id": "raw-codex-1"}]}}), "")
+            if cmd == ["orca", "account", "select", "--agent", "codex", "--account", "raw-codex-1", "--json"]:
+                return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"activeAccountId": "raw-codex-1"}}), "")
+            return base_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+        code, rows, _ = self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file), runner=oauth_runner)
+        row = rows[0]
+        started = [argv for argv, _ in base_calls if argv[:3] == ["orca", "orchestration", "worker-start"]]
         self.assertEqual(code, 0, row)
         self.assertEqual(len(started), 1)
         argv = started[0]
         self.assertEqual(argv[argv.index("--model") + 1], "gpt-5.4")
+        select_idx = next(i for i, cmd in enumerate(seq) if cmd[:3] == ["orca", "account", "select"])
+        start_idx = next(i for i, cmd in enumerate(seq) if cmd[:3] == ["orca", "orchestration", "worker-start"] and "--help" not in cmd)
+        self.assertLess(select_idx, start_idx)
 
     def test_dispatch_refuses_omitted_launch_model_on_gateway_or_paid_or_untrusted_oauth(self):
         # 1. Gateway lane + omitted launch_model (rating has 3-segment launch_model -> mismatch)

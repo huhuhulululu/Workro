@@ -190,7 +190,8 @@ class SubstantiveFailureCountTests(unittest.TestCase):
             "before_submit_point", "before_submit_point:pool_cap_reached", "pool_cap_reached", "workro_inflight_cap",
             "vm_plane_breaker_open", "vm_acquire_failed", "vm_writer_identity_mismatch", "remote_stall", "remote_stall_900s",
             "operator_stopped", "operator_settled: vendor refused HTTP 400",
-            "claude_cloud_no_delivery:session=ended:branch_sha=absent", "claude_cloud_no_delivery_late", 7, True, ["timeout"],
+            "claude_cloud_no_delivery:session=ended:branch_sha=absent", "claude_cloud_no_delivery_late",
+            "claude_cloud_stale_attempt", "claude_cloud_stale_attempt:fenced", 7, True, ["timeout"],
         ):
             with self.subTest(reason=reason):
                 self.assertEqual(self._count(*self._failed(reason=reason)), 0)

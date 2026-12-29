@@ -18,7 +18,12 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 
 WORKER_START_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-start")
 WORKER_RELEASE_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-release")
+WORKER_SHOW_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-show")
 REPO_LIST_SUBCOMMAND: Tuple[str, str] = ("repo", "list")
+ACCOUNT_LIST_SUBCOMMAND: Tuple[str, str] = ("account", "list")
+ACCOUNT_SELECT_SUBCOMMAND: Tuple[str, str] = ("account", "select")
+
+_DISALLOWED_OAUTH_ACCOUNTS: FrozenSet[str] = frozenset({"system", "codex-system-default"})
 
 LOCAL_ENVIRONMENT = "local"
 DEFAULT_WORKTREE_MODE = "new-top-level"
@@ -242,6 +247,37 @@ def build_worker_release_argv(orca_cmd: str, dispatch_id: str) -> List[str]:
     if not is_valid_dispatch_id(dispatch_id):
         raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
     return [orca_cmd, *WORKER_RELEASE_SUBCOMMAND, "--environment", "local", "--dispatch", dispatch_id]
+
+
+def build_account_list_argv(orca_cmd: str, *, agent: str = "codex") -> List[str]:
+    """Build exact contract argv for `orca account list --agent <agent> --json`."""
+    if not _is_canonical_str(orca_cmd):
+        raise ValueError("orca_cmd must be a canonical non-empty string")
+    if not is_valid_orca_agent(agent):
+        raise ValueError(f"invalid Orca agent: {agent!r}")
+    return [orca_cmd, *ACCOUNT_LIST_SUBCOMMAND, "--agent", agent, "--json"]
+
+
+def build_account_select_argv(orca_cmd: str, *, agent: str, account: str) -> List[str]:
+    """Build exact contract argv for `orca account select --agent <agent> --account <id> --json`."""
+    if not _is_canonical_str(orca_cmd):
+        raise ValueError("orca_cmd must be a canonical non-empty string")
+    if not is_valid_orca_agent(agent):
+        raise ValueError(f"invalid Orca agent: {agent!r}")
+    if not _is_canonical_str(account) or any(ch.isspace() for ch in account):
+        raise ValueError("account must be a canonical non-empty string without whitespace")
+    if account.lower() in _DISALLOWED_OAUTH_ACCOUNTS:
+        raise ValueError("disallowed system account for OAuth selection")
+    return [orca_cmd, *ACCOUNT_SELECT_SUBCOMMAND, "--agent", agent, "--account", account, "--json"]
+
+
+def build_worker_show_argv(orca_cmd: str, dispatch_id: str) -> List[str]:
+    """Build exact contract argv for `orca orchestration worker-show`."""
+    if not _is_canonical_str(orca_cmd):
+        raise ValueError("orca_cmd must be a canonical non-empty string")
+    if not is_valid_dispatch_id(dispatch_id):
+        raise ValueError(f"invalid dispatch_id: {dispatch_id!r}")
+    return [orca_cmd, *WORKER_SHOW_SUBCOMMAND, "--environment", LOCAL_ENVIRONMENT, "--dispatch", dispatch_id, "--json"]
 
 
 def format_receipt_line(

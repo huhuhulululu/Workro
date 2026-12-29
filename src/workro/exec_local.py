@@ -12,12 +12,312 @@ Never accepts worker artifacts (hands off paths/ids to accept.py).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 from functools import partial
+from typing import Iterator
 
 from workro import host_reservations
 from workro.slot_hold import DRIVER_SLOT_ENV
 from workro.exec_local_worker import *
 from workro.exec_local_report import *
+
+# ---------- Host-Wide Orca Codex Account Select Lock & Pending Binding Guard ----------
+
+_ORCA_OAUTH_SELECT_LOCK_FILENAME = ".orca-oauth-select.lock"
+_ORCA_OAUTH_PENDING_FILENAME = ".orca-oauth-pending.json"
+_ORCA_OAUTH_SELECT_LOCK_TIMEOUT_S = 30.0
+_ORCA_OAUTH_LOCK_POLL_INTERVAL_S = 0.01
+_ORCA_OAUTH_CMD_TIMEOUT_S = 30.0
+_ORCA_OAUTH_READY_TIMEOUT_S = 30.0
+_ORCA_OAUTH_READY_POLL_INTERVAL_S = 0.25
+_ORCA_OAUTH_PENDING_MAX_BYTES = 16 * 1024
+
+_ORCA_OAUTH_DISALLOWED_ACCOUNTS: FrozenSet[str] = frozenset({"system", "codex-system-default"})
+_ORCA_WORKER_BOUND_STATES: FrozenSet[str] = frozenset({
+    "ready", "running", "working", "waiting", "completed", "succeeded", "failed", "stopped", "exited",
+})
+_ORCA_WORKER_ABSENT_ERROR_CODES: FrozenSet[str] = frozenset({
+    "dispatch_not_found", "not_found", "does_not_exist", "unknown_dispatch",
+})
+
+_oauth_sleep: Callable[[float], None] = time.sleep
+_oauth_monotonic: Callable[[], float] = time.monotonic
+
+
+def _try_parse_orca_oauth_json_obj(output: str) -> Optional[Dict[str, Any]]:
+    """Parse an untrusted Orca response without letting parser failures escape.
+
+    The shared parser normally handles malformed JSON, but deeply nested JSON
+    can raise ``RecursionError`` before it returns.  Account rotation and the
+    pending binding guard must fail closed in that case.
+    """
+    try:
+        return _try_parse_json_obj(output)
+    except (RecursionError, MemoryError, ValueError, TypeError, AttributeError):
+        return None
+
+
+@contextmanager
+def _orca_oauth_select_lock(config_dir: Path, timeout_s: Optional[float] = None) -> Iterator[None]:
+    """Acquire exclusive host-wide flock protecting Orca's active Codex account selector."""
+    eff_timeout = _ORCA_OAUTH_SELECT_LOCK_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    deadline = _oauth_monotonic() + eff_timeout
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(config_dir / _ORCA_OAUTH_SELECT_LOCK_FILENAME, flags, 0o600)
+    except OSError:
+        raise ExecLocalError("orca_oauth_select_lock_failed", code="orca_oauth_select_lock_failed") from None
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            raise ExecLocalError("orca_oauth_select_lock_failed", code="orca_oauth_select_lock_failed") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ExecLocalError("orca_oauth_select_lock_failed", code="orca_oauth_select_lock_failed")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, InterruptedError):
+                remaining = deadline - _oauth_monotonic()
+                if remaining <= 0:
+                    raise ExecLocalError("orca_oauth_select_lock_failed", code="orca_oauth_select_lock_failed") from None
+                _oauth_sleep(min(_ORCA_OAUTH_LOCK_POLL_INTERVAL_S, remaining))
+            except OSError:
+                raise ExecLocalError("orca_oauth_select_lock_failed", code="orca_oauth_select_lock_failed") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_orca_oauth_pending(config_dir: Path) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Read .orca-oauth-pending.json safely (O_NOFOLLOW + regular file + schema check)."""
+    pending_path = config_dir / _ORCA_OAUTH_PENDING_FILENAME
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(pending_path, flags)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "invalid", None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _ORCA_OAUTH_PENDING_MAX_BYTES:
+            return "invalid", None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_ORCA_OAUTH_PENDING_MAX_BYTES + 1)
+    except OSError:
+        return "invalid", None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _ORCA_OAUTH_PENDING_MAX_BYTES:
+        return "invalid", None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError, MemoryError, TypeError):
+        return "invalid", None
+    if not isinstance(doc, dict) or "dispatch_id" not in doc:
+        return "invalid", None
+    dispatch_id = doc.get("dispatch_id")
+    if dispatch_id is not None and not _is_valid_dispatch_id(dispatch_id):
+        return "invalid", None
+    account_handle = doc.get("account_handle")
+    if (
+        not _is_canonical_str(account_handle)
+        or not _HANDLE_RE.match(account_handle)
+        or _contains_sensitive_ledger_value(account_handle)
+    ):
+        return "invalid", None
+    reason = doc.get("reason")
+    recorded_at = doc.get("recorded_at")
+    if not _is_canonical_str(reason) or not _is_nonneg_num(recorded_at):
+        return "invalid", None
+    return "present", {
+        "dispatch_id": dispatch_id,
+        "account_handle": account_handle,
+        "reason": reason,
+        "recorded_at": float(recorded_at),
+    }
+
+
+def _write_orca_oauth_pending(
+    config_dir: Path,
+    *,
+    dispatch_id: Optional[str],
+    account_handle: str,
+    reason: str,
+    recorded_at: float,
+) -> None:
+    """Atomically write sanitized .orca-oauth-pending.json, refusing symlinks/non-regular files."""
+    pending_path = config_dir / _ORCA_OAUTH_PENDING_FILENAME
+    if os.path.lexists(pending_path):
+        st = os.lstat(pending_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, "pending guard must be a regular file")
+    safe_did = dispatch_id if (dispatch_id is not None and _is_valid_dispatch_id(dispatch_id)) else None
+    payload = (
+        json.dumps(
+            {
+                "dispatch_id": safe_did,
+                "account_handle": account_handle,
+                "reason": reason,
+                "recorded_at": float(recorded_at),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    _atomic_write_bytes(str(pending_path), payload)
+
+
+def _clear_orca_oauth_pending(config_dir: Path) -> None:
+    """Remove .orca-oauth-pending.json if present."""
+    pending_path = config_dir / _ORCA_OAUTH_PENDING_FILENAME
+    try:
+        os.unlink(pending_path)
+    except FileNotFoundError:
+        pass
+
+
+def _query_orca_worker_show(
+    runner: RunnerFn,
+    orca_cmd: str,
+    dispatch_id: str,
+    *,
+    timeout_s: float,
+) -> str:
+    """Query `orca orchestration worker-show` and return 'bound', 'absent', 'pending', or 'unconfirmed'.
+
+    The response is untrusted: any unexpected shape or type classifies as
+    'unconfirmed' (fail closed) and no exception ever escapes this helper.
+    """
+    try:
+        argv = orca_probe.build_worker_show_argv(orca_cmd, dispatch_id)
+        res = _invoke_runner(runner, argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
+        return _classify_orca_worker_show(res, dispatch_id)
+    except Exception:
+        return "unconfirmed"
+
+
+def _classify_orca_worker_show(res: Any, dispatch_id: str) -> str:
+    rc = res.returncode
+    stdout, stderr = res.stdout, res.stderr
+    if type(rc) is not int or not isinstance(stdout, str):
+        return "unconfirmed"
+    doc = _try_parse_orca_oauth_json_obj(stdout)
+    if doc is None and rc != 0 and isinstance(stderr, str) and stderr:
+        doc = _try_parse_orca_oauth_json_obj(stderr)
+    if not isinstance(doc, dict):
+        return "unconfirmed"
+    if rc == 0 and doc.get("ok") is True:
+        result = doc.get("result")
+        if not isinstance(result, dict):
+            return "unconfirmed"
+        obs_did = result.get("dispatchId")
+        if obs_did is not None and (type(obs_did) is not str or obs_did != dispatch_id):
+            return "unconfirmed"
+        state = result.get("state")
+        liveness = result.get("liveness")
+        # A present but non-string state/liveness is a malformed response, never a confirmation.
+        if (state is not None and type(state) is not str) or (liveness is not None and type(liveness) is not str):
+            return "unconfirmed"
+        if state in _ORCA_WORKER_BOUND_STATES or liveness == "exited":
+            return "bound"
+        return "pending"
+    if doc.get("ok") is False:
+        err = doc.get("error")
+        code = err.get("code") if isinstance(err, dict) else None
+        if type(code) is str and code in _ORCA_WORKER_ABSENT_ERROR_CODES:
+            return "absent"
+    return "unconfirmed"
+
+
+def _wait_for_orca_worker_bound(
+    runner: RunnerFn,
+    orca_cmd: str,
+    dispatch_id: str,
+    *,
+    timeout_s: float,
+) -> bool:
+    """Poll `worker-show` inside the host lock until bound/exited or timeout expires."""
+    deadline = _oauth_monotonic() + float(timeout_s)
+    while True:
+        remaining = deadline - _oauth_monotonic()
+        if remaining <= 0:
+            return False
+        status = _query_orca_worker_show(
+            runner, orca_cmd, dispatch_id, timeout_s=min(_ORCA_OAUTH_CMD_TIMEOUT_S, remaining),
+        )
+        if status == "bound":
+            return True
+        remaining = deadline - _oauth_monotonic()
+        if remaining <= 0:
+            return False
+        _oauth_sleep(min(_ORCA_OAUTH_READY_POLL_INTERVAL_S, remaining))
+
+
+def _select_managed_orca_oauth_codex_account(
+    runner: RunnerFn,
+    orca_cmd: str,
+    account_handle: str,
+    *,
+    timeout_s: float,
+) -> Tuple[Optional[str], Optional[int]]:
+    """Resolve anonymized account_handle against managed Codex accounts and select it via Orca CLI."""
+    try:
+        list_argv = orca_probe.build_account_list_argv(orca_cmd, agent="codex")
+        list_res = _invoke_runner(runner, list_argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
+    except Exception:
+        return "orca_oauth_account_list_failed", None
+    if list_res.returncode != 0:
+        return "orca_oauth_account_list_failed", list_res.returncode
+    list_doc = _try_parse_orca_oauth_json_obj(list_res.stdout)
+    list_result = list_doc.get("result") if isinstance(list_doc, dict) and list_doc.get("ok") is True else None
+    raw_accounts = list_result.get("accounts") if isinstance(list_result, dict) else None
+    if not isinstance(raw_accounts, list):
+        return "orca_oauth_account_list_failed", None
+
+    matched_ids: List[str] = []
+    seen_raw: set = set()
+    for entry in raw_accounts:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id") if type(entry.get("id")) is str else entry.get("accountId")
+        if type(raw_id) is not str:
+            continue
+        stripped = raw_id.strip()
+        if not stripped or stripped.lower() in _ORCA_OAUTH_DISALLOWED_ACCOUNTS or stripped in seen_raw:
+            continue
+        seen_raw.add(stripped)
+        if readings._normalize_account_handle(f"orca_oauth/{stripped}") == account_handle:
+            matched_ids.append(stripped)
+
+    if not matched_ids:
+        return "orca_oauth_account_not_found", None
+    if len(matched_ids) > 1:
+        return "orca_oauth_account_ambiguous", None
+    matched_raw_id = matched_ids[0]
+
+    try:
+        select_argv = orca_probe.build_account_select_argv(orca_cmd, agent="codex", account=matched_raw_id)
+        select_res = _invoke_runner(runner, select_argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s)
+    except Exception:
+        return "orca_oauth_select_failed", None
+    if select_res.returncode != 0:
+        return "orca_oauth_select_failed", select_res.returncode
+    select_doc = _try_parse_orca_oauth_json_obj(select_res.stdout)
+    select_result = select_doc.get("result") if isinstance(select_doc, dict) and select_doc.get("ok") is True else None
+    if not isinstance(select_result, dict):
+        return "orca_oauth_select_failed", None
+    active_id = select_result.get("activeAccountId")
+    if not _is_canonical_str(active_id) or active_id != matched_raw_id:
+        return "orca_oauth_select_mismatch", None
+    return None, None
 
 # ---------- Main Local Execution Entry ----------
 
@@ -223,11 +523,132 @@ def _execute_local_locked(
                 receipt_fields = orca_probe.parse_receipt_line(reply.stdout)
                 return reply
 
-            return _execute_local_orca_worker(
-                dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
-                ledger=ledger, runner=active_runner, launch_runner=_capture_worker_start, saturation=sat, ts=ts,
-                timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
-            )
+            def _launch_worker() -> ExecutionResult:
+                return _execute_local_orca_worker(
+                    dispatch=dispatch, lane_cfg=lane_cfg, cfg=cfg, target_repo_path=target_repo_path, state_dir=effective_state_dir,
+                    ledger=ledger, runner=active_runner, launch_runner=_capture_worker_start, saturation=sat, ts=ts,
+                    timeout_s=eff_timeout_s, item=item, pre_submit_check=pre_submit_check,
+                )
+
+            def _fail_before_submit(reason: str, *, exit_code: Optional[int] = None) -> ExecutionResult:
+                return _emit_before_submit(
+                    ledger, dispatch, ts, status="before_submit_point", reason=reason,
+                    submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat, exit_code=exit_code,
+                )
+
+            resolved_orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
+            if lane_cfg.placement != "local" or resolved_orca_agent != "codex":
+                return _launch_worker()
+
+            cmd_timeout_s = min(_ORCA_OAUTH_CMD_TIMEOUT_S, eff_timeout_s)
+            try:
+                lock_cm = _orca_oauth_select_lock(eff_config_dir)
+                lock_cm.__enter__()
+            except ExecLocalError:
+                return _fail_before_submit("orca_oauth_select_lock_failed")
+            try:
+                guard_state, pending_doc = _read_orca_oauth_pending(eff_config_dir)
+                if guard_state == "invalid":
+                    return _fail_before_submit("orca_oauth_binding_unconfirmed")
+                if guard_state == "present":
+                    assert pending_doc is not None
+                    pending_did = pending_doc["dispatch_id"]
+                    if pending_did is None:
+                        return _fail_before_submit("orca_oauth_binding_unconfirmed")
+                    show_status = _query_orca_worker_show(
+                        active_runner, cfg.orca_cmd, pending_did, timeout_s=cmd_timeout_s,
+                    )
+                    if show_status not in ("bound", "absent"):
+                        return _fail_before_submit("orca_oauth_binding_unconfirmed")
+                    try:
+                        _clear_orca_oauth_pending(eff_config_dir)
+                    except OSError:
+                        return _fail_before_submit("orca_oauth_binding_unconfirmed")
+
+                if lane_cfg.key == "oauth":
+                    sel_err, sel_rc = _select_managed_orca_oauth_codex_account(
+                        active_runner, cfg.orca_cmd, dispatch.account_handle, timeout_s=cmd_timeout_s,
+                    )
+                    if sel_err is not None:
+                        return _fail_before_submit(sel_err, exit_code=sel_rc)
+
+                try:
+                    _write_orca_oauth_pending(
+                        eff_config_dir,
+                        dispatch_id=None,
+                        account_handle=dispatch.account_handle,
+                        reason="orca_oauth_launch_in_progress",
+                        recorded_at=ts,
+                    )
+                except OSError:
+                    return _fail_before_submit("orca_oauth_guard_write_failed")
+
+                worker_res = _launch_worker()
+                if (
+                    worker_res.status in ("before_submit_point", "rejected")
+                    and worker_res.submitted is False
+                    and not worker_res.dispatch_id
+                ):
+                    try:
+                        _clear_orca_oauth_pending(eff_config_dir)
+                    except OSError:
+                        pass
+                elif (
+                    worker_res.status == "submitted"
+                    and worker_res.dispatch_id
+                    and _is_valid_dispatch_id(worker_res.dispatch_id)
+                ):
+                    fast_ready = (
+                        receipt_fields is not None
+                        and receipt_fields.get("dispatchId") == worker_res.dispatch_id
+                        and receipt_fields.get("state") == "ready"
+                    )
+                    confirmed = fast_ready or _wait_for_orca_worker_bound(
+                        active_runner,
+                        cfg.orca_cmd,
+                        worker_res.dispatch_id,
+                        timeout_s=min(_ORCA_OAUTH_READY_TIMEOUT_S, eff_timeout_s),
+                    )
+                    if confirmed:
+                        try:
+                            _clear_orca_oauth_pending(eff_config_dir)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            _write_orca_oauth_pending(
+                                eff_config_dir,
+                                dispatch_id=worker_res.dispatch_id,
+                                account_handle=dispatch.account_handle,
+                                reason="orca_oauth_binding_unconfirmed",
+                                recorded_at=ts,
+                            )
+                        except OSError:
+                            pass
+                else:
+                    pending_did = (
+                        worker_res.dispatch_id
+                        if _is_valid_dispatch_id(worker_res.dispatch_id)
+                        else None
+                    )
+                    pending_reason = (
+                        "orca_oauth_worker_unknown_submitted"
+                        if worker_res.status == "unknown_submitted"
+                        else "orca_oauth_binding_unconfirmed"
+                    )
+                    try:
+                        _write_orca_oauth_pending(
+                            eff_config_dir,
+                            dispatch_id=pending_did,
+                            account_handle=dispatch.account_handle,
+                            reason=pending_reason,
+                            recorded_at=ts,
+                        )
+                    except OSError:
+                        pass
+                return worker_res
+            finally:
+                lock_cm.__exit__(None, None, None)
         return _execute_local_non_repo(
             dispatch=dispatch, lane_cfg=lane_cfg, entry_prefix=entry_prefix, state_dir=effective_state_dir, ledger=ledger,
             runner=launch_runner, saturation=sat, ts=ts, timeout_s=eff_timeout_s, now_fixed=(now is not None), pre_submit_check=pre_submit_check,
