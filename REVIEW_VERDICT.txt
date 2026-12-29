@@ -1,0 +1,38 @@
+VERDICT: REJECT
+NONCE: f2d14e2cf54f901bf06b4d88
+SHA: 4a85298591429b261c410b32cf6e22127024850a
+Task text and original goal were compared first: they are identical, so there is no task-versus-goal departure.
+
+BLOCK 1 - Gate A refuses a valid unittest target that lives in a package __init__.py
+Location: src/workro/plan_check.py, _unittest_target_candidates (the loop "for end in range(len(parts), 0, -1)" adds only "<prefix>.py" and "src/<prefix>.py"; "<prefix>/__init__.py" is added for the full dotted name only).
+Invariant (goal, requirement 1): "map each target (either a .py path or dotted module/class/method prefix such as tests.test_foo.Case.test_bar) to candidate repo-relative files (<prefix>.py or <prefix>/__init__.py, checking both root and src/ prefixes) and require at least one candidate to exist inside checkout OR match allowed_files / predecessor_allowed_files."
+Reproducer: checkout with src/, tests/__init__.py and tests/pkg/__init__.py defining class Case(unittest.TestCase) with test_a.
+  plan_check.validate_verify_commands_for_checkout("t1", ["PYTHONPATH=src python3 -m unittest tests.pkg.Case"], checkout=co)
+  -> ValueError code verify_target_missing: "t1: verify command at position 1 references missing target 'tests.pkg.Case'"
+  Same refusal for tests.pkg.Case.test_a. "tests.pkg" alone is accepted.
+  The command itself is valid: run in that checkout it prints "Ran 1 test ... OK".
+Effect: because this helper is wired into bin/workro-run line 274, such a run is refused before any writer starts, although the target exists in the checkout. The same applies when the package __init__.py is only in allowed_files.
+Fix direction: add "<prefix>/__init__.py" and "src/<prefix>/__init__.py" for every prefix, not only the full name. tests/test_split_verify_commands.py has no case for a class or method inside a package __init__.py.
+
+NOTES (not reasons to reject)
+- pytest value options outside the goal's list are read as targets: "PYTHONPATH=src python3 -m pytest --maxfail 2 tests" is refused with missing target '2', and "-p no:cacheprovider" with missing target 'no:cacheprovider'. The goal lists only -k, -m, -o, -c, -n, --dist, --junitxml, --deselect, --rootdir, so this follows the goal; the "--opt=value" form works.
+- cursor_cloud.py: for claude_cloud writers the self-check block is added inside _claude_spec_document (when ask_route and node_type == "implement"), not directly in _dispatch_cursor_core as the goal words it. The only implement call site passes ask_route=True, so the block reaches claude_cloud implement prompts once and review prompts never get it.
+- preflight_gate.py: a failed or timed-out "git diff --check" is reported as conflict_marker, and blob read failures as syntax_error or leak_detected. It fails closed, but the code names the wrong cause.
+- preflight_gate.check_writer_revision uses a fixed 30 s timeout for the full (unfiltered) scratch fetch of a remote branch. A slow fetch gives a Gate B refusal whose message says to start a fresh run, although a plain resume of the same run would pass once the fetch succeeds.
+- The gate can also return codes outside the eight named ones (diff_compute_failed, invalid_branch, missing_push_url, preflight_fetch_failed, cursor_fetch_failed). All fail closed and are redacted.
+- The gate's git cat-file calls do not pass --no-replace-objects as scripts/leak_scan.py does. The remote path uses a fresh bare repo with one fetched branch, so no replace refs exist there; it matters only for a local worktree.
+- Size: the diff is 2258 added lines against "about 450 lines including tests" in the task.
+- Leak rules in preflight_gate.py were compared with scripts/leak_scan.py at this revision: patterns, entropy rule, allowlist parsing and the synthetic_shapes exemption match. The denylist words file is not applied by the gate (the goal does not ask for it).
+
+Checked and found in order
+- bin/workro-run is 380 lines; Gate A call sits on line 274 inside the existing try block with check_missing_targets=(upstream_tip is None); Gate B call is on line 326 before accept.start_review with on_reject clearing _task.hook.
+- _fetch_scratch_bare init_argv and run() carry both -c core.hooksPath and -c protocol.ext.allow=never.
+- ci.yml: plan exports main_changed_24h with fail-safe true; test-macos has needs: plan and the exact condition from the goal.
+- tests/test_workro_run.py changes are limited to the four named tests; tests/test_s1b_go.py changes only the fake writer line.
+- Only the 12 allowed files changed. Both commits have the required author and committer, and no URL or co-author trailer.
+
+Commands run
+- PYTHONPATH=src python3 -B -m unittest tests.test_preflight_gate tests.test_split_verify_commands tests.test_ci_select tests.test_orca_remote tests.test_cursor_cloud -> Ran 96 tests, OK
+- python3 scripts/leak_scan.py -> exit 0
+- The reproducer above (a short script calling validate_verify_commands_for_checkout on a synthetic checkout).
+Not run: the other Verify groups (test_workro_run driver classes, test_boundary, test_entry_sweep, the legacy emit/split suites); left to hosted CI.
