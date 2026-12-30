@@ -2458,12 +2458,13 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
             return _done(dispatch, "rejected", "invalid_verify_commands")
         writer_task = {
             "type": "implement",
+            "repo": dispatch.target_repo_key,
             "verify_commands": list(verify),
             "data_level": _derived_vm_writer_data_level(
                 dispatch, handover, node, events, config_dir=config_dir, state_dir=ledger.state_dir,
             ),
         }
-        suitability = vm_adapter.check_vm_suitability(writer_task)
+        suitability = vm_adapter.check_vm_suitability(writer_task, config_dir=config_dir)
         if not suitability.suitable:
             return _done(dispatch, "rejected", suitability.reason or "vm_unsuitable")
         repo_path = lcfg.repos.get(dispatch.target_repo_key)
