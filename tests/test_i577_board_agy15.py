@@ -23,6 +23,59 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AGY_DISPATCH = REPO_ROOT / "vendor" / "legacy" / "scripts" / "cloud" / "agy-dispatch.sh"
 
 
+def _find_node_bin() -> str | None:
+    """Locate the `node` executable via PATH first, then standard fallback paths."""
+    found = shutil.which("node")
+    if found:
+        return os.path.abspath(found)
+    candidates: list[str] = [
+        os.path.join(os.path.dirname(sys.executable), "node"),
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+        "/opt/homebrew/bin/node",
+        "/opt/nvm/current/bin/node",
+    ]
+    nvm_bin = os.environ.get("NVM_BIN")
+    if nvm_bin:
+        candidates.append(os.path.join(nvm_bin, "node"))
+    home = os.environ.get("HOME")
+    if home:
+        candidates.extend([
+            os.path.join(home, ".nvm", "current", "bin", "node"),
+            os.path.join(home, ".volta", "bin", "node"),
+            os.path.join(home, ".asdf", "shims", "node"),
+        ])
+    nvm_bases = [Path("/opt/nvm/versions/node")]
+    if home:
+        nvm_bases.append(Path(home) / ".nvm" / "versions" / "node")
+    for base in nvm_bases:
+        try:
+            if base.is_dir():
+                for ver_dir in sorted(base.iterdir(), reverse=True):
+                    candidates.append(str(ver_dir / "bin" / "node"))
+        except OSError:
+            continue
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
+
+
+_NODE_BIN: str | None = _find_node_bin()
+
+
+def _resolve_node_bin() -> str:
+    """Return cached or freshly discovered absolute node path; fail loudly instead of skipping."""
+    if _NODE_BIN and os.path.isfile(_NODE_BIN) and os.access(_NODE_BIN, os.X_OK):
+        return _NODE_BIN
+    found = _find_node_bin()
+    if not found:
+        raise AssertionError(
+            f"node executable not found on PATH or standard fallback locations (PATH={os.environ.get('PATH')!r})"
+        )
+    return found
+
+
 class AgyNativeCloudBoardVisibilityTests(_BoardBase):
     """D9-05: agy_native_cloud validates in ops_config and surfaces seats/caps/alerts on live board."""
 
@@ -196,19 +249,22 @@ class LiveBoardUiRebaseAndPollingSafetyTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.node_bin = shutil.which("node")
+        cls.node_bin = _resolve_node_bin()
         cls.page_js = "\n".join(extract_non_json_scripts(INDEX_HTML.read_text(encoding="utf-8")))
 
     def _run_node(self, script: str) -> None:
-        if self.node_bin is None:
-            self.skipTest("node is not available on PATH")
+        node_bin = (
+            self.node_bin
+            if self.node_bin and os.path.isfile(self.node_bin) and os.access(self.node_bin, os.X_OK)
+            else _resolve_node_bin()
+        )
         with tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir())) as tmp_dir:
             real_dir = os.path.realpath(tmp_dir)
             tmp_js = Path(real_dir) / "probe.js"
             tmp_js.write_text(script, encoding="utf-8")
             env = {"PATH": os.environ.get("PATH", ""), "HOME": real_dir, "TMPDIR": real_dir}
             result = subprocess.run(
-                [self.node_bin, str(tmp_js)], capture_output=True, text=True, timeout=60, cwd=real_dir, env=env,
+                [node_bin, str(tmp_js)], capture_output=True, text=True, timeout=60, cwd=real_dir, env=env,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
