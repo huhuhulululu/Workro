@@ -21,45 +21,33 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests._helpers_cli_run import (  # noqa: E402
-    git_identity_env,
-    materialize_e2e_operator,
-    write_exec,
-)
-from tests.test_workro_run import (  # noqa: E402
-    DRIVER,
-    FAKE_AGY_DISPATCH,
-    FAKE_CAPACITY_SCRIPT,
-    PROJ_ID,
-    REPO_KEY,
-)
-from workro import accept, orca_probe  # noqa: E402
-from workro.export import _parse_timestamp  # noqa: E402
-
 PYTHON = sys.executable or "/usr/bin/python3"
+REPO_KEY = "org-x/repo-y"
 RUN_ID = "w4regate"
 RESOURCE = "generated_artifact:build/regate.json"
 INTERFACE = "api.t01"
 PARENT_FILE = "docs/t01.md"
-ROOT_SLEEP = 12
-SLOW_SLEEP = 30
-WAVE_SLEEP = 90
+BARRIER_POLL_S = 0.02
+BARRIER_TIMEOUT_S = 60.0
+WAVE1_IDS = ("t01", "t02", "t03", "t04", "t05")
+WAVE1_LOCAL_NODES = tuple(f"{RUN_ID}-{idx}-impl" for idx in (2, 3, 4, 5))
+WAVE2_IDS = ("t06", "t07", "t08", "t09")
 
-# id, title, owned doc, expected plane, pin, sleep seconds for the writer collect.
+# id, title, owned doc, expected plane, pin, barrier mode for the writer collect.
 _TASKS = (
-    {"id": "t01", "title": "Document alpha note", "doc": "docs/t01.md", "plane": "agy_cloud", "pin": None, "sleep": SLOW_SLEEP, "prebuild": True,
+    {"id": "t01", "title": "Document alpha note", "doc": "docs/t01.md", "plane": "agy_cloud", "pin": None, "barrier": "wave1_slow", "prebuild": True,
      "owned_interfaces": [INTERFACE], "shared_resources": [RESOURCE]},
-    {"id": "t02", "title": "Document beta note", "doc": "docs/t02.md", "plane": "local", "pin": "local", "sleep": ROOT_SLEEP},
-    {"id": "t03", "title": "Document gamma note", "doc": "docs/t03.md", "plane": "local", "pin": "local", "sleep": ROOT_SLEEP},
-    {"id": "t04", "title": "Document delta note", "doc": "docs/t04.md", "plane": "local", "pin": "local", "sleep": ROOT_SLEEP},
-    {"id": "t05", "title": "Document epsilon note", "doc": "docs/t05.md", "plane": "local", "pin": "local", "sleep": ROOT_SLEEP},
-    {"id": "t06", "title": "Document zeta note", "doc": "docs/t06.md", "plane": "agy_cloud", "pin": "agy_cloud", "sleep": WAVE_SLEEP, "prebuild": True,
+    {"id": "t02", "title": "Document beta note", "doc": "docs/t02.md", "plane": "local", "pin": "local", "barrier": "wave1"},
+    {"id": "t03", "title": "Document gamma note", "doc": "docs/t03.md", "plane": "local", "pin": "local", "barrier": "wave1"},
+    {"id": "t04", "title": "Document delta note", "doc": "docs/t04.md", "plane": "local", "pin": "local", "barrier": "wave1"},
+    {"id": "t05", "title": "Document epsilon note", "doc": "docs/t05.md", "plane": "local", "pin": "local", "barrier": "wave1"},
+    {"id": "t06", "title": "Document zeta note", "doc": "docs/t06.md", "plane": "agy_cloud", "pin": "agy_cloud", "barrier": "wave2", "prebuild": True,
      "reads": [PARENT_FILE], "edge": ("t01", "file", PARENT_FILE)},
-    {"id": "t07", "title": "Document eta note", "doc": "docs/t07.md", "plane": "agy_cloud", "pin": "agy_cloud", "sleep": WAVE_SLEEP, "prebuild": True,
+    {"id": "t07", "title": "Document eta note", "doc": "docs/t07.md", "plane": "agy_cloud", "pin": "agy_cloud", "barrier": "wave2", "prebuild": True,
      "imports": [INTERFACE], "edge": ("t01", "interface", INTERFACE)},
-    {"id": "t08", "title": "Document theta note", "doc": "docs/t08.md", "plane": "local", "pin": "local", "sleep": WAVE_SLEEP,
+    {"id": "t08", "title": "Document theta note", "doc": "docs/t08.md", "plane": "local", "pin": "local", "barrier": "wave2",
      "shared_resources": [RESOURCE], "edge": ("t01", "resource", RESOURCE)},
-    {"id": "t09", "title": "Document iota note", "doc": "docs/t09.md", "plane": "local", "pin": "local", "sleep": WAVE_SLEEP,
+    {"id": "t09", "title": "Document iota note", "doc": "docs/t09.md", "plane": "local", "pin": "local", "barrier": "wave2",
      "reads": [PARENT_FILE], "edge": ("t01", "file", PARENT_FILE)},
     {"id": "t10", "title": "Document kappa note", "doc": "docs/t10.md", "plane": "vm", "pin": None, "vm": True,
      "reads": [PARENT_FILE], "edge": ("t01", "file", PARENT_FILE)},
@@ -67,6 +55,7 @@ _TASKS = (
 
 
 def _git_env(home: Path) -> dict[str, str]:
+    from tests._helpers_cli_run import git_identity_env
     env = git_identity_env(home)
     env["PATH"] = os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     return env
@@ -319,6 +308,87 @@ def _implement_commit(state: dict, spec: str) -> tuple[str, str]:
     return work, relative
 
 
+def _ledger_node_events(ledger_path: Path) -> set[tuple[str, str]]:
+    if not ledger_path.is_file():
+        return set()
+    seen: set[tuple[str, str]] = set()
+    for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        node = row.get("node")
+        kind = row.get("type")
+        if isinstance(node, str) and isinstance(kind, str):
+            seen.add((node, kind))
+    return seen
+
+
+def barrier_ready(barrier_dir: str, ledger_path: str, task_id: str, mode: str) -> bool:
+    """Record arrival and return True once the deterministic wave barrier is satisfied."""
+    bdir = Path(barrier_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    ledger = Path(ledger_path)
+    wave = "wave1" if mode in ("wave1", "wave1_slow") else "wave2"
+    wave_ids = WAVE1_IDS if wave == "wave1" else WAVE2_IDS
+    wave_nodes = tuple(
+        f"{RUN_ID}-{idx}-impl"
+        for idx, task in enumerate(_TASKS, 1)
+        if task["id"] in wave_ids
+    )
+    marker = bdir / f"{wave}.{task_id}"
+    if not marker.exists():
+        tmp_marker = bdir / f".{wave}.{task_id}.{os.getpid()}.tmp"
+        tmp_marker.write_text("1", encoding="utf-8")
+        os.replace(tmp_marker, marker)
+
+    if not all((bdir / f"{wave}.{tid}").exists() for tid in wave_ids):
+        return False
+    events = _ledger_node_events(ledger)
+    if not all((node, "submit") in events for node in wave_nodes):
+        return False
+    if mode == "wave1_slow":
+        return all((node, "receipt") in events for node in WAVE1_LOCAL_NODES)
+    return True
+
+
+def wait_barrier(
+    barrier_dir: str,
+    ledger_path: str,
+    task_id: str,
+    mode: str,
+    *,
+    timeout: float | None = None,
+) -> None:
+    """Block until barrier_ready() is True; fail closed with TimeoutError on timeout."""
+    effective_timeout = BARRIER_TIMEOUT_S if timeout is None else timeout
+    deadline = time.monotonic() + effective_timeout
+    while True:
+        if barrier_ready(barrier_dir, ledger_path, task_id, mode):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"wave barrier timed out after {effective_timeout:.2f}s for task={task_id} mode={mode}"
+            )
+        time.sleep(min(BARRIER_POLL_S, remaining))
+
+
+def serve_barrier() -> int:
+    """CLI wrapper for agy-wrapper.sh wait to synchronize at the deterministic wave barrier."""
+    if len(sys.argv) != 5:
+        print(f"unexpected barrier args: {sys.argv[1:]}", file=sys.stderr)
+        return 2
+    try:
+        wait_barrier(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+    except TimeoutError as exc:
+        print(f"barrier timeout: {exc}", file=sys.stderr)
+        return 124
+    return 0
+
+
 def serve_orca(state_file: str) -> int:
     """Local orca stub: clone-and-commit implement writers, and bound review verdicts."""
     args = sys.argv[1:]
@@ -327,9 +397,11 @@ def serve_orca(state_file: str) -> int:
         with open(log, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(args) + "\n")
     if args[:3] == ["orchestration", "worker-start", "--help"]:
+        from workro import orca_probe
         print(orca_probe.build_fake_worker_start_help())
         return 0
     if args[:2] == ["repo", "list"]:
+        from workro import orca_probe
         state = _read_json(state_file)
         print(orca_probe.build_fake_repo_list_json([
             {"id": state["proj_id"], "path": state["repo_path"], "displayName": "repo-y"},
@@ -350,19 +422,19 @@ def serve_orca(state_file: str) -> int:
         handle = _lock(state_file)
         try:
             state = _read_json(state_file)
-            delay = 0.0
-            if did in state.get("sleeps", {}) and did not in state.get("slept", {}):
-                delay = float(state["sleeps"][did])
-                state.setdefault("slept", {})[did] = True
-                _write_json(state_file, state)
+            barrier_spec = state.get("barriers", {}).get(did)
+            barrier_dir = state.get("barrier_dir", "")
+            ledger_path = state.get("ledger_path", "")
             task_id = state.get("tasks", {}).get(did, "task_w4_regate")
             run_id = "run_w4_regate"
         finally:
             _unlock(handle)
-        if delay:
-            time.sleep(delay)
+        worker_state = "succeeded"
+        if barrier_spec and barrier_dir and ledger_path:
+            if not barrier_ready(barrier_dir, ledger_path, barrier_spec["task_id"], barrier_spec["mode"]):
+                worker_state = "running"
         print(json.dumps({"ok": True, "result": {
-            "dispatchId": did, "taskId": task_id, "runId": run_id, "state": "succeeded",
+            "dispatchId": did, "taskId": task_id, "runId": run_id, "state": worker_state,
         }}))
         return 0
     if args[:2] == ["orchestration", "inbox"]:
@@ -377,6 +449,7 @@ def serve_orca(state_file: str) -> int:
     if args[:2] != ["orchestration", "worker-start"]:
         print(f"unexpected orca args: {args}", file=sys.stderr)
         return 2
+    from workro import orca_probe
     parsed, err = orca_probe.validate_worker_start_argv(["orca", *args], orca_cmd="orca")
     if err or parsed is None:
         print(f"error_code={err or 'invalid_arguments'}", file=sys.stderr)
@@ -386,6 +459,7 @@ def serve_orca(state_file: str) -> int:
     verdict = re.search(r"verdict json to (\S+\.verdict\.json)", spec)
     try:
         if verdict:
+            from workro import accept
             path = Path(verdict.group(1))
             path.parent.mkdir(parents=True, exist_ok=True)
             binding = _review_binding(spec)
@@ -403,13 +477,13 @@ def serve_orca(state_file: str) -> int:
             did = "ctx_rev_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
             payload = {"taskId": "task_w4_review", "dispatchId": did, "outcome": "succeeded", "reportPath": str(path)}
             workspace = f"{state['proj_id']}::{state['review_wt']}"
-            delay = 0.0
+            barrier_spec = None
         else:
             workspace_path, relative = _implement_commit(state, spec)
             did = "ctx_local_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
             payload = {"taskId": "task_w4_regate", "dispatchId": did, "outcome": "succeeded"}
             workspace = f"{state['proj_id']}::{workspace_path}"
-            delay = float(state.get("sleep_by_file", {}).get(relative, 0))
+            barrier_spec = state.get("barrier_by_file", {}).get(relative)
     except Exception as exc:
         print(f"worker-start failed: {exc}", file=sys.stderr)
         return 1
@@ -418,8 +492,8 @@ def serve_orca(state_file: str) -> int:
         current = _read_json(state_file)
         current.setdefault("inbox", {})[did] = payload
         current.setdefault("tasks", {})[did] = payload["taskId"]
-        if delay:
-            current.setdefault("sleeps", {})[did] = delay
+        if barrier_spec:
+            current.setdefault("barriers", {})[did] = barrier_spec
         _write_json(state_file, current)
     finally:
         _unlock(handle)
@@ -453,6 +527,7 @@ def _run_spec(task: dict) -> dict:
 
 
 def _stub(path: Path, call: str) -> None:
+    from tests._helpers_cli_run import write_exec
     write_exec(path, f"#!{PYTHON}\nimport sys\nsys.path.insert(0, {str(REPO_ROOT)!r})\nfrom tests import test_w4_regate as mod\nraise SystemExit({call})\n")
 
 
@@ -467,6 +542,13 @@ def _events(path: Path) -> list[dict]:
 class W4RealEntrypointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        from tests._helpers_cli_run import materialize_e2e_operator, write_exec
+        from tests.test_workro_run import (
+            DRIVER,
+            FAKE_AGY_DISPATCH,
+            FAKE_CAPACITY_SCRIPT,
+            PROJ_ID,
+        )
         tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="w4-regate-")))
         cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
         env = _git_env(tmp)
@@ -526,6 +608,11 @@ class W4RealEntrypointTests(unittest.TestCase):
         suite = REPO_ROOT / "tests" / "fixtures" / "remote_suite" / "fake_entry.sh"
         lease = tmp / "vm-lease.py"
         _stub(lease, "mod.serve_lease()")
+        barriers_dir = tmp / "barriers"
+        barriers_dir.mkdir()
+        ledger_file = state_dir / "ledger.jsonl"
+        barrier_cmd = tmp / "barrier-wait.py"
+        _stub(barrier_cmd, "mod.serve_barrier()")
         wrapper = tmp / "agy-wrapper.sh"
         cases = []
         for task in _TASKS:
@@ -536,12 +623,17 @@ class W4RealEntrypointTests(unittest.TestCase):
             term = f"term_00000000-0000-4000-8000-{index:012d}"
             cases.append(
                 f"*{node}*) export FAKE_BRANCH=workro/{node} FAKE_WAIT_COMMIT={shas[task['id']]} "
-                f"FAKE_TERMINAL={term} W4_WAIT_SLEEP={task['sleep']} ;;\n"
+                f"FAKE_TERMINAL={term} W4_TASK_ID={task['id']} W4_BARRIER_MODE={task['barrier']} ;;\n"
             )
-        write_exec(wrapper, "#!/bin/sh\nset -eu\ncase \"$*\" in\n" + "".join(cases) + "esac\n"
-                   f"if [ \"$1\" != wait ]; then git --git-dir {shlex_bare(bare)} update-ref "
-                   f"\"refs/heads/$FAKE_BRANCH\" \"$FAKE_WAIT_COMMIT\"; else sleep \"$W4_WAIT_SLEEP\"; fi\n"
-                   f"exec {shlex_bare(FAKE_AGY_DISPATCH)} \"$@\"\n")
+        write_exec(
+            wrapper,
+            "#!/bin/sh\nset -eu\ncase \"$*\" in\n" + "".join(cases) + "esac\n"
+            f"if [ \"$1\" != wait ]; then git --git-dir {shlex_bare(bare)} update-ref "
+            f"\"refs/heads/$FAKE_BRANCH\" \"$FAKE_WAIT_COMMIT\"; else "
+            f"{shlex_bare(barrier_cmd)} {shlex_bare(barriers_dir)} {shlex_bare(ledger_file)} "
+            f"\"$W4_TASK_ID\" \"$W4_BARRIER_MODE\"; fi\n"
+            f"exec {shlex_bare(FAKE_AGY_DISPATCH)} \"$@\"\n",
+        )
         routing = {
             "ratings": [
                 {"id": "impl-codex", "source": "catalog/model-info.json#gpt-6.2-astra/xhigh", "task_type": "implement",
@@ -579,11 +671,16 @@ class W4RealEntrypointTests(unittest.TestCase):
             python=PYTHON, src_dir=SRC_DIR, orca_template=placeholder, gh_template=placeholder,
             cap_script=cap_script, cap_body=cap_body,
         )
-        sleep_by_file = {task["doc"]: task["sleep"] for task in _TASKS if task.get("pin") == "local"}
+        barrier_by_file = {
+            task["doc"]: {"task_id": task["id"], "mode": task["barrier"]}
+            for task in _TASKS
+            if task.get("pin") == "local"
+        }
         _write_json(str(orca_state), {
             "proj_id": PROJ_ID, "repo": REPO_KEY, "repo_path": str(repo), "bare": str(bare),
             "review_wt": str(review_wt), "clones": str(clones), "log": str(orca_log),
-            "sleep_by_file": sleep_by_file, "inbox": {}, "tasks": {}, "sleeps": {}, "slept": {},
+            "barrier_dir": str(barriers_dir), "ledger_path": str(ledger_file),
+            "barrier_by_file": barrier_by_file, "inbox": {}, "tasks": {}, "barriers": {},
         })
         _write_json(str(gh_state), {"bare": str(bare), "next": 1, "by_branch": {}, "by_number": {}})
         _stub(stub / "orca", f"mod.serve_orca({str(orca_state)!r})")
@@ -626,7 +723,7 @@ class W4RealEntrypointTests(unittest.TestCase):
         driver_env["ORCA_AGENT_SESSION_SPAWN_TOKEN"] = "synthetic-w4-token"
         proc = subprocess.run(
             [str(DRIVER), *specs, "--repo", REPO_KEY, "--data-level", "normal", "--state-dir", str(state_dir),
-             "--run-id", RUN_ID, "--poll-interval", "0.03", "--timeout", "240", "--base-sha", base, "--risk", "small"],
+             "--run-id", RUN_ID, "--poll-interval", "0.1", "--timeout", "240", "--base-sha", base, "--risk", "small"],
             env=driver_env, text=True, capture_output=True, check=False, timeout=360,
         )
         ledger_path = state_dir / "ledger.jsonl"
@@ -659,6 +756,8 @@ class W4RealEntrypointTests(unittest.TestCase):
         return submit, receipt
 
     def test_every_writer_is_reviewed_tested_and_merged_in_order(self) -> None:
+        from workro import accept
+        from workro.export import _parse_timestamp
         node_map = {task["id"]: f"{RUN_ID}-{index}-{'vm-accept' if task.get('vm') else 'impl'}"
                     for index, task in enumerate(_TASKS, 1)}
         self.assertEqual(self.metadata["manifest_node_map"], node_map)
@@ -752,6 +851,26 @@ class W4RealEntrypointTests(unittest.TestCase):
                      if item["reason"] == "capacity_exhausted"}
         self.assertIn("claude-cloud", exhausted)
         self.assertNotIn(submit["lane"], exhausted)
+
+
+class W4BarrierFailClosedTests(unittest.TestCase):
+    def test_barrier_timeout_fails_closed(self) -> None:
+        from contextlib import redirect_stderr
+        import io
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="w4-barrier-timeout-") as td:
+            bdir = Path(td) / "barriers"
+            ledger = Path(td) / "ledger.jsonl"
+            with self.assertRaises(TimeoutError):
+                wait_barrier(str(bdir), str(ledger), "t01", "wave1", timeout=0.03)
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["barrier-wait.py", str(bdir), str(ledger), "t01", "wave1"]), \
+                    patch(f"{__name__}.BARRIER_TIMEOUT_S", 0.03), \
+                    redirect_stderr(err):
+                rc = serve_barrier()
+            self.assertEqual(rc, 124)
+            self.assertIn("timed out", err.getvalue())
 
 
 def _tail(path: Path, limit: int = 2000) -> str:

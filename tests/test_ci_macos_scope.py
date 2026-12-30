@@ -5,6 +5,8 @@ job keeps the zero-skip rule.
 """
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -66,17 +68,112 @@ def _job_block(workflow_text, job):
     return "\n".join(lines)
 
 
-def _all_test_modules():
+def _all_test_modules(root=ROOT):
     return sorted(
-        path.relative_to(ROOT).as_posix()
-        for path in (ROOT / "tests").rglob("*.py")
-        if path.is_file() and select_pr_tests.is_test(path.relative_to(ROOT))
+        path.relative_to(root).as_posix()
+        for path in (root / "tests").rglob("*.py")
+        if path.is_file() and select_pr_tests.is_test(path.relative_to(root))
     )
 
 
-def _off_linux_skips(module):
+def _make_synthetic_repo(root: Path) -> Path:
+    """Create a small synthetic repo tree exercising macOS platform-sensitive & Linux-only rules."""
+    tests_dir = root / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tests_dir / "test_workro_run.py").write_text(textwrap.dedent("""\
+        import subprocess
+        import unittest
+
+        class WorkroRunTests(unittest.TestCase):
+            def test_run_basic(self):
+                self.assertTrue(subprocess)
+    """), encoding="utf-8")
+    (tests_dir / "test_remote_dispatch.py").write_text(textwrap.dedent("""\
+        import subprocess
+        import sys
+        import unittest
+
+        @unittest.skipUnless(sys.platform.startswith("linux"), "proc")
+        class RunWaitProcessGroupTests(unittest.TestCase):
+            def test_pgroup(self):
+                self.assertTrue(subprocess)
+
+        class PortableDispatchTests(unittest.TestCase):
+            def test_portable(self):
+                self.assertTrue(subprocess)
+    """), encoding="utf-8")
+    (tests_dir / "test_vm_adapter.py").write_text(textwrap.dedent("""\
+        import time
+        import unittest
+
+        class VmAdapterTests(unittest.TestCase):
+            def test_wait(self):
+                time.sleep(0)
+    """), encoding="utf-8")
+    (tests_dir / "test_ci_changed_paths.py").write_text(textwrap.dedent("""\
+        import subprocess
+        import unittest
+
+        class ChangedPathsTests(unittest.TestCase):
+            def test_cli(self):
+                self.assertTrue(subprocess)
+    """), encoding="utf-8")
+    (tests_dir / "test_mixed_skip.py").write_text(textwrap.dedent("""\
+        import signal
+        import sys
+        import unittest
+
+        class MixedSkipTests(unittest.TestCase):
+            @unittest.skipIf(sys.platform == "darwin", "no mac")
+            def test_not_mac(self):
+                self.assertTrue(signal)
+
+            def test_portable(self):
+                self.assertTrue(signal)
+    """), encoding="utf-8")
+    (tests_dir / "_plat_helper.py").write_text("import pty\nHELPER = pty\n", encoding="utf-8")
+    (tests_dir / "test_helper_user.py").write_text(textwrap.dedent("""\
+        import unittest
+        from tests import _plat_helper
+
+        class HelperUserTests(unittest.TestCase):
+            def test_uses_helper(self):
+                self.assertIsNotNone(_plat_helper.HELPER)
+    """), encoding="utf-8")
+    for name in ("test_pure_alpha.py", "test_pure_beta.py"):
+        (tests_dir / name).write_text(textwrap.dedent("""\
+            import unittest
+
+            class PureTests(unittest.TestCase):
+                def test_pure(self):
+                    self.assertEqual(1 + 1, 2)
+        """), encoding="utf-8")
+    return root
+
+
+def _synthetic_fanout_test_ids():
+    """Compact synthetic collection covering file-level modules, per-case s1b_go split, and serial workro_run."""
+    by_path = {
+        f"tests/test_part_mod_{idx}.py": [
+            f"tests/test_part_mod_{idx}.py::PartTests::test_a",
+            f"tests/test_part_mod_{idx}.py::PartTests::test_b",
+            f"tests/test_part_mod_{idx}.py::PartTests::test_c",
+        ]
+        for idx in range(15)
+    }
+    by_path["tests/test_s1b_go.py"] = [
+        f"tests/test_s1b_go.py::GoEndToEndTests::test_case_{idx}" for idx in range(5)
+    ]
+    by_path["tests/test_workro_run.py"] = [
+        f"tests/test_workro_run.py::WorkroRunTests::test_serial_{idx}" for idx in range(15)
+    ]
+    return by_path
+
+
+def _off_linux_skips(module, root=ROOT):
     """Independently list node IDs in `module` whose skip decorator names a Linux/Darwin platform check."""
-    text = (ROOT / module).read_text(encoding="utf-8")
+    text = (root / module).read_text(encoding="utf-8")
     tree = ast.parse(text)
     found = []
 
@@ -108,33 +205,55 @@ def _covered(node_id, prefixes):
 class MacOSSuiteSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with _InDirectory(ROOT):
-            cls.targets = changed_paths.macos_suite_targets(ROOT)
-            cls.deselect = changed_paths.linux_only_node_ids(cls.targets, ROOT)
+        cls._tmp = tempfile.TemporaryDirectory(prefix="workro-macos-scope-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.fixture_root = _make_synthetic_repo(Path(os.path.realpath(cls._tmp.name)))
+        cls._real_ast_cache = {}
+        with _InDirectory(cls.fixture_root):
+            cls.targets = changed_paths.macos_suite_targets(cls.fixture_root)
+            cls.deselect = changed_paths.linux_only_node_ids(cls.targets, cls.fixture_root)
 
     def test_macos_suite_contains_platform_sensitive_modules_including_workro_run(self):
         for module in PLATFORM_SENSITIVE_MODULES:
             self.assertIn(module, self.targets)
-        with _InDirectory(ROOT):
-            self.assertTrue(all(select_pr_tests.platform_sensitive(t) for t in self.targets))
-            pure = [t for t in _all_test_modules() if not select_pr_tests.platform_sensitive(t)]
+        self.assertIn("tests/test_helper_user.py", self.targets)
+        ast_cache = {}
+        with _InDirectory(self.fixture_root):
+            self.assertTrue(all(select_pr_tests.platform_sensitive(t, _ast_cache=ast_cache) for t in self.targets))
+            pure = [t for t in _all_test_modules(self.fixture_root)
+                    if not select_pr_tests.platform_sensitive(t, _ast_cache=ast_cache)]
         self.assertTrue(pure, "fixture expects some modules that need no macOS runner")
         self.assertFalse(set(pure) & set(self.targets))
         self.assertEqual(self.targets, sorted(set(self.targets)))
 
+        # Fast real-repo sanity check: key platform-sensitive modules stay selected and pure modules stay excluded.
+        with _InDirectory(ROOT):
+            for module in PLATFORM_SENSITIVE_MODULES:
+                self.assertTrue(select_pr_tests.platform_sensitive(module, _ast_cache=self._real_ast_cache), module)
+            first_pure = next(
+                (m for m in _all_test_modules(ROOT)
+                 if not select_pr_tests.platform_sensitive(m, _ast_cache=self._real_ast_cache)),
+                None,
+            )
+            self.assertIsNotNone(first_pure, "real repo expects some modules that need no macOS runner")
+            self.assertEqual(
+                changed_paths.macos_targets([*PLATFORM_SENSITIVE_MODULES, first_pure]),
+                list(PLATFORM_SENSITIVE_MODULES),
+            )
+
     def test_macos_suite_matches_changed_paths_runner_os_macos_selection(self):
         # Feeding every test module as an added path must select the same macOS set.
-        diff = b"".join(b"A\0" + os.fsencode(module) + b"\0" for module in _all_test_modules())
+        diff = b"".join(b"A\0" + os.fsencode(module) + b"\0" for module in _all_test_modules(self.fixture_root))
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(CHANGED_PATHS_SCRIPT), "--runner-os", "macOS"],
-            cwd=ROOT, input=diff, capture_output=True, check=True,
+            cwd=self.fixture_root, input=diff, capture_output=True, check=True,
         )
         self.assertEqual(result.stdout.split(b"\0")[:-1], [os.fsencode(t) for t in self.targets])
 
     def test_full_suite_cli_emits_the_macos_suite(self):
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(CHANGED_PATHS_SCRIPT), "--runner-os", "macOS", "--full-suite"],
-            cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+            cwd=self.fixture_root, stdin=subprocess.DEVNULL, capture_output=True, check=True,
         )
         self.assertEqual(result.stdout.split(b"\0")[:-1], [os.fsencode(t) for t in self.targets])
 
@@ -142,19 +261,33 @@ class MacOSSuiteSelectionTests(unittest.TestCase):
         self.assertIn(LINUX_ONLY_CLASS, self.deselect)
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(CHANGED_PATHS_SCRIPT), "--runner-os", "macOS", "--linux-only"],
-            cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+            cwd=self.fixture_root, stdin=subprocess.DEVNULL, capture_output=True, check=True,
         )
         self.assertEqual(result.stdout.split(b"\0")[:-1], [os.fsencode(t) for t in self.deselect])
+        # Real-repo sanity check for LINUX_ONLY_CLASS.
+        self.assertIn(LINUX_ONLY_CLASS, changed_paths.linux_only_node_ids(["tests/test_remote_dispatch.py"], ROOT))
 
     def test_no_selected_test_skips_on_macos(self):
-        uncovered = [
-            node_id
-            for module in self.targets
-            for node_id in _off_linux_skips(module)
-            if not _covered(node_id, self.deselect)
+        # Scan every real repo test file via fast text pre-filter, then AST-verify all skip-bearing modules.
+        skip_candidates = [
+            module
+            for module in _all_test_modules(ROOT)
+            if any(tok in (ROOT / module).read_text(encoding="utf-8") for tok in ("skipUnless", "skipIf"))
         ]
+        real_deselect = changed_paths.linux_only_node_ids(skip_candidates, ROOT)
+        uncovered = []
+        with _InDirectory(ROOT):
+            for module in skip_candidates:
+                skips = _off_linux_skips(module, ROOT)
+                if not skips:
+                    continue
+                if not select_pr_tests.platform_sensitive(module, _ast_cache=self._real_ast_cache):
+                    continue
+                for node_id in skips:
+                    if not _covered(node_id, real_deselect):
+                        uncovered.append(node_id)
         self.assertEqual(uncovered, [])
-        self.assertTrue(_off_linux_skips("tests/test_remote_dispatch.py"))
+        self.assertTrue(_off_linux_skips("tests/test_remote_dispatch.py", ROOT))
 
     def test_linux_only_detection_on_synthetic_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,6 +328,14 @@ class MacOSSuiteSelectionTests(unittest.TestCase):
 
 
 class WorkflowScopeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="workro-workflow-scope-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.fixture_root = _make_synthetic_repo(Path(os.path.realpath(cls._tmp.name)) / "repo")
+        cls.test_ids_cache_file = Path(os.path.realpath(cls._tmp.name)) / "test-ids.json"
+        cls.test_ids_cache_file.write_text(json.dumps(_synthetic_fanout_test_ids()), encoding="utf-8")
+
     def setUp(self):
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
         self.run_block = _step_run(self.workflow, PYTEST_STEP)
@@ -211,7 +352,6 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("        run: python scripts/leak_scan.py", macos_job.splitlines())
 
     def _run_ubuntu_fanout_schedule(self, *, skip_case=False):
-        import json
         plan_run = _step_run(self.workflow, "Plan Ubuntu test shares")
         active_py = f"{sys.version_info[0]}.{sys.version_info[1]}"
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +364,6 @@ class WorkflowScopeTests(unittest.TestCase):
             stub.write_text(
                 f"#!{sys.executable}\n"
                 + textwrap.dedent("""
-                    import ast
                     import json
                     import os
                     from pathlib import Path
@@ -238,21 +377,12 @@ class WorkflowScopeTests(unittest.TestCase):
                     if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
                         with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps(["collect", *args[2:]]) + "\\n")
+                        by_path = json.loads(Path(os.environ["TEST_IDS_CACHE"]).read_text(encoding="utf-8"))
                         if "tests" in args:
-                            paths = sorted(p.as_posix() for p in Path("tests").rglob("test_*.py")
-                                           if p.as_posix() != "tests/test_workro_run.py")
+                            paths = [p for p in sorted(by_path) if p != "tests/test_workro_run.py"]
                         else:
                             paths = [a for a in args if a.startswith("tests/")]
-                        ids = []
-                        for path in paths:
-                            tree = ast.parse(Path(path).read_text(encoding="utf-8"))
-                            for node in tree.body:
-                                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                                    ids.append(f"{path}::{node.name}")
-                                elif isinstance(node, ast.ClassDef):
-                                    for m in node.body:
-                                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
-                                            ids.append(f"{path}::{node.name}::{m.name}")
+                        ids = [node_id for path in paths for node_id in by_path.get(path, ())]
                         print("\\n".join(ids))
                         with Path(os.environ["TEST_PYTEST_LOG"]).open("a", encoding="utf-8") as fh:
                             fh.write(json.dumps(["ids", *ids]) + "\\n")
@@ -262,23 +392,15 @@ class WorkflowScopeTests(unittest.TestCase):
                             fh.write(json.dumps(["run", *args[2:]]) + "\\n")
                         junit = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
                         targets = [a for a in args if a.startswith("tests/")]
+                        by_path = json.loads(Path(os.environ["TEST_IDS_CACHE"]).read_text(encoding="utf-8"))
                         cases = []
                         skip_xml = '<skipped type="pytest.skip"/>' if os.environ.get("TEST_SKIP_CASE") else ""
                         for target in targets:
-                            if "::" in target:
-                                pieces = target.split("::")
+                            node_ids = [target] if "::" in target else by_path.get(target, ())
+                            for node_id in node_ids:
+                                pieces = node_id.split("::")
                                 cls = ".".join([pieces[0][:-3].replace("/", "."), *pieces[1:-1]])
                                 cases.append(f'<testcase classname="{cls}" name="{pieces[-1]}">{skip_xml}</testcase>')
-                            else:
-                                tree = ast.parse(Path(target).read_text(encoding="utf-8"))
-                                mod = target[:-3].replace("/", ".")
-                                for node in tree.body:
-                                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                                        cases.append(f'<testcase classname="{mod}" name="{node.name}">{skip_xml}</testcase>')
-                                    elif isinstance(node, ast.ClassDef):
-                                        for m in node.body:
-                                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
-                                                cases.append(f'<testcase classname="{mod}.{node.name}" name="{m.name}">{skip_xml}</testcase>')
                         Path(junit).write_text("<testsuite>" + "".join(cases) + "</testsuite>", encoding="utf-8")
                         print(f"{len(cases)} passed in 0.01s")
                         sys.exit(0)
@@ -311,28 +433,41 @@ class WorkflowScopeTests(unittest.TestCase):
                 "WORKRO_GATE_STARTED_AT": "1700000000",
                 "TEST_PYTHON": sys.executable,
                 "TEST_PYTEST_LOG": str(log),
+                "TEST_IDS_CACHE": str(self.test_ids_cache_file),
                 "TEST_SKIP_CASE": "1" if skip_case else "",
             }
             plan_res = subprocess.run(["bash", "-c", plan_run], cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertEqual(plan_res.returncode, 0, plan_res.stdout + plan_res.stderr)
             outputs = dict(line.split("=", 1) for line in gh_output.read_text(encoding="utf-8").splitlines())
             parts = json.loads(outputs["parts"])
-            part_results = []
-            for idx in parts:
+
+            def run_part(idx):
+                part_log = base / f"pytest-part-{idx}.jsonl"
+                part_log.write_text("", encoding="utf-8")
                 part_env = {
                     **env,
                     "WORKRO_GATE_MODE": "part",
                     "WORKRO_GATE_PART_COUNT": outputs["part_count"],
                     "WORKRO_GATE_RESULTS": str(results_dir),
                     "WORKRO_GATE_PART": str(idx),
+                    "TEST_PYTEST_LOG": str(part_log),
                 }
-                part_results.append(
-                    subprocess.run(["bash", "scripts/ci/merge_gate.sh"], cwd=ROOT, env=part_env, capture_output=True, text=True)
+                res = subprocess.run(
+                    ["bash", "scripts/ci/merge_gate.sh"], cwd=ROOT, env=part_env, capture_output=True, text=True,
                 )
+                return res, part_log
+
+            with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+                paired = list(pool.map(run_part, parts))
+            part_results = [res for res, _ in paired]
             calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            for _, part_log in paired:
+                calls.extend(
+                    json.loads(line) for line in part_log.read_text(encoding="utf-8").splitlines() if line.strip()
+                )
             return outputs, part_results, calls
 
-    def _run_step(self, *, targets=None, deselect=None, skip_report=""):
+    def _run_step(self, *, targets=None, deselect=None, skip_report="", cwd=None):
         """Run the macOS script; `targets` and `deselect` replace the lists of changed_paths.py."""
         recorder = textwrap.dedent("""
             python() {
@@ -385,14 +520,14 @@ class WorkflowScopeTests(unittest.TestCase):
                     (base / key).write_bytes(records)
             result = subprocess.run(
                 ["bash", "-c", recorder + self.run_block],
-                cwd=ROOT, env=env, capture_output=True, text=True,
+                cwd=self.fixture_root if cwd is None else cwd, env=env, capture_output=True, text=True,
             )
             calls = [line.split(" ") for line in log.read_text(encoding="utf-8").splitlines()]
         return result, calls
 
     def test_macos_script_runs_scoped_targets_without_linux_only_tests(self):
-        with _InDirectory(ROOT):
-            targets = changed_paths.macos_suite_targets(ROOT)
+        with _InDirectory(self.fixture_root):
+            targets = changed_paths.macos_suite_targets(self.fixture_root)
         result, calls = self._run_step()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(calls), 2, calls)

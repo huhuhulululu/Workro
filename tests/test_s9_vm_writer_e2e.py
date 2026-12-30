@@ -369,6 +369,126 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         self.assertIn("rotate_key", receipt["reason"])
         self._assert_no_push()
 
+    def _assert_matcher_hits_body(self, matcher, body: bytes, label: str):
+        self.assertTrue(matcher.matches(body), label)
+        stream = matcher.stream()
+        for pos in range(0, len(body), 4096):
+            stream.feed(body[pos : pos + 4096])
+        self.assertTrue(stream.hit, label)
+
+    def _assert_variant_gates_hit(
+        self,
+        key: bytes,
+        cases,
+        *,
+        e2e_label: str,
+        subtest_key: str = "case",
+        check_receipt_no_commit: bool = False,
+    ):
+        """Assert host _KeyMatcher, in-VM _REMOTE_WRITER_RUN_PY, and pre-push _scan_writer_return
+        for every variant, plus one representative full VM E2E lifecycle per corpus."""
+        ke = self._load_keyless_entry()
+        cases = list(cases)
+        e2e_case = next((entry for entry in cases if entry[0] == e2e_label), None)
+        self.assertIsNotNone(e2e_case, f"missing e2e_label {e2e_label}")
+        assert e2e_case is not None
+
+        with tempfile.TemporaryDirectory(prefix="workro-scan-gate-") as td:
+            base = Path(os.path.realpath(td))
+            git_home = base / "home"
+            git_home.mkdir(mode=0o700)
+            git_env = vm_adapter._isolated_git_env(str(git_home))
+            work_repo = base / "work"
+            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(work_repo)], env=git_env, check=True)
+            stage_parent = base / "workro-vm-writer-gate"
+            stage_parent.mkdir(mode=0o700)
+            (stage_parent / "home").mkdir(mode=0o700)
+            stage = stage_parent / "stage"
+            subprocess.run(["git", "clone", "-q", str(self.repo_dir), str(stage)], env=git_env, check=True)
+            ok_exec = {"status": "exited", "exit_code": 0, "stderr": ""}
+
+            with vm_keyscan._KeyMatcher(key) as matcher:
+                for idx, (label, rel_path, file_bytes, _payload) in enumerate(cases):
+                    with self.subTest(**{subtest_key: label}):
+                        stream_bytes = rel_path.encode("ascii") if file_bytes == b"" else file_bytes
+                        # 1. Host-side _KeyMatcher (whole buffer + 4096-byte stream).
+                        self._assert_matcher_hits_body(matcher, stream_bytes, label)
+
+                        # 2. In-VM stream scan gate (_REMOTE_WRITER_RUN_PY).
+                        run_root = base / f"vm-{idx}"
+                        for sub in ("work", "home", "tmp"):
+                            (run_root / sub).mkdir(parents=True, mode=0o700)
+                        (run_root / "writer.prompt").write_bytes(b"")
+                        payload_file = run_root / "payload.bin"
+                        payload_file.write_bytes(stream_bytes)
+                        writer_cmd = json.dumps([
+                            sys.executable, "-I", "-B", "-c",
+                            "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+                            str(payload_file),
+                        ])
+                        vm_env = {"PATH": os.environ.get("PATH", os.defpath)}
+                        vm_env["ANTHROPIC_" + "API_KEY"] = key.decode("ascii")
+                        proc = subprocess.run(
+                            [
+                                sys.executable, "-I", "-B", "-c", ke._REMOTE_WRITER_RUN_PY,
+                                str(run_root), writer_cmd, "https://[::1]/test",
+                            ],
+                            env=vm_env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                        )
+                        self.assertEqual(proc.returncode, 0, (label, proc.stderr))
+                        status_doc = json.loads((run_root / "writer.status.json").read_text(encoding="utf-8"))
+                        self.assertIs(status_doc["read_complete"], True, label)
+                        self.assertIs(status_doc["key_hit"], True, label)
+                        self.assertEqual((run_root / "writer.log").stat().st_size, 0, label)
+
+                        # 3. Pre-push scan gate (_scan_writer_return + _scan_git_tree_blobs).
+                        vm_hit_tree, vm_hit_err = ke._scan_writer_return(
+                            str(stage), ok_exec,
+                            {"writer_status_read": True, "key_hit": True, "output_b64": ["", ""], "patch_b64": ""},
+                            bytearray(key), time.monotonic() + 30.0, matcher=matcher,
+                        )
+                        self.assertIsNone(vm_hit_tree, label)
+                        self.assertEqual(vm_hit_err, "vm_writer_key_hit_rotate_key", label)
+
+                        target = work_repo / rel_path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(file_bytes)
+                        subprocess.run(["git", "-C", str(work_repo), "add", "-f", "--", rel_path], env=git_env, check=True)
+                        patch_bytes = subprocess.check_output(
+                            ["git", "-C", str(work_repo), "diff", "--cached", "--binary"], env=git_env,
+                        )
+                        subprocess.run(["git", "-C", str(work_repo), "reset", "--hard", "-q", "HEAD"], env=git_env, check=True)
+                        subprocess.run(["git", "-C", str(work_repo), "clean", "-fdx", "-q"], env=git_env, check=True)
+                        report = {
+                            "writer_status_read": True,
+                            "key_hit": False,
+                            "output_b64": ["", ""],
+                            "patch_b64": base64.b64encode(patch_bytes).decode("ascii"),
+                        }
+                        tree, err = ke._scan_writer_return(
+                            str(stage), ok_exec, report, bytearray(key), time.monotonic() + 30.0, matcher=matcher,
+                        )
+                        subprocess.run(["git", "-C", str(stage), "reset", "--hard", "-q", "HEAD"], env=git_env, check=True)
+                        subprocess.run(["git", "-C", str(stage), "clean", "-fdx", "-q"], env=git_env, check=True)
+                        self.assertIsNone(tree, label)
+                        self.assertEqual(err, "vm_writer_key_hit_rotate_key", label)
+
+        # 4. Representative full VM E2E lifecycle proving receipt + no-push + key rotation.
+        label, rel_path, file_bytes, payload = e2e_case
+        with self.subTest(**{subtest_key: f"{label}-e2e"}):
+            self.streams = []
+            extra_owned = (rel_path,) if rel_path != "src/app.py" else ()
+            result = self._run_spec(
+                {"files": {rel_path: base64.b64encode(file_bytes).decode("ascii")}},
+                extra_owned=extra_owned,
+            )
+            self._assert_variant_hit(result, key, forbidden=(payload,))
+            if check_receipt_no_commit:
+                receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
+                self.assertEqual(receipt["status"], "failed")
+                self.assertFalse(receipt.get("commit"))
+
     def test_f1_variant_files_discarded_without_push_and_require_rotation(self):
         key = self._set_variant_key()
         cases = []
@@ -394,12 +514,15 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("utf16-be", key.decode("utf-8").encode("utf-16-be")),
             ("substring-24", key[9:33]),
         ])
-        for label, payload in cases:
-            with self.subTest(variant=label):
-                self.streams = []
-                body = b"def answer():\n    return 42\n# " + payload + b"\n"
-                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
+        self._assert_variant_gates_hit(
+            key,
+            [
+                (label, "src/app.py", b"def answer():\n    return 42\n# " + payload + b"\n", payload)
+                for label, payload in cases
+            ],
+            e2e_label="b64-url-align1-unpadded",
+            subtest_key="variant",
+        )
 
     def test_f1_split_copy_across_two_files_is_caught(self):
         key = self._set_variant_key()
@@ -531,12 +654,15 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("b64-60b-slice", base64.b64encode(key[10:70])),
             ("hex-60b-slice", binascii.hexlify(key[10:70])),
         ]
-        for label, payload in cases:
-            with self.subTest(case=label):
-                self.streams = []
-                body = b"def answer():\n    return 42\n'''\n" + payload + b"\n'''\n"
-                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
+        self._assert_variant_gates_hit(
+            key,
+            [
+                (label, "src/app.py", b"def answer():\n    return 42\n'''\n" + payload + b"\n'''\n", payload)
+                for label, payload in cases
+            ],
+            e2e_label="hex-30b-newline-split",
+            subtest_key="case",
+        )
 
     def test_h1_a3_host_and_in_vm_matchers_agree_on_shared_corpus(self):
         key = self._long_key(108)
@@ -582,18 +708,21 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
     def test_keyscan_variants_fail_before_push_and_require_rotation(self):
         key = self._set_custom_key(self._scan_key())
         self.assertGreaterEqual(len(key), 108)
-        for label, payload in _keyscan_cases(key):
-            with self.subTest(case=label):
-                self.streams = []
-                if label == "path":
-                    path = "src/" + payload.decode("ascii")
-                    result = self._run_spec({"files": {path: ""}}, extra_owned=(path,))
-                else:
-                    result = self._run_spec({"files": {"src/app.py": base64.b64encode(payload).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
-                receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
-                self.assertEqual(receipt["status"], "failed")
-                self.assertFalse(receipt.get("commit"))
+        self._assert_variant_gates_hit(
+            key,
+            [
+                (
+                    label,
+                    ("src/" + payload.decode("ascii")) if label == "path" else "src/app.py",
+                    b"" if label == "path" else payload,
+                    payload,
+                )
+                for label, payload in _keyscan_cases(key)
+            ],
+            e2e_label="path",
+            subtest_key="case",
+            check_receipt_no_commit=True,
+        )
 
     def test_keyscan_host_and_in_vm_matchers_agree_on_variants_and_controls(self):
         key = self._scan_key()

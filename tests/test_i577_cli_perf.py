@@ -444,12 +444,36 @@ class D602ReconcileStatusPerfTests(unittest.TestCase):
             rc_warm, rows_warm, err_warm = _run_cli(["--state-dir", str(state_dir), "status"])
             self.assertEqual(rc_warm, 0, (rows_warm, err_warm))
 
-            t0 = time.perf_counter()
-            rc, rows, err = _run_cli(["--state-dir", str(state_dir), "status"])
-            elapsed_s = time.perf_counter() - t0
+            gw_event_count = sum(1 for ev in events if ev.get("type") == "gateway_usage")
+            gw_scanned = 0
+            orig_latest_gw = gateway_usage.latest_derived_line
+
+            def spy_latest_gw(ev_list, *args, **kwargs):
+                nonlocal gw_scanned
+                gw_scanned += len(ev_list)
+                return orig_latest_gw(ev_list, *args, **kwargs)
+
+            with mock.patch.object(
+                cli, "_index_gateway_usage_by_node", wraps=cli._index_gateway_usage_by_node,
+            ) as mock_index_gw, mock.patch.object(
+                cli, "_collect_unsettled_released_orca_indexed", wraps=cli._collect_unsettled_released_orca_indexed,
+            ) as mock_reconcile_idx, mock.patch.object(
+                remote_dispatch, "_collect_unsettled_released_orca_events",
+                wraps=remote_dispatch._collect_unsettled_released_orca_events,
+            ) as mock_naive_reconcile, mock.patch.object(
+                gateway_usage, "latest_derived_line", side_effect=spy_latest_gw,
+            ):
+                t0 = time.perf_counter()
+                rc, rows, err = _run_cli(["--state-dir", str(state_dir), "status"])
+                elapsed_s = time.perf_counter() - t0
             self.assertEqual(rc, 0, (rows, err))
-            # Sub-quadratic budget: 400 runs must finish well under 0.5s (typically ~25ms).
-            self.assertLess(elapsed_s, 0.5, f"400-run status took {elapsed_s:.3f}s (expected <0.5s)")
+            # Deterministic O(N) complexity checks: index built once, each gateway_usage event scanned once
+            # (never 400 * len(events) quadratic scan), and naive O(N^2) reconcile is not called.
+            self.assertEqual(mock_index_gw.call_count, 1)
+            self.assertEqual(mock_reconcile_idx.call_count, 1)
+            self.assertEqual(mock_naive_reconcile.call_count, 0)
+            self.assertEqual(gw_scanned, gw_event_count)
+            self.assertLess(elapsed_s, 10.0, f"400-run status took {elapsed_s:.3f}s")
 
             payload = rows[0]
             self.assertEqual(payload["events"], len(events))
@@ -471,16 +495,49 @@ class D602ReconcileStatusPerfTests(unittest.TestCase):
             events = self._build_mixed_ledger_events(300, unsettled_indices=range(300))
             ledger.append_many(events)
 
-            with mock.patch.object(remote_dispatch, "_record_remote_gateway_usage"):
+            after_slice_sizes: list[int] = []
+            orig_unsettled = remote_dispatch._unsettled_released_orca_failure
+
+            def spy_unsettled(after, sub_ev):
+                after_slice_sizes.append(len(after))
+                return orig_unsettled(after, sub_ev)
+
+            with mock.patch.object(remote_dispatch, "_record_remote_gateway_usage"), mock.patch.object(
+                cli, "_collect_unsettled_released_orca_indexed", wraps=cli._collect_unsettled_released_orca_indexed,
+            ) as mock_idx, mock.patch.object(
+                remote_dispatch, "_collect_unsettled_released_orca_events",
+                wraps=remote_dispatch._collect_unsettled_released_orca_events,
+            ) as mock_naive, mock.patch.object(
+                remote_dispatch, "_unsettled_released_orca_failure", side_effect=spy_unsettled,
+            ), mock.patch.object(
+                ledger, "append_many", wraps=ledger.append_many,
+            ) as mock_append_many, mock.patch.object(
+                ledger, "append", wraps=ledger.append,
+            ) as mock_append:
                 t0 = time.perf_counter()
                 cli._reconcile_released_workers(ledger)
                 elapsed_s = time.perf_counter() - t0
-            self.assertLess(elapsed_s, 0.5, f"300 unsettled reconcile took {elapsed_s:.3f}s")
+            # Deterministic O(N) complexity: indexed pass only, per-node slices (not full ledger), single batched write.
+            self.assertEqual(mock_idx.call_count, 2)
+            self.assertEqual(mock_naive.call_count, 0)
+            self.assertEqual(mock_append_many.call_count, 1)
+            self.assertEqual(mock_append.call_count, 0)
+            self.assertTrue(after_slice_sizes)
+            self.assertLessEqual(max(after_slice_sizes), 4)
+            self.assertLessEqual(sum(after_slice_sizes), len(events) * 2)
+            self.assertLess(elapsed_s, 10.0, f"300 unsettled reconcile took {elapsed_s:.3f}s")
             after = ledger.read_events()
             # 300 nodes * 2 settlement events (receipt + release) = 600 appended events.
             self.assertEqual(len(after), len(events) + 600)
-            # Second pass is an instant no-op.
-            cli._reconcile_released_workers(ledger)
+            # Second pass is an instant no-op (only 1 indexed scan, 0 writes).
+            with mock.patch.object(
+                cli, "_collect_unsettled_released_orca_indexed", wraps=cli._collect_unsettled_released_orca_indexed,
+            ) as mock_idx_noop, mock.patch.object(
+                ledger, "append_many", wraps=ledger.append_many,
+            ) as mock_noop_write:
+                cli._reconcile_released_workers(ledger)
+            self.assertEqual(mock_idx_noop.call_count, 1)
+            self.assertEqual(mock_noop_write.call_count, 0)
             self.assertEqual(len(ledger.read_events()), len(after))
 
     def test_negative_corrupt_submit_still_fails_closed(self) -> None:

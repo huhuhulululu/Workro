@@ -282,6 +282,14 @@ class SchedulerScalePerfTests(unittest.TestCase):
             ]
             all_nodes = settled_nodes + active_nodes
 
+            find_conflict_calls = 0
+            orig_find_conflict = scheduler_runtime._PathOverlapIndex.find_conflict
+
+            def spy_find_conflict(index_self, nid, entries, ancestors):
+                nonlocal find_conflict_calls
+                find_conflict_calls += 1
+                return orig_find_conflict(index_self, nid, entries, ancestors)
+
             with patch.object(
                 scheduler_runtime,
                 "validate_graph",
@@ -290,21 +298,35 @@ class SchedulerScalePerfTests(unittest.TestCase):
                 scheduler_runtime,
                 "paths_overlap",
                 wraps=scheduler_runtime.paths_overlap,
-            ) as mock_paths_overlap:
+            ) as mock_paths_overlap, patch.object(
+                scheduler_runtime._PathOverlapIndex,
+                "find_conflict",
+                spy_find_conflict,
+            ), patch.object(
+                ledger,
+                "read_events",
+                wraps=ledger.read_events,
+            ) as mock_read:
                 t0 = time.perf_counter()
                 sched = Scheduler(all_nodes, ledger)
                 init_elapsed = time.perf_counter() - t0
 
                 self.assertEqual(mock_validate.call_count, 1)
                 self.assertEqual(mock_paths_overlap.call_count, 0)
-                self.assertLess(init_elapsed, 0.5, f"Scheduler init took {init_elapsed:.3f}s for 252 nodes")
+                # Only the 2 active nodes query the overlap index; the 250 settled nodes are indexed without rescanning.
+                self.assertEqual(find_conflict_calls, len(active_nodes))
+                self.assertEqual(mock_read.call_count, 2)
+                self.assertLess(init_elapsed, 10.0, f"Scheduler init took {init_elapsed:.3f}s for 252 nodes")
 
+                reads_before_ops = mock_read.call_count
                 t1 = time.perf_counter()
                 ready = sched.ready(now=5000.0)
                 claimed = sched.claim_batch(now=5001.0)
                 ops_elapsed = time.perf_counter() - t1
 
-                self.assertLess(ops_elapsed, 0.5, f"ready+claim_batch took {ops_elapsed:.3f}s for 252 nodes")
+                self.assertEqual(mock_paths_overlap.call_count, 0)
+                self.assertLessEqual(mock_read.call_count - reads_before_ops, 2 + len(active_nodes))
+                self.assertLess(ops_elapsed, 10.0, f"ready+claim_batch took {ops_elapsed:.3f}s for 252 nodes")
                 self.assertEqual([n["id"] for n in ready], ["active-1-impl", "active-2-impl"])
                 self.assertEqual([c["node"] for c in claimed], ["active-1-impl", "active-2-impl"])
 
@@ -317,16 +339,41 @@ class SchedulerScalePerfTests(unittest.TestCase):
             ]
             _seed_done_events(ledger, settled_nodes)
 
-            # 1. Two active/idle nodes overlapping each other MUST be rejected quickly.
+            # 1. Two active/idle nodes overlapping each other MUST be rejected without scanning done-vs-done pairs.
             overlap_active = settled_nodes + [
                 _make_node("new-a", ["src/conflict/"]),
                 _make_node("new-b", ["src/conflict/item.py"]),
             ]
-            t0 = time.perf_counter()
-            with self.assertRaises(GraphError) as ctx:
-                Scheduler(overlap_active, ledger)
+            find_conflict_calls = 0
+            orig_find_conflict = scheduler_runtime._PathOverlapIndex.find_conflict
+
+            def spy_find_conflict(index_self, nid, entries, ancestors):
+                nonlocal find_conflict_calls
+                find_conflict_calls += 1
+                return orig_find_conflict(index_self, nid, entries, ancestors)
+
+            with patch.object(
+                scheduler_runtime,
+                "validate_graph",
+                wraps=scheduler_runtime.validate_graph,
+            ) as mock_validate, patch.object(
+                scheduler_runtime,
+                "paths_overlap",
+                wraps=scheduler_runtime.paths_overlap,
+            ) as mock_paths_overlap, patch.object(
+                scheduler_runtime._PathOverlapIndex,
+                "find_conflict",
+                spy_find_conflict,
+            ):
+                t0 = time.perf_counter()
+                with self.assertRaises(GraphError) as ctx:
+                    Scheduler(overlap_active, ledger)
+                elapsed = time.perf_counter() - t0
             self.assertEqual(ctx.exception.code, "overlapping_owned_files")
-            self.assertLess(time.perf_counter() - t0, 0.5)
+            self.assertEqual(mock_validate.call_count, 1)
+            self.assertEqual(mock_paths_overlap.call_count, 0)
+            self.assertLessEqual(find_conflict_calls, 2)
+            self.assertLess(elapsed, 10.0, f"overlap reject took {elapsed:.3f}s")
 
             # 2. Active/idle node overlapping a settled done node WITHOUT hard_deps MUST be rejected.
             overlap_done = settled_nodes + [
@@ -355,18 +402,36 @@ class SchedulerScalePerfTests(unittest.TestCase):
             _seed_done_events(ledger, settled_nodes)
 
             fresh = _make_node("fresh-active", ["src/clean.py"])
+            find_conflict_calls = 0
+            orig_find_conflict = scheduler_runtime._PathOverlapIndex.find_conflict
+
+            def spy_find_conflict(index_self, nid, entries, ancestors):
+                nonlocal find_conflict_calls
+                find_conflict_calls += 1
+                return orig_find_conflict(index_self, nid, entries, ancestors)
+
             with patch.object(
+                scheduler_runtime,
+                "validate_graph",
+                wraps=scheduler_runtime.validate_graph,
+            ) as mock_validate, patch.object(
                 scheduler_runtime,
                 "paths_overlap",
                 wraps=scheduler_runtime.paths_overlap,
-            ) as mock_paths_overlap:
+            ) as mock_paths_overlap, patch.object(
+                scheduler_runtime._PathOverlapIndex,
+                "find_conflict",
+                spy_find_conflict,
+            ):
                 t0 = time.perf_counter()
                 sched = Scheduler(settled_nodes + [fresh], ledger)
                 elapsed = time.perf_counter() - t0
 
-                # At most 200 checks (1 active node against 200 root globs), never O(N^2) ~19,900.
+                # Only the 1 active node queries the index against at most 200 root globs, never O(N^2) ~19,900.
+                self.assertEqual(mock_validate.call_count, 1)
+                self.assertEqual(find_conflict_calls, 1)
                 self.assertLessEqual(mock_paths_overlap.call_count, 200)
-                self.assertLess(elapsed, 0.5, f"glob scale init took {elapsed:.3f}s")
+                self.assertLess(elapsed, 10.0, f"glob scale init took {elapsed:.3f}s")
                 self.assertEqual([n["id"] for n in sched.ready(now=5000.0)], ["fresh-active"])
 
             # Active node matching one of the settled root globs without hard_deps is STILL rejected.
