@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, suppress
 import fcntl
+import io
 import json
 import math
 import os
@@ -718,19 +719,27 @@ class Ledger:
         with self.exclusive_lock():
             if not os.path.exists(self.path):
                 return []
+            with open(self.path, "rb") as fh:
+                data = fh.read()
+            tail = data.rpartition(b"\n")[2]
+            if tail and is_append_fragment(tail):
+                data = data[:-len(tail)]
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise LedgerError(f"corrupt UTF-8 in ledger: {exc}") from exc
             events = []
-            with open(self.path, "r", encoding="utf-8") as fh:
-                for lineno, raw in enumerate(fh, start=1):
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise LedgerError(
-                            f"corrupt JSONL at line {lineno}: {exc}"
-                        ) from exc
-                    if not isinstance(obj, dict):
-                        raise LedgerError(f"non-dict ledger line at {lineno}")
-                    events.append(obj)
+            for lineno, raw in enumerate(io.StringIO(text, newline=None), start=1):
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    raise LedgerError(
+                        f"corrupt JSONL at line {lineno}: {exc}"
+                    ) from exc
+                if not isinstance(obj, dict):
+                    raise LedgerError(f"non-dict ledger line at {lineno}")
+                events.append(obj)
             return events

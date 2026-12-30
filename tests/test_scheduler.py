@@ -1462,11 +1462,13 @@ class SecuritySeatExclusionTests(unittest.TestCase):
                 if reject_reason == "review_rework":
                     ledger.append({"type": "reject", "node": "w", "reason": reject_reason,
                                    "attempt": w1["attempt"], "fence": w1["fence"]})
-                    # Late receipt from revision 1 arriving after review_rework.
-                    record_bound_completion(
-                        ledger, scheduler, "s1", cs1,
-                        actual={"family": "google", "model": "gemini-3", "account": "acct-old-2"}, now=31,
-                    )
+                    # Late receipt from revision 1 arriving after review_rework; s1 claim was superseded.
+                    with self.assertRaises(GraphError) as superseded:
+                        record_bound_completion(
+                            ledger, scheduler, "s1", cs1,
+                            actual={"family": "google", "model": "gemini-3", "account": "acct-old-2"}, now=31,
+                        )
+                    self.assertEqual(superseded.exception.code, "node_not_claimed")
                 else:
                     record_bound_completion(
                         ledger, scheduler, "s1", cs1,

@@ -122,6 +122,7 @@ class Scheduler:
         needs_you, needs_you_seen = [], set()
         test_red_counts, infra_red_counts = {}, {}
         failure_samples, shelved_features = {}, {}
+        invalid_claims = set()
 
         def clear_work(nid, *, models=True, receipts=False, families=False, errors=False):
             active_submits[nid] = None
@@ -159,8 +160,20 @@ class Scheduler:
             st = states[nid]
             if etype == "reject":
                 if not st["unknown_submitted"] and st["fence"] >= 1 and ev.get("fence") == st["fence"]:
+                    was_done = st["done"]
                     settle(st, "rejected")
+                    invalid_claims.discard(nid)
                     clear_work(nid, receipts=True, families=True, errors=True)
+                    if was_done:
+                        for dep_nid, dep_st in states.items():
+                            if (
+                                dep_st["active"]
+                                and not dep_st["unknown_submitted"]
+                                and dep_nid not in invalid_claims
+                                and nid in self._ancestors[dep_nid]
+                            ):
+                                settle(dep_st, "superseded")
+                                clear_work(dep_nid, receipts=True, families=True, errors=True)
                 continue
             if etype == "claim":
                 if ev.get("state") == "write_ahead" or ev.get("status") == "write_ahead":
@@ -181,6 +194,10 @@ class Scheduler:
                         heartbeat=None if ts is None else float(ts),
                         active=True, done=False, status="claimed",
                     )
+                    if all(states[dep]["done"] for dep in self._ancestors[nid]):
+                        invalid_claims.discard(nid)
+                    else:
+                        invalid_claims.add(nid)
                     clear_work(nid, receipts=True, errors=True)
                 continue
             if etype == "submit" and _live_claim(st, ev.get("fence")) and _is_strict_int(ev.get("attempt")) and ev["attempt"] == st["attempt"] and ev.get("status") == "submitted" and ev.get("state") in (None, "submitted"):
@@ -200,9 +217,11 @@ class Scheduler:
                 if ev.get("status") == "released" and not st["unknown_submitted"] and not st["done"] and ev.get("fence", 0) == st["fence"]:
                     st.update(active=False, lease_until=None, status="released")
                     active_submits[nid] = None
+                    invalid_claims.discard(nid)
                 elif _live_claim(st, ev.get("fence")):
                     settle(st, "idle")
                     clear_work(nid)
+                    invalid_claims.discard(nid)
                 continue
             if etype == "unknown_submitted" and not st["done"] and ev.get("fence") == st["fence"]:
                 st.update(
@@ -226,6 +245,7 @@ class Scheduler:
                 has_model = nid in active_submit_models
                 sub_model = active_submit_models.pop(nid, None)
                 settle(st, "done", done=True)
+                invalid_claims.discard(nid)
                 active_submits[nid] = None
                 completed_receipts[nid] = dict(ev)
                 raw_fam = sub.get("family") if sub is not None else None
@@ -243,10 +263,13 @@ class Scheduler:
                         actual_families[nid] = fam
             elif verdict in ("failed", "needs_human"):
                 settle(st, verdict)
+                invalid_claims.discard(nid)
                 clear_work(nid, receipts=True)
 
         for nid in self._node_order:
             if not states[nid]["active"]:
+                continue
+            if states[nid]["unknown_submitted"] and nid not in invalid_claims:
                 continue
             unmet = [dep for dep in (self.nodes[nid].get("hard_deps") or []) if not states[dep]["done"]]
             if unmet:
@@ -291,7 +314,7 @@ class Scheduler:
                 continue
             if nid in self.shelved_mainline_nodes or _node_feature_key(node) in shelved:
                 continue
-            if not all(states[dep]["done"] for dep in (node.get("hard_deps") or [])):
+            if not all(states[dep]["done"] for dep in self._ancestors[nid]):
                 continue
             if node["type"] == "implement" and backpressure:
                 continue
