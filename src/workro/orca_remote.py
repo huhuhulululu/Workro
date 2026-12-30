@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from types import MappingProxyType
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import exec_local, exec_local_support, orca_probe, policy, remote_adapter
@@ -31,6 +32,9 @@ MAX_OUTPUT_BYTES = remote_adapter.DEFAULT_MAX_OUTPUT_BYTES
 DISPATCH_ID_RE = re.compile(r"^ctx_[a-z0-9]{1,64}$")
 _CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_OAUTH_ACCOUNT_HANDLE_RE = re.compile(r"^acct-[0-9a-f]{6}$")
+_REMOTE_OAUTH_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_EMPTY_OAUTH_REMOTE_ACCOUNTS: Mapping[str, str] = MappingProxyType({})
 _REPO_NAME_SELECTOR_RE = re.compile(r"^name:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _EMAIL_RE = re.compile(
     r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -46,6 +50,7 @@ PRE_SUBMIT_ERROR_CODES: FrozenSet[str] = orca_probe.PRE_SUBMIT_ERROR_CODES | fro
 _ALLOWED_ORCA_KEYS = frozenset({
     "enabled", "command", "environment", "repo_selector", "repo_selectors", "agents",
     "worker_identity", "poll_interval_s", "timeouts", "base",
+    "oauth_remote_accounts", "oauth_select_ssh_host",
 })
 _ALLOWED_TIMEOUT_KEYS = frozenset({"submit_s", "poll_s", "collect_s", "release_s"})
 _ALLOWED_IDENTITY_KEYS = frozenset({"name", "email"})
@@ -91,6 +96,8 @@ class OrcaRemoteConfig:
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
     timeouts: OrcaTimeouts = OrcaTimeouts()
     base: Optional[str] = None
+    oauth_remote_accounts: Mapping[str, str] = _EMPTY_OAUTH_REMOTE_ACCOUNTS
+    oauth_select_ssh_host: Optional[str] = None
 
     def resolve_repo_selector(self, repo_key: Optional[str]) -> Optional[str]:
         if isinstance(repo_key, str) and repo_key in self.repo_selectors:
@@ -314,6 +321,42 @@ def _poll_interval(raw_poll: Any) -> float:
     return float(raw_poll)
 
 
+def is_valid_oauth_account_handle(raw: Any) -> bool:
+    """Validate local OAuth account handle strictly against ``acct-[0-9a-f]{6}``."""
+    return exec_local._is_valid_orca_oauth_account_handle(raw) and bool(_OAUTH_ACCOUNT_HANDLE_RE.fullmatch(raw))
+
+
+def is_valid_remote_oauth_account_id(raw: Any) -> bool:
+    """Validate remote Orca account ID as a strict safe token (no whitespace, /, .., or secret shape)."""
+    return _is_valid_token(raw) and "/" not in raw and bool(_REMOTE_OAUTH_TOKEN_RE.fullmatch(raw))
+
+
+def is_valid_ssh_host(raw: Any) -> bool:
+    """Validate SSH host alias/hostname as a safe non-flag token (no whitespace, shell chars, .., or secret shape)."""
+    return _is_valid_token(raw) and "/" not in raw and bool(_REMOTE_OAUTH_TOKEN_RE.fullmatch(raw))
+
+
+def _oauth_remote_accounts(raw_map: Any) -> Mapping[str, str]:
+    if raw_map is None:
+        return _EMPTY_OAUTH_REMOTE_ACCOUNTS
+    if type(raw_map) is not dict:
+        raise _ConfigRejected("invalid_orca_config")
+    out: Dict[str, str] = {}
+    for local_handle, remote_id in raw_map.items():
+        if not is_valid_oauth_account_handle(local_handle) or not is_valid_remote_oauth_account_id(remote_id):
+            raise _ConfigRejected("invalid_orca_config")
+        out[local_handle] = remote_id
+    return MappingProxyType(out)
+
+
+def _oauth_select_ssh_host(raw_host: Any) -> Optional[str]:
+    if raw_host is None:
+        return None
+    if not is_valid_ssh_host(raw_host):
+        raise _ConfigRejected("invalid_orca_config")
+    return raw_host
+
+
 def parse_orca_remote_config(
     raw: Any,
     *,
@@ -338,10 +381,13 @@ def parse_orca_remote_config(
         base = raw.get("base")
         if base is not None and not _is_valid_token(base):
             raise _ConfigRejected("invalid_orca_base")
+        oauth_remote_accounts = _oauth_remote_accounts(raw.get("oauth_remote_accounts"))
+        oauth_select_ssh_host = _oauth_select_ssh_host(raw.get("oauth_select_ssh_host"))
         return OrcaRemoteConfig(
             command=command, environment=environment, repo_selector=single_sel, repo_selectors=sel_map,
             agents=agents, worker_identity=identity, enabled=enabled,
             poll_interval_s=poll_interval_s, timeouts=timeouts, base=base,
+            oauth_remote_accounts=oauth_remote_accounts, oauth_select_ssh_host=oauth_select_ssh_host,
         ), None
     except _ConfigRejected as exc:
         return None, exc.code
@@ -704,6 +750,37 @@ def build_worker_release_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[s
 
 def build_worker_stop_argv(cfg: OrcaRemoteConfig, dispatch_id: str) -> List[str]:
     return _dispatch_verb_argv(cfg, dispatch_id, "worker-stop", ())
+
+
+def build_remote_account_select_argv(cfg: OrcaRemoteConfig, remote_account_id: str) -> List[str]:
+    """Build exact argv list (no shell) to select a Codex OAuth account on the remote-a Orca host."""
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
+    if not is_valid_remote_oauth_account_id(remote_account_id):
+        raise ValueError(f"invalid remote_account_id: {remote_account_id!r}")
+    ssh_host = cfg.oauth_select_ssh_host if cfg.oauth_select_ssh_host is not None else cfg.environment
+    if not is_valid_ssh_host(ssh_host):
+        raise ValueError(f"invalid oauth_select_ssh_host: {ssh_host!r}")
+    return _assert_safe_argv([
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host,
+        "orca", "account", "select", "--agent", "codex", "--account", remote_account_id, "--json",
+    ])
+
+
+def parse_remote_account_select_output(stdout: str, expected_account_id: str) -> Optional[str]:
+    """Strictly verify remote ``orca account select --json`` output matches ``expected_account_id``."""
+    if not is_valid_remote_oauth_account_id(expected_account_id):
+        return "remote_oauth_account_select_failed"
+    doc, err = _parse_bounded_json_obj(stdout)
+    if err or doc is None or doc.get("ok") is not True:
+        return "remote_oauth_account_select_failed"
+    result = doc.get("result")
+    if type(result) is not dict:
+        return "remote_oauth_account_select_failed"
+    active = result.get("activeAccountId")
+    if type(active) is not str or active != expected_account_id:
+        return "remote_oauth_account_select_failed"
+    return None
 
 
 def cleanup_submit(

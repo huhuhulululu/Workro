@@ -1,0 +1,683 @@
+"""Card 585C (Item 585 Part 2): remote-a Codex OAuth routing, config validation, and remote account selection."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests import config_test_dir
+from tests._helpers_remote_dispatch import write_repo_policy
+from tests._helpers_route import build_env, limits as make_limits, make_account, make_lane, make_node, make_rating, orca_remote as make_orca_remote_cfg
+from tests.synthetic_shapes import mail_address
+from workro import dispatch, exec_local, keyallow, orca_remote, remote_dispatch, route, rule_bundle
+from workro.ledger import Ledger
+
+NOW = "2026-12-30T12:00:00Z"
+REPO_KEY = "org-x/repo-y"
+_SYNTH_SECRET = "sk" + "-synthsecret1234567890"
+
+
+def _limits_doc() -> dict:
+    return make_limits(
+        freshness_s=600,
+        plane_caps={"local": 3, "remote": 4, "vm": 2, "cloud": 4},
+        extra={"max_inflight_dispatches_by_placement": {"value": {"remote-a": 4, "local": 3, "codex_cloud": 4}, "source": "fixture"}},
+    )
+
+
+def _valid_orca_dict(**overrides):
+    doc = {
+        "enabled": True,
+        "command": "orca",
+        "environment": "remote-a-env",
+        "repo_selectors": {REPO_KEY: "id:proj-remote-1"},
+        "agents": ["codex", "grok"],
+        "worker_identity": {"name": "Workro Bot", "email": mail_address("workro-bot", "example.invalid")},
+        "poll_interval_s": 5,
+        "timeouts": {
+            "submit_s": 60,
+            "poll_s": 15,
+            "collect_s": 1800,
+            "release_s": 15,
+        },
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _is_lock_held(lock_path: Path) -> bool:
+    """Return True iff another fd currently holds an exclusive flock on lock_path."""
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
+class TestRemoteACodexOAuthRoutingAndKeyallow(unittest.TestCase):
+    """Route, dispatch launch-model, and keyallow checks for remote-a Codex OAuth."""
+
+    def _codex_rating(self) -> dict:
+        return {
+            **make_rating(
+                "impl-codex",
+                task_type="implement",
+                agent="codex",
+                family="openai",
+                group="openai",
+                model="gpt-6.3-astra",
+                priority=0,
+            ),
+            "tier": "S",
+            "launch_model": "gw/bob/gpt-6.3-astra",
+        }
+
+    def test_remote_a_codex_oauth_routes_available_account_and_skips_launch_model(self) -> None:
+        rating = self._codex_rating()
+        lane_a = {
+            **make_lane(
+                "codex-remote-oauth-a",
+                agent="codex",
+                placement="remote-a",
+                priority=0,
+                account_lane="codex",
+                key="oauth",
+            ),
+            "account_ref": "acct-aaa111",
+        }
+        lane_b = {
+            **make_lane(
+                "codex-remote-oauth-b",
+                agent="codex",
+                placement="remote-a",
+                priority=1,
+                account_lane="codex",
+                key="oauth",
+            ),
+            "account_ref": "acct-bbb222",
+        }
+        gw_lane = make_lane(
+            "codex-remote-bob",
+            agent="codex",
+            placement="remote-a",
+            priority=2,
+            account_lane="codex",
+            key="gateway",
+        )
+        acct_exhausted = {
+            **make_account("acct-aaa111", lane="codex", family="openai", group="openai", paid=False,
+                           state="exhausted", windows={"5h": 0, "7d": 0}),
+            "account_source": "orca_oauth",
+        }
+        acct_ready = {
+            **make_account("acct-bbb222", lane="codex", family="openai", group="openai", paid=False,
+                           state="enough", windows={"5h": 85, "7d": 75}),
+            "account_source": "orca_oauth",
+        }
+        gw_acct = make_account("bob", lane="codex", family="openai", group="openai", paid=False,
+                               state="enough", windows={"5h": 95, "7d": 95})
+
+        config, snapshot = build_env(
+            [rating],
+            [lane_a, lane_b, gw_lane],
+            [acct_exhausted, acct_ready, gw_acct],
+            key_allow=[{"lane": "codex", "key": "gateway", "accounts": ["bob"], "models": ["gpt-6.3-astra"]}],
+            repos={REPO_KEY: {"local_only": False}},
+            taken_at=NOW,
+        )
+        config["limits"] = _limits_doc()
+        config["orca_remote"] = make_orca_remote_cfg(agents=("codex",), repo=REPO_KEY)
+        snapshot["capacity_fresh"] = True
+        snapshot["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.4, "taken_at": NOW, "reason": None}
+        node = {**make_node(task_type="implement", risk="small", repo=REPO_KEY), "est_lines": 40, "owned_files": ["src/app.py"]}
+
+        res = route.route(node, config, snapshot, NOW)
+        self.assertEqual(
+            (res.get("lane_id"), res.get("placement"), res.get("account")),
+            ("codex-remote-oauth-b", "remote-a", "acct-bbb222"),
+            res,
+        )
+        self.assertNotIn("launch_model", res)
+        self.assertFalse(any(e["reason"] == "oauth_lane_forbids_paid" for e in res["excluded"]), res)
+
+        # keyallow.extract_lane_keys accepts codex + remote-a + key="oauth" without returning None.
+        self.assertEqual(keyallow.extract_lane_keys(config["lanes"]), {"codex": ("gateway",)})
+        self.assertEqual(keyallow.extract_lane_keys({"lanes": [lane_a, lane_b]}), {})
+
+        # dispatch._non_paid_launch_error accepts remote-a + codex + key="oauth" with no launch_model,
+        # rejects when launch_model is supplied, and keeps gateway codex-remote-bob unchanged.
+        consumed_oauth = {
+            "lane": "codex-remote-oauth-b",
+            "agent": "codex",
+            "family": "openai",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+            "account": "acct-bbb222",
+            "group": "openai",
+            "paid": False,
+        }
+        consumed_gw = {
+            "lane": "codex-remote-bob",
+            "agent": "codex",
+            "family": "openai",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+            "account": "bob",
+            "group": "openai",
+            "paid": False,
+            "launch_model": "gw/bob/gpt-6.3-astra",
+        }
+        with patch.object(dispatch, "_policy_doc", return_value=(config["lanes"], None)):
+            self.assertIsNone(dispatch._non_paid_launch_error([rating], consumed_oauth, "implement", "small"))
+            self.assertEqual(
+                dispatch._non_paid_launch_error(
+                    [rating], {**consumed_oauth, "launch_model": "gw/bob/gpt-6.3-astra"}, "implement", "small"
+                ),
+                "route_launch_model_mismatch",
+            )
+            self.assertIsNone(dispatch._non_paid_launch_error([rating], consumed_gw, "implement", "small"))
+
+    def test_remote_a_codex_oauth_rejects_paid_and_non_oauth_rows_and_invalid_lanes(self) -> None:
+        rating = self._codex_rating()
+        oauth_lane = {
+            **make_lane("codex-remote-oauth", agent="codex", placement="remote-a", priority=0,
+                        account_lane="codex", key="oauth"),
+            "account_ref": "acct-aaa111",
+        }
+        node = {**make_node(task_type="implement", risk="small", repo=REPO_KEY), "est_lines": 40, "owned_files": ["src/app.py"]}
+
+        # Paid account rejected with oauth_lane_forbids_paid.
+        paid_acct = {
+            **make_account("acct-aaa111", lane="codex", family="openai", group="openai", paid=True, windows={"balance": 50}),
+            "account_source": "orca_oauth",
+        }
+        cfg_paid, snap_paid = build_env(
+            [rating], [oauth_lane], [paid_acct], paid_accounts={"openai": ["acct-aaa111"]},
+            repos={REPO_KEY: {"local_only": False}}, taken_at=NOW,
+        )
+        cfg_paid["limits"] = _limits_doc()
+        cfg_paid["orca_remote"] = make_orca_remote_cfg(agents=("codex",), repo=REPO_KEY)
+        snap_paid["capacity_fresh"] = True
+        snap_paid["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.4, "taken_at": NOW, "reason": None}
+        res_paid = route.route(node, cfg_paid, snap_paid, NOW)
+        self.assertIsNone(res_paid.get("placement"), res_paid)
+        self.assertIn({"cand": "codex-remote-oauth/gpt-6.3-astra/acct-aaa111", "reason": "oauth_lane_forbids_paid"}, res_paid["excluded"])
+
+        # Non-orca_oauth account row rejected with oauth_account_source_mismatch.
+        no_src_acct = make_account("acct-aaa111", lane="codex", family="openai", group="openai", paid=False, windows={"5h": 80, "7d": 70})
+        cfg_ns, snap_ns = build_env([rating], [oauth_lane], [no_src_acct], repos={REPO_KEY: {"local_only": False}}, taken_at=NOW)
+        cfg_ns["limits"] = _limits_doc()
+        cfg_ns["orca_remote"] = make_orca_remote_cfg(agents=("codex",), repo=REPO_KEY)
+        snap_ns["capacity_fresh"] = True
+        snap_ns["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.4, "taken_at": NOW, "reason": None}
+        res_ns = route.route(node, cfg_ns, snap_ns, NOW)
+        self.assertIsNone(res_ns.get("placement"), res_ns)
+        self.assertIn({"cand": "codex-remote-oauth/gpt-6.3-astra/acct-aaa111", "reason": "oauth_account_source_mismatch"}, res_ns["excluded"])
+
+        # Other agents on remote-a and other placements with key="oauth" stay rejected.
+        self.assertFalse(route._is_invalid_oauth_lane(oauth_lane))
+        for bad_agent in ("claude", "cursor", "agy", "grok"):
+            bad = make_lane(f"{bad_agent}-remote-oauth", agent=bad_agent, placement="remote-a", key="oauth")
+            self.assertTrue(route._is_invalid_oauth_lane(bad), bad_agent)
+            self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_agent)
+        for bad_pl in ("vm_free", "vm_pro", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud"):
+            bad = make_lane(f"codex-oauth-{bad_pl}", agent="codex", placement=bad_pl, key="oauth")
+            self.assertTrue(route._is_invalid_oauth_lane(bad), bad_pl)
+            self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_pl)
+
+
+class TestOrcaRemoteOAuthConfigAndArgv(unittest.TestCase):
+    """orca_remote.py config validation, SSH argv builder, and JSON output parser."""
+
+    def test_backwards_compatible_defaults_and_valid_oauth_fields(self) -> None:
+        cfg_default, err_default = orca_remote.parse_orca_remote_config(_valid_orca_dict())
+        self.assertIsNone(err_default)
+        assert cfg_default is not None
+        self.assertEqual(dict(cfg_default.oauth_remote_accounts), {})
+        self.assertIsNone(cfg_default.oauth_select_ssh_host)
+        with self.assertRaises(TypeError):
+            cfg_default.oauth_remote_accounts["acct-aaa111"] = "remote-acct-1"  # type: ignore[index]
+
+        cfg, err = orca_remote.parse_orca_remote_config(
+            _valid_orca_dict(
+                oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+                oauth_select_ssh_host="remote-host-1",
+            )
+        )
+        self.assertIsNone(err)
+        assert cfg is not None
+        self.assertEqual(dict(cfg.oauth_remote_accounts), {"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"})
+        self.assertEqual(cfg.oauth_select_ssh_host, "remote-host-1")
+
+    def test_rejects_invalid_oauth_remote_accounts_and_ssh_host(self) -> None:
+        bad_cases = (
+            {"oauth_remote_accounts": ["acct-aaa111"]},
+            {"oauth_remote_accounts": "acct-aaa111"},
+            {"oauth_remote_accounts": {"bad-handle": "remote-acct-1"}},
+            {"oauth_remote_accounts": {"acct-AAA111": "remote-acct-1"}},
+            {"oauth_remote_accounts": {"acct-aaa11": "remote-acct-1"}},
+            {"oauth_remote_accounts": {"acct-aaa1111": "remote-acct-1"}},
+            {"oauth_remote_accounts": {"acct-aaa111": ""}},
+            {"oauth_remote_accounts": {"acct-aaa111": 123}},
+            {"oauth_remote_accounts": {"acct-aaa111": "-oProxyCommand=sh"}},
+            {"oauth_remote_accounts": {"acct-aaa111": "remote acct 1"}},
+            {"oauth_remote_accounts": {"acct-aaa111": "remote/acct-1"}},
+            {"oauth_remote_accounts": {"acct-aaa111": "remote..acct"}},
+            {"oauth_remote_accounts": {"acct-aaa111": "remote;id"}},
+            {"oauth_remote_accounts": {"acct-aaa111": _SYNTH_SECRET}},
+            {"oauth_select_ssh_host": ""},
+            {"oauth_select_ssh_host": 123},
+            {"oauth_select_ssh_host": "-oProxyCommand=sh"},
+            {"oauth_select_ssh_host": "remote host"},
+            {"oauth_select_ssh_host": "remote;id"},
+            {"oauth_select_ssh_host": "remote..host"},
+            {"oauth_select_ssh_host": "remote/host"},
+            {"oauth_select_ssh_host": _SYNTH_SECRET},
+        )
+        for overrides in bad_cases:
+            with self.subTest(overrides=overrides):
+                cfg, err = orca_remote.parse_orca_remote_config(_valid_orca_dict(**overrides))
+                self.assertIsNone(cfg)
+                self.assertEqual(err, "invalid_orca_config")
+
+    def test_build_remote_account_select_argv_and_parse_output(self) -> None:
+        cfg_host, err = orca_remote.parse_orca_remote_config(
+            _valid_orca_dict(
+                oauth_remote_accounts={"acct-aaa111": "remote-acct-1"},
+                oauth_select_ssh_host="remote-host-1",
+            )
+        )
+        self.assertIsNone(err)
+        assert cfg_host is not None
+        self.assertEqual(
+            orca_remote.build_remote_account_select_argv(cfg_host, "remote-acct-1"),
+            [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-host-1",
+                "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-1", "--json",
+            ],
+        )
+
+        # Fallback to environment when oauth_select_ssh_host is omitted.
+        cfg_fallback, err2 = orca_remote.parse_orca_remote_config(_valid_orca_dict())
+        self.assertIsNone(err2)
+        assert cfg_fallback is not None
+        self.assertEqual(
+            orca_remote.build_remote_account_select_argv(cfg_fallback, "remote-acct-2"),
+            [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-a-env",
+                "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-2", "--json",
+            ],
+        )
+
+        # Disabled config and bad tokens fail closed.
+        cfg_disabled, _ = orca_remote.parse_orca_remote_config(_valid_orca_dict(enabled=False))
+        assert cfg_disabled is not None
+        with self.assertRaises(ValueError):
+            orca_remote.build_remote_account_select_argv(cfg_disabled, "remote-acct-1")
+        for bad_id in ("", "-bad", "a b", "a/b", "a..b", _SYNTH_SECRET):
+            with self.assertRaises(ValueError):
+                orca_remote.build_remote_account_select_argv(cfg_host, bad_id)
+
+        # Strict JSON response parser.
+        good_out = json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}})
+        self.assertIsNone(orca_remote.parse_remote_account_select_output(good_out, "remote-acct-1"))
+        bad_outputs = (
+            "",
+            "not-json",
+            json.dumps(["ok"]),
+            json.dumps({"ok": False, "result": {"activeAccountId": "remote-acct-1"}}),
+            json.dumps({"result": {"activeAccountId": "remote-acct-1"}}),
+            json.dumps({"ok": True, "result": "remote-acct-1"}),
+            json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-2"}}),
+            json.dumps({"ok": True, "result": {}}),
+        )
+        for bad_out in bad_outputs:
+            with self.subTest(stdout=bad_out):
+                self.assertEqual(
+                    orca_remote.parse_remote_account_select_output(bad_out, "remote-acct-1"),
+                    "remote_oauth_account_select_failed",
+                )
+
+
+class TestRemoteACodexOAuthDispatch(unittest.TestCase):
+    """End-to-end _execute_orca_remote / execute_remote tests for remote-a Codex OAuth."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="workro-c585c-")
+        self.root = Path(os.path.realpath(self._tmp.name))
+        self.repo_dir = self.root / "repo"
+        self.repo_dir.mkdir(mode=0o700)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo_dir)], check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "config", "user.name", "Workro Bot"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "config", "user.email", mail_address("workro-bot", "example.invalid")], check=True)
+        (self.repo_dir / "AGENTS.md").write_text("# Test rules\n", encoding="utf-8")
+        (self.repo_dir / "src").mkdir()
+        (self.repo_dir / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo_dir), "add", "AGENTS.md", "src/app.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "init"], check=True)
+        self.base_sha = subprocess.check_output(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], text=True).strip()
+        self.rules_digest = rule_bundle.rules_digest(self.repo_dir)
+
+        self.bare_remote = self.root / "origin.git"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo_dir), str(self.bare_remote)], check=True)
+
+        self._cfg_ctx = config_test_dir()
+        self.config_dir = Path(self._cfg_ctx.__enter__())
+        self._write_configs()
+
+    def tearDown(self) -> None:
+        self._cfg_ctx.__exit__(None, None, None)
+        self._tmp.cleanup()
+
+    def _write_configs(
+        self,
+        *,
+        oauth_remote_accounts=None,
+        oauth_select_ssh_host="remote-host-1",
+        local_only: bool = False,
+        repo_class: str = "normal",
+    ) -> None:
+        orca_block = _valid_orca_dict()
+        if oauth_remote_accounts is not None:
+            orca_block["oauth_remote_accounts"] = oauth_remote_accounts
+        if oauth_select_ssh_host is not None:
+            orca_block["oauth_select_ssh_host"] = oauth_select_ssh_host
+        local_exec = {
+            "repos": {REPO_KEY: str(self.repo_dir)},
+            "repo_push_urls": {REPO_KEY: self.bare_remote.as_uri()},
+            "repo_selectors": {REPO_KEY: "id:proj-remote-1"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            "orca": orca_block,
+        }
+        (self.config_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
+        lanes_doc = {
+            "lanes": [
+                make_lane("codex-remote-oauth", agent="codex", placement="remote-a", priority=0,
+                          account_lane="codex", key="oauth"),
+                make_lane("codex-remote-bob", agent="codex", placement="remote-a", priority=1,
+                          account_lane="codex", key="gateway"),
+            ],
+            "stages": [{"stage": "work", "allowed_placements": ["remote-a", "local"]}],
+        }
+        (self.config_dir / "lanes.json").write_text(json.dumps(lanes_doc), encoding="utf-8")
+        routing_doc = {
+            "ratings": [
+                {
+                    **make_rating("r-codex", task_type="implement", agent="codex", family="openai",
+                                  group="openai", model="gpt-6.3-astra", priority=0),
+                    "launch_model": "gw/bob/gpt-6.3-astra",
+                }
+            ],
+            "disabled_models": [],
+        }
+        (self.config_dir / "routing.json").write_text(json.dumps(routing_doc), encoding="utf-8")
+        (self.config_dir / "gateway-keys.json").write_text(
+            json.dumps({"gateway_prefix": "gw", "keys": {"gateway": {"provider": "bob"}}}),
+            encoding="utf-8",
+        )
+        (self.config_dir / "key-allow.json").write_text(
+            json.dumps({"codex": {"bob": {"provider": "bob", "key": "gateway", "models": ["gpt-6.3-astra"]}}}),
+            encoding="utf-8",
+        )
+        write_repo_policy(self.config_dir, REPO_KEY, local_only=local_only, repo_class=repo_class)
+
+    def _make_dispatch(
+        self,
+        *,
+        lane: str = "codex-remote-oauth",
+        account_handle: str = "acct-aaa111",
+        launch_model=None,
+        node_id: str = "n-oauth-1",
+        task_id: str = "t-oauth-1",
+    ) -> exec_local.DispatchRecord:
+        return exec_local.DispatchRecord(
+            node_id=node_id,
+            task_id=task_id,
+            attempt_id=1,
+            lane=lane,
+            agent="codex",
+            model="gpt-6.3-astra",
+            effort="high",
+            account_handle=account_handle,
+            launch_model=launch_model,
+            target_repo_key=REPO_KEY,
+            base_sha=self.base_sha,
+            owned_files=("src/app.py",),
+            spec_text="Bounded spec for remote-a Codex OAuth worker",
+            node_type="implement",
+            family="openai",
+            fence=1,
+            rules_digest=self.rules_digest,
+        )
+
+    def test_mapped_oauth_dispatch_selects_account_under_flock_then_starts_worker_and_releases_lock(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host="remote-host-1",
+        )
+        ledger = Ledger(str(self.root / "state-ok"))
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        calls = []
+        lock_states = []
+
+        def fake_runner(argv, **kwargs):
+            calls.append(list(argv))
+            lock_states.append(_is_lock_held(lock_path))
+            if argv and argv[0] == "ssh":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}}), ""
+                )
+            if argv and argv[0] == "orca":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth001"}}), ""
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        rec = self._make_dispatch(account_handle="acct-aaa111")
+        res = remote_dispatch.execute_remote(
+            rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=fake_runner, now=1700000000.0
+        )
+        self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ctx_oauth001"), res)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0],
+            [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-host-1",
+                "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-1", "--json",
+            ],
+        )
+        self.assertEqual(calls[1][:5], ["orca", "orchestration", "worker-start", "--on", "remote-a-env"])
+        # Selector flock held across both account select and worker-start, then released immediately after.
+        self.assertEqual(lock_states, [True, True])
+        self.assertFalse(_is_lock_held(lock_path))
+        self.assertEqual([e["type"] for e in ledger.read_events()], ["claim", "submit"])
+
+    def test_unmapped_oauth_account_fails_closed_before_write_ahead_and_spawn(self) -> None:
+        self._write_configs(oauth_remote_accounts={"acct-aaa111": "remote-acct-1"})
+        cases = (
+            ("unmapped_handle", self._make_dispatch(account_handle="acct-bbb222", node_id="n-unmap-1", task_id="t-unmap-1")),
+            ("oauth_lane_non_oauth_handle", self._make_dispatch(lane="codex-remote-oauth", account_handle="bob", node_id="n-unmap-2", task_id="t-unmap-2")),
+        )
+        for label, rec in cases:
+            with self.subTest(case=label):
+                ledger = Ledger(str(self.root / f"state-{label}"))
+                calls = []
+
+                def never_runner(argv, **kwargs):
+                    calls.append(list(argv))
+                    raise AssertionError("must not invoke ssh or worker-start")
+
+                res = remote_dispatch.execute_remote(
+                    rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=never_runner, now=1700000000.0
+                )
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "remote_oauth_account_unmapped"))
+                self.assertEqual(calls, [])
+                self.assertEqual(ledger.read_events(), [])
+
+    def test_failed_account_select_fails_closed_without_write_ahead_or_worker_start_and_unlinks_spec(self) -> None:
+        self._write_configs(oauth_remote_accounts={"acct-aaa111": "remote-acct-1"})
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        cases = (
+            ("nonzero_rc", lambda argv, **kw: exec_local.CommandResult(255, "", "ssh failed"), "remote_oauth_account_select_failed"),
+            ("mismatch_id", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-2"}}), ""), "remote_oauth_account_select_failed"),
+            ("not_ok", lambda argv, **kw: exec_local.CommandResult(0, json.dumps({"ok": False, "error": "not_found"}), ""), "remote_oauth_account_select_failed"),
+            ("bad_json", lambda argv, **kw: exec_local.CommandResult(0, "not-json", ""), "remote_oauth_account_select_failed"),
+            ("timeout", lambda argv, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, kw.get("timeout", 1))), "orca_submit_timeout"),
+        )
+        for label, select_fn, expected_reason in cases:
+            with self.subTest(case=label):
+                state_dir = self.root / f"state-fail-{label}"
+                ledger = Ledger(str(state_dir))
+                calls = []
+
+                def failing_runner(argv, **kwargs):
+                    calls.append(list(argv))
+                    if argv and argv[0] == "ssh":
+                        return select_fn(argv, **kwargs)
+                    raise AssertionError(f"worker-start must not run after select failure: {argv}")
+
+                rec = self._make_dispatch(node_id=f"n-fail-{label}", task_id=f"t-fail-{label}")
+                res = remote_dispatch.execute_remote(
+                    rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=failing_runner, now=1700000000.0
+                )
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, expected_reason))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], "ssh")
+                self.assertEqual(ledger.read_events(), [])
+                self.assertFalse(_is_lock_held(lock_path))
+                specs_dir = state_dir / "specs"
+                remaining_specs = list(specs_dir.rglob("*")) if specs_dir.exists() else []
+                self.assertFalse(any(p.is_file() for p in remaining_specs), remaining_specs)
+
+    def test_gateway_codex_remote_bob_skips_account_select_completely(self) -> None:
+        self._write_configs(oauth_remote_accounts={"acct-aaa111": "remote-acct-1"})
+        ledger = Ledger(str(self.root / "state-gw-bob"))
+        calls = []
+
+        def gw_runner(argv, **kwargs):
+            calls.append(list(argv))
+            if argv and argv[0] == "ssh":
+                raise AssertionError("gateway lane must not invoke ssh account select")
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_gwbob01"}}), "")
+
+        rec = self._make_dispatch(
+            lane="codex-remote-bob",
+            account_handle="bob",
+            launch_model="gw/bob/gpt-6.3-astra",
+            node_id="n-bob-1",
+            task_id="t-bob-1",
+        )
+        with patch.object(keyallow, "load_gateway_prefix", return_value="gw"), \
+             patch.object(keyallow, "load_keyallow_map", return_value={"codex": {"bob": {"provider": "bob", "key": "gateway", "models": ["gpt-6.3-astra"]}}}), \
+             patch.object(exec_local, "_expected_gateway_provider", return_value="bob"):
+            res = remote_dispatch.execute_remote(
+                rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=gw_runner, now=1700000000.0
+            )
+        self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ctx_gwbob01"), res)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:5], ["orca", "orchestration", "worker-start", "--on", "remote-a-env"])
+        self.assertEqual(calls[0][calls[0].index("--model") + 1], "gw/bob/gpt-6.3-astra")
+
+    def test_local_only_and_phi_guards_remain_enforced_for_remote_a_codex_oauth(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1"},
+            local_only=True,
+            repo_class="phi",
+        )
+        ledger = Ledger(str(self.root / "state-phi"))
+        calls = []
+
+        def never_runner(argv, **kwargs):
+            calls.append(list(argv))
+            raise AssertionError("PHI/local_only repo must never spawn ssh or remote worker")
+
+        rec = self._make_dispatch(account_handle="acct-aaa111", node_id="n-phi-1", task_id="t-phi-1")
+        res = remote_dispatch.execute_remote(
+            rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=never_runner, now=1700000000.0
+        )
+        self.assertEqual((res.status, res.submitted), ("rejected", False))
+        self.assertEqual(calls, [])
+        self.assertEqual(ledger.read_events(), [])
+
+    def test_account_select_runner_fallback_host_and_lock_timeout(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host=None,
+        )
+        ledger = Ledger(str(self.root / "state-sep-runner"))
+        select_calls = []
+        worker_calls = []
+
+        def select_runner(argv, **kwargs):
+            select_calls.append(list(argv))
+            return exec_local.CommandResult(
+                0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-2"}}), ""
+            )
+
+        def worker_runner(argv, **kwargs):
+            worker_calls.append(list(argv))
+            return exec_local.CommandResult(
+                0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth002"}}), ""
+            )
+
+        rec = self._make_dispatch(account_handle="acct-bbb222", node_id="n-sep-1", task_id="t-sep-1")
+        res = remote_dispatch.execute_remote(
+            rec,
+            placement="remote-a",
+            ledger=ledger,
+            config_dir=self.config_dir,
+            runner=worker_runner,
+            account_select_runner=select_runner,
+            now=1700000000.0,
+        )
+        self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ctx_oauth002"), res)
+        self.assertEqual(len(select_calls), 1)
+        self.assertEqual(select_calls[0][5], "remote-a-env")
+        self.assertEqual(len(worker_calls), 1)
+
+        # When another holder keeps the selector flock past submit_deadline, fail closed with orca_submit_timeout.
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state_to = self.root / "state-lock-to"
+            ledger_to = Ledger(str(state_to))
+            called = []
+
+            def never_called(argv, **kwargs):
+                called.append(list(argv))
+                raise AssertionError("must not run while selector lock is held")
+
+            rec_to = self._make_dispatch(account_handle="acct-bbb222", node_id="n-lockto-1", task_id="t-lockto-1")
+            res_to = remote_dispatch.execute_remote(
+                rec_to,
+                placement="remote-a",
+                ledger=ledger_to,
+                config_dir=self.config_dir,
+                runner=never_called,
+                now=1700000000.0,
+                timeout_s=0.6,
+            )
+            self.assertEqual((res_to.status, res_to.submitted, res_to.reason), ("rejected", False, "orca_submit_timeout"))
+            self.assertEqual(called, [])
+            self.assertEqual(ledger_to.read_events(), [])
+            specs_dir = state_to / "specs"
+            remaining = list(specs_dir.rglob("*")) if specs_dir.exists() else []
+            self.assertFalse(any(p.is_file() for p in remaining), remaining)
+        finally:
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    unittest.main()

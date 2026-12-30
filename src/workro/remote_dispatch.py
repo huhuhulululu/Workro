@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, subprocess, sys, tempfile, threading, time, uuid
+import collections, dataclasses, datetime, fcntl, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1736,6 +1736,8 @@ class _OrcaSubmitGateSnapshot:
     orca_agents: frozenset
     orca_command: str
     repo_selector: str
+    oauth_remote_account_id: Optional[str] = None
+    oauth_select_ssh_host: Optional[str] = None
 
 
 def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[bool, Optional[Tuple[Tuple[str, bool], ...]]]:
@@ -1762,6 +1764,11 @@ def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover
             return "orca_environment_changed"
         if dispatch.agent not in cur.agents or cur.agents != snapshot.orca_agents or cur.command != snapshot.orca_command or cur.resolve_repo_selector(dispatch.target_repo_key) != snapshot.repo_selector:
             return "remote_a_orca_unconfigured"
+        if snapshot.oauth_remote_account_id is not None:
+            cur_remote_id = cur.oauth_remote_accounts.get(dispatch.account_handle)
+            cur_ssh_host = cur.oauth_select_ssh_host if cur.oauth_select_ssh_host is not None else cur.environment
+            if cur_remote_id != snapshot.oauth_remote_account_id or cur_ssh_host != snapshot.oauth_select_ssh_host:
+                return "remote_a_orca_unconfigured"
         return None
     return _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=snapshot.repo_policy_snap, backend_check=_orca_backend)
 
@@ -2163,7 +2170,97 @@ def _completed_terminal_rows(rec: Any, placement: str, ts: float, *, sample_ref:
     ]
 
 
-def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
+class _RemoteOAuthLockTimeout(Exception):
+    pass
+
+
+def _remote_orca_oauth_lock_path(config_dir: pathlib.Path, environment: str) -> pathlib.Path:
+    env_val, err = orca_remote.validate_environment(environment)
+    if err or env_val is None:
+        raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed")
+    return config_dir / f".remote-codex-oauth-{env_val}.lock"
+
+
+@contextmanager
+def _remote_orca_oauth_select_lock(
+    config_dir: pathlib.Path,
+    environment: str,
+    *,
+    deadline: Optional[float] = None,
+    monotonic: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    timeout_s: Optional[float] = None,
+):
+    """Acquire exclusive host-wide flock protecting remote-a Orca Codex OAuth account selection and spawn."""
+    mono = monotonic or time.monotonic
+    slp = sleep or time.sleep
+    eff_timeout = exec_local._ORCA_OAUTH_SELECT_LOCK_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    lock_deadline = mono() + eff_timeout
+    if deadline is not None:
+        lock_deadline = min(lock_deadline, deadline)
+    lock_path = _remote_orca_oauth_lock_path(config_dir, environment)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        exec_local._check_orca_oauth_config_dir(config_dir, tighten_mode=True)
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed") from None
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, InterruptedError):
+                remaining = lock_deadline - mono()
+                if remaining <= 0:
+                    if deadline is not None and (deadline - mono()) <= 0:
+                        raise _RemoteOAuthLockTimeout() from None
+                    raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed") from None
+                slp(min(exec_local._ORCA_OAUTH_LOCK_POLL_INTERVAL_S, remaining))
+            except OSError:
+                raise exec_local.ExecLocalError("remote_oauth_select_lock_failed", code="remote_oauth_select_lock_failed") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _resolve_remote_codex_oauth_account(
+    dispatch: exec_local.DispatchRecord,
+    orca_cfg: orca_remote.OrcaRemoteConfig,
+    config_dir: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(remote_account_id, err)`` for a remote-a Codex OAuth dispatch, or ``(None, None)`` otherwise."""
+    if dispatch.agent != "codex" or dispatch.launch_model is not None:
+        return None, None
+    lane_key: Optional[str] = None
+    try:
+        lanes_map = exec_local.load_lanes_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        if exc.code != "missing_lanes_config":
+            return None, exc.code
+        lanes_map = None
+    if lanes_map is not None:
+        lane_entry = lanes_map.get(dispatch.lane)
+        if lane_entry is not None:
+            lane_key = lane_entry.key
+    is_oauth_handle = orca_remote.is_valid_oauth_account_handle(dispatch.account_handle)
+    if lane_key != "oauth" and not is_oauth_handle:
+        return None, None
+    if not is_oauth_handle:
+        return None, "remote_oauth_account_unmapped"
+    remote_id = orca_cfg.oauth_remote_accounts.get(dispatch.account_handle)
+    if remote_id is None or not orca_remote.is_valid_remote_oauth_account_id(remote_id):
+        return None, "remote_oauth_account_unmapped"
+    return remote_id, None
+
+
+def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke Orca supervised worker CLI for remote-a Codex/Grok and record in ledger."""
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
     if orca_err == "orca_command_not_executable":
@@ -2185,13 +2282,25 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_ok=policy_ok, before_files=("missing_orca_repo_selector" if not repo_selector else None), terminal_reason="orca_submit_unknown", pre_submit_check=pre_submit_check)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
+        # Fail closed before any remote fetch, spec write, write-ahead claim, or spawn if a Codex OAuth account is unmapped.
+        remote_oauth_account_id, oauth_err = _resolve_remote_codex_oauth_account(dispatch, orca_cfg, config_dir)
+        if oauth_err:
+            return _done(dispatch, "rejected", oauth_err)
+        select_argv: Optional[List[str]] = None
+        oauth_ssh_host: Optional[str] = None
+        if remote_oauth_account_id is not None:
+            try:
+                select_argv = orca_remote.build_remote_account_select_argv(orca_cfg, remote_oauth_account_id)
+            except ValueError:
+                return _done(dispatch, "rejected", "invalid_orca_config")
+            oauth_ssh_host = orca_cfg.oauth_select_ssh_host if orca_cfg.oauth_select_ssh_host is not None else orca_cfg.environment
         # The verify command list is read once; the prompt header uses this same list. A dispatched
         # implement handover without verify commands is refused like the vm_free writer lane refuses it.
         verify = _remote_verify_commands(handover, node)
         if dispatch.node_type == "implement" and isinstance(handover, Mapping) and not verify:
             return _done(dispatch, "rejected", "missing_verify_commands")
         assert initial_policy_snap is not None and repo_selector is not None
-        gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector)
+        gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector, oauth_remote_account_id=remote_oauth_account_id, oauth_select_ssh_host=oauth_ssh_host)
         final_gate = _safe_final_gate(lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot))
         mono = monotonic or time.monotonic
         submit_deadline = mono() + float(eff_timeout)
@@ -2244,9 +2353,52 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
         if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
             return _reject_unlinking(dispatch, pre_claim_err, spec_file)
-        _append_write_ahead_claim(ledger, dispatch, placement, ts, orca_cfg.command)
-        # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
-        rc, stdout, stderr, run_err = _spawn_orca_subprocess(argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate)
+        # Lock order is strictly ledger.exclusive_lock() -> remote_orca_oauth_select_lock; the selector lock
+        # serializes remote account selection + worker-start and is always released immediately after spawn.
+        select_lock_cm = None
+        if remote_oauth_account_id is not None:
+            try:
+                select_lock_cm = _remote_orca_oauth_select_lock(
+                    policy.resolve_config_dir(config_dir),
+                    orca_cfg.environment,
+                    deadline=submit_deadline,
+                    monotonic=mono,
+                )
+                select_lock_cm.__enter__()
+            except _RemoteOAuthLockTimeout:
+                return _reject_unlinking(dispatch, "orca_submit_timeout", spec_file)
+            except exec_local.ExecLocalError:
+                return _reject_unlinking(dispatch, "remote_oauth_select_lock_failed", spec_file)
+        try:
+            if remote_oauth_account_id is not None:
+                assert select_argv is not None
+                sel_runner = account_select_runner if account_select_runner is not None else runner
+                sel_rc, sel_stdout, _sel_stderr, sel_run_err = _spawn_orca_subprocess(
+                    select_argv,
+                    runner=sel_runner,
+                    timeout_s=float(eff_timeout),
+                    deadline=submit_deadline,
+                    monotonic=mono,
+                    require_complete_stderr=False,
+                    pre_spawn_gate=final_gate,
+                )
+                if isinstance(sel_run_err, str) and sel_run_err.startswith("pre_spawn_gate:"):
+                    return _reject_unlinking(dispatch, sel_run_err.split(":", 1)[1], spec_file)
+                if sel_run_err in ("deadline_exceeded", "timeout"):
+                    return _reject_unlinking(dispatch, "orca_submit_timeout", spec_file)
+                if sel_run_err is not None or sel_rc != 0:
+                    return _reject_unlinking(dispatch, "remote_oauth_account_select_failed", spec_file)
+                sel_parse_err = orca_remote.parse_remote_account_select_output(sel_stdout, remote_oauth_account_id)
+                if sel_parse_err is not None:
+                    return _reject_unlinking(dispatch, sel_parse_err, spec_file)
+                if post_select_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
+                    return _reject_unlinking(dispatch, post_select_err, spec_file)
+            _append_write_ahead_claim(ledger, dispatch, placement, ts, orca_cfg.command)
+            # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
+            rc, stdout, stderr, run_err = _spawn_orca_subprocess(argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate)
+        finally:
+            if select_lock_cm is not None:
+                select_lock_cm.__exit__(None, None, None)
 
         def _gate_reject(reason, *, exit_code=None):
             extra = {} if exit_code is None else {"exit_code": exit_code}
@@ -4377,10 +4529,10 @@ def _hold_quota_lane(lane: str, stderr: str, config_dir, ts: float) -> None:
         pass
 
 
-def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
+def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
     """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, Codex Cloud, vm_free, else agy-dispatch.sh) and record in ledger."""
     if _uses_orca_remote(dispatch.agent, placement):
-        return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
+        return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, account_select_runner=account_select_runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     if _uses_vm_free_writer(dispatch, placement):
         return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     if _uses_codex_cloud(placement):

@@ -4933,14 +4933,14 @@ class TrustedOAuthCodexLaneTests(unittest.TestCase):
                       res_agent["excluded"])
         self.assertFalse(any(e["reason"] == "account_reading_missing" for e in res_agent["excluded"]))
 
-        # 2. Wrong placement (codex + remote-a + key=oauth) excluded at lane level before account_reading_missing.
+        # 2. Wrong placement (codex + vm_free + key=oauth) excluded at lane level before account_reading_missing.
         node_pl, cfg_pl, snap_pl = self._coexist_env(
             accounts=[],
-            lanes=[route_lane("codex-oauth-remote", agent="codex", account_lane="codex", placement="remote-a", key="oauth")],
+            lanes=[route_lane("codex-oauth-vmfree", agent="codex", account_lane="codex", placement="vm_free", key="oauth")],
         )
         res_pl = route(node_pl, cfg_pl, snap_pl, self.NOW)
         self.assertIsNone(res_pl["placement"])
-        self.assertIn({"cand": "codex-oauth-remote/gpt-6.2-sol", "reason": "oauth_lane_forbids_paid"},
+        self.assertIn({"cand": "codex-oauth-vmfree/gpt-6.2-sol", "reason": "oauth_lane_forbids_paid"},
                       res_pl["excluded"])
 
         # 3. Trusted OAuth lane rejects paid=True and paid=None before key_not_allowed and may_choose_paid.
