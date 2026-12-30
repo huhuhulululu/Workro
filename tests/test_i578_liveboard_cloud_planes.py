@@ -697,6 +697,80 @@ class CloudVmPlanesCollectorTest(_BoardBase):
             [{"node": "n-active-cursor", "placement": "cursor_cloud", "kind": "heavy", "age_s": 60}],
         )
 
+    def test_settled_legacy_unknown_submitted_with_released_status_excluded(self) -> None:
+        # Exact legacy ledger shape: submit -> unknown_submitted -> dispatch_unknown ->
+        # receipt(status="failed") -> worker_release(status="released", reason="operator_settled_..."),
+        # all without sample_ref and without dispatch_id.
+        settled_released_events = [
+            {"type": "route", "node": "n-legacy-released", "placement": "claude_cloud", "lane": "claude-cloud",
+             "fence": 1, "timestamp": _FROZEN_NOW - 5 * 86400},
+            {"type": "submit", "node": "n-legacy-released", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "claude_cloud", "lane": "claude-cloud", "node_type": "implement",
+             "timestamp": _FROZEN_NOW - 5 * 86400 + 5},
+            {"type": "unknown_submitted", "node": "n-legacy-released", "attempt": 1, "fence": 1,
+             "placement": "claude_cloud", "lane": "claude-cloud",
+             "timestamp": _FROZEN_NOW - 5 * 86400 + 30},
+            {"type": "dispatch_unknown", "node": "n-legacy-released", "attempt": 1, "fence": 1,
+             "placement": "claude_cloud", "lane": "claude-cloud",
+             "timestamp": _FROZEN_NOW - 5 * 86400 + 35},
+            {"type": "receipt", "node": "n-legacy-released", "attempt": 1, "fence": 1,
+             "placement": "claude_cloud", "lane": "claude-cloud",
+             "status": "failed", "exit_code": 1, "timestamp": _FROZEN_NOW - 4 * 86400},
+            {"type": "worker_release", "node": "n-legacy-released", "attempt": 1, "fence": 1,
+             "placement": "claude_cloud", "lane": "claude-cloud",
+             "status": "released", "reason": "operator_settled_legacy_unknown",
+             "timestamp": _FROZEN_NOW - 4 * 86400 + 5},
+        ]
+        inflight, unknown_nodes = dispatch._resolve_inflight_entries(settled_released_events)
+        self.assertEqual(inflight, [])
+        self.assertIn("n-legacy-released", unknown_nodes)
+        self.assertEqual(
+            host_reservations._extract_unsettled_ledger_attempts(settled_released_events, host_seats=True),
+            [],
+        )
+        self.add_run("run-legacy-released", events=settled_released_events)
+
+        # Second guard: worker_release(status="released") alone without a failed receipt
+        # remains unsettled in host_reservations and must stay visible on the board.
+        unsettled_released_only = [
+            {"type": "route", "node": "n-unsettled-released", "placement": "cursor_cloud", "lane": "cursor-cloud",
+             "fence": 1, "timestamp": _FROZEN_NOW - 120},
+            {"type": "submit", "node": "n-unsettled-released", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "cursor_cloud", "lane": "cursor-cloud", "node_type": "implement",
+             "timestamp": _FROZEN_NOW - 110},
+            {"type": "unknown_submitted", "node": "n-unsettled-released", "attempt": 1, "fence": 1,
+             "placement": "cursor_cloud", "lane": "cursor-cloud",
+             "timestamp": _FROZEN_NOW - 90},
+            {"type": "dispatch_unknown", "node": "n-unsettled-released", "attempt": 1, "fence": 1,
+             "placement": "cursor_cloud", "lane": "cursor-cloud",
+             "timestamp": _FROZEN_NOW - 85},
+            {"type": "worker_release", "node": "n-unsettled-released", "attempt": 1, "fence": 1,
+             "placement": "cursor_cloud", "lane": "cursor-cloud",
+             "status": "released", "reason": "operator_settled_without_receipt",
+             "timestamp": _FROZEN_NOW - 30},
+        ]
+        self.assertEqual(
+            len(host_reservations._extract_unsettled_ledger_attempts(unsettled_released_only, host_seats=True)),
+            1,
+        )
+        self.add_run("run-unsettled-released", events=unsettled_released_only)
+
+        by_id = self._planes_by_id()
+        claude = by_id["claude_cloud"]
+        self.assertEqual(
+            (claude["inflight"], claude["cap"], claude["uncapped"], claude["status"], claude["seats"]),
+            (0, None, True, "idle", []),
+        )
+        cursor = by_id["cursor_cloud"]
+        self.assertEqual(
+            (cursor["inflight"], cursor["cap"], cursor["uncapped"], cursor["status"]),
+            (1, None, True, "busy"),
+        )
+        self.assertEqual(
+            cursor["seats"],
+            [{"node": "n-unsettled-released", "placement": "cursor_cloud", "kind": "heavy", "age_s": 90}],
+        )
+
     def test_max_inflight_dispatches_saturates_non_exempt_planes_and_preserves_pure_cloud_exemption(self) -> None:
         lanes = copy.deepcopy(_workstation_lanes())
         for row in lanes["lanes"]:

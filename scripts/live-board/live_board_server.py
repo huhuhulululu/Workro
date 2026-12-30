@@ -334,7 +334,7 @@ def _has_manual_worker_release_after(
     for ev in events[start_idx + 1:]:
         if ev.get("type") != "worker_release" or ev.get("node") != node:
             continue
-        if ev.get("status") not in ("operator_override", "stopped_and_released"):
+        if ev.get("status") not in ("operator_override", "stopped_and_released", "released"):
             continue
         if attempt is not None and ev.get("attempt") is not None and ev.get("attempt") != attempt:
             continue
