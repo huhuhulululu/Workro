@@ -134,7 +134,7 @@ class LiveBoardConfigTest(_TmpBase):
         self.assertEqual(ops_config.ALLOWED_REMOTE_BOT_KEYS, frozenset({"bot", "environment"}))
         self.assertEqual(
             ops_config.CANONICAL_PLANE_IDS,
-            ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "remote-a", "vm_free", "vm_pro"),
+            ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud", "remote-a", "vm_free", "vm_pro"),
         )
 
     def test_committed_example_validates_without_exec_check(self):
@@ -168,7 +168,7 @@ class LiveBoardConfigTest(_TmpBase):
         self.assertEqual(out["local_bots"], ["看板机器人", "bot β"])
         self.assertEqual(out["allowed_hosts"], hosts)
         self.assertEqual(out["allowed_host_suffixes"], suffixes)
-        self.assertEqual(len(out["plane_labels"]), 7)
+        self.assertEqual(len(out["plane_labels"]), 8)
 
     def test_number_bounds_accepted(self):
         for ttl, budget in ((0.5, 0.5), (60, 30), (60.0, 30.0), (1, 1)):
@@ -910,7 +910,8 @@ class StoreStageTwoTest(_StoreBase):
     def test_doctor_failures_are_422(self):
         variants = {
             "findings": 'printf \'{"ok": false, "findings": [{"check": "synthetic_check", "severity": "error", "detail": "x"}]}\'\nexit 1\n',
-            "warn_only": 'printf \'{"ok": true, "findings": [{"check": "synthetic_warn", "severity": "warn", "detail": "x"}]}\'\n',
+            "error_with_ok_true": 'printf \'{"ok": true, "findings": [{"check": "synthetic_error", "severity": "error", "detail": "x"}]}\'\n',
+            "missing_severity": 'printf \'{"ok": true, "findings": [{"check": "synthetic_unknown", "detail": "x"}]}\'\n',
             "rc_only": _DOCTOR_OK + "exit 3\n",
             "ok_not_true": 'printf \'{"ok": 1, "findings": []}\'\n',
             "no_findings_key": 'printf \'{"ok": true}\'\n',
@@ -931,11 +932,18 @@ class StoreStageTwoTest(_StoreBase):
                     self.assertEqual(exc.details["reason"], "oversized")
                 if name == "findings":
                     self.assertEqual(exc.details, {"reason": "findings", "checks": ["synthetic_check"]})
+                if name == "error_with_ok_true":
+                    self.assertEqual(exc.details, {"reason": "findings", "checks": ["synthetic_error"]})
         _stub(self.doctor, _DOCTOR_OK, mode=0o644)
         self.assertEqual(self.reject("doctor_rejected", "routing", self.bumped()).details["reason"], "spawn_failed")
         self.reject("doctor_rejected", "lanes", self.lanes_with("agy-remote", status="stopped"),
                     store=self.make_store(workro_bin=None))
         self.assertEqual(self.changes, [])
+
+    def test_doctor_warning_only_findings_do_not_block_save(self):
+        _stub(self.doctor, 'printf \'{"ok": true, "findings": [{"check": "synthetic_warn", "severity": "warn", "detail": "x"}]}\'\n')
+        result = self.save("routing", self.bumped())
+        self.assertEqual(result["revision"], 2)
 
     def test_missing_or_broken_workro_src_is_preflight_unavailable(self):
         broken = self.root / "broken-src"

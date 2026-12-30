@@ -112,7 +112,12 @@ _LANE_BASE_OPTIONAL = {
 LANE = {"any_of": [
     {"type": "dict",
      "keys": {**_LANE_BASE_KEYS,
-              "status": {"type": "str", "enum": {"live", "entry_present_unprobed"}},
+              "status": {"type": "str", "enum": {"live"}},
+              "entry": TEXT, "submit_point": TEXT, "reject_codes": REJECT_CODES, "probe": TEXT},
+     "optional": {**_LANE_BASE_OPTIONAL}},
+    {"type": "dict",
+     "keys": {**_LANE_BASE_KEYS,
+              "status": {"type": "str", "enum": {"entry_present_unprobed"}},
               "entry": TEXT, "submit_point": TEXT, "reject_codes": REJECT_CODES},
      "optional": {**_LANE_BASE_OPTIONAL, "probe": TEXT}},
     {"type": "dict",

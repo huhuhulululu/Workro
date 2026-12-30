@@ -621,6 +621,7 @@ a:hover { text-decoration: underline; }
     {"id": "claude_cloud", "label": "Claude 云端", "placements": ["claude_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
     {"id": "cursor_cloud", "label": "Cursor 云端", "placements": ["cursor_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
     {"id": "agy_cloud", "label": "AGY 云端", "placements": ["agy_cloud"], "inflight": 1, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "busy", "seats": [{"node": "node-smoke-2", "placement": "agy_cloud", "kind": "light", "age_s": 42}]},
+    {"id": "agy_native_cloud", "label": "AGY 原生云端", "placements": ["agy_native_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
     {"id": "remote-a", "label": "远端节点", "placements": ["remote-a"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
     {"id": "vm_free", "label": "免费虚拟机", "placements": ["vm_free"], "inflight": 0, "cap": 1, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "unmapped", "seats": []},
     {"id": "vm_pro", "label": "专业虚拟机", "placements": ["vm_pro"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []}
@@ -840,6 +841,7 @@ a:hover { text-decoration: underline; }
 
   const Core = window.AroBoardCore;
   const { byId, el, clearNode, createPill, createSafeExternalLink, fillSelect } = Core;
+  const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
   /* ========================================================================
      Module 2: Isolated State Containers
@@ -882,7 +884,7 @@ a:hover { text-decoration: underline; }
     draftRatings: [],
     draftDisabledModels: [],
     draftLaneStatus: {},
-    rebaseNotes: { routing: { conflicts: {}, missing: [] }, lanes: { conflicts: {}, missing: [] } },
+    rebaseNotes: { routing: { conflicts: {}, missing: [], dropped: [] }, lanes: { conflicts: {}, missing: [], dropped: [] } },
     catalogModels: [],
     catalogByModel: {},
     catalogUnavailable: false,
@@ -999,24 +1001,26 @@ a:hover { text-decoration: underline; }
   function renderPlanes(planes) {
     const container = byId('planes-grid');
     clearNode(container);
-    const list = Array.isArray(planes) ? planes : [];
+    const list = (Array.isArray(planes) ? planes : []).filter(isPlainObj);
     const toneMap = { idle: 'ok', busy: 'info', full: 'err', unknown: 'warn', unmapped: 'muted' };
     let totalInflight = 0;
     let totalCap = 0;
 
     for (const plane of list) {
-      const inflight = typeof plane.inflight === 'number' ? plane.inflight : 0;
-      const cap = typeof plane.cap === 'number' ? plane.cap : 0;
+      const inflight = typeof plane.inflight === 'number' && Number.isFinite(plane.inflight) ? plane.inflight : 0;
+      const cap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) ? plane.cap : 0;
+      const heavyInflight = typeof plane.heavy_inflight === 'number' && Number.isFinite(plane.heavy_inflight) ? plane.heavy_inflight : 0;
+      const heavyCap = typeof plane.heavy_cap === 'number' && Number.isFinite(plane.heavy_cap) ? plane.heavy_cap : 0;
       totalInflight += inflight;
       totalCap += cap;
 
-      const status = plane.status || 'unknown';
-      const pct = cap > 0 ? Math.min(100, Math.round((inflight / cap) * 100)) : 0;
+      const status = typeof plane.status === 'string' && plane.status ? plane.status : 'unknown';
+      const pct = cap > 0 ? Math.min(100, Math.max(0, Math.round((inflight / cap) * 100))) : 0;
       const fillClass = plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill');
       const meterFill = el('div', { className: fillClass });
       meterFill.style.width = `${pct}%`;
 
-      const seats = Array.isArray(plane.seats) ? plane.seats : [];
+      const seats = (Array.isArray(plane.seats) ? plane.seats : []).filter(isPlainObj);
       const seatsWrap = el('div', { className: 'seat-list' });
       if (seats.length === 0) {
         seatsWrap.appendChild(el('span', { className: 'section-meta', text: '无占座' }));
@@ -1034,7 +1038,7 @@ a:hover { text-decoration: underline; }
         el('div', { className: 'plane-meter', attrs: { 'aria-hidden': 'true' } }, meterFill),
         el('div', { className: 'plane-numbers' },
           el('span', { text: `总席位 ${inflight}/${cap}` }),
-          el('span', { text: `重型 ${plane.heavy_inflight || 0}/${plane.heavy_cap || 0}` })
+          el('span', { text: `重型 ${heavyInflight}/${heavyCap}` })
         ),
         seatsWrap
       ));
@@ -1045,7 +1049,7 @@ a:hover { text-decoration: underline; }
   function renderAnomalies(anomalies) {
     const container = byId('anomalies-list');
     clearNode(container);
-    const list = Array.isArray(anomalies) ? anomalies : [];
+    const list = (Array.isArray(anomalies) ? anomalies : []).filter(isPlainObj);
     byId('anomalies-meta').textContent = list.length > 0 ? `共 ${list.length} 条异常` : '无异常';
     if (list.length === 0) {
       container.appendChild(el('div', { className: 'empty-state', text: '当前无异常信号，各平面与队列运行平稳。' }));
@@ -1086,7 +1090,7 @@ a:hover { text-decoration: underline; }
   function renderNeedsYou(mainline) {
     const container = byId('needs-grid');
     clearNode(container);
-    const list = mainline && Array.isArray(mainline.needs_you) ? mainline.needs_you : [];
+    const list = (mainline && Array.isArray(mainline.needs_you) ? mainline.needs_you : []).filter(isPlainObj);
     byId('needs-meta').textContent = `${list.length} 项待确认`;
     if (list.length === 0) {
       container.appendChild(el('div', { className: 'empty-state', text: '暂无需要人工介入的事项。' }));
@@ -1109,7 +1113,7 @@ a:hover { text-decoration: underline; }
   }
 
   function renderMainlineFilters(mainline) {
-    const groups = mainline && Array.isArray(mainline.groups) ? mainline.groups : [];
+    const groups = (mainline && Array.isArray(mainline.groups) ? mainline.groups : []).filter(isPlainObj);
     const botOpts = [['all', `全部 Bot（${groups.length}）`], ...groups.map((g) => [g.bot || '', g.bot || ''])];
     if (!botOpts.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
     fillSelect(byId('filter-mainline-bot'), botOpts, snapState.mainlineFilter.bot);
@@ -1132,7 +1136,7 @@ a:hover { text-decoration: underline; }
   function renderMainlineGroups(mainline) {
     const container = byId('groups-grid');
     clearNode(container);
-    const groups = mainline && Array.isArray(mainline.groups) ? mainline.groups : [];
+    const groups = (mainline && Array.isArray(mainline.groups) ? mainline.groups : []).filter(isPlainObj);
     const failed = mainline && Array.isArray(mainline.bots_failed) ? mainline.bots_failed : [];
     const queried = mainline && typeof mainline.bots_queried === 'number' ? mainline.bots_queried : groups.length;
     byId('groups-meta').textContent = `已查 ${queried} 个 Bot${failed.length > 0 ? ` · 失败：${failed.join(', ')}` : ''}`;
@@ -1147,7 +1151,7 @@ a:hover { text-decoration: underline; }
       const bucketOrder = bucketFilter === 'all' ? ['in_progress', 'waiting', 'planned'] : [bucketFilter];
       const matchedItems = [];
       for (const bName of bucketOrder) {
-        for (const card of Array.isArray(group[bName]) ? group[bName] : []) {
+        for (const card of (Array.isArray(group[bName]) ? group[bName] : []).filter(isPlainObj)) {
           if (query && !`${card.id || ''} ${card.title || ''} ${card.repo || ''} ${group.bot || ''}`.toLowerCase().includes(query)) continue;
           matchedItems.push({ bucket: bName, item: card });
         }
@@ -1186,13 +1190,15 @@ a:hover { text-decoration: underline; }
   }
 
   function renderRoutingFilters(routing, planes) {
-    const allRuns = ((routing && routing.active_runs) || []).concat((routing && routing.recent_runs) || []);
+    const activeList = routing && Array.isArray(routing.active_runs) ? routing.active_runs : [];
+    const recentList = routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : [];
+    const allRuns = activeList.concat(recentList).filter(isPlainObj);
     const planeMap = {};
     const repoSet = new Set();
-    for (const plane of Array.isArray(planes) ? planes : []) if (plane && plane.id) planeMap[plane.id] = plane.label || plane.id;
+    for (const plane of (Array.isArray(planes) ? planes : []).filter(isPlainObj)) if (plane.id) planeMap[plane.id] = plane.label || plane.id;
     for (const run of allRuns) {
       if (run.repo) repoSet.add(run.repo);
-      for (const pl of Array.isArray(run.placements) ? run.placements : []) if (!planeMap[pl]) planeMap[pl] = pl;
+      for (const pl of Array.isArray(run.placements) ? run.placements : []) if (pl && !planeMap[pl]) planeMap[pl] = pl;
     }
 
     const planeOpts = [['all', '全部平面'], ...Object.entries(planeMap).map(([id, label]) => [id, `${label} (${id})`])];
@@ -1245,8 +1251,8 @@ a:hover { text-decoration: underline; }
     clearNode(recentGrid);
 
     const { scope } = snapState.routingFilter;
-    const activeRuns = routing && Array.isArray(routing.active_runs) ? routing.active_runs : [];
-    const recentRuns = routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : [];
+    const activeRuns = (routing && Array.isArray(routing.active_runs) ? routing.active_runs : []).filter(isPlainObj);
+    const recentRuns = (routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : []).filter(isPlainObj);
     const filteredActive = scope === 'recent' ? [] : activeRuns.filter(matchesRoutingFilter);
     const filteredRecent = scope === 'active' ? [] : recentRuns.filter(matchesRoutingFilter);
 
@@ -1262,21 +1268,29 @@ a:hover { text-decoration: underline; }
   }
 
   function renderSnapshotViews() {
-    const snap = snapState.snapshot || snapState.lastGoodSnapshot;
-    renderTopbar(snap);
-    renderBanners(snap);
-    if (!snap) return;
-    const summary = snap.summary || {};
-    byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
-    byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
-    renderPlanes(snap.planes);
-    renderAnomalies(snap.anomalies);
-    renderKpis(summary);
-    renderNeedsYou(snap.mainline);
-    renderMainlineFilters(snap.mainline);
-    renderMainlineGroups(snap.mainline);
-    renderRoutingFilters(snap.routing, snap.planes);
-    renderRoutingTab(snap.routing);
+    const snap = isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null);
+    try {
+      renderTopbar(snap);
+      renderBanners(snap);
+      if (!snap) return;
+      const summary = isPlainObj(snap.summary) ? snap.summary : {};
+      byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
+      byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
+      renderPlanes(snap.planes);
+      renderAnomalies(snap.anomalies);
+      renderKpis(summary);
+      renderNeedsYou(snap.mainline);
+      renderMainlineFilters(snap.mainline);
+      renderMainlineGroups(snap.mainline);
+      renderRoutingFilters(snap.routing, snap.planes);
+      renderRoutingTab(snap.routing);
+    } catch (err) {
+      snapState.offlineError = `渲染快照失败：${err && err.message ? err.message : '数据格式异常'}`;
+      try {
+        renderTopbar(snapState.lastGoodSnapshot);
+        renderBanners(snapState.lastGoodSnapshot);
+      } catch (_nested) { /* keep polling loop alive */ }
+    }
   }
 
   /* ========================================================================
@@ -1291,7 +1305,7 @@ a:hover { text-decoration: underline; }
   async function fetchSnapshot(forceRefresh) {
     if (snapState.demo) {
       const demoDoc = loadDemoSnapshot();
-      if (demoDoc) {
+      if (isPlainObj(demoDoc)) {
         snapState.snapshot = demoDoc;
         snapState.lastGoodSnapshot = demoDoc;
         snapState.offlineError = null;
@@ -1306,6 +1320,7 @@ a:hover { text-decoration: underline; }
       const res = await fetch(url, { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const doc = await res.json();
+      if (!isPlainObj(doc)) throw new Error('快照格式无效');
       snapState.snapshot = doc;
       snapState.lastGoodSnapshot = doc;
       snapState.offlineError = null;
@@ -1313,14 +1328,16 @@ a:hover { text-decoration: underline; }
       snapState.offlineError = `获取 /api/snapshot 失败：${err && err.message ? err.message : '网络错误'}`;
     } finally {
       snapState.inFlight = false;
-      renderSnapshotViews();
+      try { renderSnapshotViews(); } catch (_err) { /* keep polling loop alive */ }
     }
   }
 
   function startPolling() {
     stopPolling();
     if (snapState.demo || snapState.paused) return;
-    snapState.timerId = window.setInterval(() => { if (!snapState.paused) fetchSnapshot(false); }, Core.POLL_INTERVAL_MS);
+    snapState.timerId = window.setInterval(() => {
+      if (!snapState.paused) Promise.resolve().then(() => fetchSnapshot(false)).catch(() => {});
+    }, Core.POLL_INTERVAL_MS);
   }
 
   function stopPolling() {
@@ -1408,10 +1425,11 @@ a:hover { text-decoration: underline; }
       const freshRatings = Array.isArray(view.ratings) ? Core.deepClone(view.ratings) : [];
       const freshDisabled = Array.isArray(view.disabled_models) ? Core.deepClone(view.disabled_models) : [];
       const freshLanes = Array.isArray(view.lanes) ? Core.deepClone(view.lanes) : [];
+      const freshCoreDisabled = Array.isArray(view.core_disabled_models) ? view.core_disabled_models.slice() : [];
       // A target with a draft stays bound to the version and baseline it was drafted from.
       const routingNext = opts.resetRouting || (!opts.rebase && !hasChanges(computeRoutingDiff()))
         ? { ratings: Core.deepClone(freshRatings), disabled: Core.deepClone(freshDisabled), notes: opts.resetRouting ? emptyNotes() : plugState.rebaseNotes.routing }
-        : (opts.rebase ? rebaseRouting(freshRatings, freshDisabled) : null);
+        : (opts.rebase ? rebaseRouting(freshRatings, freshDisabled, freshCoreDisabled) : null);
       const lanesNext = opts.resetLanes || (!opts.rebase && !hasChanges(computeLanesDiff()))
         ? { draft: {}, notes: opts.resetLanes ? emptyNotes() : plugState.rebaseNotes.lanes }
         : (opts.rebase ? rebaseLanes(freshLanes) : null);
@@ -1436,7 +1454,7 @@ a:hover { text-decoration: underline; }
       plugState.efforts = Array.isArray(view.efforts) && view.efforts.length > 0 ? view.efforts.slice() : Core.EFFORT_OPTIONS.slice();
       plugState.workKindsEnum = Array.isArray(view.work_kinds_enum) ? view.work_kinds_enum.slice() : [];
       plugState.groups = view.groups && typeof view.groups === 'object' ? Core.deepClone(view.groups) : {};
-      plugState.coreDisabledModels = Array.isArray(view.core_disabled_models) ? view.core_disabled_models.slice() : [];
+      plugState.coreDisabledModels = freshCoreDisabled;
       plugState.agentPlacementBans = Array.isArray(view.agent_placement_bans) ? Core.deepClone(view.agent_placement_bans) : [];
       plugState.backups = {
         routing: view.backups && Array.isArray(view.backups.routing) ? view.backups.routing.slice() : [],
@@ -1512,11 +1530,12 @@ a:hover { text-decoration: underline; }
     const orig = findServerRating(draft.id);
     return Boolean(orig && RATING_FIELDS.some((f) => !sameRatingField(f, orig[f], draft[f])));
   };
-  const emptyNotes = () => ({ conflicts: {}, missing: [] });
+  const emptyNotes = () => ({ conflicts: {}, missing: [], dropped: [] });
   const hasChanges = (lines) => lines.some((line) => !line.note);
+  const isLaneLocked = (lane) => Boolean(!lane || lane.toggleable === false || lane.status === 'forbidden' || lane.status === 'entry_present_unprobed');
 
   // Conflict reload: take the new server state and carry over only the fields edited against the old baseline.
-  function rebaseRouting(freshRatings, freshDisabled) {
+  function rebaseRouting(freshRatings, freshDisabled, freshCoreDisabled) {
     const notes = emptyNotes();
     const baseById = new Map(plugState.serverRatings.map((r) => [r.id, r]));
     const draftById = new Map(plugState.draftRatings.map((r) => [r.id, r]));
@@ -1532,6 +1551,17 @@ a:hover { text-decoration: underline; }
       if (!base || !draft) return next;
       for (const field of RATING_FIELDS) {
         if (sameRatingField(field, base[field], draft[field])) continue;
+        if (field === 'effort' && isPlainObj(base.effort) && isPlainObj(draft.effort) && isPlainObj(srv.effort)) {
+          next.effort = Core.deepClone(srv.effort);
+          for (const tier of Core.RISK_TIERS) {
+            if (base.effort[tier] === draft.effort[tier]) continue;
+            next.effort[tier] = draft.effort[tier];
+            if (srv.effort[tier] !== base.effort[tier] && srv.effort[tier] !== draft.effort[tier]) {
+              notes.conflicts[`rating ${srv.id}.effort.${tier}`] = String(base.effort[tier] || '-');
+            }
+          }
+          continue;
+        }
         next[field] = Core.deepClone(draft[field]);
         if (!sameRatingField(field, srv[field], base[field]) && !sameRatingField(field, srv[field], draft[field])) {
           notes.conflicts[`rating ${srv.id}.${field}`] = showRatingField(field, base[field]);
@@ -1539,8 +1569,19 @@ a:hover { text-decoration: underline; }
       }
       return next;
     });
+    const coreList = Array.isArray(freshCoreDisabled) ? freshCoreDisabled : plugState.coreDisabledModels;
+    const coreSet = new Set(coreList.map((m) => String(m || '').toLowerCase()));
+    const isFreshCore = (name) => coreSet.has(String(name || '').toLowerCase());
     const added = plugState.draftDisabledModels.filter((d) => !isModelDisabledInList(plugState.serverDisabledModels, d.model));
-    const removed = plugState.serverDisabledModels.filter((d) => !isModelDisabledInList(plugState.draftDisabledModels, d.model));
+    const removed = [];
+    for (const d of plugState.serverDisabledModels) {
+      if (isModelDisabledInList(plugState.draftDisabledModels, d.model)) continue;
+      if (isFreshCore(d.model)) {
+        notes.dropped.push(`disabled_models ${d.model} 已在服务端核心锁定，草稿改动已放弃`);
+        continue;
+      }
+      removed.push(d);
+    }
     const disabled = Core.deepClone(freshDisabled).filter((d) => !isModelDisabledInList(removed, d.model));
     for (const d of added) if (!isModelDisabledInList(disabled, d.model)) disabled.push(Core.deepClone(d));
     return { ratings, disabled, notes };
@@ -1556,6 +1597,10 @@ a:hover { text-decoration: underline; }
       if (!base || status === base.status) continue;
       const srv = freshById.get(id);
       if (!srv) { notes.missing.push(`lane ${id}`); continue; }
+      if (isLaneLocked(srv)) {
+        notes.dropped.push(`lane ${id} 已在服务端锁定（${srv.toggle_block_reason || srv.status}），草稿改动已放弃`);
+        continue;
+      }
       if (srv.status === status) continue;
       draft[id] = status;
       if (srv.status !== base.status) notes.conflicts[`lane ${id}.status`] = String(base.status);
@@ -1569,7 +1614,11 @@ a:hover { text-decoration: underline; }
     return { text: `冲突 ${key}：原基线 ${baseText} · 服务端现值 ${serverText} · 草稿 ${draftText}`, conflict: true };
   }
 
-  const missingLines = (target) => plugState.rebaseNotes[target].missing.map((name) => ({ text: `${name} 已不在服务端，草稿改动不会提交`, note: true }));
+  const missingLines = (target) => {
+    const bucket = plugState.rebaseNotes[target];
+    return bucket.missing.map((name) => ({ text: `${name} 已不在服务端，草稿改动不会提交`, note: true }))
+      .concat((bucket.dropped || []).map((text) => ({ text, note: true })));
+  };
 
   function buildCleanRatingsPayload() {
     const draftById = new Map(plugState.draftRatings.map((r) => [r.id, r]));
@@ -1597,7 +1646,16 @@ a:hover { text-decoration: underline; }
       const orig = findServerRating(draft.id);
       if (!orig) continue;
       for (const field of RATING_FIELDS) {
-        if (!sameRatingField(field, orig[field], draft[field])) lines.push(diffLine('routing', `rating ${draft.id}.${field}`, showRatingField(field, orig[field]), showRatingField(field, draft[field])));
+        if (sameRatingField(field, orig[field], draft[field])) continue;
+        if (field === 'effort' && isPlainObj(orig.effort) && isPlainObj(draft.effort)) {
+          for (const tier of Core.RISK_TIERS) {
+            if (orig.effort[tier] !== draft.effort[tier]) {
+              lines.push(diffLine('routing', `rating ${draft.id}.effort.${tier}`, String(orig.effort[tier] || '-'), String(draft.effort[tier] || '-')));
+            }
+          }
+          continue;
+        }
+        lines.push(diffLine('routing', `rating ${draft.id}.${field}`, showRatingField(field, orig[field]), showRatingField(field, draft[field])));
       }
     }
     for (const row of plugState.draftDisabledModels) {
@@ -2066,7 +2124,7 @@ a:hover { text-decoration: underline; }
     snapState.theme = Core.applyTheme(snapState.theme, false);
     bindTabs();
     bindControls();
-    fetchSnapshot(false).then(() => startPolling());
+    fetchSnapshot(false).catch(() => {}).finally(() => startPolling());
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap);

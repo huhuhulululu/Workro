@@ -154,10 +154,11 @@ C_FROZEN_SECS="300"
 # 只收仓内有依据、且字样本身明确表示耗尽或被拒绝的（裸词 quota、rate limit 会被普通文本命中，不收；
 # Agy 自己的限额画面尚无真机样本，未收录；新样本到手再补）：
 #   限额：quota exceeded、429 too many requests —— scripts/grok-cli/mock-grok 的额度拒绝报错原文；
-#         limit_exceeded —— scripts/cloud/cursor-dispatch.sh 的 QUOTA_WORDS（错误码）。
+#         limit_exceeded —— scripts/cloud/cursor-dispatch.sh 的 QUOTA_WORDS（错误码）；
+#         limit of 15 running environments、delete a conversation —— Agy 15 个并发环境上限报错原文。
 #   致命：--remote-agent does not support —— ADR-041 坑一记录的 agy 1.5.12 / 1.5.16 报错原文。
 # 用竖线分隔，字样本身不得含竖线。
-C_LIMIT_PHRASES="quota exceeded|429 too many requests|limit_exceeded"
+C_LIMIT_PHRASES="quota exceeded|429 too many requests|limit_exceeded|limit of 15 running environments|delete a conversation"
 C_FATAL_PHRASES="--remote-agent does not support"
 # 代理提问文件（任务书约定：事实与任务书不符时写它后停下）。判完成之前查远端任务分支最新树里有没有它。
 C_ASK_FILE="CLOUD_ASK.md"

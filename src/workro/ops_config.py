@@ -539,7 +539,7 @@ ALLOWED_LIVE_BOARD_KEYS: FrozenSet[str] = frozenset({
     "allowed_host_suffixes", "cache_ttl_s", "collection_budget_s",
 })
 ALLOWED_REMOTE_BOT_KEYS: FrozenSet[str] = frozenset({"bot", "environment"})
-CANONICAL_PLANE_IDS = ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "remote-a", "vm_free", "vm_pro")
+CANONICAL_PLANE_IDS = ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud", "remote-a", "vm_free", "vm_pro")
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _MAX_LABEL_CHARS = 64
