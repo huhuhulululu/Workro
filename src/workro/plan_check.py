@@ -584,11 +584,13 @@ def prepare_dependency_batch(
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
-    Cycles, missing dependencies, and overlaps between tasks that are not ordered
-    by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
-    returns None so the flat loader can emit its usual per-file diagnostic. An
-    explicit checkout enables verify and symlink containment checks and the advisory
-    for unlisted companion tests, which never count for overlap.
+    Cycles, missing dependencies, unmergeable file/interface dependency bases
+    (when ``reject_unmergeable_bases`` is True, the default), and overlaps
+    between tasks that are not ordered by a transitive dependency raise
+    ``ValueError`` before launch. Unreadable JSON returns None so the flat
+    loader can emit its usual per-file diagnostic. An explicit checkout enables
+    verify and symlink containment checks and the advisory for unlisted
+    companion tests, which never count for overlap.
     A checkout callback defers operator configuration lookup until a dependency
     manifest has been parsed and its edges validated.
     """

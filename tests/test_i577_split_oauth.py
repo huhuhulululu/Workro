@@ -9,6 +9,7 @@ Synthetic fixtures only: no real hostnames, emails, keys, or personal paths.
 
 from __future__ import annotations
 
+import argparse
 import errno
 import io
 import json
@@ -25,7 +26,7 @@ from tests.cli_harness import write_synthetic_repo_policy
 import tests.test_oauth_codex_select as oauth_select_mod
 import tests.test_oauth_followup as oauth_followup_mod
 from tests.test_s9_intake_split import _git_env, _task
-from workro import dispatch, exec_local, intake_split, plan_check, route, split_worker
+from workro import cli, dispatch, entry, exec_local, intake_split, plan_check, route, split_worker
 from workro.exec_local import CommandResult, execute_local
 from workro.intake_split import SplitRefused
 from workro.ledger import Ledger
@@ -530,6 +531,116 @@ class TestDiamondBaseCheck(unittest.TestCase):
         # emit_task_specs still allows fan-out/fan-in diamonds for wave-by-wave `workro go` execution.
         emitted = plan_check.emit_task_specs({"tasks": self._diamond_tasks(edge_kind="interface")}, self.root / "go-wave-diamond")
         self.assertEqual([p.stem for p in emitted], ["a", "b", "c", "d"])
+
+    def test_production_batch_entry_points_reject_diamond_upfront_while_go_waves_accept(self) -> None:
+        cfg_dir = self.root / "prod-cfg"
+        cfg_dir.mkdir()
+        repo_dir = self.root / "prod-repo"
+        repo_dir.mkdir()
+        state_dir = self.root / "prod-state"
+        driver = self.root / "bin" / "workro-run"
+        driver.parent.mkdir(parents=True)
+        driver.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (self.root / "config").mkdir()
+        (self.root / "config" / "limits.json").write_text(json.dumps({"local_workers": [1, 2]}), encoding="utf-8")
+        (cfg_dir / "limits.json").write_text(json.dumps({"local_workers": [1, 2]}), encoding="utf-8")
+        (cfg_dir / "local-exec.json").write_text(
+            json.dumps({"repos": {"example/fixture": str(repo_dir)}}),
+            encoding="utf-8",
+        )
+        write_synthetic_repo_policy(cfg_dir, "example/fixture")
+
+        for kind in ("interface", "file"):
+            with self.subTest(diamond_kind=kind):
+                paths = self._write_specs(f"prod-diamond-{kind}", self._diamond_tasks(edge_kind=kind))
+                args = argparse.Namespace(
+                    task_spec=paths,
+                    repo="example/fixture",
+                    data_level="normal",
+                    config_dir=str(cfg_dir),
+                    state_dir=str(state_dir),
+                    risk="small",
+                    run_id=f"batch-{kind}",
+                    base_branch="main",
+                    base_sha=None,
+                    plan_file=None,
+                    poll_interval=0.01,
+                    timeout=10.0,
+                    implement_placement=None,
+                    no_rework=False,
+                    scope_check_off=True,
+                    retry_failed=False,
+                )
+                run_task = Mock(side_effect=AssertionError("must not launch worker"))
+                pool_factory = Mock(side_effect=AssertionError("must not create worker pool"))
+                run_json = Mock(side_effect=AssertionError("must not invoke run_json"))
+
+                # 1. Direct batch execution (`plan_check.run_task_specs`) rejects upfront with production defaults.
+                with self.assertRaises(GraphError) as ctx_run:
+                    plan_check.run_task_specs(
+                        args,
+                        ["--repo", "example/fixture", "--data-level", "normal"],
+                        ("normal", "local_only", "phi"),
+                        driver,
+                        run_task,
+                        pool_factory,
+                        run_json,
+                    )
+                self.assertEqual(ctx_run.exception.code, "unmergeable_dependency_base")
+                run_task.assert_not_called()
+                pool_factory.assert_not_called()
+                self.assertFalse(state_dir.exists())
+
+                # 2. Preflight entry point (`cli.run_task_specs_preflighted`) rejects upfront when Orca env is missing
+                #    (before raising preflight: orca_session_env_missing) AND when Orca env is present.
+                for orca_err in ("orca_session_env_missing (synthetic)", None):
+                    with self.subTest(orca_err=orca_err):
+                        with patch.object(cli, "orca_session_env_error", return_value=orca_err):
+                            with self.assertRaises(GraphError) as ctx_pre:
+                                cli.run_task_specs_preflighted(
+                                    args,
+                                    ["--repo", "example/fixture", "--data-level", "normal"],
+                                    ("normal", "local_only", "phi"),
+                                    driver,
+                                    run_task,
+                                    pool_factory,
+                                    run_json,
+                                    {"PATH": os.environ.get("PATH", "")},
+                                )
+                        self.assertEqual(ctx_pre.exception.code, "unmergeable_dependency_base")
+                        run_task.assert_not_called()
+                        pool_factory.assert_not_called()
+                        self.assertFalse(state_dir.exists())
+
+        # 3. Wave-by-wave `workro go` (`emit_task_specs` + per-wave `_write_wave_specs` with `strip_deps=True`)
+        #    continues to accept fanout-fanin diamonds wave by wave under production defaults.
+        plan_dir = self.root / "go-wave-plan"
+        emitted_paths = plan_check.emit_task_specs({"tasks": self._diamond_tasks(edge_kind="interface")}, plan_dir)
+        emitted_by_id = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in emitted_paths}
+        go_run_dir = self.root / "go-wave-run"
+        go_run_dir.mkdir()
+        seen: List[str] = []
+        for wave_idx, wave_ids in enumerate((["a"], ["b", "c"], ["d"]), 1):
+            wave_specs = [emitted_by_id[node] for node in wave_ids]
+            wave_paths = entry._write_wave_specs(
+                go_run_dir,
+                wave_specs,
+                "normal",
+                existing=seen,
+                strip_deps=(wave_idx > 1),
+                pinned=False,
+            )
+            seen.extend(wave_paths)
+            self.validate_wave.reset_mock()
+            dag = plan_check.prepare_dependency_batch(
+                wave_paths,
+                "example/fixture",
+                self.validate_wave,
+                route.parse_run_placement_constraint,
+            )
+            self.assertIsNotNone(dag)
+            self.assertEqual(sorted(dag[0].keys()), wave_ids)
+            self.validate_wave.assert_called_once()
 
 
 if __name__ == "__main__":
