@@ -17,7 +17,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "plan §6.3, §7"
+      "source": "docs/lanes.md"
     },
     {
       "id": "cursor-local",
@@ -31,7 +31,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "plan §6.3, §7"
+      "source": "docs/lanes.md"
     },
     {
       "id": "agy-local",
@@ -45,7 +45,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "plan §6.3, §7"
+      "source": "docs/lanes.md"
     },
     {
       "id": "claude-cloud",
@@ -59,7 +59,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "plan §7 (#513)"
+      "source": "docs/lanes.md"
     },
     {
       "id": "codex-remote",
@@ -73,7 +73,21 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "P-026"
+      "source": "docs/lanes.md"
+    },
+    {
+      "id": "codex-remote-oauth",
+      "agent": "codex",
+      "account_lane": "codex",
+      "placement": "remote-a",
+      "priority": 2,
+      "key": "oauth",
+      "status": "entry_present_unprobed",
+      "entry": "orca orchestration worker-start",
+      "submit_point": "orca_remote_worker_start_invoked",
+      "reject_codes": [17, "REJECTED_PREFLIGHT"],
+      "probe": "entry connectivity and remote oauth account mapping",
+      "source": "docs/lanes.md"
     },
     {
       "id": "agy-remote",
@@ -87,7 +101,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "W1-B1"
+      "source": "docs/lanes.md"
     },
     {
       "id": "grok-remote",
@@ -101,7 +115,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "P-026"
+      "source": "docs/lanes.md"
     },
     {
       "id": "agy-cloud",
@@ -115,7 +129,7 @@
       "submit_point": "dispatch accepted",
       "reject_codes": [17, "REJECTED_PREFLIGHT"],
       "probe": "entry connectivity and identity",
-      "source": "R:1051, plan §7"
+      "source": "docs/lanes.md"
     },
     {
       "id": "instabox-vm",
@@ -187,7 +201,7 @@
       "submit_point": null,
       "reject_codes": null,
       "probe": null,
-      "source": "P-010"
+      "source": "docs/lanes.md"
     }
   ]
 }

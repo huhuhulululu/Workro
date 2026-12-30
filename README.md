@@ -9,11 +9,14 @@
 - 任务路由：读任务描述、策略与当下读数，给出执行者、运行位置（本机、自有云端、VM）、回退链与审查者；派单只有一个入口。
 - 与 bot 的结合：各 bot 的派单都走同一入口；交接契约见 `docs/product-bot-contract.md`，合成样例见 `examples/product-bot-handover.example.json`。
 
-新读者入口：
-- [示例通道](docs/lanes.md)列出当前配置和启用条件。[主干部署](docs/deploy.md)说明如何安装可信门禁、按审阅 SHA 合并和验证零漂移。
-- [用 workro go 发起并跟进一次运行](docs/go.md)包含可复制的订单、查看进度的命令和按停止原因续跑的步骤。
-- [快速上手](docs/quickstart.md)：涵盖环境与目录边界、`WORKRO_CONFIG_DIR` 必填配置示例、`bin/workro-run` 参数、端到端各阶段说明及常用运行与续跑命令。
-- [运维排障指南](docs/operator-guide.md)：涵盖常见原因码与远端退出码排障、任务落不到非本机通道时的配置自检清单，以及系统钥匙串下的 `push_credential` 注意事项。
+新读者入口与文档索引：
+- [用 workro go 发起并跟进一次运行](docs/go.md)：可复制的订单格式、查看进度的命令、多块拆分与按停止原因续跑。
+- [快速上手](docs/quickstart.md)：环境与目录边界、`WORKRO_CONFIG_DIR` 必填配置示例（含 `verify_groups` 与在途上限）、`bin/workro-run` 参数、端到端阶段与常用命令。
+- [运维排障指南](docs/operator-guide.md)：原因码与退出码排障、出机自检、`agy_cloud`/`agy_native_cloud`/`codex_cloud`（含中性提交身份核验）/`cursor_cloud`/`remote-a` Codex OAuth 配置、次级主机 `workro doctor` 与自动合并边界。
+- [示例通道](docs/lanes.md)：当前通道配置样例、纯云端/远端 OAuth 启用条件与 [免密钥 VM 入口说明](docs/specs/keyless-vm-entry.md)、[grok-vm 操作者接入](docs/grok-vm.md)。
+- [批量任务](docs/run-batches.md)与[极端模式](docs/extreme-mode.md)：单进程 `--task-spec` 并行与依赖推进、跨平面铺开与共享账本。
+- [产品 bot 交接契约](docs/product-bot-contract.md)（合成样例见 `examples/product-bot-handover.example.json`）、[配额接力](docs/quota-relay.md)与[跨家族审查中途失效](docs/review-failover-faq.md)。
+- [模型能力公开目录](docs/model-info.md)、[主干部署](docs/deploy.md)（含次级主机 `workro doctor` 核验）、[安全说明](docs/SECURITY.md)、[发布前检查清单](docs/release-checklist.md)与[实时看板](scripts/live-board/README.md)。
 
 边界：仓内不放真实数据、账户邮箱、密钥；PHI 与产品仓 bot 的线上人设不进本仓。
 

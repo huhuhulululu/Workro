@@ -26,7 +26,7 @@
   },
   "external_procs": {
     "value": 12,
-    "source": "OPS-18"
+    "source": "ops"
   },
   "plane_caps": {
     "value": {
@@ -42,35 +42,33 @@
       2,
       3
     ],
-    "source": "R:1083–1084"
+    "source": "ops"
   },
   "vm_stagger_s": {
     "value": [
       30,
       60
     ],
-    "source": "R:1083–1084"
+    "source": "ops"
   },
   "vm_cooldown_s": {
     "value": 600,
-    "source": "R:1083–1084"
+    "source": "ops"
   },
   "vm_breaker_s": {
     "value": 3600,
-    "source": "R:1083–1084"
+    "source": "ops"
   },
   "pending_reviews": {
     "value": 3,
-    "source": "R:1100",
-    "trial_until": "2026-12-19"
+    "source": "ops"
   },
   "stack_depth": {
     "value": 1,
-    "source": "R:1100",
-    "trial_until": "2026-12-19"
+    "source": "ops"
   },
   "agy_claude_5h_percent": {
     "value": 30,
-    "source": "R:1128"
+    "source": "ops"
   }
 }
