@@ -519,12 +519,145 @@ class LeakScanTests(unittest.TestCase):
                 self.assertNotIn(marker, result.stderr)
                 self.assertNotIn(line, result.stderr)
 
+    def test_denylist_regex_with_optional_secret_named_group_keeps_full_match(self):
+        words = self.scratch / "words.txt"
+        words.write_text("re:(?P<secret>prefix)?needle\n", encoding="utf-8")
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        self.write("probe.txt", "needle\nprefixneedle\n")
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(
+            ["probe.txt:1:denylist:n***e", "probe.txt:2:denylist:p***e"],
+            result.stdout.splitlines(),
+        )
+        self.assertNotIn("needle", result.stdout + result.stderr)
+        self.assertNotIn("prefix", result.stdout + result.stderr)
+
     def test_url_and_slash_base64(self):
         token = base64.urlsafe_b64encode(bytes(range(24))).decode()
         self.write("probe", "https://hooks.example/services/T00000000/B00000000/" + token + "\n" + token[:16] + "/" + token[16:])
         result = self.scan()
         self.assertIn("probe:1:entropy-token:" + token[0] + "***" + token[-1], result.stdout)
         self.assertIn("probe:2:entropy-token:", result.stdout)
+
+    def test_deterministic_secret_rules_detect_low_entropy_and_mask_output(self):
+        # Construct all synthetic secrets via concatenation so this test file stays clean.
+        pem_begin = "-" * 5 + "BE" + "GIN "
+        pem_priv = "PRI" + "VATE " + "KE" + "Y"
+        pem_end = "-" * 5
+        hex40 = "3f9a1c7b" * 5
+        samples = [
+            ("secret-sk", "sk" + "-" + "3f9a1c7b" * 4),
+            ("secret-sk", "sk" + "-proj-" + "a1b2c3d4" * 4),
+            ("secret-akia", "AK" + "IA" + "Q7W2E9R4T6Y1U3I5"),
+            ("secret-github", "gh" + "p_" + "a1b2c3d4" * 4 + "e5f6"),
+            ("secret-github", "gh" + "o_" + "1a2b3c4d" * 4 + "5e6f"),
+            ("secret-github", "gh" + "s_" + "9f8e7d6c" * 4 + "5b4a"),
+            ("secret-github", "gh" + "u_" + "0a1b2c3d" * 4 + "4e5f"),
+            ("secret-github", "gh" + "r_" + "f0e1d2c3" * 4 + "b4a5"),
+            ("secret-github", "github_" + "pat_" + "11a2b3c4d5e6" + "_" + "f7g8h9i0j1k2l3m4"),
+            ("secret-private-key", pem_begin + pem_priv + pem_end),
+            ("secret-private-key", pem_begin + "RSA " + pem_priv + pem_end),
+            ("secret-private-key", pem_begin + "EC " + pem_priv + pem_end),
+            ("secret-private-key", pem_begin + "OPENSSH " + pem_priv + pem_end),
+            ("secret-private-key", pem_begin + "ENCRYPTED " + pem_priv + pem_end),
+            ("secret-private-key", pem_begin + "PGP " + pem_priv + " BLOCK" + pem_end),
+            ("secret-hex-pat", "GITHUB_" + "TOKEN" + "=" + hex40),
+            ("secret-hex-pat", "api_" + "token" + ' = "' + hex40 + '"'),
+            ("secret-hex-pat", '"access_' + 'token": "' + hex40 + '"'),
+            ("secret-hex-pat", "client_" + "secret" + " = '" + hex40 + "'"),
+            ("secret-hex-pat", "GITHUB_" + "PAT" + '="' + hex40 + '"'),
+            ("secret-hex-pat", "Authorization: " + "Bearer " + hex40),
+            ("secret-hex-pat", "Authorization: " + "token " + hex40),
+            ("secret-hex-pat", "api" + "Token" + ' = "' + hex40.upper() + '"'),
+        ]
+        for idx, (kind, line_text) in enumerate(samples):
+            with self.subTest(kind=kind, idx=idx):
+                self.write("probe.txt", "clean\n" + line_text + "\n")
+                result = self.scan()
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("probe.txt:2:" + kind + ":", result.stdout)
+                self.assertIn("***", result.stdout)
+                self.assertNotIn(hex40, result.stdout + result.stderr)
+                self.assertNotIn(hex40.upper(), result.stdout + result.stderr)
+                self.assertNotIn(line_text, result.stdout + result.stderr)
+
+    def test_deterministic_secret_rules_avoid_sha_and_benign_false_positives(self):
+        hex40 = "3f9a1c7b" * 5
+        hex64 = "445b43a342c87811" * 4
+        pem_begin = "-" * 5 + "BE" + "GIN "
+        pem_end = "-" * 5
+        benign_lines = [
+            hex40,
+            'base_sha = "' + hex40 + '"',
+            '"tip_sha": "' + hex40 + '"',
+            'commit = "' + hex40 + '"',
+            "git diff " + hex40 + ".." + ("a1b2c3d4" * 5),
+            'token_sha = "' + hex40 + '"',
+            'secret_digest = "' + hex40 + '"',
+            'sha256 = "' + hex64 + '"',
+            'GITHUB_' + 'TOKEN = "' + hex64 + '"',
+            '"vendor/scripts/agy-dispatch.sh": "' + hex64 + '"',
+            'TASK = "task-' + "3f9a1c7b" * 4 + '"',
+            'DISK = "disk-' + "3f9a1c7b" * 4 + '"',
+            'X' + 'AK' + 'IA' + 'Q7W2E9R4T6Y1U3I5',
+            'AK' + 'IA' + 'Q7W2E9R4T6Y1U3I',
+            'AK' + 'IA' + 'Q7W2E9R4T6Y1U3I5Z',
+            pem_begin + "PUBLIC KEY" + pem_end,
+            pem_begin + "CERTIFICATE" + pem_end,
+        ]
+        self.write("clean.txt", "\n".join(benign_lines) + "\n")
+        result = self.scan()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("", result.stdout)
+
+    def test_deterministic_secrets_never_exempted_in_synthetic_shapes(self):
+        sk_key = "sk" + "-" + "3f9a1c7b" * 4
+        self.write("tests/synthetic_shapes.py", sk_key + "\n")
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("tests/synthetic_shapes.py:1:secret-sk:", result.stdout)
+        self.assertNotIn(sk_key, result.stdout + result.stderr)
+
+    def test_allowlist_breadth_probe_rejects_overly_broad_regexes_and_keeps_narrow_rules(self):
+        self.write("app.py", "clean\n")
+        broad_expressions = (
+            "(?s).{2,}",
+            ".{2,}",
+            ".{10,}",
+            ".{32,}",
+            "[a-z0-9-]+",
+            "[a-z0-9_-]+",
+            "[A-Za-z0-9_-]+",
+            "[0-9a-f]{40}",
+            r"\S+",
+            "sk" + "-.*",
+            "sk" + "-[a-z0-9]+",
+            "AK" + "IA[0-9A-Z]{16}",
+            "gh" + "p_[A-Za-z0-9]+",
+            "github_" + "pat_[A-Za-z0-9_]+",
+            ".*@.*",
+            "/" + "Us" + "ers/.*",
+            "/" + "Us" + "ers/[^/]+",
+            r"10\..*",
+            r".*\.local",
+        )
+        for expression in broad_expressions:
+            with self.subTest(expression=expression):
+                self.write(".leakscan-allow", "app.py:" + expression + "\n")
+                result = self.scan()
+                self.assertEqual(2, result.returncode, f"expected rejection for {expression!r}")
+
+        # Narrow, concrete allowlist entries remain accepted.
+        narrow_rules = (
+            "app.py:git" + "@" + "github[.]com",
+            "app.py:person" + "@" + "examp[l]e[.]org",
+            "app.py:" + r"10\.20\.30\.40",
+            "app.py:" + r"demo-box\.local",
+        )
+        self.write(".leakscan-allow", "\n".join(narrow_rules) + "\n")
+        ok_result = self.scan()
+        self.assertEqual(0, ok_result.returncode, ok_result.stdout + ok_result.stderr)
 
 
 if __name__ == "__main__":

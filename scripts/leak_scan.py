@@ -30,6 +30,29 @@ _PRIVATE_IPV4 = re.compile(
     r")(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9.])"
 )
 
+_SK_PREFIX = "sk" + "-"
+_GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
+_GHPAT_PREFIX = "github_" + "pat_"
+_AKIA_PREFIX = "AK" + "IA"
+_PEM_BEGIN = "-" * 5 + "BE" + "GIN "
+_PRIVATE_KEY_WORDS = "PRI" + "VATE " + "KE" + "Y"
+_PEM_END = "-" * 5
+_HEX40_QUICK = re.compile(r"[0-9a-fA-F]{40}")
+_HEX_PAT_KEY = (
+    r"(?:(?<![A-Za-z0-9])(?i:"
+    r"api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|"
+    r"token|secret|pat|password|passwd|credentials?|authorization|auth|bearer"
+    r")|(?<=[a-z])(?:ApiKey|AccessKey|SecretKey|AuthKey|PrivateKey|Token|Secret|Pat|Password|Passwd|Credentials?))"
+)
+_HEX_PAT_PREFIX = (
+    r"(?:"
+    + _HEX_PAT_KEY
+    + r"""["']?\s*(?::=|==|[:=])\s*["']?(?:(?i:bearer|token)\s+)?"""
+    + r"|(?<![A-Za-z0-9])(?i:bearer)\s+"
+    + r"|(?<![A-Za-z0-9])--(?i:(?:[a-z0-9_-]{1,24}-)?(?:token|secret|pat|api-key|password))\s+[\"']?"
+    + r")"
+)
+
 SYNTHETIC_SHAPES_PATH = "tests/synthetic_shapes.py"
 SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset({
     "email",
@@ -45,10 +68,54 @@ PATTERNS = {
     "private-host": re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"),
     "home-path": re.compile(r"/(?:Users|home)/[^/\s\x00\"'<>]+/?"),
     "private-ip": _PRIVATE_IPV4,
+    "secret-sk": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{12,}"),
+    "secret-akia": re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    "secret-github": re.compile(
+        r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{16,}"
+        r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{16,}"
+    ),
+    "secret-private-key": re.compile(
+        _PEM_BEGIN + r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)* ){0,6}" + _PRIVATE_KEY_WORDS + r"(?: [A-Z0-9]+){0,3}" + _PEM_END
+    ),
+    "secret-hex-pat": re.compile(
+        _HEX_PAT_PREFIX + r"(?<![A-Za-z0-9])(?P<secret>[0-9a-fA-F]{40})(?![A-Za-z0-9])"
+    ),
     "slash-token": re.compile(r"[A-Za-z0-9_+/-]+={0,2}"),
     "entropy-token": re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]+={0,2}"),
 }
 ENTROPY_THRESHOLD = 4.0
+
+_ALLOWLIST_BREADTH_PROBES = (
+    "",
+    "x",
+    "zz",
+    "0123456789",
+    "generic-non-allowlisted-" + "probe-0123456789",
+    "Generic_Probe_Token_" + "0123456789_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "probe\nmultiline",
+    "generic-probe-" + "a1b2c3d4" * 15,
+    "leakscan-probe-7x9q" + "@" + "probe-domain-7x9q.invalid",
+    "/" + "Us" + "ers/" + "leakscan-probe-7x9q",
+    "/" + "Us" + "ers/" + "leakscan-probe-7x9q/",
+    "/" + "ho" + "me/" + "leakscan-probe-7x9q",
+    "/" + "ho" + "me/" + "leakscan-probe-7x9q/",
+    ".".join(("10", "254", "253", "252")),
+    ".".join(("172", "16", "254", "253")),
+    ".".join(("192", "168", "254", "253")) + ":65432",
+    "leakscan-probe-7x9q." + "lo" + "cal",
+    "leakscan-probe-7x9q." + _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
+    _SK_PREFIX + "9f8e7d6c" * 4,
+    _SK_PREFIX + "proj-" + "Zx9Qp4Lm" * 4,
+    _AKIA_PREFIX + "Z9X8C7V6" + "B5N4M3K2",
+    "gh" + "p_" + "9z8y7x6w" * 4 + "5v4u",
+    "gh" + "o_" + "8y7x6w5v" * 4 + "4u3t",
+    "gh" + "s_" + "7x6w5v4u" * 4 + "3t2s",
+    "gh" + "u_" + "6w5v4u3t" * 4 + "2s1r",
+    _GHPAT_PREFIX + "11a2b3c4d5e6" + "_" + "k2l3m4n5o6p7q8r9",
+    _PEM_BEGIN + "RSA " + _PRIVATE_KEY_WORDS + _PEM_END,
+    "9f8e7d6c5b4a39281706" + "a1b2c3d4e5f60718293a",
+    "Z9x8C7v6B5n4M3k2" + "/" + "J1h0G9f8D7s6A5p4==",
+)
 
 
 def high_entropy(value):
@@ -83,7 +150,7 @@ def load_allowlist(root, *, read_blob=None):
             pattern = re.compile(expression)
         except re.error:
             raise ValueError("invalid allowlist regex at line {}".format(number)) from None
-        if pattern.fullmatch("") or all(pattern.fullmatch(probe) for probe in ("x", "q" + "@example.org", "/" + "Users/q")):
+        if any(pattern.fullmatch(probe) for probe in _ALLOWLIST_BREADTH_PROBES):
             raise ValueError("allowlist regex is too broad")
         rules.setdefault(name, []).append(pattern)
     return rules
@@ -135,7 +202,12 @@ def scan(root, paths, allowed, words, *, read_blob=None):
             text = data.decode(encoding, errors="replace")
             for number, line in enumerate(text.splitlines(), 1):
                 for kind, pattern in file_patterns:
-                    values = [match.group() for match in pattern.finditer(line)]
+                    if kind == "secret-hex-pat" and not _HEX40_QUICK.search(line):
+                        continue
+                    values = [
+                        match.group("secret") if kind == "secret-hex-pat" else match.group()
+                        for match in pattern.finditer(line)
+                    ]
                     if kind == "tailnet-suffix":
                         values.extend(_concatenated_tailnet_suffixes(line))
                     for value in values:
