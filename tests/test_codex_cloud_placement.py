@@ -1193,6 +1193,310 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha))
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_rec), 0)
 
+    def test_phase3_already_settled_concurrently_does_not_duplicate_rows(self) -> None:
+        # 1. Writer attempt concurrently settled via collect_remote during Phase 2:
+        # Phase 3 must NOT append duplicate receipt / worker_release / release rows.
+        expected_branch = f"workro/{remote_dispatch._cloud_task('t-conc-settle', 1)}"
+        rec = self._record(task_id="t-conc-settle", node_id="n-conc-settle")
+        expected_did = remote_dispatch._codex_cloud_dispatch_id(rec, None)
+        ledger = Ledger(str(self.root / "state-phase3-concurrent-writer"))
+        pushed_box: list[str] = []
+
+        def fake_writer_concurrent_collect(argv, *, cwd=None, env=None, timeout=None):
+            pushed_sha = self._push_commit_on_branch(expected_branch, "print('settled during phase 2')\n")
+            pushed_box.append(pushed_sha)
+            sub_rec = self._record(task_id="t-conc-settle", node_id="n-conc-settle", branch=expected_branch)
+            ex_sub = exec_local._result_from_dispatch(
+                sub_rec, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=expected_did,
+            )
+            col = remote_dispatch.collect_remote(
+                ex_sub, ledger=ledger, placement="codex_cloud", config_dir=self.config_dir, now=1700000705.0,
+            )
+            self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha))
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_conc_settle_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": f"Pushed {pushed_sha}"}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        res = remote_dispatch.execute_remote(
+            rec,
+            placement="codex_cloud",
+            ledger=ledger,
+            handover={"node": "n-conc-settle", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_writer_concurrent_collect,
+            now=1700000700.0,
+        )
+        self.assertEqual((res.status, res.submitted, res.exit_code, res.dispatch_id), ("completed", True, 0, expected_did), res)
+        self.assertEqual(res.receipt, {"commit": pushed_box[0], "branch": expected_branch})
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger), 0)
+        events = ledger.read_events()
+        self.assertEqual(len([ev for ev in events if ev["type"] == "submit"]), 1)
+        self.assertEqual(len([ev for ev in events if ev["type"] == "receipt"]), 1)
+        self.assertEqual(len([ev for ev in events if ev["type"] == "worker_release"]), 1)
+        self.assertEqual(len([ev for ev in events if ev["type"] == "release"]), 0)
+
+        # 2. Reviewer attempt concurrently settled during Phase 2:
+        # Phase 3 must NOT call _commit_recorded_verdict or append duplicate terminal rows.
+        writer_branch = "workro/t-writer-conc-rev"
+        writer_tip = self._push_commit_on_branch(writer_branch, "print('writer for conc rev')\n", msg="Writer conc rev")
+        digest, _, diff_err = accept.compute_diff_sha256(self.pusher, self.base_sha, writer_tip)
+        self.assertIsNone(diff_err)
+        ledger_rev = Ledger(str(self.root / "state-phase3-concurrent-review"))
+        w_ev = dict(
+            node="writer",
+            graph="writer",
+            feature="writer",
+            node_type="implement",
+            attempt=1,
+            fence=1,
+            placement="claude_cloud",
+            sample_ref="ctx_writer_conc_rev",
+            repo=self.REPO,
+            sha=self.base_sha,
+            branch=writer_branch,
+            agent="claude",
+            model="claude-sonnet-4-6",
+            effort="high",
+            account="acct-a1",
+            family="anthropic",
+            timestamp=1700000710.0,
+        )
+        ledger_rev.append_many([
+            dict(w_ev, type="submit", state="submitted", status="submitted"),
+            dict(w_ev, type="receipt", state="completed", status="completed", exit_code=0, commit=writer_tip),
+            {"type": "graph_accepted", "node": "rev-conc-settle", "writer_node_id": "writer"},
+        ])
+        rev_rec = self._record(
+            node_id="rev-conc-settle",
+            task_id="t-rev-conc-settle",
+            node_type="review",
+            owned_files=(),
+            spec_text="Review carefully.",
+        )
+        rev_did = remote_dispatch._codex_cloud_dispatch_id(rev_rec, None)
+        verdict_doc = {
+            "repo": self.REPO,
+            "base": self.base_sha,
+            "tip": writer_tip,
+            "diff_sha256": digest,
+            "verdict": "approve",
+        }
+
+        def fake_review_concurrent_collect(argv, *, cwd=None, env=None, timeout=None):
+            sub_rev = self._record(
+                node_id="rev-conc-settle",
+                task_id="t-rev-conc-settle",
+                node_type="review",
+                owned_files=(),
+                branch=writer_branch,
+            )
+            ex_rev = exec_local._result_from_dispatch(
+                sub_rev, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=rev_did,
+            )
+            col = remote_dispatch.collect_remote(
+                ex_rev, ledger=ledger_rev, placement="codex_cloud", config_dir=self.config_dir, now=1700000715.0,
+            )
+            self.assertEqual((col.outcome, col.reason), ("failed", "codex_cloud_review_collect_unrecoverable"))
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_conc_rev_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": json.dumps(verdict_doc)}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        with patch.object(remote_dispatch, "_commit_recorded_verdict", side_effect=AssertionError("must not commit verdict after concurrent settlement")):
+            res_rev = remote_dispatch.execute_remote(
+                rev_rec,
+                placement="codex_cloud",
+                ledger=ledger_rev,
+                handover={"node": "rev-conc-settle", "data_level": "normal"},
+                config_dir=self.config_dir,
+                runner=fake_review_concurrent_collect,
+                now=1700000712.0,
+            )
+        self.assertEqual(
+            (res_rev.status, res_rev.submitted, res_rev.reason, res_rev.dispatch_id),
+            ("failed", True, "codex_cloud_review_collect_unrecoverable", rev_did),
+            res_rev,
+        )
+        rev_events = [ev for ev in ledger_rev.read_events() if ev.get("node") == "rev-conc-settle"]
+        self.assertEqual(len([ev for ev in rev_events if ev["type"] == "submit"]), 1)
+        self.assertEqual(len([ev for ev in rev_events if ev["type"] == "receipt"]), 1)
+        self.assertEqual(len([ev for ev in rev_events if ev["type"] == "worker_release"]), 1)
+        self.assertEqual(len([ev for ev in rev_events if ev["type"] == "release"]), 1)
+
+        # 3. Worker-release-only concurrent settlement returns failed + already_settled without appending rows.
+        wr_branch = f"workro/{remote_dispatch._cloud_task('t-conc-wr', 1)}"
+        wr_rec = self._record(task_id="t-conc-wr", node_id="n-conc-wr")
+        wr_did = remote_dispatch._codex_cloud_dispatch_id(wr_rec, None)
+        ledger_wr = Ledger(str(self.root / "state-phase3-concurrent-wr-only"))
+
+        def fake_wr_only(argv, *, cwd=None, env=None, timeout=None):
+            with ledger_wr.exclusive_lock():
+                ledger_wr.append(remote_dispatch._worker_release_row(
+                    wr_rec, "codex_cloud", 1700000725.0, sample_ref=wr_did, reason="operator_override", status="operator_override",
+                ))
+            self._push_commit_on_branch(wr_branch, "print('late push after override')\n")
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_wr_only"},
+                {"type": "turn.started"},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        res_wr = remote_dispatch.execute_remote(
+            wr_rec,
+            placement="codex_cloud",
+            ledger=ledger_wr,
+            handover={"node": "n-conc-wr", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_wr_only,
+            now=1700000720.0,
+        )
+        self.assertEqual((res_wr.status, res_wr.submitted, res_wr.reason), ("failed", True, "already_settled"), res_wr)
+        wr_events = ledger_wr.read_events()
+        self.assertEqual(len([ev for ev in wr_events if ev["type"] == "submit"]), 1)
+        self.assertEqual(len([ev for ev in wr_events if ev["type"] == "receipt"]), 0)
+        self.assertEqual(len([ev for ev in wr_events if ev["type"] == "worker_release"]), 1)
+        self.assertEqual(len([ev for ev in wr_events if ev["type"] == "release"]), 0)
+
+    def test_reviewer_preflight_git_ls_remote_runs_outside_ledger_lock(self) -> None:
+        writer_branch = "workro/t-writer-preflight-lock"
+        writer_tip = self._push_commit_on_branch(writer_branch, "print('preflight unlocked')\n", msg="Writer preflight")
+        digest, _, diff_err = accept.compute_diff_sha256(self.pusher, self.base_sha, writer_tip)
+        self.assertIsNone(diff_err)
+
+        state_dir = str(self.root / "state-rev-preflight-lock")
+        ledger = Ledger(state_dir)
+        w_ev = dict(
+            node="writer",
+            graph="writer",
+            feature="writer",
+            node_type="implement",
+            attempt=1,
+            fence=1,
+            placement="claude_cloud",
+            sample_ref="ctx_writer_preflight_lock",
+            repo=self.REPO,
+            sha=self.base_sha,
+            branch=writer_branch,
+            agent="claude",
+            model="claude-sonnet-4-6",
+            effort="high",
+            account="acct-a1",
+            family="anthropic",
+            timestamp=1700000800.0,
+        )
+        ledger.append_many([
+            dict(w_ev, type="submit", state="submitted", status="submitted"),
+            dict(w_ev, type="receipt", state="completed", status="completed", exit_code=0, commit=writer_tip),
+            {"type": "graph_accepted", "node": "rev-preflight", "writer_node_id": "writer"},
+        ])
+
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        probe_code = (
+            "import json, sys, time\n"
+            "from workro.ledger import Ledger\n"
+            "led = Ledger(sys.argv[1])\n"
+            "t0 = time.monotonic()\n"
+            "with led.exclusive_lock():\n"
+            "    elapsed = time.monotonic() - t0\n"
+            "    events = led.read_events()\n"
+            "rev_submits = [ev for ev in events if ev.get('node') == 'rev-preflight' and ev.get('type') == 'submit']\n"
+            "print(json.dumps({'elapsed': elapsed, 'rev_submits': len(rev_submits)}))\n"
+        )
+        probe_env = dict(os.environ, PYTHONPATH=src_dir)
+        preflight_ls_remote_probes: list[dict] = []
+
+        def probing_git_runner(argv, *, cwd=None, env=None, timeout=None):
+            if "ls-remote" in argv and f"refs/heads/{writer_branch}" in argv and not preflight_ls_remote_probes:
+                probe = subprocess.run(
+                    [sys.executable, "-c", probe_code, state_dir],
+                    env=probe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=True,
+                )
+                preflight_ls_remote_probes.append(json.loads(probe.stdout))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        verdict_doc = {
+            "repo": self.REPO,
+            "base": self.base_sha,
+            "tip": writer_tip,
+            "diff_sha256": digest,
+            "verdict": "approve",
+        }
+
+        def fake_review_ok(argv, *, cwd=None, env=None, timeout=None):
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_preflight_ok"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": json.dumps(verdict_doc)}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        res = remote_dispatch.execute_remote(
+            self._record(node_id="rev-preflight", task_id="t-rev-preflight", node_type="review", owned_files=(), spec_text="Review diff."),
+            placement="codex_cloud",
+            ledger=ledger,
+            handover={"node": "rev-preflight", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_review_ok,
+            git_runner=probing_git_runner,
+            now=1700000810.0,
+        )
+        self.assertEqual((res.status, res.submitted, res.exit_code), ("completed", True, 0), res)
+        self.assertEqual(len(preflight_ls_remote_probes), 1)
+        self.assertLess(preflight_ls_remote_probes[0]["elapsed"], 1.0, preflight_ls_remote_probes[0])
+        self.assertEqual(preflight_ls_remote_probes[0]["rev_submits"], 0, preflight_ls_remote_probes[0])
+
+        # Also verify that if the bound writer tip changes concurrently during unlocked preflight,
+        # Phase 1's locked re-check rejects cleanly with review_tip_mismatch before spawning codex.
+        writer_branch_v2 = "workro/t-writer-preflight-lock-v2"
+        newer_tip = self._push_commit_on_branch(writer_branch_v2, "print('newer writer tip')\n", msg="Newer writer tip")
+        state_dir_race = str(self.root / "state-rev-preflight-race")
+        ledger_race = Ledger(state_dir_race)
+        ledger_race.append_many([
+            dict(w_ev, type="submit", state="submitted", status="submitted"),
+            dict(w_ev, type="receipt", state="completed", status="completed", exit_code=0, commit=writer_tip),
+            {"type": "graph_accepted", "node": "rev-preflight-race", "writer_node_id": "writer"},
+        ])
+        mutated = [False]
+
+        def racing_git_runner(argv, *, cwd=None, env=None, timeout=None):
+            res_git = exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            if "ls-remote" in argv and f"refs/heads/{writer_branch}" in argv and not mutated[0]:
+                mutated[0] = True
+                with ledger_race.exclusive_lock():
+                    ledger_race.append_many([
+                        dict(w_ev, attempt=2, fence=2, branch=writer_branch_v2, sample_ref="ctx_writer_preflight_2", type="submit", state="submitted", status="submitted"),
+                        dict(w_ev, attempt=2, fence=2, branch=writer_branch_v2, sample_ref="ctx_writer_preflight_2", type="receipt", state="completed", status="completed", exit_code=0, commit=newer_tip),
+                    ])
+            return res_git
+
+        never_run = Mock(side_effect=AssertionError("must not invoke codex after writer tip changed"))
+        res_race = remote_dispatch.execute_remote(
+            self._record(node_id="rev-preflight-race", task_id="t-rev-preflight-race", node_type="review", owned_files=(), spec_text="Review diff."),
+            placement="codex_cloud",
+            ledger=ledger_race,
+            handover={"node": "rev-preflight-race", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=never_run,
+            git_runner=racing_git_runner,
+            now=1700000820.0,
+        )
+        self.assertEqual((res_race.status, res_race.submitted, res_race.reason), ("before_submit_point", False, "review_tip_mismatch"), res_race)
+        never_run.assert_not_called()
+        self.assertEqual([ev for ev in ledger_race.read_events() if ev.get("node") == "rev-preflight-race" and ev.get("type") == "submit"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

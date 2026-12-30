@@ -3171,6 +3171,90 @@ def _codex_cloud_implement_instructions(expected_branch: str, base: str) -> str:
     ))
 
 
+def _codex_cloud_settled_outcome(
+    events: Sequence[Mapping[str, Any]],
+    sub: exec_local.DispatchRecord,
+    dispatch_id: str,
+) -> Optional[Tuple[str, Optional[str], Optional[int], Optional[Dict[str, Any]], Optional[bool]]]:
+    """Return `(status, reason, exit_code, receipt, submitted)` if this attempt is already settled."""
+    sub_idx = next(
+        (
+            i
+            for i in range(len(events) - 1, -1, -1)
+            if isinstance(events[i], Mapping)
+            and events[i].get("type") == "submit"
+            and (
+                events[i].get("node"),
+                events[i].get("attempt"),
+                events[i].get("sample_ref"),
+            ) == (sub.node_id, sub.attempt_id, dispatch_id)
+            and (sub.fence is None or events[i].get("fence") == sub.fence)
+        ),
+        None,
+    )
+    after = [
+        ev
+        for ev in (events[sub_idx + 1 :] if sub_idx is not None else events)
+        if isinstance(ev, Mapping) and ev.get("node") == sub.node_id
+    ]
+
+    def _matches(ev: Mapping[str, Any]) -> bool:
+        ev_ref = ev.get("sample_ref")
+        if ev_ref is not None and ev_ref != dispatch_id:
+            return False
+        if ev_ref == dispatch_id:
+            return (
+                ev.get("attempt") in (None, sub.attempt_id)
+                and (sub.fence is None or ev.get("fence") in (None, sub.fence))
+            )
+        return (
+            ev.get("attempt") == sub.attempt_id
+            and (sub.fence is None or ev.get("fence") == sub.fence)
+        )
+
+    for ev in reversed(after):
+        if ev.get("type") == "receipt" and ev.get("status") in ("completed", "failed") and _matches(ev):
+            status = str(ev["status"])
+            raw_reason = ev.get("reason")
+            reason = (
+                raw_reason
+                if isinstance(raw_reason, str) and raw_reason
+                else (None if status == "completed" else "already_settled")
+            )
+            raw_rc = ev.get("exit_code")
+            exit_code = (
+                raw_rc
+                if isinstance(raw_rc, int) and not isinstance(raw_rc, bool)
+                else (0 if status == "completed" else 1)
+            )
+            receipt_info: Optional[Dict[str, Any]] = None
+            if status == "completed":
+                rec_dict = {
+                    k: ev[k]
+                    for k in ("commit", "branch", "report_path")
+                    if isinstance(ev.get(k), str) and ev.get(k)
+                }
+                receipt_info = rec_dict or None
+            return status, reason, exit_code, receipt_info, True
+
+    for ev in reversed(after):
+        if ev.get("type") == "worker_release" and ev.get("status") != "release_failed" and _matches(ev):
+            return "failed", "already_settled", 1, None, True
+
+    for ev in reversed(after):
+        if (
+            ev.get("type") == "unknown_submitted"
+            and (sub.fence is None or ev.get("fence") == sub.fence)
+            and ev.get("attempt") in (None, sub.attempt_id)
+            and ev.get("sample_ref") in (None, dispatch_id)
+        ):
+            raw_reason = ev.get("reason")
+            reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "unknown_submitted"
+            return "unknown_submitted", reason, None, None, None
+
+    return None
+
+
 def _execute_codex_cloud(
     dispatch: exec_local.DispatchRecord,
     *,
@@ -3202,122 +3286,160 @@ def _execute_codex_cloud(
         if purpose is not None
         else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
     )
-    with ledger.exclusive_lock():
-        cfg, cfg_err = exec_local_config.load_codex_cloud_config(
+
+    # Preflight config, policy, worktree origin, base/rules, and reviewer remote revision/diff
+    # OUTSIDE ledger.exclusive_lock() so zero external git/network subprocesses run under the lock.
+    cfg, cfg_err = exec_local_config.load_codex_cloud_config(
+        config_dir=config_dir,
+        lane=dispatch.lane,
+        repo=dispatch.target_repo_key,
+        check_exec=(runner is None),
+        check_dirs=True,
+        require_worktree=True,
+    )
+    eff_timeout = (cfg.wait_timeout_s if cfg else DEFAULT_COLLECT_TIMEOUT_S) if timeout_s is None else timeout_s
+    if not _valid_wait_timeout(eff_timeout):
+        return _done(dispatch, "rejected", "invalid_timeout")
+    init_block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+    try:
+        init_events = [] if init_block == "ledger_unreadable" else ledger.read_events()
+    except (_ledger.LedgerError, OSError):
+        init_block, init_events = "ledger_unreadable", []
+    eff_base = (
+        (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None)
+        or (cfg.base if cfg else None)
+        or dispatch.base_sha
+    )
+    pol_err, _ = _codex_cloud_policy_error(dispatch, handover, node, config_dir)
+    init_pre_err = (
+        pol_err
+        or _gate_prefix(exec_local.DEFAULT_EXEC_TIMEOUT_S, placement, init_block, handover, node, init_events, dispatch.node_id)
+        or ((cfg_err or "invalid_codex_cloud_config") if (cfg_err or not cfg) else None)
+        or _gate_files(dispatch, eff_base, eff_purpose)
+        or init_block
+    )
+    if init_pre_err:
+        return _done(dispatch, "rejected", init_pre_err, slot_kept=(init_pre_err == init_block and init_block != "ledger_unreadable"))
+    assert cfg is not None and cfg.worktree is not None
+    codex_home, home_err = resolve_codex_cloud_home(cfg, dispatch)
+    if home_err or not codex_home:
+        return _done(dispatch, "rejected", home_err or "missing_codex_home")
+    origin_err = _verify_codex_cloud_worktree_origin(
+        cfg.worktree,
+        dispatch.target_repo_key,
+        config_dir=config_dir,
+        git_runner=git_runner,
+        timeout_s=float(eff_timeout),
+    )
+    if origin_err:
+        return _done(dispatch, "rejected", origin_err)
+
+    mono = monotonic or time.monotonic
+    submit_deadline = mono() + float(eff_timeout)
+    dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(
+        dispatch,
+        init_events,
+        eff_base,
+        ledger=ledger,
+        config_dir=config_dir,
+        git_runner=git_runner,
+        eff_timeout=float(eff_timeout),
+        submit_deadline=submit_deadline,
+        mono=mono,
+        timeout_reason="codex_cloud_timeout",
+    )
+    if rules_fail:
+        return _done(dispatch, "rejected", rules_fail)
+    dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
+
+    is_review = dispatch.node_type == "review"
+    review_tip: Optional[str] = None
+    review_writer_branch: Optional[str] = None
+    review_diff_sha256: Optional[str] = None
+    if is_review:
+        writer, w_receipt = exec_local._bound_writer_completed_pair(init_events, ledger.state_dir, dispatch.node_id)
+        review_tip = accept._normalize_git_sha(w_receipt.get("commit")) if w_receipt else None
+        review_writer_branch, br_err = _resolve_writer_target_branch(writer, w_receipt)
+        if br_err == "writer_branch_mismatch":
+            return _done(dispatch, "before_submit_point", "writer_branch_mismatch")
+        if review_tip is None or not writer or writer.get("repo") != dispatch.target_repo_key or br_err or not review_writer_branch:
+            return _done(dispatch, "before_submit_point", "missing_remote_writer_revision")
+        if dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_tip:
+            return _done(dispatch, "before_submit_point", "review_tip_mismatch")
+        remote_tip, ref_err = _ls_remote_commit(
+            dispatch.target_repo_key,
+            review_writer_branch,
             config_dir=config_dir,
-            lane=dispatch.lane,
-            repo=dispatch.target_repo_key,
-            check_exec=(runner is None),
-            check_dirs=True,
-            require_worktree=True,
+            git_runner=git_runner,
         )
-        eff_timeout = (cfg.wait_timeout_s if cfg else DEFAULT_COLLECT_TIMEOUT_S) if timeout_s is None else timeout_s
-        if not _valid_wait_timeout(eff_timeout):
-            return _done(dispatch, "rejected", "invalid_timeout")
+        if ref_err in ("deadline_exceeded", "ls_remote_failed", "ls_remote_malformed"):
+            return _done(dispatch, "before_submit_point", ref_err)
+        if ref_err or remote_tip != review_tip:
+            return _done(dispatch, "before_submit_point", "remote_writer_revision_unavailable")
+        review_diff_sha256, diff_err = _compute_remote_review_diff_sha256(
+            dispatch.target_repo_key,
+            review_writer_branch,
+            eff_base,
+            review_tip,
+            state_dir=ledger.state_dir,
+            config_dir=config_dir,
+            git_runner=git_runner,
+            expected_diff_sha256=dispatch.diff_sha256,
+            deadline=submit_deadline,
+            monotonic=mono,
+        )
+        if diff_err or not review_diff_sha256:
+            return _done(dispatch, "before_submit_point", diff_err or "review_diff_compute_failed")
+        clean_spec = _agy_review_spec_text(
+            dispatch.spec_text,
+            local_verdict_paths=_agy_local_verdict_paths(ledger.state_dir, dispatch),
+            state_dir=ledger.state_dir,
+        )
+        dispatch = dataclasses.replace(
+            dispatch,
+            tip_sha=review_tip,
+            branch=review_writer_branch,
+            diff_sha256=review_diff_sha256,
+            spec_text=clean_spec,
+        )
+        expected_branch = review_writer_branch
+    else:
+        task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
+        expected_branch = f"workro/{task}"
+
+    before_load = load_telemetry.sample_local_load()
+
+    # Phase 1: fast local ledger/policy/binding re-verification + atomic write_ahead + submit commit.
+    with ledger.exclusive_lock():
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
-        events = [] if block == "ledger_unreadable" else ledger.read_events()
-        eff_base = (
-            (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None)
-            or (cfg.base if cfg else None)
-            or dispatch.base_sha
-        )
+        try:
+            events = [] if block == "ledger_unreadable" else ledger.read_events()
+        except (_ledger.LedgerError, OSError):
+            block, events = "ledger_unreadable", []
         pol_err, _ = _codex_cloud_policy_error(dispatch, handover, node, config_dir)
         pre_err = (
             pol_err
             or _gate_prefix(exec_local.DEFAULT_EXEC_TIMEOUT_S, placement, block, handover, node, events, dispatch.node_id)
-            or ((cfg_err or "invalid_codex_cloud_config") if (cfg_err or not cfg) else None)
             or _gate_files(dispatch, eff_base, eff_purpose)
             or block
             or (pre_submit_check() if pre_submit_check else None)
         )
         if pre_err:
             return _done(dispatch, "rejected", pre_err, slot_kept=(pre_err == block and block != "ledger_unreadable"))
-        assert cfg is not None and cfg.worktree is not None
-        codex_home, home_err = resolve_codex_cloud_home(cfg, dispatch)
-        if home_err or not codex_home:
-            return _done(dispatch, "rejected", home_err or "missing_codex_home")
-        origin_err = _verify_codex_cloud_worktree_origin(
-            cfg.worktree,
-            dispatch.target_repo_key,
-            config_dir=config_dir,
-            git_runner=git_runner,
-            timeout_s=float(eff_timeout),
-        )
-        if origin_err:
-            return _done(dispatch, "rejected", origin_err)
-
-        mono = monotonic or time.monotonic
-        submit_deadline = mono() + float(eff_timeout)
-        dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(
-            dispatch,
-            events,
-            eff_base,
-            ledger=ledger,
-            config_dir=config_dir,
-            git_runner=git_runner,
-            eff_timeout=float(eff_timeout),
-            submit_deadline=submit_deadline,
-            mono=mono,
-            timeout_reason="codex_cloud_timeout",
-        )
-        if rules_fail:
-            return _done(dispatch, "rejected", rules_fail)
-        dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
-
-        is_review = dispatch.node_type == "review"
-        review_tip: Optional[str] = None
-        review_writer_branch: Optional[str] = None
-        review_diff_sha256: Optional[str] = None
         if is_review:
-            writer, w_receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
-            review_tip = accept._normalize_git_sha(w_receipt.get("commit")) if w_receipt else None
-            review_writer_branch, br_err = _resolve_writer_target_branch(writer, w_receipt)
-            if br_err == "writer_branch_mismatch":
+            cur_writer, cur_w_receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
+            cur_tip = accept._normalize_git_sha(cur_w_receipt.get("commit")) if cur_w_receipt else None
+            cur_branch, cur_br_err = _resolve_writer_target_branch(cur_writer, cur_w_receipt)
+            if cur_br_err == "writer_branch_mismatch":
                 return _done(dispatch, "before_submit_point", "writer_branch_mismatch")
-            if review_tip is None or not writer or writer.get("repo") != dispatch.target_repo_key or br_err or not review_writer_branch:
+            if cur_tip is None or not cur_writer or cur_writer.get("repo") != dispatch.target_repo_key or cur_br_err or not cur_branch:
                 return _done(dispatch, "before_submit_point", "missing_remote_writer_revision")
-            if dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_tip:
+            if cur_tip != review_tip or cur_branch != review_writer_branch:
                 return _done(dispatch, "before_submit_point", "review_tip_mismatch")
-            remote_tip, ref_err = _ls_remote_commit(
-                dispatch.target_repo_key,
-                review_writer_branch,
-                config_dir=config_dir,
-                git_runner=git_runner,
-            )
-            if ref_err in ("deadline_exceeded", "ls_remote_failed", "ls_remote_malformed"):
-                return _done(dispatch, "before_submit_point", ref_err)
-            if ref_err or remote_tip != review_tip:
-                return _done(dispatch, "before_submit_point", "remote_writer_revision_unavailable")
-            review_diff_sha256, diff_err = _compute_remote_review_diff_sha256(
-                dispatch.target_repo_key,
-                review_writer_branch,
-                eff_base,
-                review_tip,
-                state_dir=ledger.state_dir,
-                config_dir=config_dir,
-                git_runner=git_runner,
-                expected_diff_sha256=dispatch.diff_sha256,
-                deadline=submit_deadline,
-                monotonic=mono,
-            )
-            if diff_err or not review_diff_sha256:
-                return _done(dispatch, "before_submit_point", diff_err or "review_diff_compute_failed")
-            clean_spec = _agy_review_spec_text(
-                dispatch.spec_text,
-                local_verdict_paths=_agy_local_verdict_paths(ledger.state_dir, dispatch),
-                state_dir=ledger.state_dir,
-            )
-            dispatch = dataclasses.replace(
-                dispatch,
-                tip_sha=review_tip,
-                branch=review_writer_branch,
-                diff_sha256=review_diff_sha256,
-                spec_text=clean_spec,
-            )
-            expected_branch = review_writer_branch
-        else:
-            task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
-            expected_branch = f"workro/{task}"
+        elif dispatch.attempt_id >= 2:
+            is_rework_cur, rework_sha_cur, rework_err_cur = _resolve_remote_rework_base(dispatch, events)
+            if is_rework_cur and (rework_err_cur or rework_sha_cur != eff_base):
+                return _done(dispatch, "rejected", rework_err_cur or "rework_base_moved")
 
         try:
             ts = _resolve_clock_ts(now, clock)
@@ -3363,7 +3485,6 @@ def _execute_codex_cloud(
             return _done(dispatch, "rejected", str(exc), spec_file=spec_file)
 
         child_env = build_codex_cloud_env(codex_home)
-        before_load = load_telemetry.sample_local_load()
         did = _codex_cloud_dispatch_id(dispatch, None)
         submit_reason = f"{_CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default(requested={dispatch.effort})"
         sub = dataclasses.replace(dispatch, branch=expected_branch)
@@ -3555,6 +3676,21 @@ def _execute_codex_cloud(
     rec_ts = ts if now is not None else time.time()
     try:
         with ledger.exclusive_lock():
+            cur_events = ledger.read_events()
+            settled = _codex_cloud_settled_outcome(cur_events, sub, did)
+            if settled is not None:
+                existing_status, existing_reason, existing_rc, existing_receipt, existing_submitted = settled
+                return _done(
+                    sub,
+                    existing_status,
+                    existing_reason,
+                    dispatch_id=did,
+                    exit_code=existing_rc,
+                    submitted=existing_submitted,
+                    receipt=existing_receipt,
+                    spec_file=spec_file,
+                    submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                )
             if phase2_outcome == "unknown_submitted":
                 _append_terminal_rows(
                     ledger,
