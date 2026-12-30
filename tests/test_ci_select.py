@@ -312,7 +312,7 @@ class TestPRSelection(unittest.TestCase):
     def test_source_module_only_selects_referencing_tests(self):
         selected = self.select(["src/workro/cursor_cloud.py"])
         self.assertTrue({"tests/test_cursor_cloud.py", "tests/test_claude_cloud.py"} <= selected)
-        self.assertIn("tests/test_docs_cli.py", selected)
+        self.assertNotIn("tests/test_docs_cli.py", selected)
         self.assertNotIn("tests/test_readme_paths.py", selected)
 
     def test_script_path_and_basename_in_nested_tests(self):
@@ -761,11 +761,13 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
 
     def test_ubuntu_pr_keeps_always_on_list_and_splits_xdist_and_serial_workro_run(self):
         # Sample 1: small selection WITHOUT tests/test_workro_run.py (1 part)
-        expected_without = sorted([
+        readings_dependents = select_pr_tests.module_dependents(["tests/test_readings.py"], ROOT)
+        expected_without = sorted({
             *UBUNTU_PR_ALWAYS_ON_TARGETS,
             "tests/test_readings.py",
             "tests/test_route_scenarios.py",
-        ])
+            *readings_dependents,
+        })
         plan_res, plan_doc, part_results, join_res, calls = self._run_ubuntu_fanout(
             diff_paths=["tests/test_readings.py"],
             changed_path_override=b"tests/test_route_scenarios.py\0",
@@ -790,9 +792,11 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertFalse(any(a.startswith("--deselect") for a in parallel_only), parallel_only)
 
         # Sample 2: small selection WITH tests/test_workro_run.py (1 part, separate serial pytest process)
+        # Pass test_workro_run.py via changed_path_override so it enters selection without expanding
+        # its 30+ cross-test dependents (including test_s1b_go.py, which triggers 8-part split).
         plan_res2, plan_doc2, part_results2, join_res2, calls2 = self._run_ubuntu_fanout(
-            diff_paths=["tests/test_readings.py", "tests/test_workro_run.py"],
-            changed_path_override=b"tests/test_route_scenarios.py\0",
+            diff_paths=["tests/test_readings.py"],
+            changed_path_override=b"tests/test_route_scenarios.py\0tests/test_workro_run.py\0",
         )
         self.assertEqual(plan_res2.returncode, 0, plan_res2.stderr)
         self.assertEqual(plan_doc2["part_count"], 1)
@@ -819,13 +823,20 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertFalse(any(a.startswith("--deselect") for a in serial), serial)
 
     def test_ubuntu_pr_falls_back_to_serial_when_xdist_import_fails(self):
+        readings_dependents = select_pr_tests.module_dependents(["tests/test_readings.py"], ROOT)
+        expected_parallel = sorted({
+            *UBUNTU_PR_ALWAYS_ON_TARGETS,
+            "tests/test_readings.py",
+            "tests/test_route_scenarios.py",
+            *readings_dependents,
+        })
         for with_serial in (False, True):
             with self.subTest(with_serial=with_serial):
-                diff = ["tests/test_readings.py"]
+                override = b"tests/test_route_scenarios.py\0"
                 if with_serial:
-                    diff.append("tests/test_workro_run.py")
+                    override += b"tests/test_workro_run.py\0"
                 plan, _, parts, join, calls = self._run_ubuntu_fanout(
-                    diff_paths=diff, changed_path_override=b"tests/test_route_scenarios.py\0", xdist_available=False,
+                    diff_paths=["tests/test_readings.py"], changed_path_override=override, xdist_available=False,
                 )
                 self.assertEqual(plan.returncode, 0, plan.stderr)
                 self.assertEqual([part.returncode for part in parts], [0])
@@ -839,9 +850,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
                 for run in runs:
                     self.assertIn("--durations=10", run)
                     self.assertFalse(any(a.startswith("--deselect") or a in ("-n", "--dist") for a in run))
-                self.assertCountEqual([a for a in runs[0] if a.startswith("tests/")], [
-                    *UBUNTU_PR_ALWAYS_ON_TARGETS, "tests/test_readings.py", "tests/test_route_scenarios.py",
-                ])
+                self.assertCountEqual([a for a in runs[0] if a.startswith("tests/")], expected_parallel)
                 if with_serial:
                     self.assertEqual([a for a in runs[1] if a.startswith("tests/")], [
                         "tests/test_workro_run.py::Serial::test_one", "tests/test_workro_run.py::Serial::test_two",
@@ -856,8 +865,8 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         for label, suite_rc, serial_rc in cases:
             with self.subTest(case=label):
                 plan_res, _, part_results, join_res, calls = self._run_ubuntu_fanout(
-                    diff_paths=["tests/test_readings.py", "tests/test_workro_run.py"],
-                    changed_path_override=b"tests/test_route_scenarios.py\0",
+                    diff_paths=["tests/test_readings.py"],
+                    changed_path_override=b"tests/test_route_scenarios.py\0tests/test_workro_run.py\0",
                     suite_rc=suite_rc,
                     serial_rc=serial_rc,
                 )
@@ -894,6 +903,7 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         select_calls = [c[1:] for c in calls if c[0] == "select_pr_tests"]
         self.assertEqual(select_calls[-1], ["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS])
 
+        readings_dependents = set(select_pr_tests.module_dependents(["tests/test_readings.py"], ROOT))
         plan_res2, plan_doc2, part_results2, join_res2, calls2 = self._run_ubuntu_fanout(
             ci_python_version="3.12",
             diff_paths=["tests/test_readings.py"],
@@ -905,15 +915,16 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertEqual(join_res2.returncode, 0, join_res2.stderr)
         self.assertEqual(
             {case.split("::")[0] for case in plan_doc2["collected"]},
-            always_files | {"tests/test_readings.py"},
+            always_files | {"tests/test_readings.py"} | readings_dependents,
         )
         select_calls2 = [c[1:] for c in calls2 if c[0] == "select_pr_tests"]
         self.assertEqual(select_calls2, [["--runner-os", "Linux", *UBUNTU_PR_ALWAYS_ON_TARGETS]])
 
     def test_ubuntu_fanout_for_s1b_go_schedule_docs_only_and_changed_path_records(self):
         # 1) PR selection containing tests/test_s1b_go.py uses 8 parts on py3.9 and spreads s1b_go across >1 file part
+        diff_heavy = ["tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"]
         plan_res, plan_doc, part_results, join_res, _ = self._run_ubuntu_fanout(
-            diff_paths=["tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py"],
+            diff_paths=diff_heavy,
         )
         self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
         self.assertEqual(plan_doc["part_count"], 8)
@@ -921,7 +932,8 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertEqual(join_res.returncode, 0, join_res.stderr)
         expected_files = {
             *(target.split("::")[0] for target in UBUNTU_PR_ALWAYS_ON_TARGETS),
-            "tests/test_s1b_go.py", "tests/test_w4_regate.py", "tests/test_workro_run.py",
+            *diff_heavy,
+            *select_pr_tests.module_dependents(diff_heavy, ROOT),
         }
         self.assertEqual({case.split("::")[0] for case in plan_doc["collected"]}, expected_files)
         collected_in_parts = set()
@@ -1004,13 +1016,14 @@ class TestWorkflowPRRunnerScope(unittest.TestCase):
         self.assertIn("truncated", cut_plan.stderr)
 
     def test_pr_zero_skip_guard_applies_to_ubuntu(self):
-        for diff_paths, skip_phase in (
-            (["tests/test_readings.py"], "any"),
-            (["tests/test_readings.py", "tests/test_workro_run.py"], "serial"),
+        for override, skip_phase in (
+            (b"tests/test_route_scenarios.py\0", "any"),
+            (b"tests/test_route_scenarios.py\0tests/test_workro_run.py\0", "serial"),
         ):
             with self.subTest(runner_os="Linux", skip_phase=skip_phase):
                 plan_res, _, part_results, join_res, _ = self._run_ubuntu_fanout(
-                    diff_paths=diff_paths,
+                    diff_paths=["tests/test_readings.py"],
+                    changed_path_override=override,
                     skip_phase=skip_phase,
                 )
                 self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
