@@ -26,14 +26,19 @@ PART_COUNT=8
 # weight tests/test_entry_sweep.py 99
 # weight tests/test_ci_select.py 95
 # weight tests/test_remote_dispatch.py 94
+# weight tests/test_rework_claude_first.py 93
 # weight tests/test_merge_gate.py 79
 # weight tests/test_s1a_run_lock.py 77
 # weight tests/test_s358_data_level.py 76
 # weight tests/test_automerge.py 67
+# weight tests/test_cloud_review_delivery.py 65
 # weight tests/test_vm_writer_identity.py 57
 # weight tests/test_s9_agy_cloud_ask.py 56
 # weight tests/test_s9_rework_writer_fallback.py 55
+# weight tests/test_rework_seat_wait.py 55
 # weight tests/test_cursor_refusal.py 53
+# weight tests/test_s9_intake_split.py 50
+# weight tests/test_workro_run_datalevel.py 50
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_kill_resume_refusals_and_old_journals 76
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_fanout_fanin 74
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_three_waves_risk_checkout_and_no_deps 66
@@ -46,12 +51,17 @@ PART_COUNT=8
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_split_risk_floor_and_model_upgrade 41
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_old_drive_before_wave_two_uses_a_fresh_ledger 40
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_go_ships_two_prs_in_one_call 30
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_two_runs_wait_for_the_lock_and_merge_in_turn 30
+# weight tests/test_s1b_go.py::GoDeployCheckoutTests::test_ok_deploy_imports_merged_commit_for_the_next_start 28
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_drive_timeout_and_writer_budget_cutoff_reasons 26
+# weight tests/test_s1b_go.py::GoDeployCheckoutTests::test_base_sha_refusal_still_ends_ok 26
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_two_concurrent_go_runs 24
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_ship_signature_poll_and_kill_resume_end_to_end 23
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_split_copy_no_pycache_and_ship_resume 22
+# weight tests/test_s1b_go.py::GoEndToEndTests::test_go_in_progress_ci_does_not_sleep 20
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_go_resumes_ship_after_kill_at_drive_write 19
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_old_drive_with_only_child_record_takes_pointer_after_pr 17
+# weight tests/test_s1b_go.py::GoOrderPassTests::test_d_goal_bytes_reach_the_task_file_the_writer_and_the_reviewer 16
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_handoff_refusals_and_sentinel 3
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_bare_env_resume_symlink_and_pythonpath_precedence 2
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_handoff_relative_state_directory 2
@@ -64,6 +74,7 @@ PART_COUNT=8
 # weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_high_risk_rework_runs_every_review_role_for_the_new_tip 10
 # weight tests/test_workro_run.py::ChinesePrBodyTests::test_local_open_gets_only_the_body_flags_that_were_given 10
 # weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_second_block_escalates_writer_and_rebinds_review 9
+# weight tests/test_workro_run.py::WorkroRunDriverTests::test_hand_ci_wait_polls_until_limit_with_and_without_no_auto_merge 9
 # weight tests/test_workro_run.py::WorkroRunDriverRemoteAndPreflightTests::test_remote_writer_stops_before_opening_pr 8
 # weight tests/test_workro_run.py::WorkroRunRealEndToEndReworkTests::test_rework_stops_after_third_verdict 8
 # weight tests/test_workro_run.py::WorkroRunRealEndToEndTests::test_high_risk_retries_one_malformed_verdict_with_three_distinct_passing_reviewers 8
@@ -514,12 +525,13 @@ def pack(collected, weights, partial_files=()):
     split_cases = [node_id for node_id in collected if file_of(node_id) == SPLIT_FILE]
     serial_cases = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
     # One worker of a part runs all its split cases in turn, and its serial cases
-    # run alone after them, so balance the seconds of both together. The other
-    # files run beside the split cases and are dealt afterwards.
+    # run alone after them, so balance the seconds of both together. Then place the
+    # remaining files against the unified total load so no shard accumulates both
+    # heavy split/serial cases and disproportionate whole-file weight.
     long_load = dict.fromkeys(range(PART_COUNT), 0)
-    load = dict.fromkeys(range(PART_COUNT), 0)
     placed = {SERIAL_FILE, SPLIT_FILE} | partial_set
-    if split_cases and FIXTURE_FILE in counts:
+    fixture_placed = bool(split_cases and FIXTURE_FILE in counts)
+    if fixture_placed:
         # Selecting methods still runs their class fixture. Keep those selectors
         # together on the part of the leak scan without expanding them to the whole file.
         if FIXTURE_FILE in partial_by_file:
@@ -527,21 +539,26 @@ def pack(collected, weights, partial_files=()):
         else:
             parts[LEAK_INDEX]['files'].append(FIXTURE_FILE)
         long_load[LEAK_INDEX] = FIXTURE_SECONDS
-        load[LEAK_INDEX] = weights.get(FIXTURE_FILE, counts[FIXTURE_FILE])
         placed.add(FIXTURE_FILE)
     deal_cases(split_cases, weights, long_load, parts)
     deal_cases(serial_cases, weights, long_load, parts)
+    total_load = dict(long_load)
+    if fixture_placed:
+        # long_load[LEAK_INDEX] already reserved FIXTURE_SECONDS for the class fixture;
+        # only add any whole-file weight above that floor so it is not double-counted.
+        fixture_cost = max(FIXTURE_SECONDS, weights.get(FIXTURE_FILE, counts[FIXTURE_FILE]))
+        total_load[LEAK_INDEX] += fixture_cost - FIXTURE_SECONDS
     items = [(weights.get(path, count), 0, path, None) for path, count in counts.items() if path not in placed]
     items += [(len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
     for cost, kind, name, cases in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
-        # On a tie prefer the part with the fewest long seconds, so that a small
-        # selection fills the parts without a long case first.
-        index = min(load, key=lambda item: (load[item], long_load[item], item))
+        # Balance combined long-case and file seconds across parts; on a tie prefer
+        # the part with the fewest long seconds so small selections spread out first.
+        index = min(total_load, key=lambda item: (total_load[item], long_load[item], item))
         if kind == 0:
             parts[index]['files'].append(name)
         else:
             parts[index]['cases'].extend(cases)
-        load[index] += cost
+        total_load[index] += cost
     for part in parts:
         part['files'].sort()
         part['cases'].sort()

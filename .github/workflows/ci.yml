@@ -116,6 +116,7 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             selection="${RUNNER_TEMP:?missing RUNNER_TEMP}/pr-tests"
             changes="$RUNNER_TEMP/pr-changes" changed_tests="$RUNNER_TEMP/pr-changed-tests"
+            export WORKRO_SELECT_GRAPH="$RUNNER_TEMP/pr-select-graph.json"
             select_pr_linux() {
               python scripts/ci/select_pr_tests.py --runner-os Linux \
                 tests/test_deploy_gate.py tests/test_boundary.py tests/test_gates.py \

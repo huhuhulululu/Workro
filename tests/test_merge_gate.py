@@ -673,7 +673,7 @@ class HostedMergeGateTests(_HostedGateFixture):
         self.assertEqual([part["index"] for part in plan["parts"]], list(range(PART_COUNT)))
         self.assertEqual(sorted(name for part in plan["parts"] for name in part["files"]),
                          [f"tests/test_{name}.py" for name in names])
-        self.assertEqual([len(part["files"]) for part in plan["parts"]], [3, 3, 4, 4, 4, 4, 4, 4])
+        self.assertEqual([len(part["files"]) for part in plan["parts"]], [0, 0, 5, 5, 5, 5, 5, 5])
         self.assertEqual([part["cases"] for part in plan["parts"]],
                          [[f"{SERIAL_FILE}::Serial::test_one"], [f"{SERIAL_FILE}::Serial::test_two"], *[[]] * 6])
 
@@ -1279,7 +1279,7 @@ class CIFanOutTests(_HostedGateFixture):
         selection = self.directory / "selection"
         for label, count, targets, expected in (
             ("no split file", 5, [*files, REGATE_FILE, SERIAL_FILE],
-             [[files[0], serial[0]], serial[1:2], serial[2:], [REGATE_FILE], files[1:]]),
+             [serial[:1], serial[1:2], serial[2:], [REGATE_FILE], files]),
             ("single cases", 3, [*new, single], [new[:1], new[1:], [single]]),
             ("single cases and a serial case", 5, [*new, *files, single, serial[1]],
              [new[:1], new[1:], serial[1:2], files[1:], files[:1]]),

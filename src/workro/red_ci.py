@@ -22,6 +22,7 @@ _LOG_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
 _REPORT_LINE = re.compile(r"^=+ (?:ERRORS|FAILURES) =+$")
 _NAMED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+tests/[^:\s]+\.py(?=::|\s|$)")
 _PY_VERSION = re.compile(r"\bpy\d+\.\d+")  # As in "part (py3.9, 1)".
+_PART_JOB = re.compile(r"^part \((py\d+\.\d+),\s*(\d+)\)$")
 
 
 def _now_before(deadline):
@@ -36,7 +37,8 @@ def settle(hosted, number, result):
     """Return the result to record: the given one, or verify_failed when a red names a test.
 
     A second red needs one named test. A first red needs the same named test in two Python
-    versions; without that agreement it gets one rerun. Its logs are read once per call.
+    versions, or a named py3.9 test when py3.12 was narrowed and completed green; otherwise
+    it gets one rerun. Its logs are read once per call.
     """
     tip = result.decision["tip_sha"]
     task = SimpleNamespace(pr=number, head=tip)
@@ -61,13 +63,16 @@ def settle(hosted, number, result):
                 _now_before(deadline)
                 return decision
             if job and requested_at is None:
-                if not first_red_read and len({version for version, _ in _failed_jobs(checks)} - {None}) >= 2:
-                    first_red_read = True
-                    output = _failure_output(hosted, checks, deadline, require_agreement=True)
-                    if output:
-                        decision = _red_decision(result, output)
-                        _now_before(deadline)
-                        return decision
+                if not first_red_read:
+                    two_versions = len({version for version, _ in _failed_jobs(checks)} - {None}) >= 2
+                    narrowed_py39 = not two_versions and _py312_narrowed_green(checks)
+                    if two_versions or narrowed_py39:
+                        first_red_read = True
+                        output = _failure_output(hosted, checks, deadline, require_agreement=two_versions)
+                        if output:
+                            decision = _red_decision(result, output)
+                            _now_before(deadline)
+                            return decision
                 _now_before(deadline)
                 requested_at = _request_rerun(hosted, job["run_id"], deadline)
                 if requested_at is not None:
@@ -180,6 +185,38 @@ def _failed_jobs(checks):
             version = _PY_VERSION.search(name)
             jobs.append((version and version.group(), job_id))
     return jobs
+
+
+def _py312_narrowed_green(checks):
+    """True when py3.12 completed green on fewer parts than py3.9 while only py3.9 failed."""
+    failed = _failed_jobs(checks)
+    if not failed or any(version != "py3.9" for version, _ in failed):
+        return False
+    py39_parts = set()
+    py312_parts = set()
+    py312_required = False
+    py312_checks = []
+    for check in checks:
+        name = check.get("name")
+        if not isinstance(name, str) or "macos" in name.lower():
+            continue
+        part = _PART_JOB.match(name)
+        if part:
+            if part.group(1) == "py3.9":
+                py39_parts.add(int(part.group(2)))
+            elif part.group(1) == "py3.12":
+                py312_parts.add(int(part.group(2)))
+        version = _PY_VERSION.search(name)
+        if version and version.group() == "py3.12":
+            py312_checks.append(check)
+            if check.get("isRequired") is True:
+                py312_required = True
+    if not py312_parts or not py312_required or len(py312_parts) >= len(py39_parts):
+        return False
+    return all(
+        check.get("status") == "COMPLETED" and check.get("conclusion") == "SUCCESS"
+        for check in py312_checks
+    )
 
 
 def _failure_output(hosted, checks, deadline=float("inf"), *, require_agreement=False):
