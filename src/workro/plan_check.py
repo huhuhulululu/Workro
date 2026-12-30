@@ -524,6 +524,49 @@ def _reject_unordered_overlaps(
             )
 
 
+def _file_interface_parents(spec: Mapping[str, Any]) -> Set[str]:
+    return {
+        edge["id"].strip()
+        for key in _DEP_KEYS
+        for edge in spec.get(key, ())
+        if isinstance(edge, Mapping)
+        and isinstance(edge.get("evidence"), Mapping)
+        and edge["evidence"].get("kind") in ("file", "interface")
+    }
+
+
+def _reject_unmergeable_dependency_bases(
+    specs_by_id: Mapping[str, Mapping[str, Any]],
+    waves: Sequence[Sequence[str]],
+) -> None:
+    """Reject nodes whose file/interface parents lack a single covering ancestor tip."""
+    fi_ancestors: Dict[str, Set[str]] = {}
+    for wave in waves:
+        for node in wave:
+            fi_parents = sorted(_file_interface_parents(specs_by_id[node]))
+            if len(fi_parents) > 1:
+                covering = next(
+                    (
+                        parent
+                        for parent in fi_parents
+                        if all(dep == parent or dep in fi_ancestors[parent] for dep in fi_parents)
+                    ),
+                    None,
+                )
+                if covering is None:
+                    joined = ", ".join(repr(parent) for parent in fi_parents)
+                    raise GraphError(
+                        f"batch conflict: unmergeable_dependency_base on node {node!r}: "
+                        f"file/interface predecessors {joined} lack a single common covering parent; "
+                        f"serialize their file/interface chain or use resource edges for non-code ordering",
+                        code="unmergeable_dependency_base",
+                    )
+            inherited = set(fi_parents)
+            for parent in fi_parents:
+                inherited.update(fi_ancestors[parent])
+            fi_ancestors[node] = inherited
+
+
 def overlap_paths(allowed: Sequence[str], resources: Iterable[Tuple[str, str]]) -> List[str]:
     """Return the paths that count for a task's overlap: listed files, then generated artifacts."""
     return [*allowed, *sorted(name for kind, name in resources if kind == "generated_artifact")]
@@ -537,14 +580,17 @@ def prepare_dependency_batch(
     *,
     checkout: Optional[str | Path | Callable[[], str | Path]] = None,
     data_level: str = "normal",
+    reject_unmergeable_bases: bool = True,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
-    Cycles, missing dependencies, and overlaps between tasks that are not ordered
-    by a transitive dependency raise ``ValueError`` before launch. Unreadable JSON
-    returns None so the flat loader can emit its usual per-file diagnostic. An
-    explicit checkout enables verify and symlink containment checks and the advisory
-    for unlisted companion tests, which never count for overlap.
+    Cycles, missing dependencies, unmergeable file/interface dependency bases
+    (when ``reject_unmergeable_bases`` is True, the default), and overlaps
+    between tasks that are not ordered by a transitive dependency raise
+    ``ValueError`` before launch. Unreadable JSON returns None so the flat
+    loader can emit its usual per-file diagnostic. An explicit checkout enables
+    verify and symlink containment checks and the advisory for unlisted
+    companion tests, which never count for overlap.
     A checkout callback defers operator configuration lookup until a dependency
     manifest has been parsed and its edges validated.
     """
@@ -651,6 +697,8 @@ def prepare_dependency_batch(
                     missing_tests.setdefault(node, []).append(test)
 
     _reject_unordered_overlaps(deps, waves, files, resources)
+    if reject_unmergeable_bases:
+        _reject_unmergeable_dependency_bases({node: entry[2] for node, entry in entries.items()}, waves)
     if missing_tests:
         companions = [
             f"  companion-test {node}: {', '.join(tests)}"
@@ -684,10 +732,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
             upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
             if upstream is None:
                 spec = entries[node][2]
-                parents = {
-                    edge["id"].strip() for key in _DEP_KEYS for edge in spec.get(key, ())
-                    if edge["evidence"]["kind"] in ("file", "interface")
-                }
+                parents = _file_interface_parents(spec)
                 # One base commit must contain every producer revision. A parent
                 # can cover another via its own inherited base or the same tip.
                 base_parent = next((parent for parent in sorted(parents)
@@ -2072,7 +2117,7 @@ def emit_task_specs(
         prompts_by_id[task_id] = raw_prompt
 
         allowed_files = _validate_str_list(task["allowed_files"], task_id, "allowed_files", allow_empty=False)
-        allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, None)
+        allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, resolved_checkout)
         raw_verify = task.get("verify")
         is_auto_sentinel = type(raw_verify) is str and raw_verify == "auto"
         is_empty_verify = isinstance(raw_verify, (list, tuple)) and len(raw_verify) == 0

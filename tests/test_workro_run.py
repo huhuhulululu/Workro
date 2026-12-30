@@ -2114,6 +2114,16 @@ def _depends_on(*producers):
     }
 
 
+def _depends_on_resources(*producers):
+    return {
+        "shared_resources": [f"deploy_target:{producer}" for producer in producers],
+        "depends_on": [
+            {"id": producer, "evidence": {"kind": "resource", "ref": f"deploy_target:{producer}"}}
+            for producer in producers
+        ],
+    }
+
+
 class ChinesePrBodyTests(_WorkroRunDriverBase, unittest.TestCase):
     """The pull request body the driver opens with, on the remote and the local writer path."""
 
@@ -2371,8 +2381,10 @@ class WorkroRunDagTests(unittest.TestCase):
             ready[task].set()
             return TIP_SHA
 
-        self.run_batch({"d": _depends_on("b", "c"), "b": _depends_on("a"),
-                        "c": _depends_on("a"), "a": {}}, execute, 0)
+        self.run_batch({"d": _depends_on_resources("b", "c"),
+                        "b": {**_depends_on("a"), "shared_resources": ["deploy_target:b"]},
+                        "c": {**_depends_on("a"), "shared_resources": ["deploy_target:c"]},
+                        "a": {}}, execute, 0)
         self.assertTrue(all(event.is_set() for event in ready.values()))
         events = ledger.Ledger(str(self.state)).read_events()
         statuses = {(event["feature"], event["status"]) for event in events}
@@ -2433,8 +2445,11 @@ class WorkroRunDagTests(unittest.TestCase):
             return TIP_SHA
 
         fake = Mock(side_effect=execute)
-        errors = self.run_batch({"a": {}, "b": _depends_on("a"), "c": _depends_on("a"),
-                                 "d": _depends_on("b", "c", "e"), "e": {}}, fake, 1)
+        errors = self.run_batch({"a": {},
+                                 "b": {**_depends_on("a"), "shared_resources": ["deploy_target:b"]},
+                                 "c": {**_depends_on("a"), "shared_resources": ["deploy_target:c"]},
+                                 "d": _depends_on_resources("b", "c", "e"),
+                                 "e": {"shared_resources": ["deploy_target:e"]}}, fake, 1)
         self.assertCountEqual([call.args[0].title for call in fake.call_args_list], ["a", "e"])
         events = ledger.Ledger(str(self.state)).read_events()
         skipped = {event["feature"]: event["reason"] for event in events if event["status"] == "skipped"}
