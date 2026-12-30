@@ -55,12 +55,23 @@ class TornLedgerTailSelfHealTests(unittest.TestCase):
                 ledger.append(e3)
                 self.assertEqual(ledger.read_events(), [e1, e2, e3])
 
-            with self.subTest(prefix="only_fragment", frag=frag):
+    def test_read_events_raises_on_unreadable_ledger_without_prior_valid_events(self):
+        cases = (
+            b"{",
+            b'{"type":"receipt","node":"n-1"',
+            b"\xff",
+            b"\x00\x00",
+            b"12",
+            b"[1, 2]",
+            b"\n{",
+            b"   \n{",
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
                 ledger, path = self._new_ledger()
-                path.write_bytes(frag)
-                self.assertEqual(ledger.read_events(), [])
-                ledger.append(e1)
-                self.assertEqual(ledger.read_events(), [e1])
+                path.write_bytes(raw)
+                with self.assertRaises(LedgerError):
+                    ledger.read_events()
 
     def test_read_events_keeps_complete_json_object_without_trailing_newline(self):
         ledger, path = self._new_ledger()

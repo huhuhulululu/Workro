@@ -721,11 +721,11 @@ class Ledger:
                 return []
             with open(self.path, "rb") as fh:
                 data = fh.read()
-            tail = data.rpartition(b"\n")[2]
-            if tail and is_append_fragment(tail):
-                data = data[:-len(tail)]
+            head, sep, tail = data.rpartition(b"\n")
+            skipped_tail = bool(sep and tail.strip() and is_append_fragment(tail))
+            body = head + sep if skipped_tail else data
             try:
-                text = data.decode("utf-8")
+                text = body.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise LedgerError(f"corrupt UTF-8 in ledger: {exc}") from exc
             events = []
@@ -742,4 +742,8 @@ class Ledger:
                 if not isinstance(obj, dict):
                     raise LedgerError(f"non-dict ledger line at {lineno}")
                 events.append(obj)
+            if skipped_tail and not events:
+                raise LedgerError(
+                    "corrupt JSONL: incomplete trailing fragment without prior valid events"
+                )
             return events
