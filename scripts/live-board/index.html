@@ -875,7 +875,7 @@ a:hover { text-decoration: underline; }
 
   const plugState = {
     initialized: false,
-    loading: false,
+    loading: false, pendingReload: null, loadPromise: null,
     apiEnabled: null,
     csrfToken: '',
     targets: { routing: null, lanes: null },
@@ -1459,15 +1459,20 @@ a:hover { text-decoration: underline; }
     }
   }
 
-  async function loadPlugConfig(opts = {}) {
-    if (plugState.loading) return;
+  function loadPlugConfig(opts = {}) {
+    if (plugState.loading) {
+      if (!opts || !(opts.resetRouting || opts.resetLanes || opts.force)) return Promise.resolve();
+      const prev = plugState.pendingReload || {};
+      plugState.pendingReload = { resetRouting: Boolean(prev.resetRouting || opts.resetRouting), resetLanes: Boolean(prev.resetLanes || opts.resetLanes) };
+      return plugState.loadPromise;
+    }
     plugState.loading = true;
-    try {
-      const res = await fetch('/api/routing-config', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
-      if (res.status === 404) {
-        setPlugReadOnly('GET /api/routing-config 返回 404，服务端未开启路由拔插接口，当前为只读态。');
-        return;
-      }
+    return (plugState.loadPromise = (async () => {
+      try {
+        for (opts = opts || {}; opts; opts = plugState.pendingReload, plugState.pendingReload = null) {
+          try {
+            const res = await fetch('/api/routing-config', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+            if (res.status === 404) { setPlugReadOnly('GET /api/routing-config 返回 404，服务端未开启路由拔插接口，当前为只读态。'); continue; }
       const view = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(view.message || view.code || view.error || `HTTP ${res.status}`);
 
@@ -1519,11 +1524,10 @@ a:hover { text-decoration: underline; }
       byId('plug-readonly-banner').hidden = true;
       byId('plug-workspace').hidden = false;
       renderPlugWorkspace();
-    } catch (err) {
-      setPlugFeedback('err', '加载路由配置失败', err && err.message ? err.message : '请求异常', true);
-    } finally {
-      plugState.loading = false;
-    }
+          } catch (err) { if (!plugState.pendingReload) setPlugFeedback('err', '加载路由配置失败', err && err.message ? err.message : '请求异常', true); }
+        }
+      } finally { plugState.loading = false; plugState.pendingReload = null; plugState.loadPromise = null; }
+    })());
   }
 
   async function loadPlugCatalog() {
@@ -2018,7 +2022,7 @@ a:hover { text-decoration: underline; }
       const warns = Array.isArray(doc.warnings) ? doc.warnings.map((w) => (w && typeof w.check === 'string' ? w.check : (typeof w === 'string' ? w : ''))).filter(Boolean) : [];
       const detail = `新版本已生效，备份文件：${doc.backup || '--'}${warns.length > 0 ? ` · doctor 告警：${warns.join(', ')}` : ''}`;
       setPlugFeedback(warns.length > 0 ? 'warn' : 'ok', `${actionLabel} ${target} 成功（revision ${doc.revision}）`, detail, false);
-      await loadPlugConfig({ resetRouting: target === 'routing', resetLanes: target === 'lanes' });
+      await loadPlugConfig({ resetRouting: target === 'routing', resetLanes: target === 'lanes', force: true });
       fetchSnapshot(true);
       return;
     }

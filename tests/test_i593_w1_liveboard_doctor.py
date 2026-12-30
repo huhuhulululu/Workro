@@ -601,6 +601,155 @@ const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r
             result = subprocess.run([self.node_bin, str(tmp_js)], capture_output=True, text=True, timeout=60, cwd=real_dir, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_post_save_reload_queued_while_earlier_reload_in_flight(self) -> None:
+        if self.node_bin is None:
+            self.fail("node must be available in test environment")
+
+        probe = (
+            r"""
+const assert = require('assert');
+class FakeNode {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.style = {};
+    this.hidden = false; this.disabled = false; this.className = ''; this.value = ''; this.type = ''; this.ownText = '';
+    const classes = new Set();
+    this.classList = { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) };
+  }
+  get textContent() { return this.ownText + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = []; this.ownText = String(v); }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) { this.children.splice(this.children.indexOf(c), 1); return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  focus() {}
+  fire(type) { if (this.disabled) return; for (const fn of this.listeners[type] || []) fn({ target: this, key: '', preventDefault() {} }); }
+}
+const nodesById = {};
+global.document = {
+  readyState: 'complete', hidden: false, documentElement: new FakeNode('html'),
+  addEventListener() {},
+  getElementById: (id) => (nodesById[id] = nodesById[id] || new FakeNode('div')),
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (text) => { const n = new FakeNode('#text'); n.textContent = text; return n; }
+};
+global.window = {
+  location: { search: '' }, localStorage: { getItem() { return null; }, setItem() {} },
+  matchMedia: () => ({ matches: false }), setInterval: () => 1, clearInterval: () => {}
+};
+let serverRevision = 1;
+let serverPriority = 5;
+let plugConfigCalls = 0;
+let holdNextConfigGet = false;
+let releaseConfigGet = null;
+const makeConfigDoc = (rev, prio) => ({
+  ok: true, csrf_token: 'csrf-1',
+  targets: {
+    routing: { revision: rev, sha256: String(rev).repeat(64), etag: '"' + String(rev).repeat(64) + '"' },
+    lanes: { revision: 1, sha256: 'b'.repeat(64), etag: '"' + 'b'.repeat(64) + '"' }
+  },
+  ratings: [{ id: 'r1', source: 's', task_type: 'implement', agent: 'codex', family: 'gpt', group: 'g', model: 'm1', priority: prio, effort: 'high' }],
+  disabled_models: [], lanes: [{ id: 'l1', status: 'live', toggleable: true, agent: 'codex', placement: 'local', entry: 'e' }],
+  task_types: ['implement'], efforts: ['low', 'medium', 'high', 'xhigh'], core_disabled_models: [],
+  backups: { routing: [], lanes: [] }
+});
+global.fetch = async (url, init = {}) => {
+  if (url.startsWith('/api/snapshot')) {
+    return { ok: true, status: 200, json: async () => ({ schema_version: 1, generated_at: '2026-12-30T10:00:00Z', cached: false, cache_age_ms: 0, read_only: true, host: 'host-local', summary: { needs_you_total: 0, in_progress_items: 0, waiting_items: 0, planned_items: 0, workro_active_runs: 0, workro_24h_runs: 0, anomalies_count: 0 }, planes: [], anomalies: [], mainline: { bots_queried: 0, bots_failed: [], needs_you: [], groups: [] }, routing: { active_runs: [], recent_runs: [] }, sources: { workro_ok: true, occupancy_ok: true, orca_items_ok: true, errors: [] } }) };
+  }
+  if (url === '/api/health') return { ok: true, status: 200, json: async () => ({ ok: true, routing_config_api: true }) };
+  if (url === '/api/routing-config/catalog') return { ok: true, status: 200, json: async () => ({ ok: true, models: [] }) };
+  if (url === '/api/routing-config') {
+    plugConfigCalls += 1;
+    const capturedRev = serverRevision;
+    const capturedPrio = serverPriority;
+    if (holdNextConfigGet) {
+      holdNextConfigGet = false;
+      await new Promise((r) => { releaseConfigGet = r; });
+    }
+    return { ok: true, status: 200, json: async () => makeConfigDoc(capturedRev, capturedPrio) };
+  }
+  if (url === '/api/routing-config/save') {
+    const body = JSON.parse(init.body || '{}');
+    serverRevision += 1;
+    serverPriority = Number(body.ratings[0].priority);
+    return { ok: true, status: 200, json: async () => ({ ok: true, revision: serverRevision, backup: 'routing.bak', warnings: [] }) };
+  }
+  return { ok: false, status: 404, json: async () => ({}) };
+};
+const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
+const walk = (node, pred) => { if (pred(node)) return node; for (const c of node.children) { const h = walk(c, pred); if (h) return h; } return null; };
+const getPrioInput = () => walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 优先级');
+"""
+            + "\n" + self.page_js
+            + r"""
+(async () => {
+  await settle();
+  // 1. Initial load on plug tab -> rev 1, priority 5.
+  document.getElementById('tab-plug').fire('click');
+  await settle();
+  assert.strictEqual(plugConfigCalls, 1);
+  assert.strictEqual(getPrioInput().value, '5');
+
+  // 2. Edit r1 priority to 9 (unsaved draft).
+  const prio = getPrioInput();
+  prio.value = '9';
+  prio.fire('change');
+  await settle();
+  assert.strictEqual(document.getElementById('btn-save-routing').disabled, false);
+
+  // 3. Start an earlier reload and hold its pre-save GET (rev 1, priority 5) in flight.
+  holdNextConfigGet = true;
+  document.getElementById('btn-plug-reload').fire('click');
+  await settle();
+  assert.strictEqual(plugConfigCalls, 2);
+  assert.strictEqual(typeof releaseConfigGet, 'function');
+
+  // 4. While the stale reload is still in flight, click Save (priority 9 -> rev 2).
+  document.getElementById('btn-save-routing').fire('click');
+  await settle();
+  assert.strictEqual(serverRevision, 2);
+  assert.strictEqual(serverPriority, 9);
+  assert.strictEqual(plugConfigCalls, 2, 'must not start a concurrent GET while earlier reload is still in flight');
+  assert.strictEqual(document.getElementById('btn-save-routing').textContent, '提交 routing 中...', 'save must await queued post-save reload');
+
+  // 5. Release the stale pre-save GET -> queued post-save GET must immediately follow and apply rev 2 / priority 9!
+  const releaseStale = releaseConfigGet;
+  releaseConfigGet = null;
+  releaseStale();
+  await settle();
+  assert.strictEqual(plugConfigCalls, 3, 'mandatory post-save GET must run after in-flight reload completes');
+  assert.strictEqual(getPrioInput().value, '9', 'UI must show saved priority 9, not stale pre-save priority 5');
+  assert.ok(document.getElementById('plug-target-meta').textContent.includes('routing rev 2'), document.getElementById('plug-target-meta').textContent);
+  assert.strictEqual(document.getElementById('tab-count-plug').textContent, '已同步');
+  assert.strictEqual(document.getElementById('btn-save-routing').textContent, '保存 routing');
+  assert.strictEqual(document.getElementById('btn-save-routing').disabled, true);
+  assert.ok(document.getElementById('plug-feedback-title').textContent.includes('保存 routing 成功（revision 2）'));
+
+  // 6. Overlapping ordinary non-mandatory reload (btn-plug-feedback-reload -> { rebase: true }) is suppressed without queuing an extra GET.
+  holdNextConfigGet = true;
+  document.getElementById('btn-plug-feedback-reload').fire('click');
+  await settle();
+  assert.strictEqual(plugConfigCalls, 4);
+  document.getElementById('btn-plug-feedback-reload').fire('click');
+  await settle();
+  assert.strictEqual(plugConfigCalls, 4);
+  const releaseManual = releaseConfigGet;
+  releaseConfigGet = null;
+  releaseManual();
+  await settle();
+  assert.strictEqual(plugConfigCalls, 4, 'overlapping ordinary manual reload must stay suppressed');
+})().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+"""
+        )
+        with tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir())) as tmp_dir:
+            real_dir = os.path.realpath(tmp_dir)
+            tmp_js = Path(real_dir) / "ui_post_save_reload_probe.js"
+            tmp_js.write_text(probe, encoding="utf-8")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": real_dir, "TMPDIR": real_dir}
+            result = subprocess.run([self.node_bin, str(tmp_js)], capture_output=True, text=True, timeout=60, cwd=real_dir, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
