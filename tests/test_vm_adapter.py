@@ -37,25 +37,50 @@ EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "config"
 
 class VMAcceptSuiteTests(unittest.TestCase):
     def test_reap_process_group_permission_error_retries_until_missing(self):
+        reap_timeout_s = 5.0
+        hard_stop = time.monotonic() + reap_timeout_s + 5.0
+
         class Proc:
             pid = 123
 
+            def __init__(self):
+                self.kills = 0
+
             def poll(self):
+                return 0 if self.kills else None
+
+            def kill(self):
+                self.kills += 1
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError("wait must be bounded")
                 return 0
 
         calls = []
 
         def killpg(pgid, sig):
+            if time.monotonic() > hard_stop:
+                raise AssertionError("reap loop did not stop")
             calls.append(sig)
-            if sig == 0 or len([call for call in calls if call == signal.SIGKILL]) < 4:
+            if sig == 0 or calls.count(signal.SIGKILL) < 4:
                 raise PermissionError
             raise ProcessLookupError
 
+        proc = Proc()
+        started = time.monotonic()
         with patch.object(vm_adapter.os, "killpg", side_effect=killpg):
-            vm_adapter._reap_process_group(Proc(), reap_timeout_s=0.5)
-        self.assertEqual(calls.count(signal.SIGKILL), 4)
+            vm_adapter._reap_process_group(proc, reap_timeout_s=reap_timeout_s)
+        elapsed = time.monotonic() - started
+        kill = signal.SIGKILL
+        self.assertEqual(calls, [kill, 0, kill, 0, kill, 0, kill])
+        self.assertEqual(proc.kills, 1)
+        self.assertLess(elapsed, reap_timeout_s)
 
     def test_reap_process_group_permission_error_obeys_deadline(self):
+        reap_timeout_s = 1.0
+        hard_stop = time.monotonic() + reap_timeout_s + 5.0
+
         class Proc:
             pid = 123
 
@@ -66,16 +91,22 @@ class VMAcceptSuiteTests(unittest.TestCase):
                 raise PermissionError
 
             def wait(self, timeout=None):
-                if timeout is None:
-                    raise AssertionError("wait must be bounded")
+                if timeout is None or timeout > reap_timeout_s + 1.0:
+                    raise AssertionError("wait must be bounded by the reap deadline")
+                time.sleep(max(0.0, min(timeout, hard_stop - time.monotonic())))
                 raise subprocess.TimeoutExpired("proc", timeout)
 
+        def killpg(pgid, sig):
+            if time.monotonic() > hard_stop:
+                raise AssertionError("reap loop did not stop")
+            raise PermissionError
+
         started = time.monotonic()
-        with patch.object(vm_adapter.os, "killpg", side_effect=PermissionError):
-            vm_adapter._reap_process_group(Proc(), reap_timeout_s=0.08)
+        with patch.object(vm_adapter.os, "killpg", side_effect=killpg):
+            vm_adapter._reap_process_group(Proc(), reap_timeout_s=reap_timeout_s)
         elapsed = time.monotonic() - started
-        self.assertGreaterEqual(elapsed, 0.07)
-        self.assertLess(elapsed, 0.5)
+        self.assertGreaterEqual(elapsed, reap_timeout_s)
+        self.assertLess(elapsed, reap_timeout_s + 0.6)
 
     def test_program_fetches_only_the_exact_sha_and_refuses_checkout_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
