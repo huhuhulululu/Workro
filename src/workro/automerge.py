@@ -6,7 +6,7 @@ The pre-merge full suite runs solely via remote_suite.run_remote_suite on the
 exact merge tree; there is no local suite execution or fallback, and
 code-changing PRs keep manual merge until a sandboxed suite exists.
 """
-import fnmatch, json, os, re, selectors, signal, stat, subprocess, tempfile, time, unicodedata
+import fnmatch, inspect, json, os, re, selectors, signal, stat, subprocess, tempfile, time, unicodedata
 from pathlib import Path
 from threading import Lock
 from . import accept, ledger as workro_ledger, schema
@@ -195,10 +195,21 @@ def _merge(config, extra_rules, repo, base_branch, branch, base, tip, number, ri
                         except (OSError, ValueError) as exc:
                             raise _CiRecordingError from exc
 
-                    rs_res = run_rs(
-                        tree_sha, repo_path=prep_dir, config_dir=Path(config).resolve().parent,
-                        timeout_s=SUITE_TIMEOUT_S, on_complete=record_run if on_ci_complete is not None else None,
-                    )
+                    rs_kwargs = {
+                        "repo_path": prep_dir,
+                        "config_dir": Path(config).resolve().parent,
+                        "timeout_s": SUITE_TIMEOUT_S,
+                        "on_complete": record_run if on_ci_complete is not None else None,
+                    }
+                    try:
+                        rs_params = inspect.signature(run_rs).parameters
+                        if "repo" in rs_params or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in rs_params.values()
+                        ):
+                            rs_kwargs["repo"] = repo
+                    except (TypeError, ValueError):
+                        rs_kwargs["repo"] = repo
+                    rs_res = run_rs(tree_sha, **rs_kwargs)
                     if not isinstance(rs_res, tuple) or len(rs_res) != 4: return stop("auto_merge_suite_unavailable")
                     rs_status, rs_rc, _rs_log, _rs_reason = rs_res
                     if rs_status == "refused": return stop("auto_merge_suite_unavailable")

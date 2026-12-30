@@ -550,7 +550,8 @@ def _check_lane_probes(
                     f"from stopped to live (probed_at={probed_at})",
                 )
             )
-    if probed_rows and all(not row.get("ok") for row in probed_rows):
+    live_probed_rows = [row for row in probed_rows if row.get("previous_status") == "live"]
+    if live_probed_rows and all(not row.get("ok") for row in probed_rows):
         findings.append(
             _finding(
                 "all_lane_probes_failed",
@@ -660,9 +661,7 @@ def _check_agent_commands(
     if not agents:
         return []
 
-    explicit_env = env is not None
     env = os.environ if env is None else env
-    local_exec_present = True
     try:
         doc = read_config_object(config_dir / "local-exec.json")
         config = exec_local_config._parse_local_exec_config_doc(doc)
@@ -672,25 +671,13 @@ def _check_agent_commands(
             orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
         # JSON accepts unpaired surrogates that cannot be written to the CLI report.
         orca_cmd.encode("utf-8")
-    except ConfigFileError as exc:
-        if exc.kind != "missing":
-            return []
-        local_exec_present = False
-        if explicit_env and "PATH" not in env and "ORCA_CLI_COMMAND" not in env:
-            return []
-        orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
-        try:
-            orca_cmd.encode("utf-8")
-        except UnicodeError:
-            return []
-    except (exec_local_config.ExecLocalError, UnicodeError):
+    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
         return []
 
-    severity = "error" if local_exec_present else "warn"
     targets = [(f"agent {agent}", command) for agent, command in _AGENT_SEAT_COMMANDS.items() if agent in agents]
     targets.append(("orca", orca_cmd))
     return [
-        _finding("agent_command_missing", severity, f"{subject} missing {Path(command).name or '(no name)'}")
+        _finding("agent_command_missing", "error", f"{subject} missing {Path(command).name or '(no name)'}")
         for subject, command in targets
         if not _command_is_runnable(command, env)
     ]
@@ -786,10 +773,15 @@ def _has_unpaired_surrogate(value: Any) -> bool:
     return False
 
 
-def _check_routing_config(routing: Mapping[str, Any]) -> List[Dict[str, str]]:
+def _check_routing_config(
+    routing: Mapping[str, Any],
+    lanes_cfg: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, str]]:
     """Validate routing.json against the extended routing schema (deferred fields checked separately)."""
     if not isinstance(routing, Mapping):
         return [_finding("routing_config_invalid", "error", "routing.json must be a JSON object")]
+    if not routing and isinstance(lanes_cfg, Mapping) and not lanes_cfg.get("lanes"):
+        return []
     candidate = {
         key: value
         for key, value in routing.items()
@@ -947,7 +939,7 @@ def run_doctor(
     orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
-    findings.extend(_check_routing_config(routing))
+    findings.extend(_check_routing_config(routing, lanes_cfg))
     findings.extend(_check_repo_policy(local_dir))
     findings.extend(_check_config_json(local_dir))
     findings.extend(_check_native_cloud_local_ban(routing))
