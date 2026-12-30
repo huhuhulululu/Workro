@@ -2028,6 +2028,20 @@ def _pyproject_pytest_ini_options(doc: Mapping[str, Any]) -> Optional[Mapping[st
 
 
 def _pythonpath_entries_include(raw_pp: Any, norm_dir: str, *, config_dir: str = "") -> bool:
+    norm_cfg_dir = ""
+    if config_dir:
+        if (
+            "\x00" in config_dir
+            or "\\" in config_dir
+            or config_dir.startswith("/")
+            or PureWindowsPath(config_dir).drive
+        ):
+            return False
+        cleaned_cfg = posixpath.normpath(config_dir)
+        if cleaned_cfg == ".." or cleaned_cfg.startswith("../") or cleaned_cfg.startswith("/"):
+            return False
+        norm_cfg_dir = "" if cleaned_cfg == "." else cleaned_cfg
+
     entries: List[str] = []
     if isinstance(raw_pp, str):
         entries = raw_pp.split()
@@ -2037,11 +2051,20 @@ def _pythonpath_entries_include(raw_pp: Any, norm_dir: str, *, config_dir: str =
                 entries.append(item)
     for raw_entry in entries:
         entry = raw_entry.strip()
-        if not entry or "\x00" in entry or "\\" in entry or entry.startswith("/"):
+        if (
+            not entry
+            or "\x00" in entry
+            or "\\" in entry
+            or entry.startswith("/")
+            or PureWindowsPath(entry).drive
+        ):
             continue
-        if posixpath.normpath(entry) == norm_dir:
-            return True
-        if config_dir and posixpath.normpath(posixpath.join(config_dir, entry)) == norm_dir:
+        resolved = (
+            posixpath.normpath(posixpath.join(norm_cfg_dir, entry))
+            if norm_cfg_dir
+            else posixpath.normpath(entry)
+        )
+        if resolved == norm_dir:
             return True
     return False
 
@@ -2136,9 +2159,11 @@ def _inspect_pytest_config(
     return _pythonpath_entries_include(raw, norm_dir, config_dir=config_dir)
 
 
-def _pytest_config_includes_pythonpath(text: str, filename: str, norm_dir: str) -> bool:
+def _pytest_config_includes_pythonpath(
+    text: str, filename: str, norm_dir: str, *, config_dir: str = ""
+) -> bool:
     """Return True when a pytest config file configures ``pythonpath`` containing ``norm_dir``."""
-    return _inspect_pytest_config(text, filename, norm_dir) is True
+    return _inspect_pytest_config(text, filename, norm_dir, config_dir=config_dir) is True
 
 
 def _git_base_has_python_src(
@@ -2547,10 +2572,12 @@ def _git_base_explicit_pytest_config_has_pythonpath(
         text = blob.stdout.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    if config_name in _PYTEST_CONFIG_FILES:
-        return _inspect_pytest_config(text, config_name, norm_dir) is True
-    if config_name.endswith(".ini"):
-        return _inspect_pytest_config(text, "pytest.ini", norm_dir) is True
+    cfg_dir = posixpath.dirname(config_name)
+    cfg_base = posixpath.basename(config_name)
+    if cfg_base in _PYTEST_CONFIG_FILES:
+        return _inspect_pytest_config(text, cfg_base, norm_dir, config_dir=cfg_dir) is True
+    if cfg_base.endswith(".ini"):
+        return _inspect_pytest_config(text, "pytest.ini", norm_dir, config_dir=cfg_dir) is True
     return False
 
 
