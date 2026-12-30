@@ -2627,7 +2627,9 @@ def snapshot(
             )
             claude_acct = _claude_gateway_account(config_dir=eff_config_dir) if probe_fn is not None else None
             accounts, generated_at, cap_fresh = _accounts_from_gateway_snapshot(
-                gateway_snapshot.fetch_snapshot(config_dir=eff_config_dir, now=now_dt, runner=gateway_runner),
+                gateway_snapshot.fetch_snapshot(
+                    config_dir=eff_config_dir, now=now_dt, runner=gateway_runner, quota_only=True,
+                ),
                 readings_map, now_dt, fresh_s,
                 claude_7d_probe=probe_fn,
                 claude_account=claude_acct,
