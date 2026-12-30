@@ -8,7 +8,7 @@ from pathlib import Path
 import unittest
 
 from tests import config_test_dir
-from tests.test_doctor import _clean_lanes, _clean_limits, _clean_routing
+from tests.test_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
 from workro import doctor, readings
 
 _SECRET_ACCOUNT = "acct-synthetic-paid-zz9"
@@ -19,15 +19,21 @@ class DoctorPaidConfigTest(unittest.TestCase):
         self._tmp = config_test_dir()
         self.cfg_dir = Path(os.path.realpath(self._tmp.name))
         self._cap_tmp = config_test_dir()
-        cap = Path(os.path.realpath(self._cap_tmp.name)) / "capacity.sh"
+        cap_root = Path(os.path.realpath(self._cap_tmp.name))
+        cap = cap_root / "capacity.sh"
         cap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         cap.chmod(0o755)
+        self.bin_dir = cap_root / "agent-bins"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        _write_commands(self.bin_dir, "codex", "claude", "orca")
+        base_path = os.environ.get("PATH") or os.defpath
         self.env = {
+            "PATH": os.pathsep.join((str(self.bin_dir), base_path)),
             "WORKRO_CONFIG_DIR": str(self.cfg_dir),
             "WORKRO_STATE_DIR": str(self.cfg_dir / "state-must-not-exist"),
             "WORKRO_CAPACITY_SCRIPT": str(cap),
         }
-        self.routing, self.lanes = _clean_routing(), _clean_lanes()
+        self.routing, self.lanes = _clean_routing(), _live_local_lanes()
         self.readings_map = None
 
     def tearDown(self) -> None:

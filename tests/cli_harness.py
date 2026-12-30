@@ -56,6 +56,13 @@ def write_synthetic_repo_policy(
     return workro_policy.merge_repo_policies(repo_doc, legacy_doc)
 
 
+def _restore_env_key(key: str, old: str | None) -> None:
+    if old is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = old
+
+
 class CliFlowMixin:
     """Reusable synthetic repo + operator config + CLI runner fixture."""
 
@@ -80,12 +87,11 @@ class CliFlowMixin:
         self.write_operator_configs()
         self._old_cfg = os.environ.get("WORKRO_CONFIG_DIR")
         os.environ["WORKRO_CONFIG_DIR"] = str(self.config_dir)
+        if hasattr(self, "addCleanup"):
+            self.addCleanup(_restore_env_key, "WORKRO_CONFIG_DIR", self._old_cfg)
 
     def tearDown(self) -> None:
-        if self._old_cfg is None:
-            os.environ.pop("WORKRO_CONFIG_DIR", None)
-        else:
-            os.environ["WORKRO_CONFIG_DIR"] = self._old_cfg
+        _restore_env_key("WORKRO_CONFIG_DIR", self._old_cfg)
         self._tmp.cleanup()
 
     def ledger_bytes(self) -> bytes:

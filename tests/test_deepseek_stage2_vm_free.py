@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
-from tests.test_doctor import _clean_lanes, _clean_routing
+from tests.test_doctor import _clean_routing, _live_local_lanes
 from workro import (
     cli as workro_cli,
     dispatch as workro_dispatch,
@@ -498,7 +498,7 @@ class DeepSeekDoctorAndLaneValidationTests(unittest.TestCase):
         cfg_dir = self.root / "cfg"
         cfg_dir.mkdir()
         routing = _clean_routing()
-        lanes = _clean_lanes()
+        lanes = _live_local_lanes()
         lanes["lanes"].append(_deepseek_vm_lane(status="entry_present_unprobed"))
         findings = doctor._check_paid_config(routing, lanes, config_dir=cfg_dir)
         self.assertEqual(findings, [])
@@ -517,7 +517,7 @@ class DeepSeekDoctorAndLaneValidationTests(unittest.TestCase):
             ("padded_group", _deepseek_vm_lane(launch_model=f" {GROUP_HANDLE} ")),
         ):
             with self.subTest(case=label):
-                bad_doc = copy.deepcopy(_clean_lanes())
+                bad_doc = copy.deepcopy(_live_local_lanes())
                 bad_doc["lanes"].append(bad_lane)
                 res = doctor._check_paid_config(routing, bad_doc, config_dir=cfg_dir)
                 self.assertEqual([f["check"] for f in res], ["lane_launch_model_invalid"])
