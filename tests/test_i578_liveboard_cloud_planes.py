@@ -1099,7 +1099,8 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         self.assertEqual(cfg_override["plane_labels"]["codex_cloud"], "GPT 云")
 
         # 2. With a live codex-cloud lane and uncapped cloud plane (plus global max_inflight_dispatches),
-        # codex_cloud reports idle and 0/uncapped both before and after route.PURE_VENDOR_CLOUD_PLACEMENTS includes it.
+        # codex_cloud reports idle and 0/uncapped via route.PURE_VENDOR_CLOUD_PLACEMENTS.
+        self.assertIn("codex_cloud", route.PURE_VENDOR_CLOUD_PLACEMENTS)
         lanes = copy.deepcopy(_workstation_lanes())
         lanes["lanes"].append({"id": "codex-cloud", "agent": "codex", "placement": "codex_cloud", "status": "live"})
         _write_private(self.cfg_dir / "lanes.json", lanes)
@@ -1107,18 +1108,13 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         limits["max_inflight_dispatches"] = {"value": 2, "source": "fixture"}
         _write_private(self.cfg_dir / "limits.json", limits)
 
-        for route_pure in (
-            route.PURE_VENDOR_CLOUD_PLACEMENTS - frozenset({"codex_cloud"}),
-            route.PURE_VENDOR_CLOUD_PLACEMENTS | frozenset({"codex_cloud"}),
-        ):
-            with mock.patch.object(route, "PURE_VENDOR_CLOUD_PLACEMENTS", route_pure):
-                by_id = self._planes_by_id()
-                row = by_id["codex_cloud"]
-                self.assertEqual(
-                    (row["label"], row["mode"], row["status"], row["inflight"], row["cap"],
-                     row["uncapped"], row["live_lanes"], row["full"]),
-                    ("GPT 云端", "cloud", "idle", 0, None, True, 1, False),
-                )
+        by_id = self._planes_by_id()
+        row = by_id["codex_cloud"]
+        self.assertEqual(
+            (row["label"], row["mode"], row["status"], row["inflight"], row["cap"],
+             row["uncapped"], row["live_lanes"], row["full"]),
+            ("GPT 云端", "cloud", "idle", 0, None, True, 1, False),
+        )
 
         # 3. Active codex_cloud submission shows busy + uncapped and does not charge capped_total.
         self.add_run(

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import argparse
+import json
 import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -25,6 +28,48 @@ from .policy import (
 from .types import is_group_launch_model, parse_qualified_launch_model, valid_launch_model
 
 _SEVERITY_ORDER = {"error": 0, "warn": 1}
+NO_GATEWAY_EXEC_ENV = "WORKRO_DOCTOR_NO_GATEWAY_EXEC"
+DOCTOR_ROLE_ENV = "WORKRO_DOCTOR_ROLE"
+VALID_DOCTOR_ROLES = ("primary", "secondary")
+
+
+def _env_flag_enabled(env: Mapping[str, str], name: str) -> bool:
+    raw = env.get(name)
+    return type(raw) is str and raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_optional_json_object(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        return read_config_object(path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return None
+        raise
+
+
+def _resolve_doctor_role(
+    config_dir: Path,
+    env: Optional[Mapping[str, str]],
+    role: Optional[str],
+) -> str:
+    if role is not None:
+        if type(role) is not str or role not in VALID_DOCTOR_ROLES:
+            raise ValueError("doctor role must be 'primary' or 'secondary'")
+        return role
+    probe_env: Mapping[str, str] = os.environ if env is None else env
+    raw_env = probe_env.get(DOCTOR_ROLE_ENV)
+    if type(raw_env) is str and raw_env.strip():
+        norm = raw_env.strip()
+        if norm not in VALID_DOCTOR_ROLES:
+            raise ValueError("WORKRO_DOCTOR_ROLE must be 'primary' or 'secondary'")
+        return norm
+    deploy_doc = _load_optional_json_object(config_dir / "deploy.json")
+    if deploy_doc is not None and "role" in deploy_doc:
+        raw_role = deploy_doc["role"]
+        if type(raw_role) is not str or raw_role not in VALID_DOCTOR_ROLES:
+            raise ConfigFileError("invalid deploy.json role", config_dir / "deploy.json")
+        return raw_role
+    return "primary"
 
 
 def _finding(check: str, severity: str, detail: str) -> Dict[str, str]:
@@ -780,13 +825,39 @@ def _check_cloud_table(
     ]
 
 
-def start_check_report() -> Dict[str, Any]:
-    """Report the unpinned start policy without exposing local paths."""
+def _check_secondary_host_commands(
+    *, config_dir: Path, env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, str]]:
+    """Verify configured host CLI commands on secondary hosts without lanes.json."""
+    probe_env: Mapping[str, str] = os.environ if env is None else env
     try:
-        root, source = engine_pin.resolve_deploy_root(resolve_config_dir(), os.environ)
+        doc = read_config_object(config_dir / "local-exec.json")
+        config = exec_local_config._parse_local_exec_config_doc(doc)
+        orca_cmd = config.orca_cmd
+        if doc.get("entries", {}).get("orca_cmd") is None:
+            orca_cmd = (probe_env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+        orca_cmd.encode("utf-8")
+    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
+        return []
+    if not _command_is_runnable(orca_cmd, probe_env):
+        return [_finding("agent_command_missing", "error", f"orca missing {Path(orca_cmd).name or '(no name)'}")]
+    return []
+
+
+def start_check_report(
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Report the unpinned start policy without exposing local paths."""
+    probe_env: Mapping[str, str] = os.environ if env is None else env
+    try:
+        root, source = engine_pin.resolve_deploy_root(
+            resolve_config_dir(config_dir=config_dir, env=probe_env), probe_env
+        )
     except engine_pin.EngineStartRefused as exc:
         # Invalid settings block startup. Only a missing setting is unenforced.
-        source = exc.source or ("env" if engine_pin.DEPLOY_ROOT_ENV in os.environ else "deploy.json")
+        source = exc.source or ("env" if engine_pin.DEPLOY_ROOT_ENV in probe_env else "deploy.json")
         return {"enforced": True, "source": source, "reason": exc.reason}
     return {"enforced": root is not None, "source": source}
 
@@ -981,6 +1052,8 @@ def run_doctor(
     config_dir: Optional[Union[str, Path]] = None,
     env: Optional[Mapping[str, str]] = None,
     check_gateway: bool = False,
+    no_gateway_exec: Optional[bool] = None,
+    role: Optional[str] = None,
     gateway_runner: Optional[readings.RunCmdFn] = None,
     gateway_timeout: float = keyallow.DEFAULT_GATEWAY_TIMEOUT_S,
     probe: bool = False,
@@ -989,50 +1062,92 @@ def run_doctor(
     probe_key_paths: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run read-only config health checks and return `{ok, findings}`."""
-    config = load_doctor_config(config_dir=config_dir, env=env)
-    routing = config["routing"]
-    lanes_cfg = config["lanes"]
-    limits = config["limits"]
+    probe_env: Mapping[str, str] = os.environ if env is None else env
     local_dir = resolve_config_dir(config_dir=config_dir, env=env)
+    effective_role = _resolve_doctor_role(local_dir, env, role)
+    skip_gateway_exec = (
+        bool(no_gateway_exec)
+        if no_gateway_exec is not None
+        else (not check_gateway and _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV))
+    )
+
+    if effective_role == "secondary":
+        routing = _load_optional_json_object(local_dir / "routing.json")
+        lanes_cfg = _load_optional_json_object(local_dir / "lanes.json")
+        limits = _load_optional_json_object(local_dir / "limits.json")
+        if lanes_cfg is not None:
+            raw_lanes = lanes_cfg.get("lanes")
+            if type(raw_lanes) is not list or any(type(entry) is not dict for entry in raw_lanes):
+                raise ConfigFileError("invalid lanes list", local_dir / "lanes.json")
+    else:
+        config = load_doctor_config(config_dir=config_dir, env=env)
+        routing = config["routing"]
+        lanes_cfg = config["lanes"]
+        limits = config["limits"]
+
     orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
-    findings.extend(_check_routing_config(routing, lanes_cfg))
+    start_check: Optional[Dict[str, Any]] = None
+    if effective_role == "secondary":
+        start_check = start_check_report(config_dir=local_dir, env=env)
+        if "reason" in start_check:
+            findings.append(
+                _finding(
+                    "start_check_failed",
+                    "error",
+                    f"start_check refused ({start_check['source']}: {start_check['reason']})",
+                )
+            )
+    if routing is not None:
+        findings.extend(_check_routing_config(routing, lanes_cfg))
     findings.extend(_check_repo_policy(local_dir))
     findings.extend(_check_config_json(local_dir))
-    findings.extend(_check_native_cloud_local_ban(routing))
-    findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
-    findings.extend(_check_plane_caps(limits))
-    findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
+    if routing is not None:
+        findings.extend(_check_native_cloud_local_ban(routing))
+    if routing is not None and lanes_cfg is not None:
+        findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
+    if limits is not None:
+        findings.extend(_check_plane_caps(limits))
+    if routing is not None and lanes_cfg is not None:
+        findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
     cap_findings = _check_capacity_source(env=env, config_dir=local_dir)
+    if effective_role == "secondary" and routing is None:
+        cap_findings = [item for item in cap_findings if item["check"] != "capacity_source_missing"]
     findings.extend(cap_findings)
     findings.extend(_check_local_exec_json(local_dir, capacity_findings=cap_findings))
-    findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
-    findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
-    findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
-    findings.extend(_check_agent_commands(lanes_cfg, config_dir=local_dir, env=env))
-    if check_gateway:
-        findings.extend(
-            _check_gateway_catalog(
-                routing,
-                lanes_cfg,
-                config_dir=config_dir,
-                env=env,
-                gateway_runner=gateway_runner,
-                gateway_timeout=gateway_timeout,
+    if lanes_cfg is not None:
+        findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
+    if routing is not None and lanes_cfg is not None:
+        findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
+        findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
+    if lanes_cfg is not None:
+        findings.extend(_check_agent_commands(lanes_cfg, config_dir=local_dir, env=env))
+    elif effective_role == "secondary":
+        findings.extend(_check_secondary_host_commands(config_dir=local_dir, env=env))
+    if not skip_gateway_exec:
+        if check_gateway and routing is not None and lanes_cfg is not None:
+            findings.extend(
+                _check_gateway_catalog(
+                    routing,
+                    lanes_cfg,
+                    config_dir=config_dir,
+                    env=env,
+                    gateway_runner=gateway_runner,
+                    gateway_timeout=gateway_timeout,
+                )
             )
-        )
-    else:
-        findings.extend(
-            _check_gateway_catalog_parse(
-                config_dir=config_dir,
-                env=env,
-                gateway_runner=gateway_runner,
-                gateway_timeout=gateway_timeout,
+        else:
+            findings.extend(
+                _check_gateway_catalog_parse(
+                    config_dir=config_dir,
+                    env=env,
+                    gateway_runner=gateway_runner,
+                    gateway_timeout=gateway_timeout,
+                )
             )
-        )
     probe_report: Optional[Dict[str, Any]] = None
-    if probe:
+    if probe and lanes_cfg is not None:
         probe_findings, probe_report = _check_lane_probes(
             config_dir=config_dir,
             env=env,
@@ -1045,6 +1160,10 @@ def run_doctor(
     sorted_findings = _sort_findings(findings)
     has_error = any(item["severity"] == "error" for item in sorted_findings)
     result: Dict[str, Any] = {"ok": not has_error, "findings": sorted_findings}
+    if effective_role == "secondary":
+        result["role"] = "secondary"
+        if start_check is not None:
+            result["start_check"] = start_check
     if probe_report is not None:
         result["probe"] = probe_report
     return result
@@ -1116,3 +1235,39 @@ def install_config_templates(
     for target, data in payloads:
         _create_private(target, data)
     return dest
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="workro doctor")
+    parser.add_argument("--config-dir", default=None)
+    parser.add_argument("--start-check", action="store_true", default=False)
+    parser.add_argument("--gateway", action="store_true", default=False)
+    parser.add_argument("--no-gateway-exec", action="store_true", default=None)
+    parser.add_argument("--probe", action="store_true", default=False)
+    parser.add_argument("--role", choices=VALID_DOCTOR_ROLES, default=None)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    if args.start_check:
+        report = start_check_report(config_dir=args.config_dir)
+        sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
+        return 1 if "reason" in report else 0
+    try:
+        report = run_doctor(
+            config_dir=args.config_dir,
+            check_gateway=args.gateway,
+            no_gateway_exec=args.no_gateway_exec,
+            role=args.role,
+            probe=args.probe,
+        )
+    except (ConfigFileError, OSError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.stdout.write(json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n")
+        return 2
+    sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
