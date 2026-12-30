@@ -502,6 +502,38 @@ class EntrySweepPerformanceTests(unittest.TestCase):
         self.assertIn("release", cmd)
         self.assertIn("t1-rev", cmd)
 
+    def test_engine_precheck_fails_closed_on_single_byte_corrupt_ledger(self) -> None:
+        old_mtime = time.time() - 600
+        run_dir = self._create_run("corrupt-wave", status="refused", reason="writer_failed", mtime=old_mtime)
+        settled_eng = run_dir / "engine"
+        self.assertFalse(entry_sweep._engine_may_have_unsettled_seats(settled_eng))
+
+        corrupt_eng = run_dir / "engine-w2"
+        corrupt_eng.mkdir()
+        (corrupt_eng / "ledger.jsonl").write_text("{", encoding="utf-8")
+        self.assertTrue(entry_sweep._engine_may_have_unsettled_seats(corrupt_eng))
+
+    def test_look_sleeps_on_waiting_run_without_action_but_skips_settled_refused(self) -> None:
+        old_mtime = time.time() - 48 * 3600
+        waiting_run = self._create_run("waiting-timeout", status="waiting", reason="checks_timeout", mtime=old_mtime)
+        refused_run = self._create_run("refused-settled", status="refused", reason="writer_failed", mtime=old_mtime)
+        with mock.patch.object(entry_sweep.time, "sleep") as sleep_mock:
+            self.assertEqual(entry_sweep._look(refused_run), (None, None))
+            sleep_mock.assert_not_called()
+            self.assertEqual(entry_sweep._look(waiting_run), (None, None))
+            sleep_mock.assert_called_once_with(0.05)
+
+    def test_host_reservations_peer_state_dirs_unions_hot_and_preserved(self) -> None:
+        hot = self.root / "state" / "entry" / "hot-run" / "engine"
+        preserved = self.root / "state" / "entry" / "preserved-run" / "engine"
+        hot.mkdir(parents=True)
+        preserved.mkdir(parents=True)
+        self.assertEqual(host_reservations.peer_state_dirs(config_dir=self.cfg), [])
+        host_reservations.register_state_dir(hot, config_dir=self.cfg)
+        host_reservations.record_entry_peers([preserved], config_dir=self.cfg)
+        union = host_reservations.peer_state_dirs(config_dir=self.cfg)
+        self.assertEqual(union, [os.path.realpath(str(hot)), os.path.realpath(str(preserved))])
+
 
 class ExtractUnsettledLinearPerformanceTests(unittest.TestCase):
     def test_1000_events_distinct_and_same_node_under_15ms(self) -> None:

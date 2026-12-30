@@ -878,6 +878,28 @@ def read_entry_peers(
         return _read_entry_peers_locked(cfg_dir)
 
 
+def peer_state_dirs(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> List[str]:
+    """Return deduplicated union of hot host-reservations.json and preserved entry-peers.json state_dirs."""
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    if not cfg_dir.exists():
+        return []
+    if not os.path.lexists(cfg_dir / REGISTRY_FILENAME) and not os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+        return []
+    with _host_lock(cfg_dir, timeout):
+        hot_dirs = list(_read_registry_locked(cfg_dir)["state_dirs"])
+        if os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+            with _entry_peers_lock(cfg_dir, timeout):
+                preserved = _read_entry_peers_locked(cfg_dir)
+        else:
+            preserved = []
+    return list(dict.fromkeys((*hot_dirs, *preserved)))
+
+
 def record_entry_peers(
     state_dirs: Sequence[Union[str, Path]],
     *,
@@ -2494,6 +2516,7 @@ __all__ = [
     "entry_peers_path",
     "heartbeat",
     "lock_path",
+    "peer_state_dirs",
     "prune_entry_peers",
     "read_entry_peers",
     "reap_expired_reservations",

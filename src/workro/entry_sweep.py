@@ -656,6 +656,8 @@ def _look(directory, *, check=False):
             if _failed_report(directory, journal):
                 action = "resend_report"
             else:
+                if journal.get("status") != "refused":
+                    time.sleep(0.05)
                 return None, None
     except _READ_ERRORS as exc:
         action = getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
@@ -729,7 +731,7 @@ def child_env(env):
 def _engine_may_have_unsettled_seats(engine):
     """Stat-cached lock-free pre-check: False guarantees _unsettled_attempts(rows) is empty."""
     try:
-        summary = host_reservations._read_ledger_summary_cached(str(engine), ignore_fragment=True)
+        summary = host_reservations._read_ledger_summary_cached(str(engine), ignore_fragment=False)
     except host_reservations.HostReservationError:
         return True  # Fail closed: let the locked path inspect/report the ledger.
     return bool(summary.unsettled_reconcile or summary.has_operator_override)
