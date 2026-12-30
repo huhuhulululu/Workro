@@ -531,7 +531,6 @@ class DoctorTest(DoctorTestBase):
             ("oserror", os_error_runner),
             ("runtime_error", runtime_error_runner),
             ("nonzero", nonzero_runner),
-            ("unparsable", garbage_runner),
         ):
             with self.subTest(case=label):
                 code, stdout, stderr = self._invoke("--gateway", gateway_runner=bad_runner)
@@ -543,6 +542,17 @@ class DoctorTest(DoctorTestBase):
                 self.assertEqual(payload["findings"][0]["check"], "gateway_catalog_unavailable")
                 self.assertEqual(payload["findings"][0]["severity"], "warn")
                 self.assertNotIn("/opt/workro-example/bin/gw", stdout)
+
+        with self.subTest(case="unparsable"):
+            code, stdout, stderr = self._invoke("--gateway", gateway_runner=garbage_runner)
+            self.assertEqual(code, 1)
+            self.assertEqual(stderr, "")
+            payload = json.loads(stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(len(payload["findings"]), 1)
+            self.assertEqual(payload["findings"][0]["check"], "catalog_parse_failed")
+            self.assertEqual(payload["findings"][0]["severity"], "error")
+            self.assertNotIn("/opt/workro-example/bin/gw", stdout)
 
         # Verify custom gateway_timeout is forwarded to runner.
         custom = doctor.run_doctor(
