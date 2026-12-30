@@ -501,6 +501,27 @@ def _is_parsed_verify_command(item: Any) -> bool:
         and isinstance(item[2], str)
     )
 
+def _select_verify_policy_entry(
+    repo_policy: Mapping[str, Any],
+    expected_repo: Optional[str],
+    *,
+    allow_missing_repo: bool = False,
+) -> Tuple[Optional[Mapping[str, Any]], Optional[str], Optional[str]]:
+    repos = repo_policy.get("repos")
+    has_top_verify = "verify_commands" in repo_policy or "verify_groups" in repo_policy
+    if isinstance(repos, Mapping):
+        if expected_repo is not None and expected_repo in repos:
+            sub = repos[expected_repo]
+            if not isinstance(sub, Mapping):
+                return None, "missing_repo_policy", "malformed repo entry in trusted repo_policy"
+            if "verify_commands" in sub or "verify_groups" in sub or not has_top_verify:
+                return sub, None, None
+        elif not has_top_verify:
+            if allow_missing_repo:
+                return None, None, None
+            return None, "missing_repo_policy", "repo not found in trusted repo_policy"
+    return repo_policy, None, None
+
 def _extract_verify_timeout_s(
     repo_policy: Any,
     expected_repo: Optional[str] = None,
@@ -508,18 +529,11 @@ def _extract_verify_timeout_s(
     """Extract and validate optional verify_timeout_s from a repo policy entry; absent means 300s."""
     if not isinstance(repo_policy, Mapping):
         return DEFAULT_VERIFY_TIMEOUT_S, None, None
-    entry: Mapping[str, Any] = repo_policy
-    if (
-        "verify_commands" not in repo_policy
-        and "verify_groups" not in repo_policy
-        and isinstance(repo_policy.get("repos"), Mapping)
-    ):
-        if expected_repo is None or expected_repo not in repo_policy["repos"]:
-            return DEFAULT_VERIFY_TIMEOUT_S, None, None
-        sub = repo_policy["repos"][expected_repo]
-        if not isinstance(sub, Mapping):
-            return DEFAULT_VERIFY_TIMEOUT_S, "missing_repo_policy", "malformed repo entry in trusted repo_policy"
-        entry = sub
+    entry, sel_err, sel_detail = _select_verify_policy_entry(repo_policy, expected_repo, allow_missing_repo=True)
+    if sel_err is not None:
+        return DEFAULT_VERIFY_TIMEOUT_S, sel_err, sel_detail
+    if entry is None:
+        return DEFAULT_VERIFY_TIMEOUT_S, None, None
 
     policy_repo = entry.get("repo")
     if expected_repo is not None and policy_repo is not None:
@@ -556,14 +570,9 @@ def _parse_trusted_verify_commands(
     if not isinstance(repo_policy, Mapping):
         return None, "missing_repo_policy", "trusted repo_policy mapping is required"
 
-    entry: Mapping[str, Any] = repo_policy
-    if "verify_commands" not in repo_policy and "verify_groups" not in repo_policy and isinstance(repo_policy.get("repos"), Mapping):
-        if expected_repo is None or expected_repo not in repo_policy["repos"]:
-            return None, "missing_repo_policy", "repo not found in trusted repo_policy"
-        sub = repo_policy["repos"][expected_repo]
-        if not isinstance(sub, Mapping):
-            return None, "missing_repo_policy", "malformed repo entry in trusted repo_policy"
-        entry = sub
+    entry, sel_err, sel_detail = _select_verify_policy_entry(repo_policy, expected_repo)
+    if sel_err is not None or entry is None:
+        return None, sel_err, sel_detail
 
     policy_repo = entry.get("repo")
     if expected_repo is not None and policy_repo is not None:

@@ -137,11 +137,11 @@ def run_policy_document(cfg_dir, repo, verify):
     if verify:
         if any(not cmd.strip() for cmd in verify):
             fail("preflight: --verify command must not be empty")
-        ap.pop("verify_commands", None)
+        ap.pop("verify_commands", None); ap.pop("verify_groups", None)
         repos = ap.setdefault("repos", {})
         if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict):
             fail("preflight: invalid accept-policy.json repository mapping")
-        entry.update(repo=repo, verify_commands=verify)
+        entry.pop("verify_groups", None); entry.update(repo=repo, verify_commands=verify)
     return ap
 def policy_commands(doc, repo):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
@@ -149,8 +149,8 @@ def policy_commands(doc, repo):
         fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
     if error:
         fail(f"preflight: invalid accept policy for {repo}: {error}")
-    entry = doc if "verify_commands" in doc else doc["repos"][repo]
-    return entry["verify_commands"]
+    entry = doc["repos"][repo] if isinstance(doc.get("repos"), dict) and repo in doc["repos"] and ("verify_commands" in doc["repos"][repo] or "verify_groups" in doc["repos"][repo]) else doc
+    return entry["verify_commands"] if entry.get("verify_groups") is None else [c if isinstance(c, str) else shlex.join(c) for g in entry["verify_groups"] for c in g]
 def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
     directory = run_dir / "accept"
     path, digest_path = directory / "accept-policy.json", directory / "sha256"
