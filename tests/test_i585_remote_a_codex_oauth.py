@@ -347,7 +347,7 @@ class TestOrcaRemoteOAuthConfigAndArgv(unittest.TestCase):
         self.assertEqual(
             orca_remote.build_remote_account_select_argv(cfg_host, "remote-acct-1"),
             [
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-host-1",
+                "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "remote-host-1",
                 "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-1", "--json",
             ],
         )
@@ -359,7 +359,7 @@ class TestOrcaRemoteOAuthConfigAndArgv(unittest.TestCase):
         self.assertEqual(
             orca_remote.build_remote_account_select_argv(cfg_fallback, "remote-acct-2"),
             [
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-a-env",
+                "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "remote-a-env",
                 "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-2", "--json",
             ],
         )
@@ -537,7 +537,7 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
         self.assertEqual(
             calls[0],
             [
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "remote-host-1",
+                "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "remote-host-1",
                 "orca", "account", "select", "--agent", "codex", "--account", "remote-acct-1", "--json",
             ],
         )
@@ -689,7 +689,10 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
         )
         self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ctx_oauth002"), res)
         self.assertEqual(len(select_calls), 1)
-        self.assertEqual(select_calls[0][5], "remote-a-env")
+        self.assertEqual(
+            select_calls[0][:8],
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "remote-a-env"],
+        )
         self.assertEqual(len(worker_calls), 1)
 
         # When another holder keeps the selector flock past submit_deadline, fail closed with orca_submit_timeout.
