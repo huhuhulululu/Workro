@@ -181,6 +181,7 @@ def load_node_state(
     find_node_context: Callable[[Sequence[Mapping[str, Any]], Ledger, str], Tuple[Any, Any, Any]],
     *,
     require_active: bool = False,
+    allow_superseded: bool = False,
     reject_done: bool = False,
     require_claim_reason: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -194,7 +195,12 @@ def load_node_state(
     if reject_done and state["done"]: return None, "node_already_done"
     claim_idx = -1
     if require_claim_reason is not None:
-        if (require_active and not state["active"]) or state["fence"] < 1 or state["attempt"] < 1: return None, require_claim_reason
+        if (
+            (require_active and (not state["active"] or (not allow_superseded and state["status"] == "superseded")))
+            or state["fence"] < 1
+            or state["attempt"] < 1
+        ):
+            return None, require_claim_reason
         claim_idx = latest_scheduler_claim_index(events, node_id, state["fence"])
         if claim_idx < 0: return None, require_claim_reason
     return {
@@ -569,6 +575,16 @@ _NOT_LANE_FAILURE_REASONS = frozenset({
 
 def failed_lanes(events, node_id, attempt, *, fence=None):
     routes, submits, failed = {}, {}, set()
+    superseded = {
+        (ev.get("attempt"), ev.get("fence"))
+        for ev in events
+        if ev.get("node") == node_id
+        and ev.get("reason") == "superseded"
+        and (
+            (ev.get("type") == "release" and ev.get("status") == "attempt_failed")
+            or ev.get("type") == "receipt"
+        )
+    }
     for event in events:
         number = event.get("attempt")
         if event.get("node") != node_id or type(number) is not int or number > attempt: continue
@@ -579,6 +595,7 @@ def failed_lanes(events, node_id, attempt, *, fence=None):
         elif event.get("type") == "submit" and event.get("status") == "submitted": submits[number] = event
         elif event.get("type") == "receipt":
             if cursor_cloud.is_rate_limit_receipt(event): continue
+            if (number, event.get("fence")) in superseded: continue
             submit = submits.get(number)
             if (event.get("state") == "before_submit_point" and submit is None
                     and event.get("reason") not in _NOT_LANE_FAILURE_REASONS) or (
@@ -1882,6 +1899,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         with ledger.exclusive_lock():
             current = ctx["scheduler"]._replay_locked()["states"].get(node["id"])
             if (not current or not current["active"] or current["done"] or current["unknown_submitted"]
+                    or current["status"] == "superseded"
                     or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
                 return "stale_fence_at_submit"
             # Other dispatches could submit, fail or pause the lane while the lock was released;
@@ -1955,6 +1973,7 @@ def _execute_vm_accept(ledger, ctx, consumed, route_ev, *, spec_file, load_recor
         snap = ctx["scheduler"]._replay_locked()
         current = snap["states"][node["id"]]
         if (not current["active"] or current["done"] or current["unknown_submitted"]
+                or current["status"] == "superseded"
                 or (current["attempt"], current["fence"]) != (state["attempt"], state["fence"])):
             if submitted:
                 return _refuse_dispatch("stale_fence_at_receipt")
@@ -2240,7 +2259,7 @@ def dispatch_node(
         cur, cur_err = load_node_state(ledger, node_id, find_node_context, reject_done=True)
         if cur_err or cur is None: return cur_err or "unknown_node"
         st = cur["state"]
-        if not st["active"] or st["fence"] != initial_fence or st["attempt"] != initial_attempt: return "stale_fence_at_submit"
+        if not st["active"] or st["status"] == "superseded" or st["fence"] != initial_fence or st["attempt"] != initial_attempt: return "stale_fence_at_submit"
         cur_ridx, cur_rev = latest_route_event(cur["events"], node_id)
         if cur_ridx != route_idx or cur_rev != route_ev: return "route_changed_at_submit"
         if pl_recheck_err := _check_dispatch_placement(consumed, placement_constraint): return pl_recheck_err
@@ -2461,7 +2480,7 @@ def report_node(
     with ledger.exclusive_lock():
         ctx, err = load_node_state(
             ledger, node_id, find_node_context,
-            require_active=True, reject_done=True, require_claim_reason="node_not_claimed",
+            require_active=True, allow_superseded=True, reject_done=True, require_claim_reason="node_not_claimed",
         )
         if err or ctx is None: return _refuse_report(err or "unknown_node")
         state, task_id = ctx["state"], ctx["task_id"]
@@ -2515,11 +2534,47 @@ def report_node(
             family=sub_ev["family"], fence=sub_ev.get("fence"), branch=sub_ev.get("branch"),
         )
         wd_report_path = worker_done_meta.get("reportPath") if worker_done_meta is not None else None
-        result = exec_local.record_worker_report(
-            execution, eff_report_doc, ledger=ledger, report_path=wd_report_path, now=now
+        is_superseded = state["status"] == "superseded"
+        is_lost = eff_report_doc.get("timeout") is True or eff_report_doc.get("lost_reply") is True
+        record_doc: Mapping[str, Any] = (
+            {**eff_report_doc, "exit_code": 1}
+            if is_superseded and not is_lost and eff_report_doc.get("exit_code") == 0
+            else eff_report_doc
         )
+        result = exec_local.record_worker_report(
+            execution, record_doc, ledger=ledger, report_path=wd_report_path, now=now
+        )
+        if is_superseded:
+            settled = (
+                result.status == "failed"
+                and not result.slot_kept
+                and result.release_status in ("released", "stopped_and_released")
+            )
+            if settled:
+                rel_ev: Dict[str, Any] = {
+                    "type": "release",
+                    "node": node_id,
+                    "node_type": sub_ev["node_type"],
+                    "graph": task_id,
+                    "attempt": sub_ev["attempt"],
+                    "fence": sub_ev["fence"],
+                    "status": "attempt_failed",
+                    "reason": "superseded",
+                    "timestamp": exec_local._resolve_now(now),
+                }
+                if expected_did:
+                    rel_ev["sample_ref"] = expected_did
+                ledger.append(rel_ev)
+            payload: Dict[str, Any] = {
+                "reported": settled,
+                "superseded": True,
+                **asdict(result),
+                **({"reason": "superseded"} if settled and not result.reason else {}),
+            }
+            if worker_done_meta is not None: payload.update(worker_done_meta)
+            return (0 if settled else 1), payload
     ok = result.status == "completed"
-    payload: Dict[str, Any] = {"reported": ok, **asdict(result)}
+    payload = {"reported": ok, **asdict(result)}
     if worker_done_meta is not None: payload.update(worker_done_meta)
     return (0 if ok else 1), payload
 

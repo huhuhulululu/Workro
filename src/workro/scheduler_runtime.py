@@ -42,7 +42,7 @@ def _idle_state(nid):
 
 def _open_claim(snap, node_id, fence=None):
     st = snap["states"].get(node_id)
-    if st is None or not st["active"] or st["done"] or st["unknown_submitted"]:
+    if st is None or not st["active"] or st["done"] or st["unknown_submitted"] or st["status"] == "superseded":
         return None
     if fence is not None and fence != st["fence"]:
         return None
@@ -50,7 +50,13 @@ def _open_claim(snap, node_id, fence=None):
 
 
 def _live_claim(st, fence):
-    return st["active"] and not st["done"] and not st["unknown_submitted"] and fence == st["fence"]
+    return (
+        st["active"]
+        and not st["done"]
+        and not st["unknown_submitted"]
+        and st["status"] != "superseded"
+        and fence == st["fence"]
+    )
 
 
 class Scheduler:
@@ -172,8 +178,15 @@ class Scheduler:
                                 and dep_nid not in invalid_claims
                                 and nid in self._ancestors[dep_nid]
                             ):
-                                settle(dep_st, "superseded")
-                                clear_work(dep_nid, receipts=True, families=True, errors=True)
+                                has_submit = active_submits.get(dep_nid) is not None
+                                settle(dep_st, "superseded", active=has_submit)
+                                if has_submit:
+                                    active_submit_models.pop(dep_nid, None)
+                                    completed_receipts[dep_nid] = None
+                                    actual_families.pop(dep_nid, None)
+                                    actual_errors.pop(dep_nid, None)
+                                else:
+                                    clear_work(dep_nid, receipts=True, families=True, errors=True)
                 continue
             if etype == "claim":
                 if ev.get("state") == "write_ahead" or ev.get("status") == "write_ahead":
@@ -222,6 +235,16 @@ class Scheduler:
                     settle(st, "idle")
                     clear_work(nid)
                     invalid_claims.discard(nid)
+                elif (
+                    st["active"]
+                    and st["status"] == "superseded"
+                    and not st["done"]
+                    and not st["unknown_submitted"]
+                    and ev.get("fence") == st["fence"]
+                ):
+                    settle(st, "superseded")
+                    clear_work(nid, receipts=True, families=True, errors=True)
+                    invalid_claims.discard(nid)
                 continue
             if etype == "unknown_submitted" and not st["done"] and ev.get("fence") == st["fence"]:
                 st.update(
@@ -237,7 +260,21 @@ class Scheduler:
                         "reason": ev.get("reason", "lease_expired_unknown"),
                     })
                 continue
-            if etype != "receipt" or not _live_claim(st, ev.get("fence")):
+            if etype != "receipt":
+                continue
+            if (
+                st["active"]
+                and st["status"] == "superseded"
+                and not st["done"]
+                and not st["unknown_submitted"]
+                and ev.get("fence") == st["fence"]
+            ):
+                if classify_bound_receipt(ev, active_submits.get(nid)) is not None:
+                    settle(st, "superseded")
+                    invalid_claims.discard(nid)
+                    clear_work(nid, receipts=True, families=True, errors=True)
+                continue
+            if not _live_claim(st, ev.get("fence")):
                 continue
             sub = active_submits.get(nid)
             verdict = classify_bound_receipt(ev, sub)
@@ -269,7 +306,7 @@ class Scheduler:
         for nid in self._node_order:
             if not states[nid]["active"]:
                 continue
-            if states[nid]["unknown_submitted"] and nid not in invalid_claims:
+            if (states[nid]["unknown_submitted"] or states[nid]["status"] == "superseded") and nid not in invalid_claims:
                 continue
             unmet = [dep for dep in (self.nodes[nid].get("hard_deps") or []) if not states[dep]["done"]]
             if unmet:
@@ -296,7 +333,8 @@ class Scheduler:
     def _active_stacked_layers(self, states):
         stacked = sum(
             1 for nid, st in states.items()
-            if st["active"] and not st["done"] and (self.nodes[nid].get("stack_depth") or 0) >= 1
+            if st["active"] and not st["done"] and st["status"] != "superseded"
+            and (self.nodes[nid].get("stack_depth") or 0) >= 1
         )
         return stacked + self.active_stack_layers
 
@@ -507,7 +545,7 @@ class Scheduler:
                 return "done"
             if st["unknown_submitted"]:
                 return "unknown_submitted"
-            if not st["active"]:
+            if not st["active"] or st["status"] == "superseded":
                 return "not_claimed"
             if st["lease_until"] is None or ts < st["lease_until"]:
                 return "not_expired"
@@ -544,7 +582,7 @@ class Scheduler:
                 _fail(f"unknown node {node_id!r}", "unknown_node")
             if st["unknown_submitted"]:
                 _fail(f"node {node_id!r} is locked in unknown_submitted state", "unknown_submitted_locked")
-            if not st["active"] and not st["done"]:
+            if st["status"] == "superseded" or (not st["active"] and not st["done"]):
                 _fail(f"node {node_id!r} is not actively claimed", "node_not_claimed")
             if fence != st["fence"]:
                 _fail(
