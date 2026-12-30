@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 from datetime import datetime, timezone
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,7 +16,9 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
-from workro import accept_scope, cli, doctor, policy
+from tests.test_accept_remote_guard import _passing_review, _remote_repo
+from tests.test_review_cloud_branch import _CloudReviewHarness
+from workro import accept, accept_scope, cli, doctor, policy
 from workro.ledger import Ledger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -349,6 +353,117 @@ class TestD703VerifyGroupsHijack(unittest.TestCase):
         parsed_bad, err_bad, _ = accept_scope._extract_trusted_verify_commands(bad_doc, expected_repo=repo)
         self.assertIsNone(parsed_bad)
         self.assertIsNotNone(err_bad)
+
+    def test_verify_groups_preserves_argv_commands_through_accept_revision_and_remote_guard(self) -> None:
+        driver = _load_driver_module()
+        repo = "owner/demo-repo"
+        argv_cmd = ["python3", "-c", "x = 1; print(x)"]
+        doc = {
+            "verify_groups": [[["python3", "-c", "raise SystemExit(9)"]]],
+            "repos": {
+                repo: {
+                    "repo": repo,
+                    "verify_groups": [[argv_cmd]],
+                }
+            },
+        }
+
+        # policy_commands preserves argv form instead of shlex.join and prefers repo entry over top-level hijack.
+        extracted = driver.policy_commands(doc, repo)
+        self.assertEqual(extracted, [argv_cmd])
+        self.assertIsInstance(extracted[0], list)
+
+        # Tuple-form argv commands are preserved identically without string flattening.
+        tuple_cmd = tuple(argv_cmd)
+        tuple_doc = {"repos": {repo: {"repo": repo, "verify_groups": [[tuple_cmd]]}}}
+        self.assertEqual(driver.policy_commands(tuple_doc, repo), [tuple_cmd])
+
+        with tempfile.TemporaryDirectory(prefix="workro-r3c3-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            info = _remote_repo(root)
+            git_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "git-home"),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+
+            # Direct guard_remote_snapshot accepts preserved argv command (NOT verify_command_invalid).
+            direct = accept.guard_remote_snapshot(
+                str(root / "seed"),
+                base_sha=info["base"],
+                tip_sha=info["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=extracted,
+                env=git_env,
+                timeout_s=30.0,
+            )
+            self.assertTrue(direct.accepted, direct.decision)
+            self.assertEqual(direct.reason, "ok")
+
+            # String-form semicolon and forbidden argv env overrides remain rejected.
+            str_semi = accept.guard_remote_snapshot(
+                str(root / "seed"),
+                base_sha=info["base"],
+                tip_sha=info["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=["python3 -c 'x = 1; print(x)'"],
+                env=git_env,
+                timeout_s=30.0,
+            )
+            self.assertFalse(str_semi.accepted)
+            self.assertEqual(str_semi.reason, "verify_command_invalid")
+
+            bad_env = accept.guard_remote_snapshot(
+                str(root / "seed"),
+                base_sha=info["base"],
+                tip_sha=info["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=[["PYTHONSTARTUP=/tmp/x.py", *argv_cmd]],
+                env=git_env,
+                timeout_s=30.0,
+            )
+            self.assertFalse(bad_env.accepted)
+            self.assertEqual(bad_env.reason, "verify_command_invalid")
+
+            # End-to-end accept_revision -> accept_remote_writer -> guard_remote_snapshot path.
+            harness = _CloudReviewHarness(root / "env", push_url=info["bare_url"], reg_repo=info["reg_repo"])
+            (harness.env.config_dir / "accept-policy.json").write_text(json.dumps(doc), encoding="utf-8")
+            history = Ledger(str(harness.env.state_dir))
+            writer = "r3c3-impl"
+            _passing_review(history, writer, info)
+            review_state_path = root / "review-state.json"
+            decision_path = root / "accept-guard.json"
+            rework = accept.accept_revision(
+                history,
+                writer,
+                {"attempt": 1, "fence": 1, "branch": info["branch"]},
+                info["tip"],
+                info["branch"],
+                decision_path,
+                True,
+                remote=True,
+                state={},
+                state_path=review_state_path,
+                verify_commands=extracted,
+                scoped_config=lambda: nullcontext(str(harness.env.config_dir)),
+                load_commands=lambda scoped: driver.policy_commands(
+                    json.loads((Path(scoped) / "accept-policy.json").read_text(encoding="utf-8")),
+                    repo,
+                ),
+                check_pin=lambda: None,
+                repo_key=repo,
+                expected_base=info["base"],
+                allowed_files=["app.txt"],
+                timeout_s=30.0,
+            )
+            self.assertIsNone(rework)
+            decision = json.loads(decision_path.read_text(encoding="utf-8"))
+            self.assertTrue(decision["accepted"], decision)
+            self.assertEqual(decision["reason"], "ok")
+            self.assertTrue(
+                any(ev.get("type") == "accept" and ev.get("node") == writer for ev in history.read_events())
+            )
 
 
 if __name__ == "__main__":
