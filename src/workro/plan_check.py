@@ -14,6 +14,7 @@ import ast
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
+import configparser
 from contextlib import contextmanager
 from functools import partial
 import graphlib
@@ -35,6 +36,11 @@ import tempfile
 import time
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
 
 from workro import schema
 from workro.scheduler_graph import GraphError, _shared_overlap, extract_shared_resources
@@ -1661,58 +1667,262 @@ def check_policy_pin(path, digest):
 VERIFY_MISSING_PYTHONPATH_SRC = "verify_missing_pythonpath_src"
 _VERIFY_ENV_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 _VERIFY_PYTHON_RE = re.compile(r"python(?:3(?:\.[0-9]+)?)?")
+_VERIFY_PYTEST_RE = re.compile(r"pytest(?:-[0-9]+(?:\.[0-9]+)?)?")
+_WORKRO_TEST_MOD_RE = re.compile(r"^tests\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*test_[A-Za-z0-9_]+$")
+_PYTEST_CONFIG_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini")
+_MAX_CONFIG_READ_BYTES = 262_144
 
 
-def _verify_lacks_pythonpath_src(command: Any) -> bool:
-    """Whether a plain ``python -m unittest|pytest`` command has no ``src`` entry in its PYTHONPATH prefix."""
+def _normalize_pythonpath_dir(pythonpath_dir: str) -> str:
+    if type(pythonpath_dir) is not str or not pythonpath_dir.strip():
+        raise ValueError("pythonpath_dir must be a non-empty relative path")
+    if "\x00" in pythonpath_dir or "\\" in pythonpath_dir or pythonpath_dir.startswith("/"):
+        raise ValueError(f"invalid pythonpath_dir: {pythonpath_dir!r}")
+    if PureWindowsPath(pythonpath_dir).drive or ".." in pythonpath_dir.split("/"):
+        raise ValueError(f"invalid pythonpath_dir: {pythonpath_dir!r}")
+    norm = posixpath.normpath(pythonpath_dir)
+    if norm in (".", "..") or norm.startswith("/") or norm.startswith("../"):
+        raise ValueError(f"invalid pythonpath_dir: {pythonpath_dir!r}")
+    return norm
+
+
+def _parse_python_test_verify(
+    command: Any,
+    *,
+    pythonpath_dir: str = "src",
+) -> Optional[Tuple[str, bool, List[str]]]:
+    """Classify a plain Python unittest/pytest verify command and whether it lacks ``pythonpath_dir``."""
     if not isinstance(command, str):
-        return False
+        return None
+    norm_dir = _normalize_pythonpath_dir(pythonpath_dir)
     try:
         words = shlex.split(command)
     except ValueError:
-        return False
+        return None
     index, python_path = 0, None
     while index < len(words) and _VERIFY_ENV_WORD_RE.fullmatch(words[index]):
         name, _, value = words[index].partition("=")
         if name == "PYTHONPATH":
             python_path = value
         index += 1
-    if index >= len(words) or not _VERIFY_PYTHON_RE.fullmatch(posixpath.basename(words[index])):
-        return False
-    index += 1
-    while index < len(words) and words[index] in ("-B", "-u"):
+    if index >= len(words):
+        return None
+    exe = posixpath.basename(words[index])
+    if _VERIFY_PYTHON_RE.fullmatch(exe):
         index += 1
-    if words[index:index + 1] != ["-m"] or words[index + 1:index + 2] not in (["unittest"], ["pytest"]):
+        while index < len(words) and words[index] in ("-B", "-u"):
+            index += 1
+        if words[index:index + 1] != ["-m"] or words[index + 1:index + 2] not in (["unittest"], ["pytest"]):
+            return None
+        kind = words[index + 1]
+        tail = words[index + 2:]
+    elif _VERIFY_PYTEST_RE.fullmatch(exe):
+        kind = "pytest"
+        tail = words[index + 1:]
+    else:
+        return None
+    lacks = python_path is None or not any(
+        posixpath.normpath(entry) == norm_dir for entry in python_path.split(":")
+    )
+    return kind, lacks, tail
+
+
+def _verify_lacks_pythonpath_src(command: Any, *, pythonpath_dir: str = "src") -> bool:
+    """Whether a plain Python ``unittest`` or ``pytest`` command has no ``src`` entry in its PYTHONPATH prefix."""
+    parsed = _parse_python_test_verify(command, pythonpath_dir=pythonpath_dir)
+    return parsed is not None and parsed[1]
+
+
+def _pyproject_pytest_options(text: str) -> Optional[Mapping[str, Any]]:
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(text)
+        except ValueError:
+            return None
+        tool = doc.get("tool")
+        if not isinstance(tool, Mapping):
+            return None
+        pytest_tbl = tool.get("pytest")
+        if not isinstance(pytest_tbl, Mapping):
+            return None
+        ini_opts = pytest_tbl.get("ini_options")
+        return ini_opts if isinstance(ini_opts, Mapping) else pytest_tbl
+    return None
+
+
+def _pytest_config_includes_pythonpath(text: str, filename: str, norm_dir: str) -> bool:
+    """Return True when a pytest config file configures ``pythonpath`` containing ``norm_dir``."""
+    if not text:
         return False
-    return python_path is None or not any(posixpath.normpath(entry) == "src" for entry in python_path.split(":"))
+    if filename == "pyproject.toml":
+        opts = _pyproject_pytest_options(text)
+        if opts is not None:
+            raw_pp = opts.get("pythonpath")
+            entries: List[str] = []
+            if isinstance(raw_pp, str):
+                entries = raw_pp.split()
+            elif isinstance(raw_pp, list):
+                entries = [item for item in raw_pp if isinstance(item, str)]
+            return any(posixpath.normpath(entry.strip()) == norm_dir for entry in entries if entry.strip())
+        # Fallback for Python < 3.11 without tomllib.
+        in_pytest_section = False
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                sec = line[1:-1].strip()
+                in_pytest_section = sec in ("tool.pytest.ini_options", "tool.pytest")
+                continue
+            if in_pytest_section and re.match(r"^pythonpath\s*=", line):
+                rhs = line.split("=", 1)[1]
+                quoted = re.findall(r"""['"]([^'"]+)['"]""", rhs)
+                for entry in quoted:
+                    if entry.strip() and posixpath.normpath(entry.strip()) == norm_dir:
+                        return True
+        return False
+
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return False
+    sections = ("pytest", "tool:pytest") if filename in ("tox.ini", "pytest.ini", ".pytest.ini") else ("tool:pytest", "pytest")
+    for section in sections:
+        if parser.has_option(section, "pythonpath"):
+            raw = parser.get(section, "pythonpath", fallback="")
+            if any(posixpath.normpath(entry) == norm_dir for entry in raw.split()):
+                return True
+    return False
 
 
-def check_verify_commands(pinned, git_cmd, repo_path, base_sha, env=None):
-    """Refuse final verify commands that cannot import from the base commit's ``src`` folder.
-
-    ``pinned`` is the ``pin_run_policy`` result and is returned unchanged.  The
-    folder is read from the pinned base commit; when git cannot answer, every
-    command passes.
-    """
-    commands = pinned[2]
-    position = next((pos for pos, cmd in enumerate(commands, start=1) if _verify_lacks_pythonpath_src(cmd)), None)
-    if position is None:
-        return pinned
+def _git_base_has_python_src(
+    git_cmd: str, repo_path: Any, base_sha: str, norm_dir: str, env: Any,
+) -> Optional[bool]:
+    """Return True if ``base_sha:<norm_dir>`` is a git tree containing at least one ``.py`` file."""
     try:
         probe = subprocess.run(
-            [git_cmd, "-C", str(repo_path), "cat-file", "-t", f"{base_sha}:src"],
+            [git_cmd, "-C", str(repo_path), "cat-file", "-t", f"{base_sha}:{norm_dir}"],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return pinned
+        return None
     if probe.returncode != 0 or probe.stdout.strip() != "tree":
+        return False
+    try:
+        ls_probe = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "ls-tree", "-r", "--name-only", f"{base_sha}:{norm_dir}"],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if ls_probe.returncode != 0:
+        return None
+    return any(line.endswith(".py") for line in ls_probe.stdout.splitlines())
+
+
+def _git_base_pytest_has_pythonpath(
+    git_cmd: str, repo_path: Any, base_sha: str, norm_dir: str, env: Any,
+) -> bool:
+    """Return True if a root pytest config in ``base_sha`` already configures ``pythonpath`` with ``norm_dir``."""
+    try:
+        top = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "ls-tree", "--name-only", str(base_sha)],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if top.returncode != 0:
+        return False
+    present = set(top.stdout.splitlines())
+    for name in _PYTEST_CONFIG_FILES:
+        if name not in present:
+            continue
+        try:
+            blob = subprocess.run(
+                [git_cmd, "-C", str(repo_path), "show", f"{base_sha}:{name}"],
+                env=env, capture_output=True, timeout=15, check=False,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if blob.returncode != 0 or len(blob.stdout) > _MAX_CONFIG_READ_BYTES:
+            continue
+        try:
+            text = blob.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if _pytest_config_includes_pythonpath(text, name, norm_dir):
+            return True
+    return False
+
+
+def check_verify_commands(
+    pinned,
+    git_cmd,
+    repo_path,
+    base_sha,
+    env=None,
+    *,
+    require_pythonpath_src: Optional[bool] = None,
+    pythonpath_dir: str = "src",
+):
+    """Refuse final Python verify commands that cannot import from the base commit's ``src`` folder.
+
+    ``pinned`` is the ``pin_run_policy`` result and is returned unchanged.  The
+    folder is read from the pinned base commit and only enforced when it is a
+    tree containing Python modules (``*.py``); non-Python commands (Node, Swift,
+    etc.) and non-``src`` Python repositories pass through unchanged.  When git
+    cannot answer, every command passes.
+    """
+    if require_pythonpath_src is not None and type(require_pythonpath_src) is not bool:
+        raise ValueError("require_pythonpath_src must be a bool or None")
+    norm_dir = _normalize_pythonpath_dir(pythonpath_dir)
+    if require_pythonpath_src is False:
         return pinned
-    exc = ValueError(
-        f"preflight: verify command at position {position} refused ({VERIFY_MISSING_PYTHONPATH_SRC}): "
-        "the base commit keeps its packages under src, so the command needs PYTHONPATH=src in front"
-    )
-    exc.code = VERIFY_MISSING_PYTHONPATH_SRC  # type: ignore[attr-defined]
-    raise exc
+
+    commands = pinned[2]
+    candidates: List[Tuple[int, str, List[str]]] = []
+    for pos, cmd in enumerate(commands, start=1):
+        parsed = _parse_python_test_verify(cmd, pythonpath_dir=norm_dir)
+        if parsed is not None and parsed[1]:
+            candidates.append((pos, parsed[0], parsed[2]))
+    if not candidates:
+        return pinned
+
+    def _refuse(position: int) -> None:
+        if norm_dir == "src":
+            detail = "the base commit keeps its packages under src, so the command needs PYTHONPATH=src in front"
+        else:
+            detail = f"the base commit keeps its packages under {norm_dir}, so the command needs PYTHONPATH={norm_dir} in front"
+        exc = ValueError(
+            f"preflight: verify command at position {position} refused ({VERIFY_MISSING_PYTHONPATH_SRC}): {detail}"
+        )
+        exc.code = VERIFY_MISSING_PYTHONPATH_SRC  # type: ignore[attr-defined]
+        raise exc
+
+    if require_pythonpath_src is True:
+        _refuse(candidates[0][0])
+
+    if repo_path is None or base_sha is None:
+        workro_candidates = [
+            pos for pos, kind, tail in candidates
+            if kind == "unittest" and any(_WORKRO_TEST_MOD_RE.fullmatch(arg) for arg in tail)
+        ]
+        if workro_candidates:
+            _refuse(workro_candidates[0])
+        return pinned
+
+    if _git_base_has_python_src(git_cmd, repo_path, base_sha, norm_dir, env) is not True:
+        return pinned
+
+    if any(kind == "pytest" for _, kind, _ in candidates):
+        if _git_base_pytest_has_pythonpath(git_cmd, repo_path, base_sha, norm_dir, env):
+            candidates = [(pos, kind, tail) for pos, kind, tail in candidates if kind != "pytest"]
+            if not candidates:
+                return pinned
+
+    _refuse(candidates[0][0])
+    return pinned
 
 
 @contextmanager
@@ -1876,8 +2086,18 @@ def check_parallel(
     return conflicts
 
 
-def _normalize_py_path(raw_path: Any) -> Optional[str]:
-    """Normalize a repo-relative POSIX .py path, rejecting absolute paths, '..' and non-.py files."""
+_SAFE_VERIFY_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_SAFE_XCODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SWIFT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_PYTHON_MANIFESTS = frozenset({"pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "setup.py", "tox.ini"})
+_NODE_SOURCE_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"})
+_NODE_TEST_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs")
+_NODE_SKIP_DIRS = frozenset({"node_modules", "dist", "build", ".next", "coverage"})
+_SWIFT_SOURCE_EXTS = frozenset({".swift", ".m", ".mm", ".h", ".c", ".cpp", ".xcconfig", ".plist", ".storyboard", ".xib"})
+
+
+def _normalize_repo_path(raw_path: Any) -> Optional[str]:
+    """Normalize a repo-relative POSIX path, rejecting absolute paths, '..' and drive prefixes."""
     if type(raw_path) is not str:
         return None
     if not raw_path or "\x00" in raw_path or "\\" in raw_path:
@@ -1891,9 +2111,486 @@ def _normalize_py_path(raw_path: Any) -> Optional[str]:
     norm = posixpath.normpath(raw_path)
     if norm in (".", "..") or norm.startswith("/") or norm.startswith("../"):
         return None
-    if not norm.endswith(".py"):
+    return norm
+
+
+def _normalize_py_path(raw_path: Any) -> Optional[str]:
+    """Normalize a repo-relative POSIX .py path, rejecting absolute paths, '..' and non-.py files."""
+    norm = _normalize_repo_path(raw_path)
+    if norm is None or not norm.endswith(".py"):
         return None
     return norm
+
+
+def _is_safe_verify_arg_path(norm: str) -> bool:
+    """Whether a normalized repo-relative path is safe to pass as a plain CLI argument."""
+    if not norm or _has_glob(norm):
+        return False
+    if not _SAFE_VERIFY_PATH_RE.fullmatch(norm):
+        return False
+    return not any(seg.startswith("-") for seg in norm.split("/"))
+
+
+def _safe_checkout_file(root: Path, rel: str) -> Optional[Path]:
+    candidate = root / rel
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(root) and candidate.is_file():
+            return candidate
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _safe_checkout_dir(root: Path, rel: str) -> Optional[Path]:
+    candidate = root / rel
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(root) and candidate.is_dir():
+            return candidate
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _read_safe_checkout_text(root: Path, rel: str) -> Optional[str]:
+    path = _safe_checkout_file(root, rel)
+    if path is None:
+        return None
+    try:
+        if path.stat().st_size > _MAX_CONFIG_READ_BYTES:
+            return None
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
+def _checkout_has_python_src(root: Path) -> bool:
+    src_dir = _safe_checkout_dir(root, "src")
+    if src_dir is None:
+        return False
+    try:
+        for path in src_dir.rglob("*.py"):
+            try:
+                if path.is_file() and path.resolve().is_relative_to(root):
+                    return True
+            except (OSError, RuntimeError):
+                continue
+    except (OSError, RuntimeError):
+        return False
+    return False
+
+
+def _checkout_has_python_layout(root: Path) -> bool:
+    for rel in (*_PYTHON_MANIFESTS, "conftest.py"):
+        if _safe_checkout_file(root, rel) is not None:
+            return True
+    try:
+        for entry in root.iterdir():
+            try:
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                if entry.is_file() and entry.name.endswith(".py"):
+                    return True
+                if entry.is_dir() and entry.name not in _NODE_SKIP_DIRS and not entry.name.startswith("."):
+                    for child in entry.iterdir():
+                        try:
+                            if child.is_file() and child.name.endswith(".py") and child.resolve().is_relative_to(root):
+                                return True
+                        except (OSError, RuntimeError):
+                            continue
+            except (OSError, RuntimeError):
+                continue
+    except (OSError, RuntimeError):
+        return False
+    return False
+
+
+def _req_names_pytest(req: Any) -> bool:
+    if not isinstance(req, str):
+        return False
+    hit = re.match(r"^\s*([A-Za-z0-9_.-]+)", req)
+    if not hit:
+        return False
+    return hit.group(1).lower().replace("_", "-") == "pytest"
+
+
+def _pyproject_declares_pytest(text: str) -> bool:
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(text)
+        except ValueError:
+            return False
+        tool = doc.get("tool")
+        if isinstance(tool, Mapping):
+            if isinstance(tool.get("pytest"), Mapping):
+                return True
+            poetry = tool.get("poetry")
+            if isinstance(poetry, Mapping):
+                for key in ("dependencies", "dev-dependencies"):
+                    tbl = poetry.get(key)
+                    if isinstance(tbl, Mapping) and any(str(k).lower() == "pytest" for k in tbl):
+                        return True
+                groups = poetry.get("group")
+                if isinstance(groups, Mapping):
+                    for grp in groups.values():
+                        deps = grp.get("dependencies") if isinstance(grp, Mapping) else None
+                        if isinstance(deps, Mapping) and any(str(k).lower() == "pytest" for k in deps):
+                            return True
+        project = doc.get("project")
+        if isinstance(project, Mapping):
+            deps = project.get("dependencies")
+            if isinstance(deps, list) and any(_req_names_pytest(item) for item in deps):
+                return True
+            opt = project.get("optional-dependencies")
+            if isinstance(opt, Mapping):
+                for items in opt.values():
+                    if isinstance(items, list) and any(_req_names_pytest(item) for item in items):
+                        return True
+        dep_groups = doc.get("dependency-groups")
+        if isinstance(dep_groups, Mapping):
+            for items in dep_groups.values():
+                if isinstance(items, list) and any(_req_names_pytest(item) for item in items):
+                    return True
+        return False
+    # Fallback for Python < 3.11 without tomllib.
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if line in ("[tool.pytest]", "[tool.pytest.ini_options]"):
+            return True
+    return False
+
+
+def _checkout_pytest_info(root: Path, test_imports: Mapping[str, Set[str]]) -> Tuple[bool, bool]:
+    """Return ``(uses_pytest, configures_src_pythonpath)`` for a repository checkout."""
+    uses_pytest = False
+    has_src_pp = False
+    for marker in ("pytest.ini", ".pytest.ini", "conftest.py", "tests/conftest.py", "test/conftest.py"):
+        if _safe_checkout_file(root, marker) is not None:
+            uses_pytest = True
+            break
+
+    pyproject_text = _read_safe_checkout_text(root, "pyproject.toml")
+    if pyproject_text is not None:
+        if _pyproject_declares_pytest(pyproject_text):
+            uses_pytest = True
+        if _pytest_config_includes_pythonpath(pyproject_text, "pyproject.toml", "src"):
+            has_src_pp = True
+
+    for ini_name in ("pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini"):
+        ini_text = _read_safe_checkout_text(root, ini_name)
+        if ini_text is None:
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(ini_text)
+        except configparser.Error:
+            continue
+        if parser.has_section("pytest") or parser.has_section("tool:pytest"):
+            uses_pytest = True
+        if _pytest_config_includes_pythonpath(ini_text, ini_name, "src"):
+            has_src_pp = True
+
+    if not uses_pytest and any("pytest.py" in sources for sources in test_imports.values()):
+        uses_pytest = True
+
+    return uses_pytest, has_src_pp
+
+
+def _checkout_extra_test_imports(root: Path, dirname: str) -> Dict[str, Set[str]]:
+    """Index Python tests under a secondary directory (e.g. ``test/``) safely inside ``root``."""
+    imports: Dict[str, Set[str]] = {}
+    target_dir = _safe_checkout_dir(root, dirname)
+    if target_dir is None:
+        return imports
+    for path in sorted(target_dir.rglob("*.py")):
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(root) or not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        try:
+            with tokenize.open(path) as test_file:
+                tree = ast.parse(test_file.read())
+        except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError):
+            continue
+        imports[relative.as_posix()] = _imported_source_paths(tree, relative)
+    return imports
+
+
+def _is_pytest_test_file(norm: str) -> bool:
+    if not norm.endswith(".py") or not _is_safe_verify_arg_path(norm):
+        return False
+    parts = norm.split("/")
+    if "__pycache__" in parts:
+        return False
+    base = parts[-1]
+    if base in ("__init__.py", "conftest.py"):
+        return False
+    return base.startswith("test_") or base.endswith("_test.py")
+
+
+def _is_python_relevant_path(norm: str) -> bool:
+    if norm.endswith(".py"):
+        return True
+    return posixpath.basename(norm) in _PYTHON_MANIFESTS
+
+
+def _is_node_relevant_path(norm: str) -> bool:
+    base = posixpath.basename(norm)
+    if base in ("package.json", "tsconfig.json"):
+        return True
+    if base.startswith(("tsconfig.", "vitest.config.", "jest.config.", "vite.config.")):
+        return True
+    _, ext = posixpath.splitext(base)
+    return ext.lower() in _NODE_SOURCE_EXTS
+
+
+def _is_js_test_file(norm: str) -> bool:
+    if not _is_safe_verify_arg_path(norm):
+        return False
+    parts = norm.split("/")
+    if any(seg in _NODE_SKIP_DIRS for seg in parts):
+        return False
+    base = parts[-1]
+    stem, ext = posixpath.splitext(base)
+    if ext.lower() not in _NODE_TEST_EXTS:
+        return False
+    if stem.endswith((".test", ".spec")):
+        return True
+    return "__tests__" in parts[:-1]
+
+
+def _find_node_companion_tests(root: Path, norm: str) -> Set[str]:
+    found: Set[str] = set()
+    if _has_glob(norm):
+        return found
+    parts = norm.split("/")
+    if any(seg in _NODE_SKIP_DIRS for seg in parts):
+        return found
+    parent = posixpath.dirname(norm)
+    base = parts[-1]
+    stem, ext = posixpath.splitext(base)
+    if ext.lower() not in _NODE_SOURCE_EXTS or not stem:
+        return found
+
+    search_dirs: List[str] = []
+    if parent:
+        search_dirs.append(parent)
+        search_dirs.append(f"{parent}/__tests__")
+    else:
+        search_dirs.append("")
+        search_dirs.append("__tests__")
+    for test_root in ("tests", "test"):
+        search_dirs.append(test_root)
+        if parent == "src":
+            continue
+        if parent.startswith("src/"):
+            sub = parent[4:]
+            search_dirs.append(f"{test_root}/{sub}")
+
+    seen_dirs: Set[str] = set()
+    for directory in search_dirs:
+        if directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        prefix = f"{directory}/" if directory else ""
+        for suffix in (".test", ".spec"):
+            for test_ext in _NODE_TEST_EXTS:
+                candidate = f"{prefix}{stem}{suffix}{test_ext}"
+                if _is_safe_verify_arg_path(candidate) and _safe_checkout_file(root, candidate) is not None:
+                    found.add(candidate)
+    return found
+
+
+def _suggest_node_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
+    pkg_text = _read_safe_checkout_text(root, "package.json")
+    if pkg_text is None:
+        return []
+    try:
+        pkg = json.loads(pkg_text)
+    except (json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(pkg, Mapping):
+        return []
+    if not any(_is_node_relevant_path(path) for path in allowed_paths):
+        return []
+
+    if _safe_checkout_file(root, "pnpm-lock.yaml") is not None:
+        pm = "pnpm"
+    elif _safe_checkout_file(root, "yarn.lock") is not None:
+        pm = "yarn"
+    elif _safe_checkout_file(root, "bun.lock") is not None or _safe_checkout_file(root, "bun.lockb") is not None:
+        pm = "bun"
+    else:
+        pm = "npm"
+
+    raw_scripts = pkg.get("scripts")
+    scripts = raw_scripts if isinstance(raw_scripts, Mapping) else {}
+    test_script = scripts.get("test") if isinstance(scripts.get("test"), str) else ""
+    has_real_test = bool(test_script.strip()) and "no test specified" not in test_script.lower()
+
+    deps: Set[str] = set()
+    for key in ("dependencies", "devDependencies"):
+        tbl = pkg.get(key)
+        if isinstance(tbl, Mapping):
+            deps.update(str(name) for name in tbl)
+
+    is_vitest = (
+        "vitest" in deps
+        or "vitest" in test_script
+        or any(_safe_checkout_file(root, f"vitest.config.{ext}") is not None for ext in ("ts", "js", "mts", "mjs", "cts", "cjs"))
+    )
+    is_jest = (not is_vitest) and (
+        "jest" in deps
+        or "jest" in test_script
+        or any(_safe_checkout_file(root, f"jest.config.{ext}") is not None for ext in ("ts", "js", "mts", "mjs", "cts", "cjs", "json"))
+    )
+    is_node_test = (not is_vitest and not is_jest) and ("node --test" in test_script)
+
+    targets: Set[str] = set()
+    for path in allowed_paths:
+        if _is_js_test_file(path):
+            targets.add(path)
+        else:
+            targets.update(_find_node_companion_tests(root, path))
+
+    if targets:
+        target_args = " ".join(sorted(targets))
+        if pm == "bun" and not is_vitest and not is_jest:
+            return [f"bun test {target_args}"]
+        if is_vitest:
+            runner = {"pnpm": "pnpm exec vitest run", "yarn": "yarn vitest run", "bun": "bunx vitest run", "npm": "npx vitest run"}[pm]
+            return [f"{runner} {target_args}"]
+        if is_jest:
+            runner = {"pnpm": "pnpm exec jest", "yarn": "yarn jest", "bun": "bunx jest", "npm": "npx jest"}[pm]
+            return [f"{runner} {target_args}"]
+        if is_node_test:
+            return [f"node --test {target_args}"]
+        if has_real_test:
+            return [f"{pm} test"]
+
+    if has_real_test:
+        return [f"{pm} test"]
+    if is_vitest:
+        runner = {"pnpm": "pnpm exec vitest run", "yarn": "yarn vitest run", "bun": "bunx vitest run", "npm": "npx vitest run"}[pm]
+        return [runner]
+    if is_jest:
+        runner = {"pnpm": "pnpm exec jest", "yarn": "yarn jest", "bun": "bunx jest", "npm": "npx jest"}[pm]
+        return [runner]
+    if isinstance(scripts.get("typecheck"), str) and scripts["typecheck"].strip():
+        return [f"{pm} run typecheck"]
+    if isinstance(scripts.get("build"), str) and scripts["build"].strip():
+        return [f"{pm} run build"]
+    if _safe_checkout_file(root, "tsconfig.json") is not None:
+        runner = {"pnpm": "pnpm exec tsc --noEmit", "yarn": "yarn tsc --noEmit", "bun": "bunx tsc --noEmit", "npm": "npx tsc --noEmit"}[pm]
+        return [runner]
+    return []
+
+
+def _is_swift_relevant_path(norm: str) -> bool:
+    base = posixpath.basename(norm)
+    if base in ("Package.swift", "Package.resolved"):
+        return True
+    if any(seg.endswith((".xcodeproj", ".xcworkspace")) for seg in norm.split("/")):
+        return True
+    _, ext = posixpath.splitext(base)
+    return ext.lower() in _SWIFT_SOURCE_EXTS
+
+
+def _safe_top_level_xcodeprojs(root: Path) -> List[Path]:
+    found: List[Path] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except (OSError, RuntimeError):
+        return found
+    for entry in entries:
+        if not entry.name.endswith(".xcodeproj"):
+            continue
+        stem = entry.name[:-len(".xcodeproj")]
+        if not _SAFE_XCODE_NAME_RE.fullmatch(stem):
+            continue
+        try:
+            if entry.is_dir() and entry.resolve().is_relative_to(root):
+                found.append(entry)
+        except (OSError, RuntimeError):
+            continue
+    return found
+
+
+def _find_xcode_scheme(root: Path, proj_dir: Path) -> str:
+    schemes_dir = proj_dir / "xcshareddata" / "xcschemes"
+    try:
+        if schemes_dir.is_dir() and schemes_dir.resolve().is_relative_to(root):
+            for entry in sorted(schemes_dir.iterdir(), key=lambda p: p.name):
+                if not entry.name.endswith(".xcscheme"):
+                    continue
+                scheme = entry.name[:-len(".xcscheme")]
+                if not _SAFE_XCODE_NAME_RE.fullmatch(scheme):
+                    continue
+                if entry.is_file() and entry.resolve().is_relative_to(root):
+                    return scheme
+    except (OSError, RuntimeError):
+        pass
+    return proj_dir.name[:-len(".xcodeproj")]
+
+
+def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
+    has_package_swift = _safe_checkout_file(root, "Package.swift") is not None
+    xcodeprojs = _safe_top_level_xcodeprojs(root)
+    if not has_package_swift and not xcodeprojs:
+        return []
+    if not any(_is_swift_relevant_path(path) for path in allowed_paths):
+        return []
+
+    if has_package_swift:
+        stems: Set[str] = set()
+        targets: Set[str] = set()
+        tests_dir = _safe_checkout_dir(root, "Tests")
+        for path in allowed_paths:
+            if _has_glob(path) or not path.endswith(".swift"):
+                continue
+            parts = path.split("/")
+            stem = parts[-1][:-6]
+            if len(parts) >= 2 and parts[0] == "Tests":
+                if len(parts) >= 3 and _SWIFT_IDENT_RE.fullmatch(parts[1]):
+                    targets.add(parts[1])
+                if stem.endswith(("Tests", "Test")) and _SWIFT_IDENT_RE.fullmatch(stem):
+                    stems.add(stem)
+            elif len(parts) >= 2 and parts[0] == "Sources" and tests_dir is not None and _SWIFT_IDENT_RE.fullmatch(stem):
+                mod = parts[1] if len(parts) >= 3 else ""
+                candidates = []
+                if mod:
+                    candidates.extend((
+                        f"Tests/{mod}Tests/{stem}Tests.swift",
+                        f"Tests/{mod}Tests/{stem}Test.swift",
+                    ))
+                for cand in candidates:
+                    if _safe_checkout_file(root, cand) is not None:
+                        c_parts = cand.split("/")
+                        c_stem = c_parts[-1][:-6]
+                        if _SWIFT_IDENT_RE.fullmatch(c_stem):
+                            stems.add(c_stem)
+                        if len(c_parts) >= 3 and _SWIFT_IDENT_RE.fullmatch(c_parts[1]):
+                            targets.add(c_parts[1])
+        if len(stems) == 1:
+            return [f"swift test --filter {next(iter(stems))}"]
+        if len(targets) == 1:
+            return [f"swift test --filter {next(iter(targets))}"]
+        return ["swift test"]
+
+    chosen = xcodeprojs[0]
+    top_segments = {path.split("/", 1)[0] for path in allowed_paths}
+    for proj in xcodeprojs:
+        stem = proj.name[:-len(".xcodeproj")]
+        if proj.name in top_segments or stem in top_segments or f"{stem}Tests" in top_segments:
+            chosen = proj
+            break
+    scheme = _find_xcode_scheme(root, chosen)
+    return [f"xcodebuild test -project {chosen.name} -scheme {scheme}"]
 
 
 def _test_path_to_module(raw_path: Any) -> Optional[str]:
@@ -1937,13 +2634,17 @@ def _suggest_targeted_verify_from_index(
     if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Iterable):
         raise ValueError("allowed_files must be an iterable of path strings")
 
+    normalized_paths: List[str] = []
     modules: Set[str] = set()
     allowed_py: Set[str] = set()
     glob_py: List[str] = []
 
     for raw_path in allowed_files:
-        norm = _normalize_py_path(raw_path)
+        norm = _normalize_repo_path(raw_path)
         if norm is None:
+            continue
+        normalized_paths.append(norm)
+        if not norm.endswith(".py"):
             continue
         allowed_py.add(norm)
         if _has_glob(norm):
@@ -1952,32 +2653,86 @@ def _suggest_targeted_verify_from_index(
         if direct_mod is not None:
             modules.add(direct_mod)
 
-    if root is not None and test_imports and allowed_py:
-        from workro.accept import path_within_owned_files
-
-        source_paths = set().union(*test_imports.values())
-        owned_sources = source_paths.intersection(allowed_py)
-        if glob_py:
-            existing_sources = {
-                path for path in source_paths
-                if (root / path).is_file()
-            }
-            owned_sources.update(
-                source for source in existing_sources - owned_sources
-                if path_within_owned_files(source, glob_py)
-            )
-        for test_path, sources in test_imports.items():
-            matched = not sources.isdisjoint(owned_sources)
-            if not matched and glob_py and path_within_owned_files(test_path, glob_py):
-                matched = True
-            if matched:
-                mod = _test_path_to_module(test_path)
-                if mod is not None:
-                    modules.add(mod)
+    uses_pytest = False
+    pytest_has_src_pp = False
+    if root is not None:
+        uses_pytest, pytest_has_src_pp = _checkout_pytest_info(root, test_imports)
 
     commands: List[str] = []
-    if modules:
-        commands.append(f"PYTHONPATH=src python3 -B -m unittest {' '.join(sorted(modules))}")
+
+    if root is not None and uses_pytest:
+        combined_imports: Dict[str, Set[str]] = dict(test_imports)
+        if allowed_py:
+            for extra_path, extra_sources in _checkout_extra_test_imports(root, "test").items():
+                combined_imports.setdefault(extra_path, extra_sources)
+        pytest_targets: Set[str] = {
+            path for path in allowed_py if _is_pytest_test_file(path)
+        }
+        if combined_imports and allowed_py:
+            from workro.accept import path_within_owned_files
+
+            source_paths = set().union(*combined_imports.values())
+            owned_sources = source_paths.intersection(allowed_py)
+            if glob_py:
+                existing_sources = {
+                    path for path in source_paths
+                    if (root / path).is_file()
+                }
+                owned_sources.update(
+                    source for source in existing_sources - owned_sources
+                    if path_within_owned_files(source, glob_py)
+                )
+            for test_path, sources in combined_imports.items():
+                matched = not sources.isdisjoint(owned_sources)
+                if not matched and glob_py and path_within_owned_files(test_path, glob_py):
+                    matched = True
+                if matched and _is_pytest_test_file(test_path):
+                    pytest_targets.add(test_path)
+        has_py_src = _checkout_has_python_src(root)
+        prefix = "PYTHONPATH=src " if (has_py_src and not pytest_has_src_pp) else ""
+        if pytest_targets:
+            commands.append(f"{prefix}python3 -m pytest {' '.join(sorted(pytest_targets))}")
+        elif any(_is_python_relevant_path(path) for path in normalized_paths):
+            commands.append(f"{prefix}python3 -m pytest")
+    else:
+        if root is not None and test_imports and allowed_py:
+            from workro.accept import path_within_owned_files
+
+            source_paths = set().union(*test_imports.values())
+            owned_sources = source_paths.intersection(allowed_py)
+            if glob_py:
+                existing_sources = {
+                    path for path in source_paths
+                    if (root / path).is_file()
+                }
+                owned_sources.update(
+                    source for source in existing_sources - owned_sources
+                    if path_within_owned_files(source, glob_py)
+                )
+            for test_path, sources in test_imports.items():
+                matched = not sources.isdisjoint(owned_sources)
+                if not matched and glob_py and path_within_owned_files(test_path, glob_py):
+                    matched = True
+                if matched:
+                    mod = _test_path_to_module(test_path)
+                    if mod is not None:
+                        modules.add(mod)
+
+        if modules:
+            use_src_prefix = True
+            if root is not None and not _checkout_has_python_src(root) and _checkout_has_python_layout(root):
+                use_src_prefix = False
+            prefix = "PYTHONPATH=src " if use_src_prefix else ""
+            commands.append(f"{prefix}python3 -B -m unittest {' '.join(sorted(modules))}")
+
+    if root is not None and normalized_paths:
+        for cmd in _suggest_node_verify(normalized_paths, root):
+            if cmd not in commands:
+                commands.append(cmd)
+        for cmd in _suggest_swift_verify(normalized_paths, root):
+            if cmd not in commands:
+                commands.append(cmd)
+
     if root is not None:
         leak_scan = root / "scripts" / "leak_scan.py"
         try:
