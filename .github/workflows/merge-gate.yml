@@ -35,12 +35,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
           set-safe-directory: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py3.12-${{ hashFiles('.github/workflows/merge-gate.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py3.12-
 
       - name: Install test dependencies
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
@@ -81,7 +90,7 @@ jobs:
               exit 2
             fi
           done
-          git fetch --no-tags origin "$BASE_SHA" "${heads[@]}"
+          git fetch --no-tags --filter=blob:none origin "$BASE_SHA" "${heads[@]}"
           bash scripts/ci/merge_gate.sh "$BASE_SHA" "${heads[@]}"
 
       - name: Upload the plan
@@ -103,12 +112,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
           set-safe-directory: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py3.12-${{ hashFiles('.github/workflows/merge-gate.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py3.12-
 
       - name: Install test dependencies
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
@@ -148,7 +166,7 @@ jobs:
               exit 2
             fi
           done
-          git fetch --no-tags origin "$BASE_SHA" "${heads[@]}"
+          git fetch --no-tags --filter=blob:none origin "$BASE_SHA" "${heads[@]}"
           bash scripts/ci/merge_gate.sh "$BASE_SHA" "${heads[@]}"
 
       - name: Upload the part result
@@ -168,6 +186,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
           set-safe-directory: false
 
@@ -223,7 +242,7 @@ jobs:
               exit 2
             fi
           done
-          git fetch --no-tags origin "$BASE_SHA" "${heads[@]}"
+          git fetch --no-tags --filter=blob:none origin "$BASE_SHA" "${heads[@]}"
           bash scripts/ci/merge_gate.sh "$BASE_SHA" "${heads[@]}"
 
       - name: Record failures before a gate record exists

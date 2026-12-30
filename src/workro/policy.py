@@ -88,15 +88,19 @@ def _lookup_repo_entry(mapping, repo):
 
 
 def policy_repo_is_phi(repo, repo_policy, legacy_policy=None):
-    if type(repo) is not str or not repo.strip() or not isinstance(repo_policy, dict):
+    if type(repo) is not str or not repo.strip():
+        return False
+    if not isinstance(repo_policy, dict) and not isinstance(legacy_policy, dict):
         return False
     folded = repo.lower()
-    repos = repo_policy.get("repos")
+    repos = repo_policy.get("repos") if isinstance(repo_policy, dict) else None
     if isinstance(repos, dict):
         for key, entry in repos.items():
             if type(key) is str and key.lower() == folded and _entry_is_phi(entry):
                 return True
-    legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
+    legacy = legacy_policy if isinstance(legacy_policy, dict) else (
+        repo_policy.get("legacy_policy") if isinstance(repo_policy, dict) else None
+    )
     legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
     if isinstance(legacy_repos, dict):
         for key, entry in legacy_repos.items():
@@ -105,16 +109,50 @@ def policy_repo_is_phi(repo, repo_policy, legacy_policy=None):
     return False
 
 
-def local_repo_policy_is_phi(repo, config_dir=None, env=None):
-    """Return True if local repo-policy.json marks repo as PHI (case-insensitive)."""
+def local_repo_policy_is_phi(repo, config_dir=None, env=None, *, settings=None):
+    """Return True if local repo-policy.json or configured legacy policy marks repo as PHI (case-insensitive)."""
     if type(repo) is not str or not repo.strip():
         return False
     try:
         local_dir = resolve_config_dir(config_dir, env)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+    local_policy = None
+    try:
         local_policy = read_config_object(local_dir / "repo-policy.json")
     except (ConfigFileError, OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
-        return False
-    return policy_repo_is_phi(repo, local_policy)
+        local_policy = None
+    if isinstance(local_policy, dict) and policy_repo_is_phi(repo, local_policy):
+        return True
+
+    if settings is None:
+        try:
+            settings = read_optional_config_object(local_dir / "config.json")
+        except (ConfigFileError, OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+            settings = None
+
+    legacy_names = []
+    if isinstance(local_policy, dict):
+        raw = local_policy.get("legacy_policy_path")
+        if isinstance(raw, str) and raw.strip():
+            legacy_names.append(raw.strip())
+    if isinstance(settings, dict):
+        raw = settings.get("legacy_repo_policy_path")
+        if isinstance(raw, str) and raw.strip():
+            legacy_names.append(raw.strip())
+
+    seen = set()
+    for name in legacy_names:
+        if name in seen or name == "." or any(token in name for token in ("..", "/", "\\", "\0")):
+            continue
+        seen.add(name)
+        try:
+            legacy_policy = read_config_object(local_dir / name)
+        except (ConfigFileError, OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+            continue
+        if policy_repo_is_phi(repo, local_policy, legacy_policy=legacy_policy):
+            return True
+    return False
 
 
 def resolve_config_dir(config_dir=None, env=None):
@@ -338,7 +376,7 @@ def _valid_legacy_policy_schema(legacy_policy):
 
 
 def policy_denied_placements(repo, repo_policy, legacy_policy=None):
-    """Return the union of valid denied placements for repo across both policy tables."""
+    """Return the union of denied placements for repo across both policy tables; fail closed on invalid entries."""
     if type(repo) is not str or not repo.strip() or repo != repo.strip() or not isinstance(repo_policy, dict):
         return frozenset()
     denied = set()
@@ -348,8 +386,9 @@ def policy_denied_placements(repo, repo_policy, legacy_policy=None):
         if ambig:
             return DENIABLE_PLACEMENTS
         items, ok = _entry_denied_placements(entry)
-        if ok:
-            denied.update(items)
+        if not ok:
+            return DENIABLE_PLACEMENTS
+        denied.update(items)
     legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
     legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
     if isinstance(legacy_repos, dict):
@@ -357,8 +396,9 @@ def policy_denied_placements(repo, repo_policy, legacy_policy=None):
         if ambig:
             return DENIABLE_PLACEMENTS
         items, ok = _entry_denied_placements(entry)
-        if ok:
-            denied.update(items)
+        if not ok:
+            return DENIABLE_PLACEMENTS
+        denied.update(items)
     return frozenset(denied)
 
 

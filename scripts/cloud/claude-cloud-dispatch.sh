@@ -66,7 +66,8 @@ try:
     config = config_dir / "local-exec.json"
     if config.is_symlink() or not config.is_file():
         raise ValueError
-    raw_checkout = json.loads(config.read_text(encoding="utf-8"))["repos"][repo]
+    local_exec_cfg = json.loads(config.read_text(encoding="utf-8"))
+    raw_checkout = local_exec_cfg["repos"][repo]
     checkout = Path(raw_checkout)
     if raw_checkout != raw_checkout.strip() or not checkout.is_absolute():
         raise ValueError
@@ -74,11 +75,40 @@ try:
 except (OSError, ValueError, TypeError, KeyError):
     fail(16, "repository checkout unavailable")
 
+_IDENTITY_NAME_BANNED = frozenset("<>\"'`$;\\")
+_IDENTITY_EMAIL_RE = re.compile(r"\A[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\Z", re.ASCII)
+
+
+def _resolve_neutral_identity(cfg):
+    default_name = "Workro"
+    default_email = "@".join(("noreply", "users.noreply.github.com"))
+    claude_cfg = cfg.get("claude_cloud") if isinstance(cfg, dict) else None
+    raw = claude_cfg.get("worker_identity") if isinstance(claude_cfg, dict) else None
+    if raw is None:
+        return default_name, default_email
+    if type(raw) is not dict or set(raw) != {"name", "email"}:
+        fail(PRE_LAUNCH, "invalid worker_identity")
+    name, email = raw.get("name"), raw.get("email")
+    if (type(name) is not str or not name or name != name.strip() or len(name) > 120
+            or any(ch in _IDENTITY_NAME_BANNED or ord(ch) < 32 or ord(ch) == 127 for ch in name)):
+        fail(PRE_LAUNCH, "invalid worker_identity name")
+    if (type(email) is not str or not email or email != email.strip() or len(email) > 254
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in email)
+            or not _IDENTITY_EMAIL_RE.fullmatch(email)):
+        fail(PRE_LAUNCH, "invalid worker_identity email")
+    return name, email
+
+
+identity_name, identity_email = _resolve_neutral_identity(local_exec_cfg)
 env = {key: value for key, value in os.environ.items()
-       if key.upper() not in {"CLAUDECODE", "CLAUDE_CONFIG_DIR", "BASH_ENV", "ENV", "ZDOTDIR"}
+       if key.upper() not in {"CLAUDECODE", "CLAUDE_CONFIG_DIR", "BASH_ENV", "ENV", "ZDOTDIR", "EMAIL"}
        and not key.upper().startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
 env["SHELL"] = "/bin/sh"
-identity = "Workro <noreply" + "@users.noreply.github.com>"
+env["GIT_AUTHOR_NAME"] = identity_name
+env["GIT_AUTHOR_EMAIL"] = identity_email
+env["GIT_COMMITTER_NAME"] = identity_name
+env["GIT_COMMITTER_EMAIL"] = identity_email
+identity = f"{identity_name} <{identity_email}>"
 prompt = (f"Start branch {branch} at base commit {base} (a commit SHA, not a branch).\n"
           "Run these commands first, from the repository root, before any edit:\n"
           f"1. git fetch origin {base}\n"
@@ -89,7 +119,14 @@ prompt = (f"Start branch {branch} at base commit {base} (a commit SHA, not a bra
           f"If git rev-parse HEAD does not equal {base}, stop without pushing and report the mismatch; "
           "do not build the branch on any other commit.\n"
           f"Write only these files: {json.dumps(write, ensure_ascii=False)}.\n"
-          f"Commit with {identity} as both author and committer. "
+          f"Commit with {identity} as both author and committer: "
+          f'configure git before committing (`git config user.name "{identity_name}" && '
+          f'git config user.email "{identity_email}"`) and commit with '
+          f'`git -c user.name="{identity_name}" -c user.email="{identity_email}"` '
+          f'(or `GIT_AUTHOR_NAME="{identity_name}" GIT_AUTHOR_EMAIL="{identity_email}" '
+          f'GIT_COMMITTER_NAME="{identity_name}" GIT_COMMITTER_EMAIL="{identity_email}"`). '
+          f"Verify `git log --format='%an <%ae> | %cn <%ce>' {base}..HEAD` shows only `{identity}` before pushing. "
+          "NEVER add `Co-Authored-By:` or `Claude-Session:` trailers, URLs, or any personal name or email to commit messages. "
           "End the commit message with the exact required attempt trailer in the goal.\n"
           f"Push only branch {branch}; never push main and do not open a PR.\n"
           f"真实样本：{sample}\n\nGoal:\n{goal}")

@@ -283,7 +283,6 @@ def _read_regular(path: Path, limit: int, *, tail: bool = False) -> Optional[byt
 
 
 _CANONICAL_PLANES = frozenset(ops_config.CANONICAL_PLANE_IDS)
-_EXTRA_PURE_VENDOR_CLOUD_PLACEMENTS = frozenset({"codex_cloud"})
 _PLANE_CAP_KEY = "plane_caps"
 _TOTAL_CAP_KEY = "max_inflight_dispatches"
 _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
@@ -292,45 +291,26 @@ _HOST_RESERVATIONS_FILE = "host-reservations.json"
 _INFLIGHT_EVENT_TYPES = frozenset({
     "route", "submit", "receipt", "worker_release", "unknown_submitted", "dispatch_unknown", "release",
 })
-_MAX_LEDGER_SEAT_CACHE = 256
+_MAX_LEDGER_SEAT_CACHE = 2048
+_MAX_LEDGER_SEAT_CACHE_CAP = 4096
+_MAX_JOURNAL_CACHE = 4096
+HANDLER_TIMEOUT_S = 10
 _LEDGER_SEAT_CACHE_LOCK = threading.Lock()
+_LEDGER_SEAT_CACHE_LIMIT = _MAX_LEDGER_SEAT_CACHE
 _LEDGER_SEAT_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]]]" = OrderedDict()
 
 
-def _is_uncapped_pure_vendor_cloud(
-    placement: str,
-    plane_caps: Mapping[str, int],
-    *,
-    host_mapped_placements: frozenset,
-    placement_caps: Optional[Mapping[str, int]] = None,
-    lane: Optional[str] = None,
-    lane_caps: Optional[Mapping[str, int]] = None,
-) -> bool:
-    """Delegate pure-cloud exemption to route, while treating codex_cloud as pure cloud before route registers it."""
-    if route._is_uncapped_pure_vendor_cloud(
-        placement,
-        plane_caps,
-        host_mapped_placements=host_mapped_placements,
-        placement_caps=placement_caps,
-        lane=lane,
-        lane_caps=lane_caps,
-    ):
-        return True
-    if placement not in _EXTRA_PURE_VENDOR_CLOUD_PLACEMENTS or placement in route.PURE_VENDOR_CLOUD_PLACEMENTS:
-        return False
-    if not isinstance(plane_caps, Mapping) or "cloud" in plane_caps:
-        return False
-    if host_mapped_placements is None or placement in host_mapped_placements:
-        return False
-    if isinstance(placement_caps, Mapping):
-        pl_cap = placement_caps.get(placement)
-        if type(pl_cap) is int and pl_cap > 0:
-            return False
-    if lane is not None and isinstance(lane_caps, Mapping):
-        ln_cap = lane_caps.get(lane)
-        if type(ln_cap) is int and ln_cap > 0:
-            return False
-    return True
+def _ledger_seat_cache_limit(candidate_count: int = 0) -> int:
+    return min(_MAX_LEDGER_SEAT_CACHE_CAP, max(_MAX_LEDGER_SEAT_CACHE, int(candidate_count) * 2))
+
+
+def _ensure_ledger_seat_cache_limit(candidate_count: int) -> int:
+    global _LEDGER_SEAT_CACHE_LIMIT
+    needed = _ledger_seat_cache_limit(candidate_count)
+    with _LEDGER_SEAT_CACHE_LOCK:
+        if needed > _LEDGER_SEAT_CACHE_LIMIT:
+            _LEDGER_SEAT_CACHE_LIMIT = needed
+        return min(_MAX_LEDGER_SEAT_CACHE_CAP, max(_MAX_LEDGER_SEAT_CACHE, _LEDGER_SEAT_CACHE_LIMIT))
 
 
 def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
@@ -610,29 +590,12 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
     ):
         sig = _stat_sig(st_after)
         with _LEDGER_SEAT_CACHE_LOCK:
+            limit = min(_MAX_LEDGER_SEAT_CACHE_CAP, max(_MAX_LEDGER_SEAT_CACHE, _LEDGER_SEAT_CACHE_LIMIT))
             _LEDGER_SEAT_CACHE[raw_path] = (sig, records)
             _LEDGER_SEAT_CACHE.move_to_end(raw_path)
-            while len(_LEDGER_SEAT_CACHE) > _MAX_LEDGER_SEAT_CACHE:
+            while len(_LEDGER_SEAT_CACHE) > limit:
                 _LEDGER_SEAT_CACHE.popitem(last=False)
     return _materialize_inflight_seats(records, now=now)
-
-
-def _cap_map(limits_doc: Optional[Mapping[str, Any]], key: str, *, min_val: int = 1) -> Dict[str, int]:
-    """Read a wrapped or unwrapped string->int cap map from limits.json. Fail-safe."""
-    if not isinstance(limits_doc, Mapping):
-        return {}
-    raw = limits_doc.get(key)
-    if type(raw) is not dict:
-        return {}
-    if "value" in raw:
-        raw = raw.get("value")
-        if type(raw) is not dict:
-            return {}
-    out: Dict[str, int] = {}
-    for name, val in raw.items():
-        if type(name) is str and name and type(val) is int and val >= min_val:
-            out[name] = val
-    return out
 
 
 def _limit_host_planes(limits_doc: Optional[Mapping[str, Any]]) -> frozenset:
@@ -754,6 +717,24 @@ class Collector:
         self._env = {name: os.environ[name] for name in rcs._CHILD_ENV_KEEP if name in os.environ}
         self._env.setdefault("PATH", "/usr/bin:/bin")
         self._env["WORKRO_CONFIG_DIR"] = str(self.config_dir)
+        self._journal_cache_lock = threading.Lock()
+        self._journal_cache: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Dict[str, Any]]]" = OrderedDict()
+        n_bots = len(cfg["local_bots"]) + len(cfg["remote_bots"])
+        self._pool_workers = min(32, max(6, (3 + n_bots) * 2))
+        self._pool: Optional[ThreadPoolExecutor] = None
+
+    def _executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=self._pool_workers, thread_name_prefix="live-board")
+            return self._pool
+
+    def close(self) -> None:
+        with self._lock:
+            pool = self._pool
+            self._pool = None
+        if pool is not None:
+            pool.shutdown(wait=False)
 
     # -- cache ------------------------------------------------------------
 
@@ -890,6 +871,7 @@ class Collector:
             for entry in raw_entries.values():
                 if type(entry) is dict and type(entry.get("state_dir")) is str:
                     candidates.append(entry["state_dir"])
+        _ensure_ledger_seat_cache_limit(len(candidates))
         seen_dirs = set(scanned_dirs) if scanned_dirs is not None else set()
         by_plane: Dict[str, List[Dict[str, Any]]] = {}
         for sd in candidates:
@@ -932,21 +914,43 @@ class Collector:
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):
-                stamped.append((st.st_mtime, name))
+                stamped.append((st.st_mtime, name, _stat_sig(st)))
         active, recent = [], []
         total_24h = 0
         inflight_by_plane: Dict[str, List[Dict[str, Any]]] = {}
         scanned_dirs: set = set()
-        for mtime, name in sorted(stamped, reverse=True):
+        for mtime, name, sig in sorted(stamped, reverse=True):
             if time.monotonic() >= deadline:
                 raise CollectError("timeout")
-            raw = _read_regular(runs_dir / name / "journal.json", MAX_JOURNAL_BYTES)
-            try:
-                journal = json.loads(raw) if raw is not None else None
-            except ValueError:
-                journal = None
-            if type(journal) is not dict:
-                continue
+            journal_path = runs_dir / name / "journal.json"
+            raw_jpath = str(journal_path)
+            journal: Optional[Dict[str, Any]] = None
+            with self._journal_cache_lock:
+                cached_j = self._journal_cache.get(raw_jpath)
+                if cached_j is not None and cached_j[0] == sig:
+                    self._journal_cache.move_to_end(raw_jpath)
+                    journal = cached_j[1]
+            if journal is None:
+                raw = _read_regular(journal_path, MAX_JOURNAL_BYTES)
+                try:
+                    parsed = json.loads(raw) if raw is not None else None
+                except ValueError:
+                    parsed = None
+                if type(parsed) is not dict:
+                    continue
+                journal = parsed
+                if journal.get("status") not in ("running", "waiting"):
+                    try:
+                        st_after = os.lstat(raw_jpath)
+                    except OSError:
+                        st_after = None
+                    if st_after is not None and stat.S_ISREG(st_after.st_mode) and _stat_sig(st_after) == sig:
+                        compact = {k: journal.get(k) for k in ("repo", "risk", "phase", "status", "reason", "wave")}
+                        with self._journal_cache_lock:
+                            self._journal_cache[raw_jpath] = (sig, compact)
+                            self._journal_cache.move_to_end(raw_jpath)
+                            while len(self._journal_cache) > _MAX_JOURNAL_CACHE:
+                                self._journal_cache.popitem(last=False)
             in_day = now - mtime < DAY_S
             if in_day:
                 total_24h += 1
@@ -992,11 +996,6 @@ class Collector:
                 "last_event_at": _iso(facts["last_event_at"]),
             })
         return active, recent, total_24h, inflight_by_plane, scanned_dirs
-
-    def _runs(self, now: float, deadline: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-        """Run cards from journal.json and the ledger tail. goal.md is never opened."""
-        active, recent, total_24h, _, _ = self._collect_runs(now, deadline)
-        return active, recent, total_24h
 
     # -- assembly ---------------------------------------------------------
 
@@ -1155,7 +1154,7 @@ class Collector:
                     capped_total += len(host_seats_by_plane.get(pl, ()))
                 else:
                     for seat_lane in merged_cloud_seat_lanes.get(pl, ()):
-                        if not _is_uncapped_pure_vendor_cloud(
+                        if not route._is_uncapped_pure_vendor_cloud(
                             pl,
                             plane_caps,
                             host_mapped_placements=eff_host_mapped_frozen,
@@ -1226,7 +1225,7 @@ class Collector:
                 cap = 0
                 uncapped = False
                 full = False
-                status = "disabled"
+                status = "busy" if inflight > 0 else "disabled"
             elif not limits_ok:
                 cap = None
                 uncapped = False
@@ -1249,7 +1248,7 @@ class Collector:
                     live_lane_targets.append(None)
                 plane_exempt_from_total = any(
                     (lid is None or lane_caps.get(lid) != 0)
-                    and _is_uncapped_pure_vendor_cloud(
+                    and route._is_uncapped_pure_vendor_cloud(
                         plane,
                         plane_caps,
                         host_mapped_placements=eff_host_mapped_frozen,
@@ -1291,30 +1290,35 @@ class Collector:
         deadline = time.monotonic() + float(self.cfg["collection_budget_s"])
         bots = [(bot, None) for bot in self.cfg["local_bots"]]
         bots += [(row["bot"], row["environment"]) for row in self.cfg["remote_bots"]]
-        pool = ThreadPoolExecutor(max_workers=3 + len(bots), thread_name_prefix="live-board")
-        try:
-            jobs = {
-                "workro": pool.submit(self._collect_runs, now, deadline),
-                "occupancy": pool.submit(self._occupancy, deadline),
-                "host_reservations": pool.submit(self._reservation_inflight_seats, now=now, deadline=deadline),
-            }
-            for bot, environment in bots:
-                jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
-            results: Dict[str, Any] = {}
-            errors: List[Dict[str, str]] = []
-            for name, job in jobs.items():
-                try:
-                    results[name] = job.result(timeout=max(0.0, deadline - time.monotonic()))
-                except FutureTimeout:
-                    errors.append({"source": name, "reason": "timeout"})
-                except CollectError as exc:
-                    errors.append({"source": name, "reason": exc.reason})
-                except Exception:
-                    errors.append({"source": name, "reason": "failed"})
-        finally:
-            pool.shutdown(wait=False)
+        pool = self._executor()
+        workro_job = pool.submit(self._collect_runs, now, deadline)
+        jobs = {
+            "occupancy": pool.submit(self._occupancy, deadline),
+        }
+        for bot, environment in bots:
+            jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
 
+        results: Dict[str, Any] = {}
+        errors: List[Dict[str, str]] = []
+
+        def _finish(name: str, job: Any) -> None:
+            try:
+                results[name] = job.result(timeout=max(0.0, deadline - time.monotonic()))
+            except FutureTimeout:
+                errors.append({"source": name, "reason": "timeout"})
+            except CollectError as exc:
+                errors.append({"source": name, "reason": exc.reason})
+            except Exception:
+                errors.append({"source": name, "reason": "failed"})
+
+        _finish("workro", workro_job)
         active, recent, total_24h, entry_seats, scanned_dirs = results.get("workro", ([], [], 0, {}, set()))
+        jobs["host_reservations"] = pool.submit(
+            self._reservation_inflight_seats, now=now, scanned_dirs=scanned_dirs, deadline=deadline
+        )
+        for name, job in jobs.items():
+            _finish(name, job)
+
         planes = self._planes(
             results.get("occupancy"),
             cloud_seats=entry_seats,
@@ -1645,6 +1649,7 @@ class BoardApp:
 class Handler(BaseHTTPRequestHandler):
     server_version = "live-board"
     sys_version = ""
+    timeout = HANDLER_TIMEOUT_S
 
     def end_headers(self) -> None:
         for name, value in SECURITY_HEADERS:
@@ -1748,7 +1753,10 @@ class Handler(BaseHTTPRequestHandler):
         token = headers.get_all(CSRF_HEADER) or []
         if len(token) != 1 or not hmac.compare_digest(token[0].encode("utf-8"), app.csrf_token.encode("utf-8")):
             return self._error(403, "csrf_invalid", "the CSRF token is missing or wrong")
-        raw = self.rfile.read(int(lengths[0]))
+        try:
+            raw = self.rfile.read(int(lengths[0]))
+        except (socket.timeout, TimeoutError, OSError):
+            return self._error(408, "request_timeout", "request body timed out")
         if len(raw) != int(lengths[0]):
             return self._error(400, "incomplete_body", "request body is shorter than Content-Length")
         if_match = headers.get_all("If-Match") or []
@@ -1845,12 +1853,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     app = BoardApp(cfg, config_dir, ui_file=args.ui_file, enable_routing_write=args.enable_routing_write,
                    workro_src=args.workro_src, catalog_file=args.catalog_file)
     if args.once_json:
-        json.dump(app.collector.snapshot(), sys.stdout, ensure_ascii=False)
-        sys.stdout.write("\n")
+        try:
+            json.dump(app.collector.snapshot(), sys.stdout, ensure_ascii=False)
+            sys.stdout.write("\n")
+        finally:
+            app.collector.close()
         return 0
     try:
         server = make_server(app, cfg["bind_host"], cfg["port"])
     except OSError:
+        app.collector.close()
         print("live-board: cannot bind the configured loopback port", file=sys.stderr)
         return 1
 
@@ -1865,6 +1877,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pass
     finally:
         server.server_close()
+        app.collector.close()
     return 0
 
 

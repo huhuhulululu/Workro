@@ -1083,7 +1083,10 @@ class GrokVmStageTest(_BoardBase):
         self.assertNotIn("config.json", rcs.STAGE_COPY_ALLOWLIST)
         shell_noise = {"PWD", "SHLVL", "_", "OLDPWD"}
         base = {"PATH", "WORKRO_CONFIG_DIR"}
-        self.assertEqual(self.env_names("doctor-env") - shell_noise, base | set(self._SAFE))
+        self.assertEqual(
+            self.env_names("doctor-env") - shell_noise,
+            base | set(self._SAFE) | {"WORKRO_DOCTOR_NO_GATEWAY_EXEC"},
+        )
         self.assertEqual(self.env_names("preflight-env") - shell_noise, base)
         doctor_env = (self.record / "doctor-env").read_text()
         self.assertNotIn("synthetic-value", doctor_env)

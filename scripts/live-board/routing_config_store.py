@@ -81,7 +81,7 @@ _CHILD_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 _DOCTOR_ENV_KEEP = (
     "PROVIDER_CMD", "LEGION_CLOUD_LANE_FILE", "WORKRO_CLOUD_LANE_FILE",
     "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX", "WORKRO_INSTABOX_KEY_DIR", "WORKRO_VM_STATE_BASE",
-    "WORKRO_CAPACITY_SCRIPT",
+    "WORKRO_CAPACITY_SCRIPT", "ORCA_CLI_COMMAND",
 )
 # Non-secret config.json keys needed by staged doctor (grok-vm provider + gateway_snapshot + legacy policy ref).
 _STAGED_CONFIG_KEYS = (
@@ -712,9 +712,6 @@ class RoutingConfigStore:
             name: self._env[name] for name in keep
             if isinstance(self._env.get(name), str) and (name != "WORKRO_CAPACITY_SCRIPT" or self._env[name])
         }
-        cap_script = self._env.get("WORKRO_CAPACITY_SCRIPT")
-        if isinstance(cap_script, str) and cap_script:
-            env["WORKRO_CAPACITY_SCRIPT"] = cap_script
         env.setdefault("PATH", "/usr/bin:/bin")
         env["WORKRO_CONFIG_DIR"] = stage_dir
         return env
@@ -733,8 +730,10 @@ class RoutingConfigStore:
     def _run_doctor(self, stage_dir: str) -> List[Dict[str, str]]:
         if not self.workro_bin:
             raise _rejected("doctor_rejected", "workro doctor is unavailable", {"reason": "workro_bin_unset"})
+        doctor_env = self._child_env(stage_dir, _DOCTOR_ENV_KEEP)
+        doctor_env["WORKRO_DOCTOR_NO_GATEWAY_EXEC"] = "1"
         state, returncode, stdout = run_bounded(
-            [self.workro_bin, "doctor"], env=self._child_env(stage_dir, _DOCTOR_ENV_KEEP), cwd=stage_dir,
+            [self.workro_bin, "doctor"], env=doctor_env, cwd=stage_dir,
             timeout_s=self._doctor_timeout_s,
         )
         if state != "ok":

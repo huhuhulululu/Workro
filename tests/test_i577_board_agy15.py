@@ -192,7 +192,7 @@ class StagedDoctorAndConfigTests(_StoreBase):
         cap_script = _stub(self.bin_dir / "cap-probe", "exit 0\n")
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "WORKRO_CAPACITY_SCRIPT": str(cap_script), "EXTRA_SECRET": "nope"}
         store = self.make_store(env=env)
-        child_env = store._child_env("/tmp/fake-stage")
+        child_env = store._child_env("/tmp/fake-stage", store_mod._DOCTOR_ENV_KEEP)
         self.assertEqual(child_env.get("WORKRO_CAPACITY_SCRIPT"), str(cap_script))
         self.assertNotIn("EXTRA_SECRET", child_env)
 

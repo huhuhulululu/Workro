@@ -87,6 +87,15 @@ jobs:
       - name: Show Python version
         run: python --version
 
+      - name: Cache pip wheels
+        if: needs.plan.outputs.docs_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py${{ env.CI_PYTHON_VERSION }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ env.CI_PYTHON_VERSION }}-
+
       - name: Install test dependencies
         if: needs.plan.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
@@ -248,6 +257,15 @@ jobs:
       - name: Show Python version
         run: python --version
 
+      - name: Cache pip wheels
+        if: needs.plan.outputs.docs_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py${{ env.CI_PYTHON_VERSION }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ env.CI_PYTHON_VERSION }}-
+
       - name: Install test dependencies
         if: needs.plan.outputs.docs_only != 'true'
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
@@ -396,6 +414,14 @@ jobs:
 
       - name: Show Python version
         run: python --version
+
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/pip
+          key: pip-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ matrix.python-version }}-
 
       - name: Install test dependencies
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
