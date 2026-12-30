@@ -125,6 +125,89 @@ class TestMagpieGroupsParserP0AndD2(unittest.TestCase):
         )
         self.assertIsNone(keyallow.parse_groups_output(post_blank_stdout))
 
+    def test_p0_0_four_space_table_shaped_row_rejected_and_never_allows_served(self) -> None:
+        codex_repro = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "    Backup   group/backup   smart   gw/codex/model-x (not served: Provider is off)\n"
+        )
+        self.assertIsNone(keyallow.parse_groups_output(codex_repro))
+
+        with config_test_dir() as tmp:
+            cfg_dir = _write_config_dir(
+                Path(tmp),
+                config_doc={"gateway_cmd": "/opt/workro-example/bin/gw", "gateway_prefix": "gw"},
+                map_doc={"lanes": {"codex": "codex"}},
+            )
+            rows = keyallow.collect_key_allow(
+                [{"lane": "codex", "account": "acct-a1"}],
+                lanes_cfg=SAMPLE_LANES_CFG,
+                rated_models={"codex": ["model-x"]},
+                config_dir=cfg_dir,
+                runner=_make_fake_runner(rc=0, stdout=codex_repro),
+            )
+        self.assertEqual(
+            rows,
+            [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None, "why": "unknown"}],
+        )
+
+        other_bad_indented_rows = (
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "      Backup   auto/backup   smart   gw/codex/model-x (not served: Provider is off)\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "   note: backup   group/backup   smart   gw/codex/model-x (not served: Provider is off)\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "    Backup   group/backup   smart   gw/codex/model-x   ← Codex\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "    Backup   group/backup   smart   gw/codex/model-x   extra-col\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "    Backup   group//bad   smart   gw/codex/model-x (not served: Provider is off)\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "    Backup   group/backup   bad_mode 99x   gw/codex/model-x\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "    Backup   group/backup   gw/codex/model-x (not served: Provider is off)\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "\n"
+                "    Backup   group/backup   smart   gw/codex/model-x (not served: Provider is off)\n"
+            ),
+            (
+                "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+                "  note: backup   group/backup   smart   gw/codex/model-x   extra-col\n"
+            ),
+        )
+        for bad_stdout in other_bad_indented_rows:
+            with self.subTest(bad_stdout=bad_stdout):
+                self.assertIsNone(keyallow.parse_groups_output(bad_stdout))
+
+    def test_p0_0_plain_four_space_note_continuations_still_parse_cleanly(self) -> None:
+        stdout = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "    note: see group/backup smart fallback for gw/codex/model-x details\n"
+            "    plain continuation line without table columns\n"
+            "      deeper wrapped note.  second sentence in prose.\n"
+        )
+        catalog = keyallow.parse_groups_output(stdout)
+        self.assertIsNotNone(catalog)
+        assert catalog is not None
+        self.assertEqual(catalog.status_map(), {("gw", "codex", "model-x", None): True})
+        self.assertEqual(catalog.degraded_groups, ())
+        self.assertEqual(catalog.degraded_routes, ())
+        self.assertEqual(catalog.degraded_member_count, 0)
+
     def test_d2_01_paren_aware_split_preserves_not_exposed_middle_dot(self) -> None:
         stdout = (
             "  Coding Pool   group/coding   order · stays turn   "
@@ -400,6 +483,11 @@ class TestDoctorCatalogParseFailed(DoctorTestBase):
                 "partially_degraded_group",
                 "  Group A   group/a   smart          gw/codex/gpt-5.4\n"
                 "  Group B   group/b   bad_mode 99x   gw/anthropic/claude-sonnet-4-6\n",
+            ),
+            (
+                "four_space_indented_table_row",
+                "  Group A   group/a        smart   gw/codex/gpt-5.4\n"
+                "    Backup   group/backup   smart   gw/codex/gpt-5.4 (not served: Provider is off)\n",
             ),
         )
         for label, bad_stdout in bad_outputs:

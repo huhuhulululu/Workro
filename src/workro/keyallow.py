@@ -327,7 +327,7 @@ def _is_note_subline(raw_line: str) -> bool:
     if (not raw_line or raw_line != raw_line.rstrip() or "\t" in raw_line
             or "\r" in raw_line or _FORBIDDEN_OUTPUT_CHARS_RE.search(raw_line)):
         return False
-    if not raw_line.strip(): return False
+    if not raw_line.strip() or _is_table_shaped_group_line(raw_line): return False
     return raw_line.startswith("    ") or _NOTE_SUBLINE_RE.match(raw_line) is not None
 
 def _is_footer_line(raw_line: str) -> bool:
@@ -458,6 +458,28 @@ def _parse_group_line(raw_line: str):
     if group is None or degraded_routes or degraded_count or group_degraded: return None
     return group
 
+def _is_table_shaped_group_line(raw_line: str) -> bool:
+    """Detect multi-column group rows regardless of indentation or column corruption."""
+    if (type(raw_line) is not str or not raw_line or raw_line != raw_line.rstrip()
+            or "\t" in raw_line or "\r" in raw_line or _FORBIDDEN_OUTPUT_CHARS_RE.search(raw_line)):
+        return False
+    stripped = raw_line.lstrip(" ")
+    if not stripped: return False
+    if _parse_group_line_detailed(_LINE_INDENT + stripped) is not None: return True
+    cols = _MULTI_SPACE_RE.split(stripped)
+    if len(cols) < 3: return False
+    display_name, group_id = cols[0], cols[1]
+    if not _is_strict_display_name(display_name): return False
+    if not (_is_strict_group_id(group_id) or (" " not in group_id and "/" in group_id)): return False
+    if len(cols) == 3:
+        third = cols[2]
+        if _extract_route_keys_best_effort(third) or _is_valid_uses_col(third): return True
+        return "/" in group_id and _is_strict_mode(third)
+    mode, members_raw = cols[2], cols[3]
+    if _is_strict_mode(mode) or _is_valid_uses_col(members_raw): return True
+    if _extract_route_keys_best_effort(members_raw): return True
+    return any(_is_valid_uses_col(col) for col in cols[4:])
+
 def _route_key_sort_key(route_key):
     prefix, provider, model, ctx = route_key
     return (prefix is not None, prefix or "", provider, model, ctx is not None, ctx or "")
@@ -482,10 +504,11 @@ def parse_groups_output(stdout: str):
             continue
         parsed = _parse_group_line_detailed(raw_line)
         if in_footer:
-            if parsed is not None: return None
+            if parsed is not None or _is_table_shaped_group_line(raw_line): return None
             if _is_footer_line(raw_line) or _is_note_subline(raw_line): continue
             return None
         if parsed is None:
+            if _is_table_shaped_group_line(raw_line): return None
             if seen_any_group and _is_note_subline(raw_line): continue
             if seen_any_group and _is_footer_line(raw_line):
                 in_footer = True
