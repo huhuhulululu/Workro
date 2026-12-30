@@ -6,6 +6,7 @@ import dataclasses
 import fcntl
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
+from . import __version__
 from .ledger import Ledger, LedgerError
 from . import policy as workro_policy
 from .policy import ConfigFileError, _stricter_data_level, read_optional_config_object, resolve_config_dir
@@ -1198,86 +1200,160 @@ def _add_args(command, specs=()):
     return command
 
 
+def _callable_accepts_kwarg(fn, name):
+    """Return True when ``fn`` accepts keyword argument ``name`` (explicitly or via **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _build_parser():
-    parser = _JsonArgumentParser(prog="workro")
-    parser.add_argument("--state-dir", default=None)
+    parser = _JsonArgumentParser(
+        prog="workro",
+        description="Deterministic task graph scheduling, routing, dispatch, and delivery CLI.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show the Workro version and exit.",
+    )
+    parser.add_argument("--state-dir", default=None, help="Directory holding the Workro ledger and run state.")
+    parser.add_argument("--config-dir", default=None, help="Directory containing Workro configuration files.")
     sub = parser.add_subparsers(dest="command", required=True)
     node = argparse.ArgumentParser(add_help=False)
-    node.add_argument("node_id")
+    node.add_argument("node_id", help="Task node identifier.")
     state_again = argparse.ArgumentParser(add_help=False)
-    state_again.add_argument("--state-dir", default=argparse.SUPPRESS)
+    state_again.add_argument("--state-dir", default=argparse.SUPPRESS, help="Directory holding the Workro ledger and run state.")
+    config_dir_again = argparse.ArgumentParser(add_help=False)
+    config_dir_again.add_argument("--config-dir", default=argparse.SUPPRESS, help="Directory containing Workro configuration files.")
     check_parallel = (("--check-parallel",), {
         "action": "append", "nargs": "+", "metavar": "PLAN_FILE",
         "help": "Check one or more PLAN_FILE paths with workro.plan_check and return its exit code.",
     })
-    _add_args(sub.add_parser("intake-handover"), ("file",))
+    _add_args(
+        sub.add_parser("intake-handover", help="Record a validated handover JSON file in the ledger."),
+        ((("file",), {"help": "Path to the handover JSON file."}),),
+    )
     _add_args(sub.add_parser("split", help="Split one goal file into validated task specs via a read-only worker or --reply-file."), (
-        "goal", (("--repo",), {"required": True}), (("--base-sha",), {"required": True}),
-        (("--out",), {"required": True}), "--reply-file", "--repo-id",
-        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
+        (("goal",), {"help": "Path to the goal file to split."}),
+        (("--repo",), {"required": True, "help": "Target repository in owner/name format."}),
+        (("--base-sha",), {"required": True, "help": "Base commit SHA to split against."}),
+        (("--out",), {"required": True, "help": "Output directory for validated task specs."}),
+        (("--reply-file",), {"default": None, "help": "Read splitter output from a local file instead of invoking a worker."}),
+        (("--repo-id",), {"default": None, "help": "Optional repository identifier override."}),
+        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal", "help": "Risk tier for generated tasks (default: normal)."}),
     ))
     _add_args(sub.add_parser("go", help="Run or resume the end-to-end delivery flow."), (
-        (("requirement",), {"nargs": "?"}),
-        "--repo",
-        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal"}),
-        "--resume",
-        "--stop",
-        (("--sweep",), {"action": "store_true"}),
+        (("requirement",), {"nargs": "?", "help": "Requirement sentence to implement and deliver."}),
+        (("--repo",), {"default": None, "help": "Target repository in owner/name format."}),
+        (("--risk",), {"choices": ("small", "normal", "high"), "default": "normal", "help": "Risk tier for the run (default: normal)."}),
+        (("--resume",), {"default": None, "help": "Resume an existing run by run ID."}),
+        (("--stop",), {"default": None, "help": "Stop an active run by run ID."}),
+        (("--sweep",), {"action": "store_true", "help": "Scan tracked runs and advance any ready work."}),
         (("--check",), {"action": "store_true", "help": "With --sweep: only print what a scan would do (exit 0), or nothing (exit 3)."}),
         (("--auto-resume",), {"help": argparse.SUPPRESS}),
         (("--detached",), {"action": "store_true", "help": argparse.SUPPRESS}),
         (("--part",), {"action": "store_true", "help": argparse.SUPPRESS}),
     ))
-    _add_args(sub.add_parser("plan"), (check_parallel, (("handover_id",), {"nargs": "?"})))
-    sub.add_parser("next")
-    _add_args(sub.add_parser("release", parents=[node]), ((("--reason",), {"required": True}), (("--verify-stopped",), {"action": "store_true"})))
-    _add_args(sub.add_parser("stop", parents=[node, state_again]), ((("--reason",), {"required": True}), "--config-dir"))
-    _add_args(sub.add_parser("route", parents=[node]), (
-        "--placement", (("--codex-rewrite",), {"action": "store_true"}),
+    _add_args(
+        sub.add_parser("plan", help="Validate and accept a handover graph, or check task specs for parallelism."),
+        (check_parallel, (("handover_id",), {"nargs": "?", "help": "Handover identifier to validate and accept."})),
+    )
+    sub.add_parser("next", help="Claim the next ready node from the accepted graph.")
+    _add_args(sub.add_parser("release", parents=[node], help="Release a claimed or stopped node attempt."), (
+        (("--reason",), {"required": True, "help": "Reason for releasing the node."}),
+        (("--verify-stopped",), {"action": "store_true", "help": "Verify the active worker has stopped before releasing."}),
+    ))
+    _add_args(
+        sub.add_parser("stop", parents=[node, state_again, config_dir_again], help="Stop an active worker and release its node attempt."),
+        ((("--reason",), {"required": True, "help": "Reason for stopping the worker."}),),
+    )
+    _add_args(sub.add_parser("route", parents=[node], help="Select an eligible lane and model for a claimed node."), (
+        (("--placement",), {"default": None, "help": "Restrict routing to a specific placement."}),
+        (("--codex-rewrite",), {"action": "store_true", "help": "Restrict an implement node to Codex rewrite lanes."}),
         (("--exclude-writer-family",), {"action": "append", "choices": sorted(VALID_FAMILIES),
-                                                  "help": "Exclude this writer family for an implement node (repeatable)"}),
+                                                  "help": "Exclude this writer family for an implement node (repeatable)."}),
     ))
-    _add_args(sub.add_parser("dispatch", parents=[node]), (
-        (("--spec-file",), {"required": True}),
-        "--base-sha", "--tip-sha", "--diff-sha256", "--branch", "--lane", "--agent", "--account", "--model", "--placement",
-        (("--timeout-s",), {"type": _parse_timeout_s, "default": None}),
+    _add_args(sub.add_parser("dispatch", parents=[node], help="Dispatch a routed node to its worker lane."), (
+        (("--spec-file",), {"required": True, "help": "Path to the task specification file."}),
+        (("--base-sha",), {"default": None, "help": "Base commit SHA for the worker task."}),
+        (("--tip-sha",), {"default": None, "help": "Expected tip commit SHA (for review nodes)."}),
+        (("--diff-sha256",), {"default": None, "help": "Expected SHA-256 digest of the diff under review."}),
+        (("--branch",), {"default": None, "help": "Git branch name for the worker."}),
+        (("--lane",), {"default": None, "help": "Explicit lane override."}),
+        (("--agent",), {"default": None, "help": "Explicit agent override."}),
+        (("--account",), {"default": None, "help": "Explicit account override."}),
+        (("--model",), {"default": None, "help": "Explicit model override."}),
+        (("--placement",), {"default": None, "help": "Restrict dispatch to a specific placement."}),
+        (("--timeout-s",), {"type": _parse_timeout_s, "default": None, "help": "Worker execution timeout in seconds."}),
     ))
-    _add_args(sub.add_parser("report", parents=[node]), ((("--file",), {"required": True}),))
-    sub.add_parser("collect", parents=[node], epilog="wait 返回 24 时，处理提示后可再次运行 collect，继续收集同一终端。")
-    _add_args(sub.add_parser("accept", parents=[node]), (
-        "--worktree", "--main-repo", "--base-sha", "--expected-tip",
-        (("--review-node",), {"action": "append", "dest": "review_nodes", "default": None}),
-        "--verdict-file",
+    _add_args(
+        sub.add_parser("report", parents=[node], help="Record a local worker report file in the ledger."),
+        ((("--file",), {"required": True, "help": "Path to the worker report JSON file."}),),
+    )
+    sub.add_parser(
+        "collect",
+        parents=[node],
+        help="Collect the result of a submitted remote or cloud worker.",
+        epilog="When wait exits with code 24, resolve the prompt and re-run collect to resume collecting the same terminal.",
+    )
+    _add_args(sub.add_parser("accept", parents=[node], help="Verify checks, diff scope, and review verdicts for a completed node."), (
+        (("--worktree",), {"default": None, "help": "Path to the candidate git worktree."}),
+        (("--main-repo",), {"default": None, "help": "Path to the main git repository."}),
+        (("--base-sha",), {"default": None, "help": "Base commit SHA to verify against."}),
+        (("--expected-tip",), {"default": None, "help": "Expected tip commit SHA in the worktree."}),
+        (("--review-node",), {"action": "append", "dest": "review_nodes", "default": None, "help": "Review node ID to include in verification (repeatable)."}),
+        (("--verdict-file",), {"default": None, "help": "Path to a review verdict JSON file."}),
     ))
-    _add_args(sub.add_parser("open-pr", parents=[node]), (
-        "--worktree", "--branch", (("--base",), {"dest": "base_branch", "default": "main"}),
-        "--title", "--body", "--body-file", (("--remote",), {"default": "origin"}),
-        (("--require-check",), {"action": "append", "dest": "required_checks", "default": None}),
+    _add_args(sub.add_parser("open-pr", parents=[node], help="Push an accepted node branch and open a pull request."), (
+        (("--worktree",), {"default": None, "help": "Path to the accepted git worktree."}),
+        (("--branch",), {"default": None, "help": "Branch name to push and open the PR from."}),
+        (("--base",), {"dest": "base_branch", "default": "main", "help": "Target base branch for the pull request (default: main)."}),
+        (("--title",), {"default": None, "help": "Pull request title."}),
+        (("--body",), {"default": None, "help": "Pull request body text."}),
+        (("--body-file",), {"default": None, "help": "Path to a file containing the pull request body."}),
+        (("--remote",), {"default": "origin", "help": "Git remote name to push to (default: origin)."}),
+        (("--require-check",), {"action": "append", "dest": "required_checks", "default": None, "help": "Required status check name (repeatable)."}),
     ))
-    status_cmd = sub.add_parser("status")
-    status_cmd.add_argument("--planes", action="store_true")
-    sub.add_parser("reconcile")
-    _add_args(sub.add_parser("init"), ("--config-dir",))
-    _add_args(sub.add_parser("doctor"), (
-        (("--start-check",), {"action": "store_true"}),
-        (("--gateway",), {"action": "store_true", "default": False}),
-        (("--probe",), {"action": "store_true", "default": False}),
+    status_cmd = sub.add_parser("status", help="Show current ledger node states and optional plane counts.")
+    status_cmd.add_argument("--planes", action="store_true", help="Include per-plane occupancy counts in the status output.")
+    sub.add_parser("reconcile", help="Reserved command for manual state reconciliation (not yet implemented).")
+    sub.add_parser("init", parents=[config_dir_again], help="Install default configuration templates and run doctor.")
+    _add_args(sub.add_parser("doctor", parents=[config_dir_again], help="Run read-only configuration and environment health checks."), (
+        (("--start-check",), {"action": "store_true", "help": "Verify the engine deployment pin and startup imports."}),
+        (("--gateway",), {"action": "store_true", "default": False, "help": "Run live gateway catalog checks."}),
+        (("--no-gateway-exec",), {"action": "store_true", "default": False, "help": "Skip executing external gateway commands during health checks."}),
+        (("--probe",), {"action": "store_true", "default": False, "help": "Run read-only lane availability probes."}),
+        (("--role",), {"choices": ("primary", "secondary"), "default": None, "help": "Host role for health checks (primary or secondary)."}),
     ))
-    _add_args(sub.add_parser("probe"), (
-        (("--apply",), {"action": "store_true", "default": False}),
-        (("--json",), {"action": "store_true", "default": False}),
+    _add_args(sub.add_parser("probe", parents=[config_dir_again], help="Probe configured lanes and optionally update lanes.json."), (
+        (("--apply",), {"action": "store_true", "default": False, "help": "Write probe status updates back to lanes.json after backing it up."}),
+        (("--json",), {"action": "store_true", "default": False, "help": "Emit the probe report as JSON instead of formatted text."}),
     ))
     occupancy_cmd = sub.add_parser("occupancy", help="Show per-host occupancy, or hold and release a manual entry.")
     occupancy_sub = occupancy_cmd.add_subparsers(dest="occupancy_action", required=True)
-    _add_args(occupancy_sub.add_parser("show"), ("--config-dir",))
-    _add_args(occupancy_sub.add_parser("hold"), (
-        (("--host",), {"required": True}),
-        (("--kind",), {"required": True, "choices": ("heavy", "light")}),
-        (("--ref",), {"required": True}),
-        (("--ttl-s",), {"required": True, "type": _parse_hold_ttl_s}),
-        "--config-dir",
+    occupancy_sub.add_parser("show", parents=[config_dir_again], help="Show current per-host slot occupancy and active holds.")
+    _add_args(occupancy_sub.add_parser("hold", parents=[config_dir_again], help="Create a temporary manual occupancy hold on a host."), (
+        (("--host",), {"required": True, "help": "Target host identifier."}),
+        (("--kind",), {"required": True, "choices": ("heavy", "light"), "help": "Slot weight to reserve (heavy or light)."}),
+        (("--ref",), {"required": True, "help": "Reference label for the manual hold."}),
+        (("--ttl-s",), {"required": True, "type": _parse_hold_ttl_s, "help": "Hold time-to-live in seconds."}),
     ))
-    _add_args(occupancy_sub.add_parser("release"), ((("--id",), {"required": True, "dest": "hold_id"}), "--config-dir"))
+    _add_args(
+        occupancy_sub.add_parser("release", parents=[config_dir_again], help="Release an existing manual occupancy hold."),
+        ((("--id",), {"required": True, "dest": "hold_id", "help": "Identifier of the manual hold to release."}),),
+    )
     return parser
 
 
@@ -2805,29 +2881,6 @@ def _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner):
     return entry.exit_code(result)
 
 
-class _ReconciliationLedger:
-    """Give reconciliation the snapshot already read by the CLI, then forward all reads."""
-
-    def __init__(self, ledger, events):
-        self._ledger = ledger
-        self._initial_events = events
-
-    def __getattr__(self, name):
-        return getattr(self._ledger, name)
-
-    def read_events(self):
-        if self._initial_events is None:
-            return self._ledger.read_events()
-        events = self._initial_events
-        self._initial_events = None
-        return events
-
-    def exclusive_lock(self):
-        # A concurrent collector may have settled the attempt since the initial read.
-        self._initial_events = None
-        return self._ledger.exclusive_lock()
-
-
 _RECONCILE_SUBMIT_COPY_FIELDS = (
     "node", "graph", "feature", "node_type", "placement", "lane", "agent",
     "model", "launch_model", "effort", "account", "family", "attempt", "fence",
@@ -2989,18 +3042,35 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "doctor":
             from . import doctor as workro_doctor
             if args.start_check:
-                report = workro_doctor.start_check_report()
+                if args.config_dir is not None:
+                    if _callable_accepts_kwarg(workro_doctor.start_check_report, "config_dir"):
+                        report = workro_doctor.start_check_report(config_dir=args.config_dir)
+                    else:
+                        with _with_env({"WORKRO_CONFIG_DIR": args.config_dir}):
+                            report = workro_doctor.start_check_report()
+                else:
+                    report = workro_doctor.start_check_report()
                 _emit(report)
                 return 1 if "reason" in report else 0
-            return _emit_report(workro_doctor.run_doctor(
-                check_gateway=args.gateway,
-                gateway_runner=gateway_runner if gateway_runner is not None else runner,
-                probe=args.probe,
-                probe_runner=runner,
-            ))
+            doctor_kwargs = {
+                "check_gateway": args.gateway,
+                "gateway_runner": gateway_runner if gateway_runner is not None else runner,
+                "probe": args.probe,
+                "probe_runner": runner,
+            }
+            if args.config_dir is not None:
+                doctor_kwargs["config_dir"] = args.config_dir
+            if args.no_gateway_exec and _callable_accepts_kwarg(workro_doctor.run_doctor, "no_gateway_exec"):
+                doctor_kwargs["no_gateway_exec"] = True
+            if args.role is not None and _callable_accepts_kwarg(workro_doctor.run_doctor, "role"):
+                doctor_kwargs["role"] = args.role
+            return _emit_report(workro_doctor.run_doctor(**doctor_kwargs))
         if args.command == "probe":
             from . import lane_probe as workro_lane_probe
-            report = workro_lane_probe.probe_lanes(apply=args.apply, runner=runner)
+            probe_kwargs = {"apply": args.apply, "runner": runner}
+            if args.config_dir is not None:
+                probe_kwargs["config_dir"] = args.config_dir
+            report = workro_lane_probe.probe_lanes(**probe_kwargs)
             if args.json:
                 _emit(report)
             else:
