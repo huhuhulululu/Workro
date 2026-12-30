@@ -240,9 +240,13 @@ def _journal_pr_sets(journal, ledger_prs):
 def _pull_state(deps, repo, pr, cache, clock):
     now = clock()
     if pr not in cache or now >= cache[pr][0]:
+        merged = False
         try:
             info = deps.pull(repo, pr)
-            if info.get("merged") is True or info.get("state") == "closed":
+            if info.get("merged") is True:
+                state = "settled"
+                merged = True
+            elif info.get("state") == "closed":
                 state = "settled"
             elif info.get("state") == "open":
                 state = "open"
@@ -253,8 +257,13 @@ def _pull_state(deps, repo, pr, cache, clock):
             if pr not in cache or cache[pr][1] != state:
                 print(f"workro go: could not read pull request #{pr} for {repo}", file=sys.stderr)
         interval = _SETTLED_PR_POLL_INTERVAL_S if state == "settled" else _PR_POLL_INTERVAL_S
-        cache[pr] = (clock() + interval, state)
+        cache[pr] = (clock() + interval, state, merged)
     return cache[pr][1]
+
+
+def _pull_is_merged(cache, pr):
+    entry = cache.get(pr)
+    return bool(entry is not None and len(entry) >= 3 and entry[2] is True)
 
 
 def _sweep_resumes(run_dir, journal):
@@ -265,15 +274,49 @@ def _sweep_resumes(run_dir, journal):
     return entry_sweep.will_retry(run_dir, journal, journal["repo"])
 
 
+def _resolve_entry_peers_config_dir(deps):
+    for attr in ("config_dir", "cfg_dir"):
+        val = getattr(deps, attr, None)
+        if val is not None:
+            return Path(val)
+    env = getattr(deps, "env", None)
+    if isinstance(env, dict):
+        return host_reservations.resolve_config_dir(env=env)
+    return host_reservations.resolve_config_dir()
+
+
+def _peer_is_terminal_for_entry_peers(doc, lock, active, open_prs, unreadable, named, *, all_prs_merged=True):
+    if lock != "not_held" or active or open_prs or unreadable or doc.get("deferred"):
+        return False
+    if named and not all_prs_merged:
+        return False
+    if (doc["phase"], doc["status"]) == ("ship", "done"):
+        return True
+    if doc["status"] == "refused":
+        return True
+    return doc["status"] == "done" and bool(named)
+
+
 def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
+    peers_cfg = _resolve_entry_peers_config_dir(deps)
+    hot_dirs = list(deps.peer_state_dirs())
+    entry_peer_dirs = host_reservations.read_entry_peers(config_dir=peers_cfg)
+    entry_peer_set = set(entry_peer_dirs)
     groups = {}
-    for raw in deps.peer_state_dirs():
+    entry_raws_by_peer = {}
+    prunable_peers = set()
+    for raw in dict.fromkeys((*hot_dirs, *entry_peer_dirs)):
         engine = Path(raw)
         peer = engine.parent
-        if (peer == run_dir or peer.parent.name != "entry" or not re.fullmatch(r"engine(?:-w[1-9][0-9]*)?", engine.name)
-                or not peer.is_dir()):
+        if peer == run_dir:
+            continue
+        if peer.parent.name != "entry" or not re.fullmatch(r"engine(?:-w[1-9][0-9]*)?", engine.name) or not peer.is_dir():
+            if raw in entry_peer_set:
+                prunable_peers.add(raw)
             continue
         groups.setdefault(peer, set()).add(engine)
+        if raw in entry_peer_set:
+            entry_raws_by_peer.setdefault(peer, set()).add(raw)
 
     blockers = {}
     for peer, dirs in groups.items():
@@ -286,9 +329,12 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 doc = _read_regular_json(path)
             except FileNotFoundError:
                 if lock == "not_held":
+                    prunable_peers.update(entry_raws_by_peer.get(peer, ()))
                     continue
                 raise
             if doc.get("parts"):
+                if peer in entry_raws_by_peer and not host_reservations._peer_has_unsent_report(peer):
+                    prunable_peers.update(entry_raws_by_peer[peer])
                 continue  # Each part of a split order is a run and holds its own files.
             run, repo = doc["run"], doc["repo"]
             if run == journal["run"] or repo != journal["repo"]:
@@ -307,8 +353,22 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
                 if not shared:
                     continue
             started, active, ledger_prs, unreadable, unknown = _inspect_peer_ledgers(doc, dirs)
-            named, open_prs = _journal_pr_sets(doc, ledger_prs)
-            open_prs = {pr for pr in sorted(open_prs) if _pull_state(deps, repo, pr, cache, clock) != "settled"}
+            named, unmerged_prs = _journal_pr_sets(doc, ledger_prs)
+            open_prs = set()
+            all_prs_merged = True
+            for pr in sorted(unmerged_prs):
+                if _pull_state(deps, repo, pr, cache, clock) != "settled":
+                    open_prs.add(pr)
+                if not _pull_is_merged(cache, pr):
+                    all_prs_merged = False
+            if (
+                peer in entry_raws_by_peer
+                and not host_reservations._peer_has_unsent_report(peer)
+                and _peer_is_terminal_for_entry_peers(
+                    doc, lock, active, open_prs, unreadable, named, all_prs_merged=all_prs_merged,
+                )
+            ):
+                prunable_peers.update(entry_raws_by_peer[peer])
             if later:
                 if not _later_peer_blocks(doc, lock, active, open_prs):
                     continue
@@ -338,6 +398,11 @@ def _find_blockers(run_dir, journal, my_order, my_files, deps, cache, clock):
             blockers[run] = ((shared, unknown), f"waiting for {label} {run} ({', '.join(details)})")
         except _READ_ERRORS:
             blockers[str(path)] = ((), f"waiting on unreadable journal {path}")
+    if prunable_peers:
+        try:
+            host_reservations.prune_entry_peers(sorted(prunable_peers), config_dir=peers_cfg)
+        except (host_reservations.HostReservationError, OSError):
+            pass
     return blockers
 
 

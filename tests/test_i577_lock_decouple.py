@@ -718,7 +718,10 @@ class TestHostReservationsCacheAndPreservation(unittest.TestCase):
                     doc, cfg_dir=self.cfg, now=now + idx, answers=answers, events_by_dir=ledgers,
                 )
                 self.assertEqual(pair_counts, {})
-                self.assertIn(os.path.realpath(str(run1_engine)), reconciled["state_dirs"])
+                self.assertIn(
+                    os.path.realpath(str(run1_engine)),
+                    set(reconciled["state_dirs"]) | set(host_reservations.read_entry_peers(config_dir=self.cfg)),
+                )
                 if dirty:
                     host_reservations._atomic_write_registry_locked(self.cfg, reconciled)
 
@@ -733,17 +736,22 @@ class TestHostReservationsCacheAndPreservation(unittest.TestCase):
                 {},
             )
 
-        # Assert Run 1 REMAINS in host-reservations.json state_dirs.
+        # Assert Run 1 is pruned from hot host-reservations.json, preserved in entry-peers.json,
+        # and returned by peer_state_dirs().
         reg = json.loads(host_reservations.registry_path(self.cfg).read_text(encoding="utf-8"))
-        self.assertIn(os.path.realpath(str(run1_engine)), reg["state_dirs"])
+        self.assertNotIn(os.path.realpath(str(run1_engine)), reg["state_dirs"])
+        peers_doc = json.loads(host_reservations.entry_peers_path(self.cfg).read_text(encoding="utf-8"))
+        self.assertIn(os.path.realpath(str(run1_engine)), peers_doc["state_dirs"])
+        self.assertIn(os.path.realpath(str(run1_engine)), host_reservations.peer_state_dirs(config_dir=self.cfg))
 
-        # Wire entry_wait._find_blockers against host-reservations.json with PR #42 still open.
+        # Wire entry_wait._find_blockers against peer_state_dirs() + entry-peers.json with PR #42 still open.
         cfg_dir = self.cfg
 
         class _PeerDeps:
+            config_dir = cfg_dir
+
             def peer_state_dirs(self) -> list[str]:
-                with host_reservations._host_lock(cfg_dir, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
-                    return list(host_reservations._read_registry_locked(cfg_dir)["state_dirs"])
+                return host_reservations.peer_state_dirs(config_dir=cfg_dir)
 
             def pull(self, repo: str, pr: int) -> dict:
                 if repo == "owner/product" and pr == 42:

@@ -442,11 +442,15 @@ def _send_notice(directory, fields, origin, deps):
 
 
 def _notice(directory, journal, deps, reason):
-    if _detached_own_chat(deps, journal.get("origin")):
+    if entry_parts.stopped(directory) or _detached_own_chat(deps, journal.get("origin")):
         return
     try:
+        if _notice_due(directory, journal, reason)[0] is None:
+            return
         # Another sweep can arrive before notify records the in-flight report.
         with ship.file_lock(directory / "sweep-notice.lock", readonly=False):
+            if entry_parts.stopped(directory):
+                return
             marker, fields, discard_marker = _notice_due(directory, journal, reason)
             if marker is None:
                 return
@@ -548,9 +552,11 @@ def _failed_report(directory, journal):
 
 
 def _resend_report(deps, directory, journal):
+    if entry_parts.stopped(directory):
+        return False
     # A resume writes its journal and report under this lock. Leave a changed run to the next scan.
     with deps.lock(directory) as lock:
-        if (lock.refusal is not None or not _locks_free(directory, locked=True)
+        if (entry_parts.stopped(directory) or lock.refusal is not None or not _locks_free(directory, locked=True)
                 or journal != entry_wait._read_regular_json(directory / "journal.json")):
             return False
         fields = _failed_report(directory, journal)
@@ -588,6 +594,14 @@ def _due_reports(folders, *, deps=None):
         except Exception:
             continue
     return due
+
+
+def _entry_peer_state_dirs(env=None):
+    try:
+        cfg_dir = resolve_config_dir(env=env) if isinstance(env, dict) else resolve_config_dir()
+        return host_reservations.read_entry_peers(config_dir=cfg_dir, lock_timeout_s=0.25)
+    except Exception:
+        return []
 
 
 def _run_folders(state_dirs, default_entry):
@@ -634,18 +648,32 @@ def _look(directory, *, check=False):
         return None, "unreadable_journal" if (directory / "journal.json").exists() else None
     except _READ_ERRORS:
         return None, "unreadable_journal"
-    time.sleep(0.05)
-    if not _idle(directory, check=check):
-        return None, None
     try:
         action, _ = _decision(directory, journal, repo)
         if action == "paused":
             return None, None
-        if action is None and _failed_report(directory, journal):
-            return journal, "resend_report"
-        return journal, action
+        if action is None:
+            if _failed_report(directory, journal):
+                action = "resend_report"
+            else:
+                if journal.get("status") != "refused":
+                    time.sleep(0.05)
+                return None, None
     except _READ_ERRORS as exc:
-        return journal, getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
+        action = getattr(exc, "code", None) or (str(exc) if isinstance(exc, ship.Refused) else "unreadable_journal")
+    # Sleep only before taking a live action; skip on already-settled notices whose marker is written.
+    if action in ("resume", "resend_report", "unknown_submitted"):
+        needs_double_look = True
+    else:
+        try:
+            needs_double_look = _notice_due(directory, journal, action)[0] is not None
+        except Exception:
+            needs_double_look = True
+    if needs_double_look:
+        time.sleep(0.05)
+        if not _idle(directory, check=check):
+            return None, None
+    return journal, action
 
 
 def _launch(directory, journal, executable, env, session_error):
@@ -671,7 +699,8 @@ def spawn(directory, executable, env, *options):
 def check(deps):
     """Return what a sweep would do now. Start, send and write nothing."""
     due, checked_reports = {}, False
-    folders = _run_folders(deps.read_state_dirs(), deps.default_entry_dir())
+    state_dirs = list(deps.read_state_dirs()) + _entry_peer_state_dirs(getattr(deps, "env", None))
+    folders = _run_folders(state_dirs, deps.default_entry_dir())
     for directory in folders:
         try:
             journal, action = _look(directory, check=True)
@@ -699,13 +728,23 @@ def child_env(env):
                                        "WORKRO_CONFIG_DIR": str(resolve_config_dir(env=env).resolve())})
 
 
+def _engine_may_have_unsettled_seats(engine):
+    """Stat-cached lock-free pre-check: False guarantees _unsettled_attempts(rows) is empty."""
+    try:
+        summary = host_reservations._read_ledger_summary_cached(str(engine), ignore_fragment=False)
+    except host_reservations.HostReservationError:
+        return True  # Fail closed: let the locked path inspect/report the ledger.
+    return bool(summary.unsettled_reconcile or summary.has_operator_override)
+
+
 def _release_seats(directory, executable, env, *, stopped):
     """Ask the strict release for each finished local worker whose seat is taken, and for each open local review
     of a stopped run. Only Orca's proof frees a seat. Return True if a release was started."""
-    if not _locks_free(directory):
-        return False  # A driver that still runs collects its workers itself.
+    candidates = [engine for engine in _engines(directory) if _engine_may_have_unsettled_seats(engine)]
+    if not candidates or not _locks_free(directory):
+        return False  # Already settled, or a driver that still runs collects its workers itself.
     started = False
-    for engine in _engines(directory):
+    for engine in candidates:
         ledger = Ledger(str(engine))
         # A start by hand holds this lock until its submission and its timeout are both written.
         with ledger.exclusive_lock():
@@ -748,7 +787,8 @@ def sweep(_repo, deps, executable, session_error):
     """Resume or report the stopped runs of all repos. The repo of the caller does not narrow the scan."""
     env = child_env(deps.env)
     results, checked_reports = {}, False
-    folders = _run_folders(deps.peer_state_dirs(timeout=0.25), deps.default_entry_dir())
+    state_dirs = list(deps.peer_state_dirs(timeout=0.25)) + _entry_peer_state_dirs(deps.env)
+    folders = _run_folders(state_dirs, deps.default_entry_dir())
     for directory in folders:
         try:
             if entry_parts.stopped(directory):

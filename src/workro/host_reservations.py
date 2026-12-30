@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .ledger import EVENT_TYPES, is_append_fragment
+from .notify import needs_resend
 from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
@@ -50,6 +51,10 @@ from .schema import unique_object
 REGISTRY_FILENAME = "host-reservations.json"
 LOCK_FILENAME = "host-reservations.lock"
 REGISTRY_VERSION = 1
+ENTRY_PEERS_FILENAME = "entry-peers.json"
+ENTRY_PEERS_LOCK_FILENAME = "entry-peers.lock"
+ENTRY_PEERS_VERSION = 1
+SETTLED_STATE_DIR_PRUNE_AGE_S = 300.0
 DEFAULT_LOCK_TIMEOUT_S = 5.0
 DEFAULT_RESERVE_TTL_S = 120.0
 _LOCK_POLL_INTERVAL_S = 0.01
@@ -62,6 +67,7 @@ _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
 _LOCAL_LANE_NAMES = frozenset({"local_orca_worker", "local_audit", "local_non_repo"})
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
+_ENTRY_ENGINE_RE = re.compile(r"engine(?:-w[1-9][0-9]*)?")
 _TERMINAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
@@ -74,6 +80,10 @@ class _LedgerSummary:
     event_count: int
     unsettled_host_seats: Tuple[Tuple[str, Dict[str, Any]], ...]
     unsettled_reconcile: Tuple[Dict[str, Any], ...]
+    has_write_ahead_claim: bool = False
+    max_active_claim_lease_until: float = 0.0
+    ledger_prs: Tuple[int, ...] = ()
+    has_operator_override: bool = False
 
 
 _EMPTY_LEDGER_SUMMARY = _LedgerSummary(
@@ -709,6 +719,238 @@ def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None
             os.close(dir_fd)
 
 
+def entry_peers_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
+    """Return the path of the dedicated entry-peers registry file."""
+    return resolve_config_dir(config_dir) / ENTRY_PEERS_FILENAME
+
+
+def entry_peers_lock_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
+    """Return the path of the entry-peers flock lock file."""
+    return resolve_config_dir(config_dir) / ENTRY_PEERS_LOCK_FILENAME
+
+
+@contextmanager
+def _entry_peers_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
+    """Take the entry-peers flock on an independent open file description.
+
+    Lock ordering: callers that hold ``_host_lock`` may acquire ``_entry_peers_lock``
+    inside it; callers holding ``_entry_peers_lock`` must never acquire ``_host_lock``.
+    """
+    deadline = time.monotonic() + lock_timeout_s
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(cfg_dir / ENTRY_PEERS_LOCK_FILENAME, flags, 0o600)
+    except OSError as exc:
+        raise HostReservationError("cannot open entry-peers lock", code="reservation_lock_invalid") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HostReservationError("invalid entry-peers lock", code="reservation_lock_invalid")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, InterruptedError):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HostReservationError("timed out acquiring entry-peers lock", code="reservation_lock_timeout")
+                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+            except OSError as exc:
+                raise HostReservationError("cannot acquire entry-peers lock", code="reservation_lock_invalid") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_entry_peers_locked(cfg_dir: Path) -> List[str]:
+    ppath = cfg_dir / ENTRY_PEERS_FILENAME
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(ppath, flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise HostReservationError(f"cannot read entry-peers registry: {exc}", code="registry_unreadable") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HostReservationError("entry-peers registry must be a regular file", code="registry_unreadable")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HostReservationError(f"failed reading entry-peers registry: {exc}", code="registry_unreadable") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if not raw_text.strip():
+        raise HostReservationError("entry-peers registry is empty", code="registry_unreadable")
+    try:
+        doc = json.loads(raw_text, object_pairs_hook=unique_object, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise HostReservationError(f"corrupt entry-peers registry JSON: {exc}", code="registry_unreadable") from exc
+    if not isinstance(doc, dict):
+        raise HostReservationError("entry-peers registry root must be an object", code="registry_unreadable")
+    if set(doc.keys()) - {"version", "state_dirs"}:
+        raise HostReservationError("unexpected keys in entry-peers registry", code="registry_unreadable")
+    if not _is_strict_int(doc.get("version")) or doc["version"] != ENTRY_PEERS_VERSION:
+        raise HostReservationError("unsupported entry-peers registry version", code="registry_unreadable")
+    raw_dirs = doc.get("state_dirs", [])
+    if not isinstance(raw_dirs, list):
+        raise HostReservationError("entry-peers registry state_dirs must be a list", code="registry_unreadable")
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_dirs:
+        if not isinstance(item, str) or not item or not os.path.isabs(item) or _CONTROL_CHAR_RE.search(item) is not None:
+            raise HostReservationError("invalid state_dir in entry-peers registry", code="registry_unreadable")
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _atomic_write_entry_peers_locked(cfg_dir: Path, state_dirs: Sequence[str]) -> None:
+    ppath = cfg_dir / ENTRY_PEERS_FILENAME
+    if os.path.lexists(ppath) and os.path.islink(ppath):
+        raise HostReservationError("entry-peers registry must not be a symlink", code="registry_unreadable")
+    doc = {"version": ENTRY_PEERS_VERSION, "state_dirs": list(dict.fromkeys(state_dirs))}
+    payload = (
+        json.dumps(doc, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    tmp_path = os.path.join(os.fspath(cfg_dir), f".{ENTRY_PEERS_FILENAME}.tmp.{os.getpid()}.{time.time_ns()}")
+    fd = -1
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, ppath)
+    except OSError as exc:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise HostReservationError(f"failed persisting entry-peers registry: {exc}", code="registry_write_failed") from exc
+    dir_fd = -1
+    try:
+        dir_fd = os.open(cfg_dir, os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
+def _preserve_entry_peers(cfg_dir: Path, state_dirs: Sequence[str], *, lock_timeout_s: float) -> None:
+    """Persist peer state_dirs into entry-peers.json under its flock before pruning hot registry."""
+    if not state_dirs:
+        return
+    with _entry_peers_lock(cfg_dir, lock_timeout_s):
+        existing = _read_entry_peers_locked(cfg_dir)
+        seen = set(existing)
+        merged = list(existing)
+        changed = False
+        for sd in state_dirs:
+            if sd not in seen:
+                seen.add(sd)
+                merged.append(sd)
+                changed = True
+        if changed:
+            _atomic_write_entry_peers_locked(cfg_dir, merged)
+
+
+def read_entry_peers(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> List[str]:
+    """Read preserved entry peer engine directories from entry-peers.json."""
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    if not cfg_dir.exists():
+        return []
+    if not os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+        return []
+    with _entry_peers_lock(cfg_dir, timeout):
+        return _read_entry_peers_locked(cfg_dir)
+
+
+def peer_state_dirs(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> List[str]:
+    """Return deduplicated union of hot host-reservations.json and preserved entry-peers.json state_dirs."""
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    if not cfg_dir.exists():
+        return []
+    if not os.path.lexists(cfg_dir / REGISTRY_FILENAME) and not os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+        return []
+    with _host_lock(cfg_dir, timeout):
+        hot_dirs = list(_read_registry_locked(cfg_dir)["state_dirs"])
+        if os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+            with _entry_peers_lock(cfg_dir, timeout):
+                preserved = _read_entry_peers_locked(cfg_dir)
+        else:
+            preserved = []
+    return list(dict.fromkeys((*hot_dirs, *preserved)))
+
+
+def record_entry_peers(
+    state_dirs: Sequence[Union[str, Path]],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> None:
+    """Add normalized state_dirs to entry-peers.json."""
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    norm_dirs = [_normalize_state_dir(sd) for sd in state_dirs]
+    if not norm_dirs:
+        return
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
+    _preserve_entry_peers(cfg_dir, norm_dirs, lock_timeout_s=timeout)
+
+
+def prune_entry_peers(
+    state_dirs: Sequence[Union[str, Path]],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> List[str]:
+    """Remove confirmed-settled peer engine dirs from entry-peers.json. Returns removed paths."""
+    timeout = _validate_lock_timeout(lock_timeout_s)
+    if not state_dirs:
+        return []
+    cfg_dir = _resolve_validated_config_dir(config_dir, create=False)
+    if not cfg_dir.exists() or not os.path.lexists(cfg_dir / ENTRY_PEERS_FILENAME):
+        return []
+    targets: Set[str] = set()
+    for sd in state_dirs:
+        raw = os.fspath(sd)
+        targets.add(raw)
+        try:
+            targets.add(os.path.realpath(os.path.abspath(os.path.expanduser(raw))))
+        except OSError:
+            pass
+    with _entry_peers_lock(cfg_dir, timeout):
+        existing = _read_entry_peers_locked(cfg_dir)
+        kept: List[str] = []
+        removed: List[str] = []
+        for item in existing:
+            if item in targets:
+                removed.append(item)
+            else:
+                kept.append(item)
+        if removed:
+            _atomic_write_entry_peers_locked(cfg_dir, kept)
+        return removed
+
+
 # ---------- Pool Cap Resolution ----------
 
 
@@ -1276,7 +1518,73 @@ def _extract_unsettled_ledger_attempts(
     """Project submit and unknown observations into active attempts, in ledger order."""
     routes: Dict[Tuple[str, Optional[int]], str] = {}
     latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
-    active: List[Dict[str, Any]] = []
+    active_by_id: Dict[int, Dict[str, Any]] = {}
+    by_node: Dict[str, Dict[Optional[int], Dict[Optional[int], List[int]]]] = {}
+
+    def _int_bucket_key(raw: Any) -> Optional[int]:
+        return raw if _is_strict_int(raw) else None
+
+    def _index_add(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
+        by_node.setdefault(node_name, {}).setdefault(att_key, {}).setdefault(fence_key, []).append(iid)
+
+    def _index_remove(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
+        att_buckets = by_node.get(node_name)
+        if att_buckets is None:
+            return
+        fence_buckets = att_buckets.get(att_key)
+        if fence_buckets is None:
+            return
+        bucket = fence_buckets.get(fence_key)
+        if bucket is not None:
+            bucket.remove(iid)
+            if not bucket:
+                del fence_buckets[fence_key]
+        if not fence_buckets:
+            del att_buckets[att_key]
+        if not att_buckets:
+            del by_node[node_name]
+
+    def _select_subbuckets(
+        mapping: Mapping[Optional[int], Any], raw_val: Any, *, observation: bool,
+    ) -> Sequence[Any]:
+        if raw_val is None:
+            if observation:
+                return tuple(mapping.values())
+            exact_none = mapping.get(None)
+            return (exact_none,) if exact_none is not None else ()
+        key = _int_bucket_key(raw_val)
+        if key is None:
+            return tuple(mapping.values())
+        exact = mapping.get(key)
+        wildcard = mapping.get(None)
+        if exact is not None and wildcard is not None:
+            return (exact, wildcard)
+        if exact is not None:
+            return (exact,)
+        if wildcard is not None:
+            return (wildcard,)
+        return ()
+
+    def _find_matches(ev: Mapping[str, Any], node: Any, *, observation: bool) -> List[int]:
+        if not _is_canonical_token(node):
+            return []
+        att_buckets = by_node.get(node)
+        if not att_buckets:
+            return []
+        fence_maps = _select_subbuckets(att_buckets, ev.get("attempt"), observation=observation)
+        if not fence_maps:
+            return []
+        ev_fence = ev.get("fence")
+        matched: List[int] = []
+        for fence_map in fence_maps:
+            for bucket in _select_subbuckets(fence_map, ev_fence, observation=observation):
+                for iid in bucket:
+                    if _same_attempt(active_by_id[iid]["event"], ev, observation=observation):
+                        matched.append(iid)
+                        if len(matched) == 2:
+                            return matched
+        return matched
+
     for index, ev in replay_activity(events):
         kind, node, fence = ev.get("type"), ev.get("node"), ev.get("fence")
         if kind == "route":
@@ -1288,9 +1596,18 @@ def _extract_unsettled_ledger_attempts(
 
         state = _activity_state(ev)
         if state is not None:
-            matches = [item for item in active if _same_attempt(item["event"], ev, observation=True)]
+            matches = _find_matches(ev, node, observation=True)
             if len(matches) == 1:
-                _record_activity(matches[0], ev, state)
+                iid = matches[0]
+                item = active_by_id[iid]
+                old_att = _int_bucket_key(item["event"].get("attempt"))
+                old_fence = _int_bucket_key(item["event"].get("fence"))
+                _record_activity(item, ev, state)
+                new_att = _int_bucket_key(item["event"].get("attempt"))
+                new_fence = _int_bucket_key(item["event"].get("fence"))
+                if (new_att, new_fence) != (old_att, old_fence) and _is_canonical_token(node):
+                    _index_remove(node, old_att, old_fence, iid)
+                    _index_add(node, new_att, new_fence, iid)
             elif not matches:
                 route = None
                 if _is_canonical_token(node) and (fence is None or _is_strict_int(fence)):
@@ -1299,16 +1616,27 @@ def _extract_unsettled_ledger_attempts(
                     if route is None and (last_fence is None or fence is None):
                         route = last_placement
                 host, pool = _ledger_event_host_pool(ev, route)
-                active.append({"state": state, "event": ev, "host": host, "pool": pool,
-                               "placement": route or host, "index": index})
+                active_by_id[index] = {
+                    "state": state, "event": ev, "host": host, "pool": pool,
+                    "placement": route or host, "index": index,
+                }
+                if _is_canonical_token(node):
+                    _index_add(node, _int_bucket_key(ev.get("attempt")), _int_bucket_key(ev.get("fence")), index)
             continue
 
         if kind not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
             continue
-        matches = [item for item in active if _same_attempt(item["event"], ev)]
-        if len(matches) == 1 and _settles(matches[0], ev, host_seat=host_seats):
-            active.remove(matches[0])
-    return active
+        matches = _find_matches(ev, node, observation=False)
+        if len(matches) == 1:
+            iid = matches[0]
+            item = active_by_id[iid]
+            if _settles(item, ev, host_seat=host_seats):
+                att_key = _int_bucket_key(item["event"].get("attempt"))
+                fence_key = _int_bucket_key(item["event"].get("fence"))
+                del active_by_id[iid]
+                if _is_canonical_token(node):
+                    _index_remove(node, att_key, fence_key, iid)
+    return list(active_by_id.values())
 
 
 def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
@@ -1328,12 +1656,195 @@ def _summarize_ledger_events(
         unsettled_host_list = []
     unsettled_host = tuple((att["placement"], dict(att["event"])) for att in unsettled_host_list)
     unsettled_rec = tuple(dict(att, event=dict(att["event"])) for att in unsettled_rec_list)
+    pending_wa: Set[Tuple[Any, Any, Any, Any]] = set()
+    active_leases: Dict[Tuple[Any, Any], float] = {}
+    prs: Set[int] = set()
+    has_operator_override = False
+    for ev in events:
+        kind = ev.get("type")
+        node = ev.get("node")
+        fence = ev.get("fence")
+        if kind == "claim":
+            if "write_ahead" in (ev.get("status"), ev.get("state")):
+                pending_wa.add((node, ev.get("attempt"), fence, ev.get("placement")))
+            lease = ev.get("lease_until")
+            if _is_finite_nonneg(lease) and float(lease) > 0.0:
+                active_leases[(node, fence)] = float(lease)
+        elif kind == "submit" and ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
+            pending_wa.discard((node, ev.get("attempt"), fence, ev.get("placement")))
+        elif kind == "receipt":
+            if ev.get("state") == "before_submit_point" and ev.get("status") == "submit_not_started":
+                pending_wa.discard((node, ev.get("attempt"), fence, ev.get("placement")))
+            if ev.get("status") in ("completed", "failed") or is_needs_human_receipt(ev):
+                active_leases.pop((node, fence), None)
+        elif kind == "release":
+            if ev.get("status") in ("released", "ownership_released"):
+                active_leases.pop((node, fence), None)
+        elif kind == "worker_release" and ev.get("status") == "operator_override":
+            has_operator_override = True
+        for pr_key in ("pr_number", "pr"):
+            val = ev.get(pr_key)
+            if type(val) is int and val > 0:
+                prs.add(val)
     return _LedgerSummary(
         sig=_stat_sig(st) if st is not None else None,
         event_count=len(events),
         unsettled_host_seats=unsettled_host,
         unsettled_reconcile=unsettled_rec,
+        has_write_ahead_claim=bool(pending_wa),
+        max_active_claim_lease_until=max(active_leases.values(), default=0.0),
+        ledger_prs=tuple(sorted(prs)),
+        has_operator_override=has_operator_override,
     )
+
+
+def _has_active_claims(state_dir: str) -> bool:
+    """Return True if state_dir has any in-flight cloud claim file (fail-closed on I/O errors)."""
+    claims_root = os.path.join(state_dir, "cursor_claims")
+    try:
+        tasks = list(os.scandir(claims_root))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for task_entry in tasks:
+        try:
+            if not task_entry.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(task_entry.path) as nodes:
+                for node_entry in nodes:
+                    if not node_entry.is_dir(follow_symlinks=False):
+                        continue
+                    if os.path.lexists(os.path.join(node_entry.path, "in-flight.json")):
+                        return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _probe_entry_run_lock(run_dir: Path) -> str:
+    """Non-blocking probe of an entry run's run.lock; returns 'not_held', 'held', or 'unknown'."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(run_dir / "run.lock", flags)
+    except FileNotFoundError:
+        return "not_held"
+    except OSError:
+        return "unknown"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "unknown"
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return "not_held"
+    except BlockingIOError:
+        return "held"
+    except OSError:
+        return "unknown"
+    finally:
+        os.close(fd)
+
+
+def _state_dir_settled_mtime(state_dir: str) -> Optional[float]:
+    """Return the settled activity mtime (ledger.jsonl if present, else state_dir), or None on error."""
+    ledger_file = os.path.join(state_dir, "ledger.jsonl")
+    try:
+        st = os.lstat(ledger_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        return float(st.st_mtime)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        st_dir = os.lstat(state_dir)
+        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+            return None
+        return float(st_dir.st_mtime)
+    except OSError:
+        return None
+
+
+def _peer_has_unsent_report(peer: Path) -> bool:
+    """Return True if peer's notify.json still requires resend_report by entry_sweep."""
+    npath = peer / "notify.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(npath, flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ELOOP  # Symlinks are ignored by entry_sweep; fail closed on transient I/O errors.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            record = json.loads(fh.read())
+    except (OSError, ValueError, RecursionError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return isinstance(record, dict) and needs_resend(record)
+
+
+def _entry_peer_needs_preservation(state_dir: str, summary: _LedgerSummary) -> bool:
+    """Return True if an entry engine dir being pruned may still matter to entry_wait or entry_sweep."""
+    engine = Path(state_dir)
+    peer = engine.parent
+    if peer.parent.name != "entry" or not _ENTRY_ENGINE_RE.fullmatch(engine.name) or not peer.is_dir():
+        return False
+    jpath = peer / "journal.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(jpath, flags)
+    except FileNotFoundError:
+        return False  # run.lock was already confirmed not_held; entry_wait skips missing journal.
+    except OSError:
+        return True  # Fail closed on unreadable journal.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            doc = json.loads(fh.read())
+    except (OSError, ValueError, RecursionError):
+        return True  # Fail closed: entry_wait blocks on unreadable journal.
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(doc, dict):
+        return True
+    if _peer_has_unsent_report(peer):
+        return True  # Preserve for entry_sweep so a pending resend_report is never missed.
+    if doc.get("parts"):
+        return False  # Split-order umbrella doc; entry_wait ignores it.
+    status = doc.get("status")
+    phase = doc.get("phase")
+    if status in ("running", "waiting") or status not in ("done", "refused"):
+        return True
+    if doc.get("deferred"):
+        return True
+    try:
+        raw_children = doc.get("children") or []
+        children = [
+            c["pr"] for c in raw_children
+            if isinstance(c, dict) and _is_strict_int(c.get("pr")) and c["pr"] > 0
+        ]
+        raw_merges = doc.get("merges") or {}
+        settled = {int(pr) for pr in raw_merges}
+    except (TypeError, ValueError):
+        return True
+    if (phase, status, doc.get("reason")) == ("ship", "refused", "pr_not_open"):
+        for pr in children:
+            if pr not in settled:
+                settled.add(pr)
+                break
+    named = set(children) | set(summary.ledger_prs) | settled
+    return bool(named - settled)
 
 
 def _read_ledger_summary_cached(state_dir: str, *, ignore_fragment: bool = True) -> _LedgerSummary:
@@ -1456,6 +1967,8 @@ def _reconcile_registry(
     runner: Optional[Callable[..., Any]] = None,
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
     reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    protected_dirs: Sequence[str] = (),
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
     """Reconcile reservations and count unsettled attempts across tracked ledgers."""
     entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
@@ -1539,6 +2052,46 @@ def _reconcile_registry(
 
     kept_released = [rel for ridx, rel in enumerate(released_markers) if ridx in used_release_indices]
     if kept_released != released_markers:
+        dirty = True
+
+    # 3. Safely prune aged settled state_dirs (0 active entries, 0 unsettled attempts, 0 active claims, mtime > 300s).
+    #    Before removing any entry-wait-relevant peer, durably persist it into entry-peers.json (fail-closed).
+    protected_set = set(protected_dirs)
+    released_dirs = {rel["state_dir"] for rel in kept_released}
+    prunable: List[str] = []
+    to_preserve: List[str] = []
+    for sd in kept_dirs:
+        if sd in active_entry_dirs or sd in protected_set or sd in unsettled_by_dir or sd in released_dirs:
+            continue
+        raw_data = events_by_dir.get(sd)
+        summary = raw_data if isinstance(raw_data, _LedgerSummary) else _summarize_ledger_events(raw_data or (), st=None)
+        if summary.unsettled_reconcile or summary.unsettled_host_seats:
+            continue
+        if summary.has_write_ahead_claim or summary.max_active_claim_lease_until > now:
+            continue
+        if _has_active_claims(sd):
+            continue
+        engine_path = Path(sd)
+        if engine_path.parent.parent.name == "entry" and _ENTRY_ENGINE_RE.fullmatch(engine_path.name):
+            if _probe_entry_run_lock(engine_path.parent) != "not_held":
+                continue
+        mtime = _state_dir_settled_mtime(sd)
+        if mtime is None or (now - mtime) <= SETTLED_STATE_DIR_PRUNE_AGE_S:
+            continue
+        if _entry_peer_needs_preservation(sd, summary):
+            to_preserve.append(sd)
+        prunable.append(sd)
+
+    if to_preserve:
+        try:
+            _preserve_entry_peers(cfg_dir, to_preserve, lock_timeout_s=lock_timeout_s)
+        except HostReservationError:
+            # Fail closed: keep peers in host-reservations.json if entry-peers.json could not be updated.
+            preserve_set = set(to_preserve)
+            prunable = [sd for sd in prunable if sd not in preserve_set]
+    if prunable:
+        prunable_set = set(prunable)
+        kept_dirs = [sd for sd in kept_dirs if sd not in prunable_set]
         dirty = True
 
     new_doc: Dict[str, Any] = {
@@ -1650,6 +2203,7 @@ def reserve(
             reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
                 doc, cfg_dir=cfg_dir, events_by_dir=ledgers, now=ts, answers=answers,
                 runner=runner, terminal_closer=terminal_closer,
+                protected_dirs=(norm_state_dir,), lock_timeout_s=timeout,
             )
             entries = reconciled["entries"]
             existing = entries.get(attempt_token)
@@ -1944,7 +2498,7 @@ def counts(
     with _registry_with_answers(cfg_dir, timeout, runner=runner) as (doc, answers, ledgers):
         reconciled, pair_counts, _, _, dirty = _reconcile_registry(
             doc, cfg_dir=cfg_dir, now=ts, answers=answers, events_by_dir=ledgers,
-            runner=runner, terminal_closer=terminal_closer,
+            runner=runner, terminal_closer=terminal_closer, lock_timeout_s=timeout,
         )
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
@@ -1979,6 +2533,7 @@ def reap_expired_reservations(
         reconciled, _, _, _, dirty = _reconcile_registry(
             doc, cfg_dir=cfg_dir, now=ts, answers=answers, events_by_dir=ledgers,
             runner=runner, terminal_closer=terminal_closer, reap_report=report,
+            lock_timeout_s=timeout,
         )
         if dirty:
             _atomic_write_registry_locked(cfg_dir, reconciled)
@@ -1988,14 +2543,24 @@ def reap_expired_reservations(
 __all__ = [
     "DEFAULT_LOCK_TIMEOUT_S",
     "DEFAULT_RESERVE_TTL_S",
+    "ENTRY_PEERS_FILENAME",
+    "ENTRY_PEERS_LOCK_FILENAME",
+    "ENTRY_PEERS_VERSION",
     "HostReservationError",
     "LOCK_FILENAME",
     "REGISTRY_FILENAME",
     "REGISTRY_VERSION",
+    "SETTLED_STATE_DIR_PRUNE_AGE_S",
     "counts",
+    "entry_peers_lock_path",
+    "entry_peers_path",
     "heartbeat",
     "lock_path",
+    "peer_state_dirs",
+    "prune_entry_peers",
+    "read_entry_peers",
     "reap_expired_reservations",
+    "record_entry_peers",
     "registry_path",
     "release",
     "reserve",
