@@ -6,10 +6,12 @@ Run from the repository root. Positional arguments are the fixed pytest targets.
 
 import argparse
 import ast
+import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import tokenize
 
 
@@ -50,16 +52,23 @@ def import_names(tree, package=()):
             yield from (f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
 
 
-def read_test(test):
-    if not test.resolve().is_relative_to(Path.cwd().resolve()):
+def read_test(test, *, _ast_cache=None):
+    root = Path(os.path.realpath(os.getcwd()))
+    resolved = Path(os.path.realpath(test))
+    if not resolved.is_relative_to(root):
         raise ValueError(f"test path escapes the repository: {str(test)!r}")
+    if _ast_cache is not None and resolved in _ast_cache:
+        return _ast_cache[resolved]
     with tokenize.open(test) as source:
         text = source.read()
-    return text, ast.parse(text, filename=str(test))
+    parsed = (text, ast.parse(text, filename=str(test)))
+    if _ast_cache is not None:
+        _ast_cache[resolved] = parsed
+    return parsed
 
 
-def references(test, module_refs, file_refs):
-    text, tree = read_test(test)
+def references(test, module_refs, file_refs, *, _ast_cache=None):
+    text, tree = read_test(test, _ast_cache=_ast_cache)
     return (
         any(module_refs.search(name) for name in import_names(tree))
         or module_refs.search(text)
@@ -121,7 +130,7 @@ def test_import_paths(test, imports):
                     yield module
 
 
-def platform_sensitive(target):
+def platform_sensitive(target, *, _ast_cache=None):
     pending = [Path(target.split("::", 1)[0])]
     seen = set()
     while pending:
@@ -129,7 +138,7 @@ def platform_sensitive(target):
         if test in seen:
             continue
         seen.add(test)
-        _, tree = read_test(test)
+        _, tree = read_test(test, _ast_cache=_ast_cache)
         package = test.parent.parts if test.parts[0] == "tests" else ()
         imports = list(import_names(tree, package))
         if any(name.partition(".")[0] in PLATFORM_MODULES or name in PLATFORM_NAMES for name in imports):
@@ -162,13 +171,98 @@ def _is_dependency_seed(path):
     return parts[0] == "tests" and not is_test(path)
 
 
-def _read_python_ast(path, root):
+_GRAPH_CACHE_ENV = "WORKRO_SELECT_GRAPH"
+_GRAPH_CACHE_VERSION = 1
+
+
+def _read_python_source_and_ast(path, root, *, ast_cache=None):
     resolved = Path(os.path.realpath(path))
     if not resolved.is_relative_to(root):
         raise ValueError(f"module path escapes the repository: {str(path)!r}")
+    if ast_cache is not None and resolved in ast_cache:
+        return ast_cache[resolved]
     with tokenize.open(path) as source:
         text = source.read()
-    return ast.parse(text, filename=str(path))
+    parsed = (text, ast.parse(text, filename=str(path)))
+    if ast_cache is not None:
+        ast_cache[resolved] = parsed
+    return parsed
+
+
+def _read_python_ast(path, root, *, ast_cache=None):
+    return _read_python_source_and_ast(path, root, ast_cache=ast_cache)[1]
+
+
+def _graph_cache_path():
+    raw = os.environ.get(_GRAPH_CACHE_ENV, "")
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def _module_fingerprints(root, repo_modules):
+    fingerprints = {}
+    for rel_posix, rel in repo_modules.items():
+        stat = (root / rel).stat()
+        fingerprints[rel_posix] = [stat.st_mtime_ns, stat.st_size]
+    return fingerprints
+
+
+def _load_reverse_deps_cache(cache_path, root, fingerprints):
+    if cache_path is None or cache_path.is_symlink() or not cache_path.is_file():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("version") != _GRAPH_CACHE_VERSION
+        or payload.get("root") != str(root)
+        or payload.get("files") != fingerprints
+    ):
+        return None
+    raw_deps = payload.get("reverse_deps")
+    valid_keys = set(fingerprints)
+    if not isinstance(raw_deps, dict) or set(raw_deps) != valid_keys:
+        return None
+    reverse_deps = {}
+    for mod, deps in raw_deps.items():
+        if not isinstance(deps, list) or not all(isinstance(dep, str) and dep in valid_keys for dep in deps):
+            return None
+        reverse_deps[mod] = set(deps)
+    return reverse_deps
+
+
+def _save_reverse_deps_cache(cache_path, root, fingerprints, reverse_deps):
+    if cache_path is None or cache_path.is_symlink():
+        return
+    parent = cache_path.parent
+    if not parent.is_dir():
+        return
+    payload = {
+        "version": _GRAPH_CACHE_VERSION,
+        "root": str(root),
+        "files": fingerprints,
+        "reverse_deps": {mod: sorted(deps) for mod, deps in reverse_deps.items()},
+    }
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=cache_path.name + ".", dir=str(parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+        if not cache_path.is_symlink():
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
+    except OSError:
+        pass
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _module_package(rel):
@@ -210,7 +304,7 @@ def _resolve_import_targets(importer, imports, repo_modules):
                     yield mod_rel
 
 
-def module_dependents(changed_paths, repo_root):
+def module_dependents(changed_paths, repo_root, *, _ast_cache=None):
     """Return sorted repo-relative POSIX test paths transitively depending on changed Python modules."""
     root = Path(os.path.realpath(os.fspath(repo_root)))
     seeds = set()
@@ -242,12 +336,22 @@ def module_dependents(changed_paths, repo_root):
             rel = file_path.relative_to(root)
             repo_modules[rel.as_posix()] = rel
 
-    reverse_deps = {mod: set() for mod in repo_modules}
-    for rel_posix, rel in repo_modules.items():
-        tree = _read_python_ast(root / rel, root)
-        imports = import_names(tree, _module_package(rel))
-        for dep in _resolve_import_targets(rel, imports, repo_modules):
-            reverse_deps[dep].add(rel_posix)
+    cache_path = _graph_cache_path()
+    fingerprints = _module_fingerprints(root, repo_modules) if cache_path is not None else None
+    reverse_deps = (
+        _load_reverse_deps_cache(cache_path, root, fingerprints)
+        if cache_path is not None
+        else None
+    )
+    if reverse_deps is None:
+        reverse_deps = {mod: set() for mod in repo_modules}
+        for rel_posix, rel in repo_modules.items():
+            tree = _read_python_ast(root / rel, root, ast_cache=_ast_cache)
+            imports = import_names(tree, _module_package(rel))
+            for dep in _resolve_import_targets(rel, imports, repo_modules):
+                reverse_deps[dep].add(rel_posix)
+        if cache_path is not None and fingerprints is not None:
+            _save_reverse_deps_cache(cache_path, root, fingerprints, reverse_deps)
 
     seen = set()
     pending = [seed for seed in seeds if seed in repo_modules]
@@ -265,7 +369,8 @@ def module_dependents(changed_paths, repo_root):
     )
 
 
-def select_tests(paths):
+def select_tests(paths, *, _ast_cache=None):
+    ast_cache = {} if _ast_cache is None else _ast_cache
     changed = [Path(path) for path in paths]
     selected = set()
     files = set()
@@ -282,14 +387,14 @@ def select_tests(paths):
                     module = module.parent
                 modules.add(".".join(module.parts[1:] if parts[0] == "src" else module.parts))
 
-    selected.update(Path(test) for test in module_dependents(changed, Path.cwd()))
+    selected.update(Path(test) for test in module_dependents(changed, Path.cwd(), _ast_cache=ast_cache))
 
     if files:
         module_refs = re.compile(rf"(?<![\w.])(?:{alternatives(modules)})(?![\w-])")
         file_refs = re.compile(rf"(?<![\w.-])(?:{alternatives(files)})(?![\w.-])")
         for test in Path("tests").rglob("*.py"):
             if is_test(test) and test not in selected and test.is_file():
-                if references(test, module_refs, file_refs):
+                if references(test, module_refs, file_refs, _ast_cache=ast_cache):
                     selected.add(test)
 
     return {path.as_posix() for path in selected}
@@ -301,12 +406,13 @@ def main():
     parser.add_argument("fixed", nargs="*")
     args = parser.parse_args()
     try:
-        selected = select_tests(changed_paths(sys.stdin.buffer.read()))
+        ast_cache = {}
+        selected = select_tests(changed_paths(sys.stdin.buffer.read()), _ast_cache=ast_cache)
         # An entire selected module also includes any fixed node IDs in that module.
         fixed = (target for target in args.fixed if target.split("::", 1)[0] not in selected)
         targets = [*fixed, *sorted(selected)]
         if args.runner_os == "macOS":
-            targets = [target for target in targets if platform_sensitive(target)]
+            targets = [target for target in targets if platform_sensitive(target, _ast_cache=ast_cache)]
         sys.stdout.buffer.write(b"".join(os.fsencode(target) + b"\0" for target in targets))
     except (OSError, SyntaxError, ValueError) as exc:
         sys.exit(f"PR test selection failed: {exc}")
