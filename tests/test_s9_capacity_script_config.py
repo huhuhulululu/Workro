@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests import config_test_dir
 from tests._helpers_readings_boundary import LIMITS_PATH, forbid_bash, ps_runner, run_gateway_snapshot
-from tests.test_doctor import _clean_lanes, _clean_limits, _clean_routing
+from tests.test_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
 from workro import cli, doctor, exec_local_config, gateway_snapshot, readings
 
 NOW = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)
@@ -51,9 +51,11 @@ class CapacityScriptConfigAcceptanceTest(unittest.TestCase):
         self.cfg_dir = self.root / "cfg"
         self.cap_dir = self.root / "cap-scripts-sentinel"
         self.home_dir = self.root / "home"
+        self.bin_dir = self.root / "agent-bins"
         self.state_dir = self.root / "state-must-not-exist"
-        for directory in (self.cfg_dir, self.cap_dir, self.home_dir):
+        for directory in (self.cfg_dir, self.cap_dir, self.home_dir, self.bin_dir):
             directory.mkdir(parents=True, exist_ok=True)
+        _write_commands(self.bin_dir, "codex", "claude", "orca")
         self.limits_path = self.cfg_dir / "limits.json"
         self._write_clean_base()
 
@@ -67,7 +69,7 @@ class CapacityScriptConfigAcceptanceTest(unittest.TestCase):
 
     def _write_clean_base(self) -> None:
         self._write_json("routing.json", _clean_routing())
-        self._write_json("lanes.json", _clean_lanes())
+        self._write_json("lanes.json", _live_local_lanes())
         self._write_json("limits.json", _clean_limits())
         self._write_json(
             "readings-map.json",
@@ -80,8 +82,9 @@ class CapacityScriptConfigAcceptanceTest(unittest.TestCase):
         )
 
     def _base_env(self, *, capacity_script: str | None = None) -> dict:
+        base_path = os.environ.get("PATH") or os.defpath
         env = {
-            "PATH": os.environ.get("PATH", os.defpath),
+            "PATH": os.pathsep.join((str(self.bin_dir), base_path)),
             "HOME": str(self.home_dir),
             "WORKRO_CONFIG_DIR": str(self.cfg_dir),
             "WORKRO_STATE_DIR": str(self.state_dir),
