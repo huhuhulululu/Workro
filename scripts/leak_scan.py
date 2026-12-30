@@ -89,7 +89,7 @@ _SSH_KEY_NAMES = "|".join(("id_" + "ed25519", "id_" + "rsa", "id_" + "ecdsa", "i
 _CODEX_AUTH_REL = ".co" + "dex/" + "au" + "th.json"
 _PRIVATE_AUTH_PATH = re.compile(
     r"(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/\s\x00\"'<>]+)/(?:"
-    r"\.ssh/(?:" + _SSH_KEY_NAMES + r")[A-Za-z0-9_-]*(?!\.pub(?![A-Za-z0-9_-]))"
+    r"\.ssh/(?:" + _SSH_KEY_NAMES + r")[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*(?<!\.pub)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
     r"|" + re.escape(_CODEX_AUTH_REL) + r"(?![A-Za-z0-9_.-])"
     r")"
 )

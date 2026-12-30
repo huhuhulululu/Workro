@@ -372,18 +372,28 @@ class LeakScanHardeningW1Tests(unittest.TestCase):
 
     def test_ssh_and_codex_private_auth_paths(self) -> None:
         ssh_ed = "/".join(("~", ".ssh", "".join(("id_", "ed25519"))))
+        ssh_ed_work = ssh_ed + "_work"
         ssh_rsa = "/".join(("$HOME", ".ssh", "".join(("id_", "rsa"))))
+        ssh_rsa_ci = ssh_rsa + "-ci"
+        ssh_ed_pub_pem = ssh_ed_work + ".pub.pem"
         codex_auth = "/".join(("~", "".join((".co", "dex")), "".join(("au", "th.json"))))
         codex_home = "/".join(("${HOME}", "".join((".co", "dex")), "".join(("au", "th.json"))))
-        lines = [ssh_ed, ssh_rsa, codex_auth, codex_home]
+        lines = [ssh_ed, ssh_ed_work, ssh_rsa, ssh_rsa_ci, ssh_ed_pub_pem, codex_auth, codex_home]
         self._write("probe.txt", "\n".join(lines) + "\n")
         res = self._scan()
         self.assertEqual(res.returncode, 1, res.stderr)
         for ln in range(1, len(lines) + 1):
             self.assertIn(f"probe.txt:{ln}:private-auth-path:", res.stdout, res.stdout)
 
-        # Public key (.pub) is not a private key
-        self._write("probe.txt", ssh_ed + ".pub\n")
+        # Public keys (.pub), including suffixed key names, are not private keys
+        pub_lines = [
+            ssh_ed + ".pub",
+            ssh_ed_work + ".pub",
+            ssh_rsa_ci + ".pub",
+            ssh_ed + ".work.pub",
+            f"Upload {ssh_ed_work}.pub.",
+        ]
+        self._write("probe.txt", "\n".join(pub_lines) + "\n")
         ok = self._scan()
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
