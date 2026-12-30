@@ -28,7 +28,6 @@ AGY_CLOUD_LANE = "agy-cloud"
 AGY_NATIVE_CLOUD_PLACEMENT = "agy_native_cloud"
 AGY_CLOUD_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT})
 CODEX_CLOUD_PLACEMENT = "codex_cloud"
-CODEX_CLOUD_LANE = exec_local_config.CODEX_CLOUD_DEFAULT_LANE
 CODEX_CLOUD_SUBMIT_POINT = "codex_cloud_invoked"
 CODEX_CLOUD_DEFAULT_IDENTITY_NAME = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_NAME
 CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
@@ -505,10 +504,10 @@ def print_cloud_ask(
             with tempfile.TemporaryDirectory(prefix="workro-ask-") as tmp_dir:
                 cred_args, git_env, cred_err = git_remote_opts_fn(push_url, push_cred, dict(env), tmp_dir, (repo_path, tmp_dir))
                 if not cred_err:
-                    init_p = subprocess.run([git_cmd, "init", "-q", "--bare", tmp_dir], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
-                    fetch_p = subprocess.run([git_cmd, "--git-dir", tmp_dir, "-c", "protocol.ext.allow=never", *cred_args, "fetch", "-q", "--depth=1", "--no-tags", "--", push_url, f"refs/heads/{branch}"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=10) if init_p.returncode == 0 else None
+                    init_p = subprocess.run([git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "-q", "--bare", tmp_dir], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
+                    fetch_p = subprocess.run([git_cmd, "--git-dir", tmp_dir, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", "-c", "transfer.fsckObjects=true", *cred_args, "fetch", "-q", "--depth=1", "--no-tags", "--", push_url, f"refs/heads/{branch}"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=10) if init_p.returncode == 0 else None
                     if fetch_p is not None and fetch_p.returncode == 0:
-                        cat = subprocess.run([git_cmd, "--git-dir", tmp_dir, "cat-file", "-p", "FETCH_HEAD:CLOUD_ASK.md"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
+                        cat = subprocess.run([git_cmd, "--git-dir", tmp_dir, "-c", f"core.hooksPath={os.devnull}", "cat-file", "-p", "FETCH_HEAD:CLOUD_ASK.md"], cwd=tmp_dir, env=git_env, capture_output=True, check=False, timeout=5)
                         if cat.returncode == 0 and cat.stdout:
                             lines = scrub_ask_text(cat.stdout[:65536])
                             if lines and any(ln.strip() for ln in lines):
@@ -1176,6 +1175,48 @@ def _stop_agy_review(host, terminal, timeout, runner):
     return isinstance(close, dict) and close.get("handle") == terminal
 
 
+_AGY_LIVE_WAIT_STATUSES = frozenset({"running", "working", "pending", "starting", "live", "active", "unknown", "in_progress", "queued"})
+_AGY_HEADLESS_EXIT_RE = re.compile(
+    r"^headless status=(ERROR|DENIED|FAILED|EXITED|STOPPED|CANCELLED|CANCELED|WAITING) exit=(-?\d+)(?:\s+denied_actions=\S+)?$"
+)
+
+
+def _agy_cloud_exit_confirmed(stdout: str, stderr: str, *, terminal: str, rc: Optional[int]) -> bool:
+    """Confirm cloud worker exit from agy-dispatch.sh wait output (outside ask frames) without running local orca."""
+    if type(rc) is not int or rc <= 0 or rc in (24, 124) or not terminal:
+        return False
+    outside, _, _, _ = _parse_wait_frames(stdout or "")
+    status_matched = False
+    for raw in outside:
+        line = raw.strip()
+        if not line:
+            continue
+        kv: Dict[str, str] = {}
+        for tok in line.split():
+            k, sep, v = tok.partition("=")
+            if sep and k in ("status", "terminal") and v:
+                kv[k] = v
+        if "terminal" in kv and kv["terminal"] != terminal:
+            return False
+        if kv.get("terminal") == terminal and (st := kv.get("status", "").strip()):
+            if st.lower() not in _AGY_LIVE_WAIT_STATUSES:
+                status_matched = True
+    if status_matched:
+        return True
+    return any(_AGY_HEADLESS_EXIT_RE.fullmatch(ln.strip()) for ln in (stderr or "").splitlines() if ln.strip())
+
+
+def _confirm_agy_stop(host, terminal, timeout, runner, *, eff_placement: str, rc: Optional[int] = None, stdout: str = "", stderr: str = "") -> bool:
+    """Confirm Agy worker stop; for agy_native_cloud with host=None never invoke local orca."""
+    if eff_placement == AGY_NATIVE_CLOUD_PLACEMENT and host is None:
+        if rc is None:
+            return False
+        return rc == 0 or _agy_cloud_exit_confirmed(stdout, stderr, terminal=terminal, rc=rc)
+    if rc == 0:
+        return True
+    return _stop_agy_review(host, terminal, min(30.0, timeout), runner)
+
+
 def _remote_worktree_record_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
     leaf = f"{exec_local._safe_segment(task_id)}_{exec_local._safe_segment(node_id)}_a{attempt_id}.json"
     return exec_local._require_under_state(
@@ -1753,10 +1794,40 @@ def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[
         return False, None
     repos = dict(parsed.repos)
     snapshot = tuple(sorted((str(k), bool(v)) for k, v in repos.items()))
-    return repos.get(repo_key) is False, snapshot
+    _, local_only, ambig = policy._lookup_repo_entry(repos, repo_key)
+    return (not ambig and local_only is False), snapshot
 
 
-def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], ledger: _ledger.Ledger, config_dir: Any, snapshot: _OrcaSubmitGateSnapshot) -> Optional[str]:
+def _remote_placement_policy_error(
+    dispatch: exec_local.DispatchRecord,
+    placement: str,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    config_dir: Any,
+    *,
+    phi_reason: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[Tuple[Tuple[str, bool], ...]]]:
+    """Centralized fail-closed PHI, denied_placements, and egress repo-policy check."""
+    if phi_reason is not None:
+        for src in (handover, node):
+            if isinstance(src, Mapping):
+                if src.get("data_level") == policy.NO_MODEL_LEVEL:
+                    return phi_reason, None
+                raw_data = src.get("data")
+                if isinstance(raw_data, Mapping) and policy._is_phi_token(raw_data.get("repo_class")):
+                    return phi_reason, None
+    raw_policy = policy.load_repo_policy(config_dir=config_dir)
+    if phi_reason is not None and policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy):
+        return phi_reason, None
+    if placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
+        return policy.PLACEMENT_DENIED_BY_POLICY_REASON, None
+    policy_ok, policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+    if not policy_ok or policy_snap is None:
+        return "repo_policy_local_only", None
+    return None, policy_snap
+
+
+def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover: Optional[Mapping[str, Any]], node: Optional[Mapping[str, Any]], ledger: _ledger.Ledger, config_dir: Any, snapshot: _OrcaSubmitGateSnapshot, placement: str = orca_remote.PLACEMENT) -> Optional[str]:
     """Re-read every other input first; repo policy read and comparison are the VERY LAST operation before spawn."""
     def _orca_backend() -> Optional[str]:
         cur, err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=False)
@@ -1772,7 +1843,7 @@ def _recheck_orca_egress_policy(dispatch: exec_local.DispatchRecord, *, handover
             if cur_remote_id != snapshot.oauth_remote_account_id or cur_ssh_host != snapshot.oauth_select_ssh_host:
                 return "remote_a_orca_unconfigured"
         return None
-    return _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=snapshot.repo_policy_snap, backend_check=_orca_backend)
+    return _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=snapshot.repo_policy_snap, backend_check=_orca_backend, placement=placement)
 
 
 def _spawn_orca_subprocess(argv: Sequence[str], *, runner: Any, timeout_s: float, deadline: Optional[float] = None, monotonic: Optional[Callable[[], float]] = None, require_complete_stderr: bool = False, pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[int], str, str, Optional[str]]:
@@ -1945,22 +2016,28 @@ def _prior_attempt_terminal(events: Sequence[Mapping[str, Any]], dispatch: exec_
     )
 
 
-def _remote_pre_gate(dispatch, *, placement, block, handover, node, events, eff_timeout, eff_base, eff_purpose, policy_ok, before_files, terminal_reason, pre_submit_check) -> Optional[str]:
+def _remote_pre_gate(dispatch, *, placement, block, handover, node, events, eff_timeout, eff_base, eff_purpose, policy_ok=True, policy_err: Optional[str] = None, before_files, terminal_reason, pre_submit_check) -> Optional[str]:
     """First gate under the ledger lock, before any network, spec or ledger write."""
+    eff_policy_err = policy_err if policy_err is not None else ("repo_policy_local_only" if not policy_ok else None)
     return (_gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id)
-            or _gate_files(dispatch, eff_base, eff_purpose, before_base=("repo_policy_local_only" if not policy_ok else None), before_files=before_files)
+            or _gate_files(dispatch, eff_base, eff_purpose, before_base=eff_policy_err, before_files=before_files)
             or (terminal_reason if _prior_attempt_terminal(events, dispatch) else None)
             or block or (pre_submit_check() if pre_submit_check else None))
 
 
-def _recheck_remote_egress_policy(dispatch: exec_local.DispatchRecord, *, handover, node, ledger: _ledger.Ledger, config_dir: Any, repo_policy_snap, backend_check: Optional[Callable[[], Optional[str]]] = None) -> Optional[str]:
+def _recheck_remote_egress_policy(dispatch: exec_local.DispatchRecord, *, handover, node, ledger: _ledger.Ledger, config_dir: Any, repo_policy_snap, backend_check: Optional[Callable[[], Optional[str]]] = None, placement: Optional[str] = None) -> Optional[str]:
     """Data level first, then the lane backend, then the repo policy read as the VERY LAST operation."""
     if _is_restricted(handover, node, ledger.read_events(), dispatch.node_id):
         return "data_level_local_only"
     if backend_check is not None and (err := backend_check()):
         return err
+    if placement is not None:
+        raw_policy = policy.load_repo_policy(config_dir=config_dir)
+        if placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
+            return policy.PLACEMENT_DENIED_BY_POLICY_REASON
     allows, cur_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-    if not allows or cur_snap is None or cur_snap != repo_policy_snap or dict(cur_snap).get(dispatch.target_repo_key) is not False:
+    _, cur_local_only, cur_ambig = policy._lookup_repo_entry(dict(cur_snap or ()), dispatch.target_repo_key)
+    if not allows or cur_snap is None or cur_snap != repo_policy_snap or cur_ambig or cur_local_only is not False:
         return "repo_policy_local_only"
     return None
 
@@ -2635,8 +2712,8 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         events = [] if block == "ledger_unreadable" else ledger.read_events()
         eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or orca_cfg.base or dispatch.base_sha
         repo_selector = orca_cfg.resolve_repo_selector(dispatch.target_repo_key)
-        policy_ok, initial_policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_ok=policy_ok, before_files=("missing_orca_repo_selector" if not repo_selector else None), terminal_reason="orca_submit_unknown", pre_submit_check=pre_submit_check)
+        policy_err, initial_policy_snap = _remote_placement_policy_error(dispatch, placement, handover, node, config_dir)
+        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_err=policy_err, before_files=("missing_orca_repo_selector" if not repo_selector else None), terminal_reason="orca_submit_unknown", pre_submit_check=pre_submit_check)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         # Fail closed before any remote fetch, spec write, write-ahead claim, or spawn if a Codex OAuth account is unmapped.
@@ -2658,7 +2735,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
             return _done(dispatch, "rejected", "missing_verify_commands")
         assert initial_policy_snap is not None and repo_selector is not None
         gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector, oauth_remote_account_id=remote_oauth_account_id, oauth_select_ssh_host=oauth_ssh_host)
-        final_gate = _safe_final_gate(lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot))
+        final_gate = _safe_final_gate(lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot, placement=placement))
         mono = monotonic or time.monotonic
         slp = sleep or time.sleep
         submit_deadline = mono() + float(eff_timeout)
@@ -3030,8 +3107,8 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events = [] if block == "ledger_unreadable" else ledger.read_events()
         eff_base = (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or dispatch.base_sha
-        policy_ok, initial_policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_ok=policy_ok, before_files=None, terminal_reason="vm_submit_unknown", pre_submit_check=pre_submit_check)
+        policy_err, initial_policy_snap = _remote_placement_policy_error(dispatch, placement, handover, node, config_dir)
+        err = _remote_pre_gate(dispatch, placement=placement, block=block, handover=handover, node=node, events=events, eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_err=policy_err, before_files=None, terminal_reason="vm_submit_unknown", pre_submit_check=pre_submit_check)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         # Validation before any write: push URL, branch, VM task id, verify commands, local repo, VM entry.
@@ -3111,7 +3188,7 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
         except ValueError as exc:
             return _done(dispatch, "rejected", str(exc))
         assert initial_policy_snap is not None
-        final_gate = _safe_final_gate(lambda: _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=initial_policy_snap))
+        final_gate = _safe_final_gate(lambda: _recheck_remote_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, repo_policy_snap=initial_policy_snap, placement=placement))
         mono = monotonic or time.monotonic
         submit_deadline = mono() + float(eff_timeout)
         dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(dispatch, events, eff_base, ledger=ledger, config_dir=config_dir, git_runner=git_runner, eff_timeout=float(eff_timeout), submit_deadline=submit_deadline, mono=mono, timeout_reason=_VM_WRITER_TIMEOUT_REASON)
@@ -3701,31 +3778,6 @@ def _codex_cloud_dispatch_id(dispatch: exec_local.DispatchRecord, thread_id: Opt
     return f"codex-cloud-{hashlib.sha256(seed).hexdigest()[:12]}-a{dispatch.attempt_id}"
 
 
-def _codex_cloud_policy_error(
-    dispatch: exec_local.DispatchRecord,
-    handover: Optional[Mapping[str, Any]],
-    node: Optional[Mapping[str, Any]],
-    config_dir: Any,
-) -> Tuple[Optional[str], Optional[Tuple[Tuple[str, bool], ...]]]:
-    """Fail-closed PHI, denied_placements, and egress policy check for codex_cloud."""
-    for src in (handover, node):
-        if isinstance(src, Mapping):
-            if src.get("data_level") == policy.NO_MODEL_LEVEL:
-                return policy.DATA_LEVEL_NO_MODEL_REASON, None
-            raw_data = src.get("data")
-            if isinstance(raw_data, Mapping) and policy._is_phi_token(raw_data.get("repo_class")):
-                return policy.DATA_LEVEL_NO_MODEL_REASON, None
-    raw_policy = policy.load_repo_policy(config_dir=config_dir)
-    if policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy):
-        return policy.DATA_LEVEL_NO_MODEL_REASON, None
-    if CODEX_CLOUD_PLACEMENT in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
-        return policy.PLACEMENT_DENIED_BY_POLICY_REASON, None
-    policy_ok, policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
-    if not policy_ok or policy_snap is None:
-        return "repo_policy_local_only", None
-    return None, policy_snap
-
-
 def _codex_cloud_review_instructions(
     repo: str,
     writer_branch: str,
@@ -3752,10 +3804,11 @@ def _codex_cloud_review_instructions(
 _CO_AUTHORED_BY_LINE_RE = re.compile(r"^\s*co-authored-by\s*:", re.IGNORECASE)
 
 
-def _codex_cloud_implement_instructions(
+def _neutral_git_identity_instructions(
     expected_branch: str,
     base: str,
     *,
+    header: str,
     identity_name: str = CODEX_CLOUD_DEFAULT_IDENTITY_NAME,
     identity_email: str = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL,
 ) -> str:
@@ -3764,7 +3817,7 @@ def _codex_cloud_implement_instructions(
     )
     return "\n".join((
         "",
-        "Codex Cloud delivery instructions:",
+        header,
         f"- Start from commit `{base}` and commit changes only within the allowed files.",
         f"- MANDATORY neutral git identity (author and committer): `{clean_name} <{clean_email}>`.",
         "- Configure git identity BEFORE creating any commit:",
@@ -3777,6 +3830,32 @@ def _codex_cloud_implement_instructions(
         "- Never push any other branch or tag.",
         "",
     ))
+
+
+def _codex_cloud_implement_instructions(
+    expected_branch: str,
+    base: str,
+    *,
+    identity_name: str = CODEX_CLOUD_DEFAULT_IDENTITY_NAME,
+    identity_email: str = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL,
+) -> str:
+    return _neutral_git_identity_instructions(
+        expected_branch, base, header="Codex Cloud delivery instructions:",
+        identity_name=identity_name, identity_email=identity_email,
+    )
+
+
+def _agy_native_cloud_implement_instructions(
+    expected_branch: str,
+    base: str,
+    *,
+    identity_name: str = CODEX_CLOUD_DEFAULT_IDENTITY_NAME,
+    identity_email: str = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL,
+) -> str:
+    return _neutral_git_identity_instructions(
+        expected_branch, base, header="AGY Native Cloud delivery instructions:",
+        identity_name=identity_name, identity_email=identity_email,
+    )
 
 
 def _resolve_codex_cloud_expected_identity(
@@ -3829,7 +3908,7 @@ def _verify_codex_cloud_commit_identity(
     git_runner: Any = None,
     timeout_s: float = 60.0,
 ) -> Optional[str]:
-    """Fetch pushed branch into an isolated ephemeral temp repo and verify every commit in base..tip has neutral identity."""
+    """Fetch pushed branch via _fetched_bare and verify every commit in base..tip has neutral identity."""
     from . import cursor_cloud
 
     norm_base = accept._normalize_git_sha(base_sha)
@@ -3840,9 +3919,10 @@ def _verify_codex_cloud_commit_identity(
         or norm_base is None
         or norm_tip is None
         or norm_base == norm_tip
+        or type(timeout_s) not in (int, float)
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
     ):
-        return "codex_cloud_identity_check_failed"
-    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
         return "codex_cloud_identity_check_failed"
     try:
         clean_name, clean_email = exec_local_config._validate_codex_worker_identity(
@@ -3855,112 +3935,48 @@ def _verify_codex_cloud_commit_identity(
     if not accept._is_valid_push_url(url):
         return "codex_cloud_identity_check_failed"
     repo_roots = tuple(lcfg.repos.values())
-    wrapped_runner = (
-        None
-        if git_runner is None
-        else (
-            lambda argv, **kw: (r.returncode, r.stdout, r.stderr)
-            if isinstance((r := git_runner(argv, **kw)), exec_local.CommandResult)
-            else r
-        )
-    )
     deadline = time.monotonic() + float(timeout_s)
     expected_email_lower = clean_email.lower()
+
+    def bounded_git(argv, *, cwd, env, timeout):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(argv, 0)
+        fn = git_runner or exec_local.default_runner
+        return fn(argv, cwd=cwd, env=env, timeout=min(timeout, rem))
+
     try:
         with tempfile.TemporaryDirectory(prefix="workro-idchk-") as tmp:
             scratch = os.path.realpath(tmp)
             if cursor_cloud._in_repo(scratch, repo_roots) or scratch == os.path.realpath(os.getcwd()):
                 return "codex_cloud_identity_check_failed"
-            home = os.path.join(scratch, "home")
-            bare = os.path.join(scratch, "repo.git")
-            os.mkdir(home, 0o700)
-            os.mkdir(bare, 0o700)
-            clean_env = {**accept._clean_git_env(home), "TMPDIR": home, "GIT_CEILING_DIRECTORIES": scratch}
-            cred_args: Tuple[str, ...] = ()
-            fetch_env = clean_env
-            url_https_host = accept._https_push_url_host(url)
-            raw_cred_host = (
-                lcfg.push_credential.get("host")
-                if isinstance(lcfg.push_credential, Mapping)
-                else getattr(lcfg.push_credential, "host", None)
-            )
-            if (
-                lcfg.push_credential is not None
-                and url_https_host is not None
-                and isinstance(raw_cred_host, str)
-                and raw_cred_host.strip().lower() == url_https_host
-            ):
-                cred, cred_err = accept.parse_push_credential(
-                    lcfg.push_credential,
-                    forbidden_roots=(*repo_roots, scratch),
-                )
-                if cred_err or cred is None:
+            with cursor_cloud._fetched_bare(
+                lcfg.git_cmd, url, branch, norm_tip, scratch, repo_roots,
+                bounded_git, float(timeout_s), push_credential=lcfg.push_credential,
+            ) as (bare, _home, _sc, run, ferr):
+                if ferr or not bare or not run:
                     return "codex_cloud_identity_check_failed"
-                push_env, env_err = accept._push_git_env(home, cred)
-                if env_err or push_env is None:
+                mb_res, mb_err = run("-C", bare, "merge-base", "--is-ancestor", norm_base, norm_tip)
+                if mb_err or mb_res is None or mb_res.returncode != 0:
                     return "codex_cloud_identity_check_failed"
-                cred_args = (
-                    "-c", f"credential.https://{cred.host}.helper=",
-                    "-c", f"credential.https://{cred.host}.helper={cred.helper}",
+                log_res, log_err = run(
+                    "-C", bare, "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", f"{norm_base}..{norm_tip}",
                 )
-                fetch_env = {**push_env, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": scratch}
-
-            def _run_git(args: Sequence[str], *, env: Mapping[str, str] = clean_env) -> Optional[Any]:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return None
-                res, err = accept._invoke_runner(
-                    wrapped_runner,
-                    [lcfg.git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", *args],
-                    cwd=home,
-                    env=dict(env),
-                    timeout=rem,
-                )
-                if err or res is None or res.returncode != 0:
-                    return None
-                return res
-
-            if _run_git(["init", "--bare", "-q", bare]) is None:
-                return "codex_cloud_identity_check_failed"
-            if _run_git(
-                [
-                    "-C", bare,
-                    "-c", "transfer.fsckObjects=true",
-                    *cred_args,
-                    "fetch", "--no-tags", "--", url, f"+refs/heads/{branch}:refs/heads/fetched",
-                ],
-                env=fetch_env,
-            ) is None:
-                return "codex_cloud_identity_check_failed"
-            rev_res = _run_git(["-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}"])
-            if rev_res is None or accept._normalize_git_sha(rev_res.stdout.strip()) != norm_tip:
-                return "codex_cloud_identity_check_failed"
-            if _run_git(["-C", bare, "merge-base", "--is-ancestor", norm_base, norm_tip]) is None:
-                return "codex_cloud_identity_check_failed"
-            log_res = _run_git(
-                ["-C", bare, "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", f"{norm_base}..{norm_tip}"]
-            )
-            if log_res is None:
-                return "codex_cloud_identity_check_failed"
-            raw_log = log_res.stdout
+                if log_err or log_res is None or log_res.returncode != 0:
+                    return "codex_cloud_identity_check_failed"
+                raw_log = log_res.stdout
     except (OSError, subprocess.SubprocessError, ValueError, exec_local.ExecLocalError):
         return "codex_cloud_identity_check_failed"
 
     if not raw_log or not raw_log.strip():
         return "codex_cloud_identity_check_failed"
     parts = raw_log.split("\x1e")
-    if parts[-1].strip():
-        return "codex_cloud_identity_check_failed"
-    records = parts[:-1]
-    if not records:
+    if parts[-1].strip() or not (records := parts[:-1]):
         return "codex_cloud_identity_check_failed"
     seen_hashes = set()
     for raw_rec in records:
         rec = raw_rec.lstrip("\r\n")
-        if not rec:
-            return "codex_cloud_identity_check_failed"
-        fields = rec.split("\x1f", 5)
-        if len(fields) != 6:
+        if not rec or len(fields := rec.split("\x1f", 5)) != 6:
             return "codex_cloud_identity_check_failed"
         c_hash, author_name, author_email, committer_name, committer_email, body = fields
         norm_hash = accept._normalize_git_sha(c_hash.strip())
@@ -3972,14 +3988,10 @@ def _verify_codex_cloud_commit_identity(
             or author_email.strip().lower() != expected_email_lower
             or committer_name.strip() != clean_name
             or committer_email.strip().lower() != expected_email_lower
+            or any(_CO_AUTHORED_BY_LINE_RE.match(ln) for ln in body.splitlines())
         ):
             return "codex_cloud_non_neutral_commit_identity"
-        for body_line in body.splitlines():
-            if _CO_AUTHORED_BY_LINE_RE.match(body_line):
-                return "codex_cloud_non_neutral_commit_identity"
-    if norm_tip not in seen_hashes:
-        return "codex_cloud_identity_check_failed"
-    return None
+    return None if norm_tip in seen_hashes else "codex_cloud_identity_check_failed"
 
 
 def _codex_cloud_settled_outcome(
@@ -4121,7 +4133,7 @@ def _execute_codex_cloud(
         or (cfg.base if cfg else None)
         or dispatch.base_sha
     )
-    pol_err, _ = _codex_cloud_policy_error(dispatch, handover, node, config_dir)
+    pol_err, _ = _remote_placement_policy_error(dispatch, CODEX_CLOUD_PLACEMENT, handover, node, config_dir, phi_reason=policy.DATA_LEVEL_NO_MODEL_REASON)
     init_pre_err = (
         pol_err
         or _gate_prefix(exec_local.DEFAULT_EXEC_TIMEOUT_S, placement, init_block, handover, node, init_events, dispatch.node_id)
@@ -4227,7 +4239,7 @@ def _execute_codex_cloud(
             events = [] if block == "ledger_unreadable" else ledger.read_events()
         except (_ledger.LedgerError, OSError):
             block, events = "ledger_unreadable", []
-        pol_err, _ = _codex_cloud_policy_error(dispatch, handover, node, config_dir)
+        pol_err, _ = _remote_placement_policy_error(dispatch, CODEX_CLOUD_PLACEMENT, handover, node, config_dir, phi_reason=policy.DATA_LEVEL_NO_MODEL_REASON)
         pre_err = (
             pol_err
             or _gate_prefix(exec_local.DEFAULT_EXEC_TIMEOUT_S, placement, block, handover, node, events, dispatch.node_id)
@@ -4759,11 +4771,17 @@ def _collect_codex_cloud(
         return CollectResult("pushed", term, tid, br, 0, "pushed", commit_sha)
 
 
+_VM_COLLECT_PLACEMENTS = frozenset({VM_FREE_PLACEMENT, "vm_pro"})
+_VM_WRITER_BINDING_PREFIX = "vm_writer:"
+
+
 def _classify_collect_backend(execution: exec_local.ExecutionResult, placement: Optional[str], sub_ev: Optional[Mapping[str, Any]]) -> Tuple[str, Optional[str]]:
-    """Route collection strictly from the submit event's recorded placement/agent; never cross Agy, Orca, and Codex Cloud."""
+    """Route collection strictly from the submit event's recorded placement/agent; never cross Agy, Orca, VM, and Codex Cloud."""
     if not isinstance(sub_ev, Mapping):
         if _uses_codex_cloud(placement):
             return ("codex_cloud", None)
+        if placement in _VM_COLLECT_PLACEMENTS:
+            return ("vm_free", None)
         return ("orca", None) if _uses_orca_remote(execution.agent, placement) else ("agy", None)
     sub_pl, sub_agent, bound = sub_ev.get("placement"), sub_ev.get("agent"), sub_ev.get("reason", "")
     if placement is not None and isinstance(sub_pl, str) and placement != sub_pl:
@@ -4774,9 +4792,15 @@ def _classify_collect_backend(execution: exec_local.ExecutionResult, placement: 
     codex_b = isinstance(bound, str) and bound.startswith(_CODEX_CLOUD_BINDING_PREFIX)
     if uses_codex or codex_b:
         return ("codex_cloud", None) if (uses_codex and sub_agent == "codex") else ("refuse", "remote_backend_mismatch")
+    uses_vm = sub_pl in _VM_COLLECT_PLACEMENTS
+    vm_b = isinstance(bound, str) and bound.startswith(_VM_WRITER_BINDING_PREFIX)
     uses = _uses_orca_remote(sub_agent, sub_pl)
     orca_b = isinstance(bound, str) and bound.startswith(orca_remote.ENV_RECORD_PREFIX)
     agy_b = isinstance(bound, str) and (bound.startswith("remote_host_sha256:") or bound == HOST_BINDING_NONE)
+    if uses_vm or vm_b:
+        if orca_b or agy_b or not uses_vm:
+            return ("refuse", "remote_backend_mismatch")
+        return ("vm_free", None)
     if orca_b:
         return ("refuse", "remote_backend_mismatch") if not uses else ("orca", None)
     if agy_b:
@@ -5283,7 +5307,14 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=dispatch.lane, repo=dispatch.target_repo_key)
         block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
         events, eff_base = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or (cfg["base"] if cfg else None) or dispatch.base_sha)
-        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or ((cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None) or ("agy_native_cloud_requires_where_cloud" if (placement == AGY_NATIVE_CLOUD_PLACEMENT and cfg["where"] != AGY_CLOUD_PREAPPROVED_WHERE) else None) or _gate_files(dispatch, eff_base, eff_purpose) or block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None)
+        pol_err: Optional[str] = None
+        if placement in (AGY_NATIVE_CLOUD_PLACEMENT, orca_remote.PLACEMENT):
+            pol_err, _ = _remote_placement_policy_error(dispatch, placement, handover, node, config_dir)
+        elif dispatch.target_repo_key:
+            raw_policy = policy.load_repo_policy(config_dir=config_dir)
+            if placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
+                pol_err = policy.PLACEMENT_DENIED_BY_POLICY_REASON
+        err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or ((cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None) or ("agy_native_cloud_requires_where_cloud" if (placement == AGY_NATIVE_CLOUD_PLACEMENT and cfg["where"] != AGY_CLOUD_PREAPPROVED_WHERE) else None) or _gate_files(dispatch, eff_base, eff_purpose, before_base=pol_err) or block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None)
         if err:
             return _done(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
         is_rework, rework_sha, rework_err = _resolve_remote_rework_base(dispatch, events)
@@ -5324,18 +5355,23 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             if review_err or bound is None:
                 return exec_local._result_from_dispatch(dispatch, status="before_submit_point", submitted=False, retryable=True, slot_kept=False, reason=(review_err or "missing_remote_writer_revision"))
             dispatch = bound
-        try:
-            ts = _resolve_clock_ts(now, clock)
-            prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts) + review_extra
-            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
-        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
-            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
         if dispatch.node_type == "review" and placement in AGY_CLOUD_PLACEMENTS:
             expected_branch = dispatch.branch or ""
             task = expected_branch[len("workro/"):] if expected_branch.startswith("workro/") else ""
         else:
             task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
             expected_branch = f"workro/{task}"
+        try:
+            ts = _resolve_clock_ts(now, clock)
+            impl_extra = (
+                _agy_native_cloud_implement_instructions(expected_branch, eff_base)
+                if (dispatch.node_type == "implement" and placement == AGY_NATIVE_CLOUD_PLACEMENT)
+                else ""
+            )
+            prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg["wait_timeout_s"], now=ts) + impl_extra + review_extra
+            spec_file = exec_local._write_spec_file(_ledger.resolve_state_dir(ledger.state_dir), dataclasses.replace(dispatch, spec_text=prompt), readonly_review=(dispatch.node_type == "review"))
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError) as exc:
+            return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=False, reason=(exc.code if isinstance(exc, exec_local.ExecLocalError) else ("state_dir_inside_git_work_tree" if isinstance(exc, _ledger.LedgerError) else "spec_setup_failed")))
         worktree = cfg["worktree"]
         created_child_worktree = False
         # An agy-cloud reviewer starts on the writer tip so its verdict commit's parent is the tip.
@@ -5417,7 +5453,7 @@ def _record_remote_stall(execution, ledger, host, term, tid, br, *, eff_placemen
     Caller holds the ledger lock. When the close is confirmed, the worker and attempt are released
     so the slot frees; otherwise the failed receipt keeps the slot until an operator confirms.
     """
-    stopped = _stop_agy_review(host, term, min(30.0, timeout), runner)
+    stopped = _confirm_agy_stop(host, term, timeout, runner, eff_placement=eff_placement)
     reason = REMOTE_STALL_REASON if stopped else f"{REMOTE_STALL_REASON}:stop_unconfirmed"
     receipt = _event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=reason,
                      exit_code=1, rules_digest=rules_digest, local_load_delta=load_delta)
@@ -5462,6 +5498,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             execution, ledger=ledger, timeout_s=timeout_s, placement=placement,
             config_dir=config_dir, git_runner=git_runner, now=now,
         )
+    if backend == "vm_free":
+        return refuse(peek_err or "vm_free_collect_unsupported")
     cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=execution.lane,
                                       repo=execution.target_repo_key, require_worktree=False)
     try:
@@ -5585,8 +5623,9 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             return refuse(re_err)
         if agy_review and run_err is None and (rc in _AGY_REVIEW_STOP_EXIT_CODES or (rc == 0 and commit_err == "remote_commit_not_found")):
             # The cloud wait success path already confirms termination. Early
-            # exit codes keep the terminal open and need a positive Orca reply.
-            stop_confirmed = rc == 0 or _stop_agy_review(cfg["host"], term, float(eff_t), runner)
+            # exit codes keep the terminal open and need a positive Orca reply
+            # (or cloud exit proof when host is None on agy_native_cloud).
+            stop_confirmed = _confirm_agy_stop(cfg["host"], term, float(eff_t), runner, eff_placement=eff_placement, rc=rc, stdout=stdout, stderr=stderr)
             if not stop_confirmed:
                 if pending_stop is None:
                     ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed",
@@ -5625,11 +5664,37 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                 if (rc == 20 and not agy_review)
                 else (_scrub_ask_lines(raw_ask) if rc == 20 else None)
             )
-            ledger.append(_event(execution, eff_placement, rec_ts, "receipt",
-                                 state="retryable_failed" if retry_wait else ("writer_unconfirmed" if rc else st),
-                                 status="backpressure" if retry_wait else st,
-                                 reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
-                                 rules_digest=eff_rules_digest, local_load_delta=load_delta, report_path=report_path))
+            exit_confirmed = False
+            if not retry_wait and rc != 0:
+                if rc == 20:
+                    exit_confirmed = (
+                        eff_placement == AGY_NATIVE_CLOUD_PLACEMENT
+                        and cfg["host"] is None
+                        and _agy_cloud_exit_confirmed(stdout, stderr, terminal=term, rc=rc)
+                    )
+                else:
+                    exit_confirmed = _confirm_agy_stop(
+                        cfg["host"], term, float(eff_t), runner,
+                        eff_placement=eff_placement, rc=rc, stdout=stdout, stderr=stderr,
+                    )
+            receipt_ev = _event(
+                execution, eff_placement, rec_ts, "receipt",
+                state="retryable_failed" if retry_wait else (st if (not rc or exit_confirmed) else "writer_unconfirmed"),
+                status="backpressure" if retry_wait else st,
+                reason=reason, exit_code=rc, commit=commit_sha, usage=usage, ask_lines=ask_lines,
+                rules_digest=eff_rules_digest, local_load_delta=load_delta, report_path=report_path,
+            )
+            if exit_confirmed:
+                rows = [
+                    receipt_ev,
+                    _event(execution, eff_placement, rec_ts, "worker_release", state="released",
+                           status="stopped_and_released", reason=reason),
+                ]
+                if rc != 20:
+                    rows.append(_event(execution, eff_placement, rec_ts, "release", status="attempt_failed", reason=reason))
+                ledger.append_many(rows)
+            else:
+                ledger.append(receipt_ev)
             result = CollectResult(outcome, term, tid, br, rc, reason, commit_sha)
     reap_t0 = time.monotonic()
     if result.outcome in ("pushed", "failed") and result.exit_code != 24:

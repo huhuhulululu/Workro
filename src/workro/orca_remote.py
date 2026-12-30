@@ -57,7 +57,7 @@ _SUBMISSION_ID_EVIDENCE_RE = re.compile(
     r'(?i)(?:["\']|\b)(?:dispatch[_-]?id|terminal(?:[_-]?id)?|run[_-]?id|session[_-]?id)["\']?\s*[:=]\s*'
     r'(?!(?:null|none)\b|""(?![^"])|\'\'(?![^\'])|[,}\]]|$)\S'
 )
-_FAILED_STATES = frozenset({"failed", "cancelled", "abandoned"})
+_FAILED_STATES = frozenset({"failed", "cancelled", "canceled", "abandoned"})
 NON_TERMINAL_UNKNOWN_REASONS: FrozenSet[str] = frozenset({
     "server_record", "waiting_on_human_unknown", "invalid_waiting_on_human", "succeeded_waiting_on_human",
 })
@@ -159,17 +159,34 @@ def _settled_marker(result: Mapping[str, Any], key: str) -> Optional[str]:
     return raw.strip().lower() if isinstance(raw, str) else None
 
 
+def _has_settled_terminal_state(result: Mapping[str, Any]) -> bool:
+    """True when at least one terminalState is present and every present value is in _SETTLED_TERMINAL_STATES."""
+    values: List[Any] = []
+    for block in (result, result.get("worker")):
+        if isinstance(block, Mapping) and block.get("terminalState") is not None:
+            values.append(block.get("terminalState"))
+    projection = result.get("projection")
+    resource = projection.get("resource") if isinstance(projection, Mapping) else None
+    if isinstance(resource, Mapping) and resource.get("terminalState") is not None:
+        values.append(resource.get("terminalState"))
+    return bool(values) and all(
+        exec_local._is_canonical_str(v) and v.lower() in _SETTLED_TERMINAL_STATES for v in values
+    )
+
+
 def _worker_is_settled(result: Mapping[str, Any]) -> bool:
     """True when the worker reports it has settled: stage settled, liveness exited, or terminal released/closed."""
     return (
         _settled_marker(result, "stage") == "settled"
         or _settled_marker(result, "liveness") == "exited"
         or _settled_marker(result, "terminalState") in _SETTLED_TERMINAL_STATES
+        or _has_settled_terminal_state(result)
     )
 
 
 def _liveness_allows_death(result: Mapping[str, Any]) -> bool:
-    """Require every reported liveness value to be canonical, dead and consistent."""
+    """Require every reported liveness value to be canonical, dead (or unverifiable when terminalState is released/closed) and consistent."""
+    allow_unverifiable = _has_settled_terminal_state(result)
     seen = None
     for record in (result, result.get("worker")):
         if not isinstance(record, Mapping) or record.get("liveness") is None:
@@ -178,7 +195,8 @@ def _liveness_allows_death(result: Mapping[str, Any]) -> bool:
         if not exec_local._is_canonical_str(raw):
             return False
         value = raw.lower()
-        if value not in exec_local_support._DEAD_WORKER_LIVENESS or (seen is not None and value != seen):
+        allowed = value in exec_local_support._DEAD_WORKER_LIVENESS or (allow_unverifiable and value == "unverifiable")
+        if not allowed or (seen is not None and value != seen):
             return False
         seen = value
     return True
@@ -760,7 +778,7 @@ def build_remote_account_select_argv(cfg: OrcaRemoteConfig, remote_account_id: s
     if not is_valid_ssh_host(ssh_host):
         raise ValueError(f"invalid oauth_select_ssh_host: {ssh_host!r}")
     return _assert_safe_argv([
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host,
+        "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", ssh_host,
         "orca", "account", "select", "--agent", "codex", "--account", remote_account_id, "--json",
     ])
 

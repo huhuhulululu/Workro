@@ -944,11 +944,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         cases = (
             ("exit_0_pushed", {"FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT, "FAKE_BRANCH": "workro/impl-1"}, 5.0, "pushed", "pushed", 0, _SYNTH_COMMIT, "done", False),
             ("exit_20_needs_human", {"FAKE_WAIT_RC": "20"}, 5.0, "needs_human", "needs_human", 20, None, "claimed", False),
-            ("exit_1_failed", {"FAKE_WAIT_RC": "1"}, 5.0, "failed", "failed", 1, None, "claimed", False),
+            ("exit_1_unconfirmed", {"FAKE_WAIT_RC": "1", "FAKE_ORCA_STOP_UNCONFIRMED": "1"}, 5.0, "failed", "failed", 1, None, "claimed", False),
+            ("exit_1_failed", {"FAKE_WAIT_RC": "1"}, 5.0, "failed", "failed", 1, None, "idle", False),
             ("exit_24", {"FAKE_WAIT_RC": "24"}, 5.0, "failed", "ref_scope_or_snapshot", 24, None, "claimed", False),
-            ("exit_124", {"FAKE_WAIT_RC": "124"}, 5.0, "failed", "timeout", 124, None, "claimed", False),
-            ("exit_255", {"FAKE_WAIT_RC": "255"}, 5.0, "failed", "failed", 255, None, "claimed", False),
-            ("exit_42_failed", {"FAKE_WAIT_RC": "42"}, 5.0, "failed", "failed", 42, None, "claimed", False),
+            ("exit_124", {"FAKE_WAIT_RC": "124"}, 5.0, "failed", "timeout", 124, None, "idle", False),
+            ("exit_255", {"FAKE_WAIT_RC": "255"}, 5.0, "failed", "failed", 255, None, "idle", False),
+            ("exit_42_failed", {"FAKE_WAIT_RC": "42"}, 5.0, "failed", "failed", 42, None, "idle", False),
             ("wait_timeout", {"FAKE_WAIT_RC": "0", "FAKE_SLEEP": "5"}, 0.2, "needs_human", "collect_timeout", None, None, "unknown_submitted", True),
         )
         for label, wait_env, timeout_s, exp_outcome, exp_reason, exp_rc, exp_commit, exp_status, exp_unknown in cases:
@@ -983,6 +984,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 events = ledger.read_events()
                 for ev in events:
                     self.assertEqual(validate_event(ev), ev)
+                confirmed_failed = exp_rc not in (None, 0, 20, 24) and wait_env.get("FAKE_ORCA_STOP_UNCONFIRMED") != "1"
                 if exp_rc is not None:
                     receipts = [e for e in events if e["type"] == "receipt"]
                     self.assertEqual(len(receipts), 1)
@@ -991,7 +993,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                     self.assertEqual(receipts[0]["branch"], "workro/impl-1")
                     self.assertEqual(receipts[0]["sample_ref"], "term-w-1")
                     self.assertEqual(receipts[0].get("commit"), exp_commit)
-                    if exp_rc not in (0, 24):
+                    if confirmed_failed:
+                        self.assertEqual(receipts[0]["state"], "failed")
+                        self.assertEqual(receipts[0]["status"], exp_outcome)
+                        self.assertTrue(any(e["type"] == "worker_release" and e["status"] == "stopped_and_released" for e in events))
+                        self.assertTrue(any(e["type"] == "release" and e["status"] == "attempt_failed" for e in events))
+                    elif exp_rc not in (0, 24):
                         self.assertEqual(receipts[0]["state"], "writer_unconfirmed")
                         self.assertEqual(receipts[0]["status"], exp_outcome)
                         self.assertFalse(any(event["type"] == "release" for event in events))
@@ -1017,7 +1024,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(self.ledger_bytes(), before_bytes)
                 self.assertEqual(len(_parse_fake_log(self.fake_log)), 2)
 
-                if exp_unknown or exp_rc not in (0, 24):
+                if exp_unknown or (exp_rc not in (0, 24) and not confirmed_failed):
                     ncode, nrows, _ = self.invoke("next")
                     self.assertEqual((ncode, nrows[0]["claimable"]), (0, False))
 
@@ -1579,14 +1586,14 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self.invoke("collect", "impl-1")[1][0]["reason"], "already_collected")
         self.assertEqual(len(_parse_fake_log(self.fake_log)), 2)
 
-        # 2. Wait exit 1 is a failure report, not proof the terminal stopped.
+        # 2. Wait exit 1 without confirmed terminal stop keeps the node unclaimable.
         self.tearDown()
         self.setUp()
         self._prepare_remote_routed_node()
         env_a1 = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-a1", "FAKE_BRANCH": "workro/impl-1"}
         with patch.dict(os.environ, env_a1, clear=False):
             self.assertEqual(self.invoke("dispatch", "impl-1", "--spec-file", str(self.spec_file))[0], 0)
-        with patch.dict(os.environ, {**env_a1, "FAKE_WAIT_RC": "1"}, clear=False):
+        with patch.dict(os.environ, {**env_a1, "FAKE_WAIT_RC": "1", "FAKE_ORCA_STOP_UNCONFIRMED": "1"}, clear=False):
             fc, frows, _ = self.invoke("collect", "impl-1")
         self.assertEqual((fc, frows[0]["status"], frows[0]["branch"], frows[0]["commit"], frows[0]["exit_code"]), (1, "failed", "workro/impl-1", None, 1))
         nc, nrows, _ = self.invoke("next")
@@ -1688,7 +1695,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         env_base = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u1", "FAKE_BRANCH": "workro/impl-u-unavail"}
         with patch.dict(os.environ, env_base, clear=False):
-            ex_u = remote_dispatch.execute_remote(rec_u, placement="vm_pro", ledger=ledger, now=1700000000.0)
+            ex_u = remote_dispatch.execute_remote(rec_u, placement="agy_cloud", ledger=ledger, now=1700000000.0)
         self.assertEqual(ex_u.status, "submitted")
         with patch.dict(os.environ, {**env_base, "FAKE_WAIT_RC": "0", "FAKE_WAIT_COMMIT": _SYNTH_COMMIT}, clear=False):
             cres_u = remote_dispatch.collect_remote(ex_u, ledger=ledger, timeout_s=5.0, now=1700000120.5)
@@ -1709,7 +1716,7 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         )
         env_j = {"FAKE_LOG": str(self.fake_log), "FAKE_DISPATCH_MODE": "ok", "FAKE_TERMINAL": "term-u2", "FAKE_BRANCH": "workro/impl-u-json"}
         with patch.dict(os.environ, env_j, clear=False):
-            ex_j = remote_dispatch.execute_remote(rec_j, placement="vm_pro", ledger=ledger2, now=1700001000.0)
+            ex_j = remote_dispatch.execute_remote(rec_j, placement="agy_cloud", ledger=ledger2, now=1700001000.0)
         wait_stdout = (
             f"ls-remote: {_SYNTH_COMMIT}\trefs/heads/workro/impl-u-json\n"
             'usage={"input_tokens":4000,"output_tokens":900,"cost_usd":0.05}\n'
@@ -3073,12 +3080,12 @@ class RemoteDispatchAdapterTests(CliFlowMixin, unittest.TestCase):
         # Legacy remote submit without rules_digest / local_load_before still collects cleanly.
         legacy_ledger = Ledger(str(self.root / "legacy_state"))
         legacy_ledger.append(remote_submit_event(
-            node="n-rem-old", graph="t-rem-old", feature="t-rem-old", repo=self.REPO,
+            node="n-rem-old", graph="t-rem-old", feature="t-rem-old", placement="agy_cloud", repo=self.REPO,
             sha=self.base_sha, branch="workro/t-rem-old", sample_ref="term_old_rem", timestamp=1700000950.0,
         ))
         ex_old, pl_old, err_old = remote_dispatch.load_submitted_remote_execution(legacy_ledger.read_events(), "n-rem-old")
         self.assertIsNone(err_old)
-        self.assertEqual(pl_old, "vm_pro")
+        self.assertEqual(pl_old, "agy_cloud")
         assert ex_old is not None
         with patch.dict(os.environ, {"FAKE_WAIT_COMMIT": _SYNTH_COMMIT}):
             cres_old = remote_dispatch.collect_remote(ex_old, ledger=legacy_ledger, placement=pl_old, config_dir=self.config_dir, now=1700000960.0)
@@ -4746,7 +4753,7 @@ class RemoteAOrcaDispatchTests(CliFlowMixin, unittest.TestCase):
 
         for label, placement, lane, agent, family, model in (
             ("remote_a_agy", "remote-a", "agy-remote", "agy", "google", "gemini-2.5-pro"),
-            ("vm_pro_codex", "vm_pro", "codex-vm", "codex", "openai", "gpt-5.4"),
+            ("agy_cloud_codex", "agy_cloud", "codex-vm", "codex", "openai", "gpt-5.4"),
         ):
             with self.subTest(case=label):
                 ledger_late = Ledger(str(self.root / f"state-agy-late-{label}"))
