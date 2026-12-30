@@ -23,7 +23,7 @@
     "vendor/legacy/manifest.d/scripts__vm__providers__instabox.sh.md": "123d5cde7df2db6f14ae1ba6e80202ee84c0c25f938b2487b371c0a5c1e7d9f7",
     "vendor/legacy/scripts/ci/decide-scope.sh": "61cb73565c1e844cab7599083183afb6f17c66dc23225e4121d1f861983c7c02",
     "vendor/legacy/scripts/ci/high-risk-paths.txt": "ab6427f82f949da9efda0e41def476badf5a22dc1ea1f4facba0a85281299fe0",
-    "vendor/legacy/scripts/cloud/agy-dispatch.sh": "7e5722dcfee339d320ac2f2b964d8895b7a7f351199368b63e8e1e42d4670efe",
+    "vendor/legacy/scripts/cloud/agy-dispatch.sh": "e896eef5ba2254a4a44d86f2b66b9c7ee927148a11c8b21e53345c3ef2ebb718",
     "vendor/legacy/scripts/cloud/agy-key-driver.exp": "e82d8bc593c3b3b95ebba5bee0de163d81dd2ee3c565ca1c413b40430c1e9166",
     "vendor/legacy/scripts/cloud/cursor-dispatch.sh": "1b1721f89320cc6b70f086061a08ac39413e98e05c8d41ec661ae1e56a2d6f2d",
     "vendor/legacy/scripts/cloud/prompt-tail.md": "f3f26eac5c8484035cecc08185be323838fa09688dcbab482bb165ee28df5c27",

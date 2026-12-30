@@ -211,7 +211,9 @@ class FailClosedStartTest(_BoardBase):
         self.assertEqual((snap["schema_version"], snap["read_only"], snap["host"]), (1, True, "host-local"))
         self.assertRegex(snap["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual([plane["id"] for plane in snap["planes"]], list(ops_config.CANONICAL_PLANE_IDS))
-        self.assertEqual((snap["planes"][0]["label"], snap["planes"][4]["label"]), ("本机", "远端节点"))
+        by_plane = {plane["id"]: plane for plane in snap["planes"]}
+        self.assertEqual((by_plane["local"]["label"], by_plane["agy_native_cloud"]["label"], by_plane["remote-a"]["label"]),
+                         ("本机", "AGY 原生云端", "远端节点"))
         self.assertEqual(set(snap["planes"][0]), {"id", "label", "placements", "inflight", "cap", "heavy_inflight",
                                                   "heavy_cap", "full", "heavy_full", "status", "seats"})
         self.assertEqual((snap["planes"][0]["inflight"], snap["planes"][0]["heavy_inflight"],
@@ -1068,7 +1070,10 @@ class GrokVmStageTest(_BoardBase):
             "vm_provider_cmd": str(self.provider), "vm_lease_entry": "/opt/x/lease", "gateway_cmd": "/opt/x/gateway",
             "gateway_prefix": "synthetic", "note": "SECRET-MARKER"})
         self.save(self.store(python_bin=str(self.python_stub)))
-        self.assertEqual(json.loads((self.record / "config.json").read_text()), {"vm_provider_cmd": str(self.provider)})
+        self.assertEqual(
+            json.loads((self.record / "config.json").read_text()),
+            {"vm_provider_cmd": str(self.provider), "gateway_cmd": "/opt/x/gateway", "gateway_prefix": "synthetic"},
+        )
         self.assertEqual((self.record / "config-mode").read_text().strip(), "-rw-------")
         self.assertEqual(rcs.STAGE_COPY_ALLOWLIST[0], "routing.json")
         self.assertNotIn("config.json", rcs.STAGE_COPY_ALLOWLIST)
@@ -1082,7 +1087,8 @@ class GrokVmStageTest(_BoardBase):
         self.assertEqual(rcs._CHILD_ENV_KEEP, ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"))
 
     def test_config_json_without_the_key_or_unsafe_is_not_staged(self):
-        for doc in ({}, {"gateway_cmd": "/opt/x/gateway"}, {"vm_provider_cmd": ""}, {"vm_provider_cmd": 5}):
+        for doc in ({}, {"note": "SECRET-MARKER"}, {"vm_lease_entry": "/opt/x/lease"},
+                    {"vm_provider_cmd": ""}, {"vm_provider_cmd": 5}, {"gateway_cmd": ""}):
             _write_private(self.cfg_dir / "config.json", doc)
             self.save(self.store(python_bin=str(self.python_stub)))
             self.assertNotIn("config.json", (self.record / "stage-files").read_text().split(), doc)

@@ -70,7 +70,8 @@ STALE_WAITING_S = DAY_S
 NEEDS_YOU_OVERDUE_S = 4 * 3600
 
 DEFAULT_PLANE_LABELS = {
-    "local": "本机", "claude_cloud": "Claude 云端", "cursor_cloud": "Cursor 云端", "agy_cloud": "AGY 云端",
+    "local": "本机", "claude_cloud": "Claude 云端", "cursor_cloud": "Cursor 云端",
+    "agy_cloud": "AGY 云端", "agy_native_cloud": "AGY 原生云端",
     "remote-a": "远端节点", "vm_free": "免费虚拟机", "vm_pro": "专业虚拟机",
 }
 EFFORTS = ("low", "medium", "high", "xhigh")

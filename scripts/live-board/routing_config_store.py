@@ -71,10 +71,28 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRONG_ETAG_RE = re.compile(r'^"([0-9a-f]{64})"$')
 _BACKUP_TAIL_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d{1,9}))?$")
 _CHILD_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
-# Non-secret locations read by the doctor's grok-vm prerequisite check. Only the doctor gets them.
+# Non-secret locations read by the doctor's grok-vm and capacity checks.
 _DOCTOR_ENV_KEEP = (
     "PROVIDER_CMD", "LEGION_CLOUD_LANE_FILE", "WORKRO_CLOUD_LANE_FILE",
     "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX", "WORKRO_INSTABOX_KEY_DIR", "WORKRO_VM_STATE_BASE",
+    "WORKRO_CAPACITY_SCRIPT",
+)
+# Non-secret config.json keys needed by staged doctor (grok-vm provider + gateway_snapshot).
+_STAGED_CONFIG_KEYS = (
+    "vm_provider_cmd",
+    "gateway_cmd",
+    "gateway_argv",
+    "gateway_gateways",
+    "gateway_prefix",
+    "gateway_not_providers",
+    "gateway_channel_of",
+    "gateway_subscription_providers",
+    "gateway_usage_window",
+    "gateway_origin",
+    "gateway_timeout_s",
+    "gateway_max_output_bytes",
+    "agy_quota_argv",
+    "agy_quota_account",
 )
 
 _PREFLIGHT_SCRIPT = r"""
@@ -683,12 +701,18 @@ class RoutingConfigStore:
 
     def _child_env(self, stage_dir: str, extra: Sequence[str] = ()) -> Dict[str, str]:
         keep = _CHILD_ENV_KEEP + tuple(extra)
-        env = {name: self._env[name] for name in keep if isinstance(self._env.get(name), str)}
+        env = {
+            name: self._env[name] for name in keep
+            if isinstance(self._env.get(name), str) and (name != "WORKRO_CAPACITY_SCRIPT" or self._env[name])
+        }
+        cap_script = self._env.get("WORKRO_CAPACITY_SCRIPT")
+        if isinstance(cap_script, str) and cap_script:
+            env["WORKRO_CAPACITY_SCRIPT"] = cap_script
         env.setdefault("PATH", "/usr/bin:/bin")
         env["WORKRO_CONFIG_DIR"] = stage_dir
         return env
 
-    def _run_doctor(self, stage_dir: str) -> None:
+    def _run_doctor(self, stage_dir: str) -> List[Dict[str, Any]]:
         if not self.workro_bin:
             raise _rejected("doctor_rejected", "workro doctor is unavailable", {"reason": "workro_bin_unset"})
         state, returncode, stdout = run_bounded(
@@ -702,12 +726,23 @@ class RoutingConfigStore:
         except RoutingConfigError:
             raise _rejected("doctor_rejected", "workro doctor gave no JSON report", {"reason": "bad_output"}) from None
         findings = report.get("findings")
-        if returncode != 0 or report.get("ok") is not True or findings != []:
+        if returncode != 0 or report.get("ok") is not True or type(findings) is not list:
             checks = sorted({
                 item["check"] for item in findings if isinstance(item, dict) and type(item.get("check")) is str
             })[:20] if type(findings) is list else []
             raise _rejected("doctor_rejected", "workro doctor reported findings",
                             {"reason": "findings", "checks": checks})
+        blocking = [
+            item for item in findings
+            if type(item) is not dict or item.get("severity") != "warn" or type(item.get("check")) is not str
+        ]
+        if blocking:
+            checks = sorted({
+                item["check"] for item in blocking if isinstance(item, dict) and type(item.get("check")) is str
+            })[:20]
+            raise _rejected("doctor_rejected", "workro doctor reported findings",
+                            {"reason": "findings", "checks": checks})
+        return findings
 
     def _run_preflight(self, stage_dir: str) -> None:
         src, catalog = self.workro_src, self.catalog_file
@@ -730,16 +765,39 @@ class RoutingConfigStore:
             reason = error.split(" ", 1)[0].rstrip(":")[:80] if type(error) is str else "unknown"
             raise _rejected("preflight_rejected", "the routing preflight refused this config", {"reason": reason})
 
-    def _staged_provider_cmd(self) -> Optional[str]:
-        """config.json never reaches the stage as a whole: only vm_provider_cmd is carried over."""
+    @staticmethod
+    def _valid_staged_config_value(key: str, value: Any) -> bool:
+        if key in ("vm_provider_cmd", "gateway_prefix", "gateway_usage_window", "gateway_origin", "agy_quota_account"):
+            return type(value) is str and bool(value)
+        if key in ("gateway_cmd", "gateway_argv", "agy_quota_argv"):
+            return (type(value) is str and bool(value)) or (
+                type(value) is list and bool(value) and all(type(item) is str and bool(item) for item in value)
+            )
+        if key in ("gateway_gateways", "gateway_not_providers", "gateway_subscription_providers"):
+            return type(value) is list and all(type(item) is str and bool(item) for item in value)
+        if key == "gateway_channel_of":
+            return type(value) is dict and all(
+                type(k) is str and bool(k) and type(v) is str and bool(v) for k, v in value.items()
+            )
+        if key == "gateway_timeout_s":
+            return type(value) in (int, float) and math.isfinite(value) and value > 0
+        if key == "gateway_max_output_bytes":
+            return type(value) is int and value > 0
+        return False
+
+    def _staged_provider_cmd(self) -> Optional[Dict[str, Any]]:
+        """config.json never reaches the stage as a whole: only allowlisted non-secret doctor keys carry over."""
         try:
             doc = strict_json_loads(_read_private_file(self.config_dir, "config.json"))
         except RoutingConfigError as exc:
             if exc.code == "config_missing":
                 return None
             raise
-        value = doc.get("vm_provider_cmd")
-        return value if type(value) is str and value else None
+        staged = {
+            key: doc[key] for key in _STAGED_CONFIG_KEYS
+            if key in doc and self._valid_staged_config_value(key, doc[key])
+        }
+        return staged or None
 
     def _stage_two(
         self, target: str, candidate: Dict[str, Any], candidate_bytes: bytes, previous: Dict[str, Any],
@@ -764,9 +822,9 @@ class RoutingConfigStore:
                             continue
                         raise
                 _write_private_file(Path(stage) / name, data)
-            provider_cmd = self._staged_provider_cmd()
-            if provider_cmd is not None:
-                _write_private_file(Path(stage) / "config.json", _serialize({"vm_provider_cmd": provider_cmd}))
+            staged_cfg = self._staged_provider_cmd()
+            if staged_cfg is not None:
+                _write_private_file(Path(stage) / "config.json", _serialize(staged_cfg))
             self._run_doctor(stage)
             self._run_preflight(stage)
 

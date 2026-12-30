@@ -55,6 +55,7 @@ class SchemaAccountWindowTests(unittest.TestCase):
             "entry": "entry",
             "submit_point": "submit",
             "reject_codes": [17],
+            "probe": "probe",
             "priority": 1.0,
         }
         self.assertFalse(validate(lane, LANE))
@@ -85,6 +86,42 @@ class SchemaAccountWindowTests(unittest.TestCase):
             "repos": {"example/repo": {"local_only": False}},
         }
         self.assertFalse(validate(policy, REPO_POLICY))
+
+    def test_live_lane_requires_non_empty_probe(self):
+        base = {
+            "id": "lane-live",
+            "agent": "codex",
+            "placement": "local",
+            "status": "live",
+            "entry": "entry",
+            "submit_point": "submit",
+            "reject_codes": [17],
+        }
+        self.assertFalse(validate(base, LANE))
+        for bad_probe in (None, "", "   ", " padded", 123):
+            with self.subTest(probe=bad_probe):
+                self.assertFalse(validate({**base, "probe": bad_probe}, LANE))
+        self.assertTrue(validate({**base, "probe": "entry connectivity"}, LANE))
+
+        unprobed = {**base, "status": "entry_present_unprobed"}
+        self.assertTrue(validate(unprobed, LANE))
+        self.assertTrue(validate({**unprobed, "probe": "entry connectivity"}, LANE))
+        self.assertFalse(validate({**unprobed, "probe": None}, LANE))
+
+        for inactive in ("stopped", "forbidden"):
+            with self.subTest(status=inactive):
+                doc = {
+                    "id": f"lane-{inactive}",
+                    "agent": "codex",
+                    "placement": "local",
+                    "status": inactive,
+                    "entry": None,
+                    "submit_point": None,
+                    "reject_codes": None,
+                }
+                self.assertTrue(validate(doc, LANE))
+                self.assertTrue(validate({**doc, "probe": None}, LANE))
+                self.assertTrue(validate({**doc, "probe": "entry connectivity"}, LANE))
 
     def test_number_schema_gt_and_min_bounds(self):
         nonneg = {"type": "number", "min": 0}
