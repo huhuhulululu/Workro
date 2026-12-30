@@ -2298,6 +2298,11 @@ class _GoDeps:
         return symref_branch if symref_branch and has_head_sha else None
 
     def _detect_default_branch(self, repo_path, remote, cred_args, fetch_env, scratch, run_g, is_valid_branch):
+        lsr = run_g([*cred_args, "ls-remote", "--symref", "--", remote, "HEAD"], cwd=scratch, env=fetch_env, t=15)
+        if lsr.returncode == 0:
+            detected = self._parse_ls_remote_default_branch(lsr.stdout, is_valid_branch)
+            if detected is not None:
+                return detected
         sym = run_g(["-C", repo_path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], t=15)
         if sym.returncode == 0:
             raw_ref = sym.stdout.strip()
@@ -2306,11 +2311,6 @@ class _GoDeps:
                 candidate = raw_ref[len(prefix):]
                 if is_valid_branch(candidate):
                     return candidate
-        lsr = run_g([*cred_args, "ls-remote", "--symref", "--", remote, "HEAD"], cwd=scratch, env=fetch_env, t=15)
-        if lsr.returncode == 0:
-            detected = self._parse_ls_remote_default_branch(lsr.stdout, is_valid_branch)
-            if detected is not None:
-                return detected
         return "main"
 
     def _base_sha_try(self, cfg, repo_path, remote, push_url, resume):
@@ -2851,21 +2851,20 @@ def _index_gateway_usage_by_node(events):
 
 def _reconcile_released_workers(ledger):
     if not os.path.exists(ledger.path):
-        return None
+        return
     events = ledger.read_events()
     if not _collect_unsettled_released_orca_indexed(events):
-        return events
+        return
     from . import remote_dispatch
     usage_windows = []
     with ledger.exclusive_lock():
         fresh = ledger.read_events()
         to_append = _collect_unsettled_released_orca_indexed(fresh, usage_windows=usage_windows)
         if not to_append:
-            return fresh
+            return
         ledger.append_many(to_append)
     for submit, receipt_ts in usage_windows:
         remote_dispatch._record_remote_gateway_usage(ledger, None, submit, receipt_ts)
-    return None
 
 
 def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
@@ -2948,11 +2947,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             from .accept_core import _LedgerReadError, _LocalDecisionLedger
             ledger = _LocalDecisionLedger(ledger)
             ledger_read_err = (_LedgerReadError,)
-        events = None
         if args.command not in ("collect", "stop"):
-            events = _reconcile_released_workers(ledger)
-        if events is None:
-            events = ledger.read_events()
+            _reconcile_released_workers(ledger)
+        events = ledger.read_events()
         if args.command == "intake-handover":
             record = _load_json(args.file)
             if (not validate(record, HANDOVER)

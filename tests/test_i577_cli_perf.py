@@ -226,6 +226,28 @@ class D706DefaultBranchDetectionTests(unittest.TestCase):
                 deps.base_sha(repo_key)
         self.assertEqual(ctx.exception.reason, "base_sha_unavailable")
 
+    def test_stale_origin_head_master_defers_to_authoritative_remote_main(self) -> None:
+        _, home, cfg, remote, checkout, repo_key, master_sha, deps, git_env = self._setup_repo(
+            "master", set_origin_head=True, set_remote_head=True,
+        )
+        git = lambda cwd, *a: subprocess.check_output(["git", *a], cwd=cwd, env=git_env, text=True, timeout=15).strip()
+        # Remote switches its default branch to main and deletes master while local origin/HEAD stays stale.
+        git(checkout, "checkout", "-q", "-b", "main")
+        (checkout / "README.md").write_text("switched to main\n", encoding="utf-8")
+        git(checkout, "add", "README.md")
+        git(checkout, "commit", "-q", "-m", "switch default branch to main")
+        git(checkout, "push", "-q", "origin", "main")
+        git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        git(remote, "update-ref", "-d", "refs/heads/master")
+        main_sha = git(remote, "rev-parse", "refs/heads/main")
+        self.assertNotEqual(main_sha, master_sha)
+        # Confirm local checkout retains stale origin/HEAD -> origin/master.
+        self.assertEqual(git(checkout, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/master")
+
+        with mock.patch.dict(os.environ, {"HOME": str(home), "WORKRO_CONFIG_DIR": str(cfg)}):
+            sha = deps.base_sha(repo_key)
+        self.assertEqual(sha, main_sha)
+
 
 class D602ReconcileStatusPerfTests(unittest.TestCase):
     """(C) D6-02: O(N) forward indexing for reconcile and status gateway_usage."""
