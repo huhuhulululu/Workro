@@ -2142,6 +2142,201 @@ def _git_base_pytest_has_pythonpath(
     return False
 
 
+_PYTEST_SHORT_BOOL_OPTS = frozenset({"v", "q", "x", "s", "l", "V", "h"})
+_PYTEST_SHORT_VALUE_OPTS = frozenset({"k", "m", "r", "W", "p"})
+_SHELL_CONTROL_TOKENS = frozenset({"&&", "||", ";", "|", "&"})
+
+
+def _parse_pytest_config_overrides(
+    tail: Sequence[str],
+) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
+    """Parse pytest CLI args for config overrides affecting ``pythonpath``.
+
+    Returns ``(invalid, rootdir, config_file, override_pythonpath)`` for the
+    pytest invocation tokens up to ``--`` or any shell control operator.
+    """
+    rootdir: Optional[str] = None
+    config_file: Optional[str] = None
+    override_pythonpath: Optional[str] = None
+
+    def _record_override(raw_opt: str) -> bool:
+        nonlocal override_pythonpath
+        key, sep, value = raw_opt.partition("=")
+        if not sep:
+            return False
+        if key.strip().lower() == "pythonpath":
+            override_pythonpath = value
+        return True
+
+    idx = 0
+    n = len(tail)
+    while idx < n:
+        tok = tail[idx]
+        if tok == "--" or tok in _SHELL_CONTROL_TOKENS:
+            break
+        if tok.startswith("--"):
+            if tok == "--config-file":
+                if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                    return True, rootdir, config_file, override_pythonpath
+                config_file = tail[idx + 1]
+                idx += 2
+                continue
+            if tok.startswith("--config-file="):
+                config_file = tok[len("--config-file="):]
+                idx += 1
+                continue
+            if tok == "--override-ini":
+                if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                    return True, rootdir, config_file, override_pythonpath
+                if not _record_override(tail[idx + 1]):
+                    return True, rootdir, config_file, override_pythonpath
+                idx += 2
+                continue
+            if tok.startswith("--override-ini="):
+                if not _record_override(tok[len("--override-ini="):]):
+                    return True, rootdir, config_file, override_pythonpath
+                idx += 1
+                continue
+            if tok == "--rootdir":
+                if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                    return True, rootdir, config_file, override_pythonpath
+                rootdir = tail[idx + 1]
+                idx += 2
+                continue
+            if tok.startswith("--rootdir="):
+                rootdir = tok[len("--rootdir="):]
+                idx += 1
+                continue
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            pos = 1
+            consumed_next = False
+            while pos < len(tok):
+                flag = tok[pos]
+                rest = tok[pos + 1:]
+                if flag == "c":
+                    if rest:
+                        config_file = rest
+                    else:
+                        if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                            return True, rootdir, config_file, override_pythonpath
+                        config_file = tail[idx + 1]
+                        consumed_next = True
+                    break
+                if flag == "o":
+                    if rest:
+                        opt_val = rest
+                    else:
+                        if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                            return True, rootdir, config_file, override_pythonpath
+                        opt_val = tail[idx + 1]
+                        consumed_next = True
+                    if not _record_override(opt_val):
+                        return True, rootdir, config_file, override_pythonpath
+                    break
+                if flag in _PYTEST_SHORT_VALUE_OPTS:
+                    if not rest and idx + 1 < n and tail[idx + 1] not in _SHELL_CONTROL_TOKENS:
+                        consumed_next = True
+                    break
+                if flag in _PYTEST_SHORT_BOOL_OPTS:
+                    pos += 1
+                    continue
+                break
+            idx += 2 if consumed_next else 1
+            continue
+        if tok.endswith((";", "&", "|")):
+            break
+        idx += 1
+
+    return False, rootdir, config_file, override_pythonpath
+
+
+def _git_base_explicit_pytest_config_has_pythonpath(
+    git_cmd: str, repo_path: Any, base_sha: str, config_name: str, norm_dir: str, env: Any,
+) -> bool:
+    """Return True only when a regular root blob ``base_sha:<config_name>`` configures ``pythonpath`` with ``norm_dir``."""
+    try:
+        entry = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", config_name],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if entry.returncode != 0:
+        return False
+    lines = entry.stdout.splitlines()
+    if len(lines) != 1:
+        return False
+    meta, sep, path_part = lines[0].partition("\t")
+    if not sep or path_part != config_name:
+        return False
+    parts = meta.split()
+    if len(parts) < 2 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
+        return False
+    try:
+        blob = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "show", f"{base_sha}:{config_name}"],
+            env=env, capture_output=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if blob.returncode != 0 or len(blob.stdout) > _MAX_CONFIG_READ_BYTES:
+        return False
+    try:
+        text = blob.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if config_name in _PYTEST_CONFIG_FILES:
+        return _inspect_pytest_config(text, config_name, norm_dir) is True
+    if config_name.endswith(".ini"):
+        return _inspect_pytest_config(text, "pytest.ini", norm_dir) is True
+    return False
+
+
+def _pytest_candidate_has_pythonpath(
+    tail: Sequence[str],
+    git_cmd: str,
+    repo_path: Any,
+    base_sha: str,
+    norm_dir: str,
+    env: Any,
+    root_config_cache: Optional[bool],
+) -> Tuple[bool, Optional[bool]]:
+    """Evaluate whether a single pytest invocation effectively configures ``pythonpath`` with ``norm_dir``."""
+    invalid, rootdir, config_file, override_pythonpath = _parse_pytest_config_overrides(tail)
+    if invalid:
+        return False, root_config_cache
+    if rootdir is not None:
+        raw_rd = rootdir.strip()
+        if (
+            not raw_rd
+            or "\x00" in raw_rd
+            or "\\" in raw_rd
+            or raw_rd.startswith("/")
+            or PureWindowsPath(raw_rd).drive
+            or posixpath.normpath(raw_rd) != "."
+        ):
+            return False, root_config_cache
+    norm_cfg: Optional[str] = None
+    if config_file is not None:
+        norm_cfg = _normalize_repo_path(config_file)
+        if norm_cfg is None or posixpath.dirname(norm_cfg) != "":
+            return False, root_config_cache
+    if override_pythonpath is not None:
+        return _pythonpath_entries_include(override_pythonpath, norm_dir), root_config_cache
+    if norm_cfg is not None:
+        return (
+            _git_base_explicit_pytest_config_has_pythonpath(
+                git_cmd, repo_path, base_sha, norm_cfg, norm_dir, env
+            ),
+            root_config_cache,
+        )
+    if root_config_cache is None:
+        root_config_cache = _git_base_pytest_has_pythonpath(git_cmd, repo_path, base_sha, norm_dir, env)
+    return root_config_cache, root_config_cache
+
+
 def check_verify_commands(
     pinned,
     git_cmd,
@@ -2202,10 +2397,26 @@ def check_verify_commands(
         return pinned
 
     if any(kind == "pytest" for _, kind, _ in candidates):
-        if _git_base_pytest_has_pythonpath(git_cmd, repo_path, base_sha, norm_dir, env):
-            candidates = [(pos, kind, tail) for pos, kind, tail in candidates if kind != "pytest"]
-            if not candidates:
-                return pinned
+        root_pytest_pp: Optional[bool] = None
+        remaining: List[Tuple[int, str, List[str]]] = []
+        for pos, kind, tail in candidates:
+            if kind != "pytest":
+                remaining.append((pos, kind, tail))
+                continue
+            exempt, root_pytest_pp = _pytest_candidate_has_pythonpath(
+                tail,
+                git_cmd,
+                repo_path,
+                base_sha,
+                norm_dir,
+                env,
+                root_pytest_pp,
+            )
+            if not exempt:
+                remaining.append((pos, kind, tail))
+        candidates = remaining
+        if not candidates:
+            return pinned
 
     _refuse(candidates[0][0])
     return pinned
@@ -2890,6 +3101,499 @@ def _find_xcode_scheme(root: Path, proj_dir: Path) -> str:
     return proj_dir.name[:-len(".xcodeproj")]
 
 
+_SWIFT_DECL_MODIFIERS = frozenset({
+    "public", "internal", "fileprivate", "private", "open", "final",
+    "indirect", "nonisolated", "distributed", "package", "static", "class",
+    "override", "mutating", "nonmutating", "async", "convenience",
+    "required", "lazy", "weak", "unowned", "optional",
+})
+_SWIFT_DECL_KEYWORDS = frozenset({
+    "class", "struct", "actor", "enum", "extension", "func", "protocol",
+})
+_SWIFT_NON_TYPE_AFTER_CLASS = frozenset({
+    "func", "var", "let", "subscript", "init", "deinit",
+})
+_SWIFT_TEST_FUNC_RE = re.compile(r"\bfunc\s+test[A-Za-z0-9_]*\b")
+_SWIFT_TEST_ATTR_RE = re.compile(r"@(?:Testing\.)?Test\b")
+
+
+def _strip_swift_comments(text: str, *, mask_strings: bool = False) -> Optional[str]:
+    """Strip Swift line/nested-block comments, optionally replacing string literals with spaces."""
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            if depth != 0:
+                return None
+            out.append(" ")
+            continue
+        if ch == "#" or ch == '"':
+            hashes = 0
+            j = i
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start = i
+                multiline = text.startswith('"""', j)
+                delim = ('"""' if multiline else '"') + ("#" * hashes)
+                i = j + (3 if multiline else 1)
+                esc_prefix = "\\" + ("#" * hashes)
+                closed = False
+                while i < n:
+                    if text.startswith(delim, i):
+                        i += len(delim)
+                        closed = True
+                        break
+                    if not multiline and text[i] == "\n":
+                        return None
+                    if text.startswith(esc_prefix, i):
+                        i += len(esc_prefix)
+                        if i < n:
+                            if mask_strings and text[i] == "\n":
+                                out.append("\n")
+                            i += 1
+                        continue
+                    if mask_strings and text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                if not closed:
+                    return None
+                out.append(" " if mask_strings else text[start:i])
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _tokenize_swift_decl_header(header: str) -> List[Tuple[str, str]]:
+    """Tokenize a comment/string-stripped Swift declaration header."""
+    tokens: List[Tuple[str, str]] = []
+    n = len(header)
+    i = 0
+    while i < n:
+        ch = header[i]
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch == "\n":
+            tokens.append(("nl", "\n"))
+            i += 1
+            continue
+        if ch == "@":
+            j = i + 1
+            while j < n and (header[j].isalnum() or header[j] in ("_", ".")):
+                j += 1
+            attr = header[i:j]
+            k = j
+            if k < n and header[k] == "(":
+                depth = 1
+                k += 1
+                while k < n and depth > 0:
+                    if header[k] == "(":
+                        depth += 1
+                    elif header[k] == ")":
+                        depth -= 1
+                    k += 1
+                if depth != 0:
+                    return []
+            tokens.append(("attr", attr))
+            i = k
+            continue
+        if ch == "(":
+            depth = 1
+            k = i + 1
+            while k < n and depth > 0:
+                if header[k] == "(":
+                    depth += 1
+                elif header[k] == ")":
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                return []
+            tokens.append(("paren", header[i:k]))
+            i = k
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (header[j].isalnum() or header[j] == "_"):
+                j += 1
+            tokens.append(("word", header[i:j]))
+            i = j
+            continue
+        tokens.append(("sym", ch))
+        i += 1
+    return tokens
+
+
+def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool, bool]]:
+    """Parse a top-level Swift block header into ``(kind, name, has_suite, has_test, inherits_xctestcase)``."""
+    tokens = _tokenize_swift_decl_header(header)
+    if not tokens:
+        return None
+    non_nl = [(idx, tok) for idx, tok in enumerate(tokens) if tok[0] != "nl"]
+    if not non_nl:
+        return None
+
+    decl_pos: Optional[int] = None
+    decl_kind = ""
+    decl_name = ""
+    name_pos = -1
+
+    for pos_in_filtered in range(len(non_nl) - 1, -1, -1):
+        tok_idx, (t_kind, t_val) = non_nl[pos_in_filtered]
+        if t_kind != "word" or t_val not in _SWIFT_DECL_KEYWORDS:
+            continue
+        if pos_in_filtered > 0:
+            prev_kind, prev_val = non_nl[pos_in_filtered - 1][1]
+            if prev_kind == "sym" and prev_val in (":", ".", "="):
+                continue
+        if pos_in_filtered + 1 >= len(non_nl):
+            continue
+        next_idx, (next_kind, next_val) = non_nl[pos_in_filtered + 1]
+        if t_val == "func":
+            decl_pos = pos_in_filtered
+            decl_kind = t_val
+            decl_name = next_val if next_kind == "word" else ""
+            name_pos = next_idx
+            break
+        if next_kind != "word":
+            continue
+        if t_val == "class" and next_val in _SWIFT_NON_TYPE_AFTER_CLASS:
+            continue
+        decl_pos = pos_in_filtered
+        decl_kind = t_val
+        decl_name = next_val
+        name_pos = next_idx
+        break
+
+    if decl_pos is None:
+        return None
+
+    has_suite = False
+    has_test = False
+    j = decl_pos - 1
+    while j >= 0:
+        t_kind, t_val = non_nl[j][1]
+        if t_kind == "attr":
+            if t_val in ("@Suite", "@Testing.Suite"):
+                has_suite = True
+            elif t_val in ("@Test", "@Testing.Test"):
+                has_test = True
+            j -= 1
+            continue
+        if t_kind == "paren" and j > 0:
+            prev_kind, prev_val = non_nl[j - 1][1]
+            if prev_kind == "word" and prev_val in _SWIFT_DECL_MODIFIERS:
+                j -= 2
+                continue
+        if t_kind == "word" and t_val in _SWIFT_DECL_MODIFIERS:
+            j -= 1
+            continue
+        break
+
+    inherits_xctestcase = False
+    if decl_kind == "class":
+        after = [tok for idx, tok in non_nl if idx > name_pos]
+        k = 0
+        if k < len(after) and after[k] == ("sym", "<"):
+            angle = 1
+            k += 1
+            while k < len(after) and angle > 0:
+                if after[k] == ("sym", "<"):
+                    angle += 1
+                elif after[k] == ("sym", ">"):
+                    angle -= 1
+                k += 1
+            if angle != 0:
+                return None
+        if k < len(after) and after[k] == ("sym", ":"):
+            k += 1
+            clauses: List[List[Tuple[str, str]]] = [[]]
+            angle = 0
+            while k < len(after):
+                tok = after[k]
+                if tok == ("word", "where") and angle == 0:
+                    break
+                if tok == ("sym", "<"):
+                    angle += 1
+                    clauses[-1].append(tok)
+                elif tok == ("sym", ">"):
+                    angle = max(0, angle - 1)
+                    clauses[-1].append(tok)
+                elif tok == ("sym", ",") and angle == 0:
+                    clauses.append([])
+                else:
+                    clauses[-1].append(tok)
+                k += 1
+            for clause in clauses:
+                rendered = "".join(val for _, val in clause)
+                if rendered in ("XCTestCase", "XCTest.XCTestCase"):
+                    inherits_xctestcase = True
+                    break
+
+    return decl_kind, decl_name, has_suite, has_test, inherits_xctestcase
+
+
+def _extract_swift_test_types(text: str) -> Optional[Set[str]]:
+    """Return verified top-level XCTestCase/@Suite type names from a Swift test file, or None if uncertain."""
+    cleaned = _strip_swift_comments(text, mask_strings=True)
+    if cleaned is None:
+        return None
+
+    blocks: List[Tuple[str, str]] = []
+    n = len(cleaned)
+    i = 0
+    header_start = 0
+    paren_depth = 0
+    inner_brace = 0
+    while i < n:
+        ch = cleaned[i]
+        if ch == "(" and inner_brace == 0:
+            paren_depth += 1
+        elif ch == ")" and inner_brace == 0:
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+        elif ch == "{":
+            if paren_depth == 0:
+                header = cleaned[header_start:i]
+                brace_depth = 1
+                body_start = i + 1
+                i += 1
+                while i < n and brace_depth > 0:
+                    if cleaned[i] == "{":
+                        brace_depth += 1
+                    elif cleaned[i] == "}":
+                        brace_depth -= 1
+                    i += 1
+                if brace_depth != 0:
+                    return None
+                blocks.append((header, cleaned[body_start:i - 1]))
+                header_start = i
+                continue
+            inner_brace += 1
+        elif ch == "}":
+            if inner_brace == 0:
+                return None
+            inner_brace -= 1
+        i += 1
+    if paren_depth != 0 or inner_brace != 0:
+        return None
+
+    verified: Set[str] = set()
+    for header, body in blocks:
+        decl = _parse_swift_decl_header(header)
+        if decl is None:
+            continue
+        kind, name, has_suite, has_test, inherits_xctestcase = decl
+        if kind == "func":
+            if has_test:
+                return None
+            continue
+        if kind == "extension":
+            if _SWIFT_TEST_FUNC_RE.search(body) or _SWIFT_TEST_ATTR_RE.search(body):
+                return None
+            continue
+        if kind in ("class", "struct", "actor", "enum"):
+            if (kind == "class" and inherits_xctestcase) or has_suite:
+                if not _SWIFT_IDENT_RE.fullmatch(name):
+                    return None
+                verified.add(name)
+            elif _SWIFT_TEST_FUNC_RE.search(body) or _SWIFT_TEST_ATTR_RE.search(body):
+                return None
+    return verified if verified else None
+
+
+def _parse_swift_simple_string_literal(raw: str) -> Optional[str]:
+    """Parse a plain double-quoted Swift string literal with no escapes or interpolation."""
+    s = raw.strip()
+    if len(s) < 2 or not s.startswith('"') or not s.endswith('"') or s.startswith('"""'):
+        return None
+    inner = s[1:-1]
+    if "\\" in inner or '"' in inner or "\n" in inner or "\r" in inner:
+        return None
+    return inner
+
+
+def _split_swift_call_args(args_text: str) -> Optional[List[str]]:
+    """Split a Swift call argument list on top-level commas."""
+    items: List[str] = []
+    start = 0
+    depth = 0
+    i = 0
+    n = len(args_text)
+    while i < n:
+        ch = args_text[i]
+        if ch == '"':
+            multiline = args_text.startswith('"""', i)
+            delim = '"""' if multiline else '"'
+            i += len(delim)
+            closed = False
+            while i < n:
+                if args_text.startswith(delim, i):
+                    i += len(delim)
+                    closed = True
+                    break
+                if args_text[i] == "\\":
+                    i += 2
+                    continue
+                i += 1
+            if not closed:
+                return None
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(args_text[start:i])
+            start = i + 1
+        i += 1
+    if depth != 0:
+        return None
+    tail = args_text[start:]
+    if tail.strip():
+        items.append(tail)
+    return items
+
+
+def _parse_swift_package_test_targets(root: Path) -> Optional[Dict[str, str]]:
+    """Map normalized test-target directories to verified target names from ``Package.swift``."""
+    raw = _read_safe_checkout_text(root, "Package.swift")
+    if raw is None:
+        return None
+    cleaned = _strip_swift_comments(raw, mask_strings=False)
+    if cleaned is None:
+        return None
+
+    mapping: Dict[str, str] = {}
+    n = len(cleaned)
+    i = 0
+    marker = ".testTarget"
+    while i < n:
+        ch = cleaned[i]
+        if ch == '"':
+            multiline = cleaned.startswith('"""', i)
+            delim = '"""' if multiline else '"'
+            i += len(delim)
+            while i < n:
+                if cleaned.startswith(delim, i):
+                    i += len(delim)
+                    break
+                if cleaned[i] == "\\":
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if cleaned.startswith(marker, i):
+            after = i + len(marker)
+            if after < n and (cleaned[after].isalnum() or cleaned[after] == "_"):
+                i += 1
+                continue
+            j = after
+            while j < n and cleaned[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j >= n or cleaned[j] != "(":
+                i = j
+                continue
+            depth = 1
+            k = j + 1
+            while k < n and depth > 0:
+                if cleaned[k] == '"':
+                    multiline = cleaned.startswith('"""', k)
+                    delim = '"""' if multiline else '"'
+                    k += len(delim)
+                    while k < n:
+                        if cleaned.startswith(delim, k):
+                            k += len(delim)
+                            break
+                        if cleaned[k] == "\\":
+                            k += 2
+                            continue
+                        k += 1
+                    continue
+                if cleaned[k] == "(":
+                    depth += 1
+                elif cleaned[k] == ")":
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                return None
+            args = _split_swift_call_args(cleaned[j + 1:k - 1])
+            if args is None:
+                return None
+            target_name: Optional[str] = None
+            custom_path: Optional[str] = None
+            has_path_arg = False
+            for arg in args:
+                label, sep, value = arg.partition(":")
+                if not sep:
+                    continue
+                label_name = label.strip()
+                if label_name == "name":
+                    lit = _parse_swift_simple_string_literal(value)
+                    if lit is None or not _SWIFT_IDENT_RE.fullmatch(lit):
+                        return None
+                    target_name = lit
+                elif label_name == "path":
+                    has_path_arg = True
+                    lit = _parse_swift_simple_string_literal(value)
+                    if lit is None:
+                        return None
+                    norm_path = _normalize_repo_path(lit.rstrip("/"))
+                    if norm_path is None:
+                        return None
+                    custom_path = norm_path
+            if target_name is None or (has_path_arg and custom_path is None):
+                return None
+            target_dir = custom_path if custom_path is not None else f"Tests/{target_name}"
+            existing = mapping.get(target_dir)
+            if existing is not None and existing != target_name:
+                return None
+            mapping[target_dir] = target_name
+            i = k
+            continue
+        i += 1
+    return mapping
+
+
+def _swift_verified_target_for_path(
+    rel_path: str, target_map: Optional[Mapping[str, str]],
+) -> Optional[str]:
+    if not target_map:
+        return None
+    best_dir = ""
+    best_target: Optional[str] = None
+    for target_dir, target_name in target_map.items():
+        if rel_path.startswith(target_dir + "/") and len(target_dir) > len(best_dir):
+            best_dir = target_dir
+            best_target = target_name
+    return best_target
+
+
 def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
     has_package_swift = _safe_checkout_file(root, "Package.swift") is not None
     xcodeprojs = _safe_top_level_xcodeprojs(root)
@@ -2899,39 +3603,67 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
         return []
 
     if has_package_swift:
-        stems: Set[str] = set()
-        targets: Set[str] = set()
+        target_map = _parse_swift_package_test_targets(root)
+        target_dirs_by_name: Dict[str, List[str]] = {}
+        if target_map:
+            for t_dir, t_name in target_map.items():
+                target_dirs_by_name.setdefault(t_name, []).append(t_dir)
+        test_files: List[str] = []
+        seen_test_files: Set[str] = set()
+
+        def _add_test_file(rel: str) -> None:
+            if rel not in seen_test_files:
+                seen_test_files.add(rel)
+                test_files.append(rel)
+
         tests_dir = _safe_checkout_dir(root, "Tests")
         for path in allowed_paths:
             if _has_glob(path) or not path.endswith(".swift"):
                 continue
             parts = path.split("/")
             stem = parts[-1][:-6]
-            if len(parts) >= 2 and parts[0] == "Tests":
-                if len(parts) >= 3 and _SWIFT_IDENT_RE.fullmatch(parts[1]):
-                    targets.add(parts[1])
-                if stem.endswith(("Tests", "Test")) and _SWIFT_IDENT_RE.fullmatch(stem):
-                    stems.add(stem)
-            elif len(parts) >= 2 and parts[0] == "Sources" and tests_dir is not None and _SWIFT_IDENT_RE.fullmatch(stem):
+            if (len(parts) >= 2 and parts[0] == "Tests") or (
+                _swift_verified_target_for_path(path, target_map) is not None
+            ):
+                _add_test_file(path)
+            elif len(parts) >= 2 and parts[0] == "Sources" and _SWIFT_IDENT_RE.fullmatch(stem):
                 mod = parts[1] if len(parts) >= 3 else ""
-                candidates = []
+                candidate_dirs: List[str] = []
                 if mod:
-                    candidates.extend((
-                        f"Tests/{mod}Tests/{stem}Tests.swift",
-                        f"Tests/{mod}Tests/{stem}Test.swift",
-                    ))
-                for cand in candidates:
-                    if _safe_checkout_file(root, cand) is not None:
-                        c_parts = cand.split("/")
-                        c_stem = c_parts[-1][:-6]
-                        if _SWIFT_IDENT_RE.fullmatch(c_stem):
-                            stems.add(c_stem)
-                        if len(c_parts) >= 3 and _SWIFT_IDENT_RE.fullmatch(c_parts[1]):
-                            targets.add(c_parts[1])
-        if len(stems) == 1:
-            return [f"swift test --filter {next(iter(stems))}"]
-        if len(targets) == 1:
-            return [f"swift test --filter {next(iter(targets))}"]
+                    if tests_dir is not None:
+                        candidate_dirs.append(f"Tests/{mod}Tests")
+                    for custom_dir in target_dirs_by_name.get(f"{mod}Tests", ()):
+                        if custom_dir not in candidate_dirs:
+                            candidate_dirs.append(custom_dir)
+                for c_dir in candidate_dirs:
+                    for cand in (f"{c_dir}/{stem}Tests.swift", f"{c_dir}/{stem}Test.swift"):
+                        if _safe_checkout_file(root, cand) is not None:
+                            _add_test_file(cand)
+
+        if not test_files:
+            return ["swift test"]
+
+        verified_types: Set[str] = set()
+        verified_targets: Set[str] = set()
+        all_files_verified = True
+        all_targets_verified = True
+        for test_rel in test_files:
+            target_name = _swift_verified_target_for_path(test_rel, target_map)
+            if target_name is not None:
+                verified_targets.add(target_name)
+            else:
+                all_targets_verified = False
+            text = _read_safe_checkout_text(root, test_rel)
+            file_types = _extract_swift_test_types(text) if text is not None else None
+            if file_types:
+                verified_types.update(file_types)
+            else:
+                all_files_verified = False
+
+        if all_files_verified and len(verified_types) == 1:
+            return [f"swift test --filter {next(iter(verified_types))}"]
+        if all_targets_verified and len(verified_targets) == 1:
+            return [f"swift test --filter {next(iter(verified_targets))}"]
         return ["swift test"]
 
     chosen = xcodeprojs[0]

@@ -338,13 +338,28 @@ class MultiStackSuggestTargetedVerifyTests(unittest.TestCase):
 
     def test_swift_package_and_xcode_project_suggestions(self) -> None:
         co = self._new_checkout("swift-spm")
-        self._write(co, "Package.swift", "// swift-tools-version: 5.9\n")
+        self._write(
+            co,
+            "Package.swift",
+            (
+                "// swift-tools-version: 5.9\n"
+                "import PackageDescription\n"
+                "let package = Package(\n"
+                "    name: \"Core\",\n"
+                "    targets: [\n"
+                "        .target(name: \"Core\"),\n"
+                "        .testTarget(name: \"CoreTests\", dependencies: [\"Core\"]),\n"
+                "        .testTarget(name: \"ExtraTests\", dependencies: [\"Core\"]),\n"
+                "    ]\n"
+                ")\n"
+            ),
+        )
         self._write(co, "Sources/Core/Parser.swift", "struct Parser {}\n")
         self._write(co, "Sources/Core/Lexer.swift", "struct Lexer {}\n")
         self._write(co, "Sources/Core/Helper.swift", "struct Helper {}\n")
-        self._write(co, "Tests/CoreTests/ParserTests.swift", "final class ParserTests {}\n")
-        self._write(co, "Tests/CoreTests/LexerTests.swift", "final class LexerTests {}\n")
-        self._write(co, "Tests/ExtraTests/ExtraTests.swift", "final class ExtraTests {}\n")
+        self._write(co, "Tests/CoreTests/ParserTests.swift", "import XCTest\nfinal class ParserTests: XCTestCase {}\n")
+        self._write(co, "Tests/CoreTests/LexerTests.swift", "import XCTest\nfinal class LexerTests: XCTestCase {}\n")
+        self._write(co, "Tests/ExtraTests/ExtraTests.swift", "import XCTest\nfinal class ExtraTests: XCTestCase {}\n")
 
         single = plan_check.suggest_targeted_verify(["Sources/Core/Parser.swift"], co)
         self.assertEqual(single, ["swift test --filter ParserTests"])
@@ -376,6 +391,124 @@ class MultiStackSuggestTargetedVerifyTests(unittest.TestCase):
         xc_cmds = plan_check.suggest_targeted_verify(["SampleApp/ContentView.swift"], co_xc)
         self.assertEqual(xc_cmds, ["xcodebuild test -project SampleApp.xcodeproj -scheme SampleScheme"])
         _assert_plain_verify_commands(self, xc_cmds)
+
+    def test_swift_filters_use_verified_test_names_not_filenames(self) -> None:
+        # Case A: Companion file name differs from XCTestCase class name.
+        co_a = self._new_checkout("swift-mismatch-xctest")
+        self._write(
+            co_a,
+            "Package.swift",
+            (
+                "// swift-tools-version: 5.9\n"
+                "let package = Package(targets: [.testTarget(name: \"CoreTests\", dependencies: [\"Core\"])])\n"
+            ),
+        )
+        self._write(co_a, "Sources/Core/Parser.swift", "struct Parser {}\n")
+        self._write(
+            co_a,
+            "Tests/CoreTests/ParserTests.swift",
+            (
+                "import XCTest\n"
+                "// final class CommentedOut: XCTestCase {}\n"
+                "private struct HelperFixture { let raw: String }\n"
+                "final class ParsingBehavior: XCTestCase {\n"
+                "    func testParse() {}\n"
+                "}\n"
+            ),
+        )
+        by_src = plan_check.suggest_targeted_verify(["Sources/Core/Parser.swift"], co_a)
+        self.assertEqual(by_src, ["swift test --filter ParsingBehavior"])
+        self.assertNotIn("ParserTests", by_src[0])
+        _assert_plain_verify_commands(self, by_src)
+
+        by_test = plan_check.suggest_targeted_verify(["Tests/CoreTests/ParserTests.swift"], co_a)
+        self.assertEqual(by_test, ["swift test --filter ParsingBehavior"])
+        _assert_plain_verify_commands(self, by_test)
+
+        # Case B: Custom base class (no recognizable XCTestCase/@Suite) must never filter by filename stem.
+        co_b_minimal = self._new_checkout("swift-custom-base-minimal")
+        self._write(co_b_minimal, "Package.swift", "// swift-tools-version: 5.9\n")
+        self._write(
+            co_b_minimal,
+            "Tests/CoreTests/CustomSuite.swift",
+            "import XCTest\nfinal class CustomSuite: BaseTestCase {\n    func testWorks() {}\n}\n",
+        )
+        custom_minimal = plan_check.suggest_targeted_verify(["Tests/CoreTests/CustomSuite.swift"], co_b_minimal)
+        self.assertEqual(custom_minimal, ["swift test"])
+        _assert_plain_verify_commands(self, custom_minimal)
+
+        # With explicit default-path .testTarget(name: "CoreTests"), falls back to verified target, not filename.
+        self._write(
+            co_b_minimal,
+            "Package.swift",
+            "// swift-tools-version: 5.9\nlet p = Package(targets: [.testTarget(name: \"CoreTests\")])\n",
+        )
+        custom_verified_target = plan_check.suggest_targeted_verify(
+            ["Tests/CoreTests/CustomSuite.swift"], co_b_minimal
+        )
+        self.assertEqual(custom_verified_target, ["swift test --filter CoreTests"])
+        self.assertNotIn("CustomSuite", custom_verified_target[0])
+        _assert_plain_verify_commands(self, custom_verified_target)
+
+        # Custom path: in Package.swift maps Tests/CoreTests to RenamedCoreTests (never assumes dir == target).
+        self._write(
+            co_b_minimal,
+            "Package.swift",
+            (
+                "// swift-tools-version: 5.9\n"
+                "let p = Package(targets: [.testTarget(name: \"RenamedCoreTests\", path: \"Tests/CoreTests\")])\n"
+            ),
+        )
+        custom_renamed_target = plan_check.suggest_targeted_verify(
+            ["Tests/CoreTests/CustomSuite.swift"], co_b_minimal
+        )
+        self.assertEqual(custom_renamed_target, ["swift test --filter RenamedCoreTests"])
+        _assert_plain_verify_commands(self, custom_renamed_target)
+
+        # Dynamic/unverifiable custom path: in Package.swift falls back to full swift test.
+        self._write(
+            co_b_minimal,
+            "Package.swift",
+            "// swift-tools-version: 5.9\nlet p = Package(targets: [.testTarget(name: \"CoreTests\", path: dirVar)])\n",
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["Tests/CoreTests/CustomSuite.swift"], co_b_minimal),
+            ["swift test"],
+        )
+
+        # Case C: Swift Testing @Suite struct in a differently named file uses verified suite name.
+        co_c = self._new_checkout("swift-testing-suite")
+        self._write(co_c, "Package.swift", "// swift-tools-version: 5.9\n")
+        self._write(
+            co_c,
+            "Tests/CoreTests/FeatureChecks.swift",
+            (
+                "import Testing\n"
+                "@Suite(\"Feature checks\")\n"
+                "struct MyFeatureSuite {\n"
+                "    @Test func works() {}\n"
+                "}\n"
+            ),
+        )
+        suite_cmds = plan_check.suggest_targeted_verify(["Tests/CoreTests/FeatureChecks.swift"], co_c)
+        self.assertEqual(suite_cmds, ["swift test --filter MyFeatureSuite"])
+        self.assertNotIn("FeatureChecks", suite_cmds[0])
+        _assert_plain_verify_commands(self, suite_cmds)
+
+        # Multiple test suites or top-level @Test outside a suite must not emit a partial class filter.
+        self._write(
+            co_c,
+            "Tests/CoreTests/MixedTests.swift",
+            (
+                "import Testing\n"
+                "@Suite struct FirstSuite { @Test func a() {} }\n"
+                "@Test func standalone() {}\n"
+            ),
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["Tests/CoreTests/MixedTests.swift"], co_c),
+            ["swift test"],
+        )
 
     def test_security_rejects_escaping_symlinks_and_unsafe_paths(self) -> None:
         outside_pkg = self.root / "outside_package.json"
@@ -433,9 +566,13 @@ class MultiStackSuggestTargetedVerifyTests(unittest.TestCase):
 
         # Swift checkout via auto_verify (mock shutil.which for portable Linux CI).
         co_swift = self._new_checkout("emit-swift")
-        self._write(co_swift, "Package.swift", "// swift-tools-version: 5.9\n")
+        self._write(
+            co_swift,
+            "Package.swift",
+            "// swift-tools-version: 5.9\nlet p = Package(targets: [.testTarget(name: \"KitTests\")])\n",
+        )
         self._write(co_swift, "Sources/Kit/Engine.swift", "struct Engine {}\n")
-        self._write(co_swift, "Tests/KitTests/EngineTests.swift", "final class EngineTests {}\n")
+        self._write(co_swift, "Tests/KitTests/EngineTests.swift", "import XCTest\nfinal class EngineTests: XCTestCase {}\n")
         swift_plan = {
             "tasks": [
                 {
@@ -668,6 +805,90 @@ class CheckVerifyCommandsMultiStackTests(unittest.TestCase):
             },
         )
         self._check(["pytest -q"], repo_fallthrough_cfg, sha_fallthrough_cfg)
+
+    def test_pytest_command_config_overrides_accounted_per_candidate(self) -> None:
+        repo, sha = self._make_git_repo(
+            "py-src-pytest-overrides",
+            {
+                "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+                "alternate.ini": "[pytest]\naddopts = -q\n",
+                "with_pp.ini": "[pytest]\npythonpath = src\n",
+                "sub/with_pp.ini": "[pytest]\npythonpath = src\n",
+                "src/pkg/__init__.py": "",
+                "tests/test_example.py": "import pkg\n",
+            },
+        )
+
+        # Plain pytest command still uses root pyproject.toml pythonpath = ["src"].
+        self._check(["python3 -m pytest tests/test_example.py"], repo, sha)
+        self._check(["pytest -o addopts=-q tests/test_example.py"], repo, sha)
+        self._check(['python3 -m pytest -k "test_c or test_o" tests/test_example.py'], repo, sha)
+
+        # Explicit -c/--config-file and -o/--override-ini removing src must be refused.
+        for cmd in (
+            "python3 -m pytest -c alternate.ini tests/test_example.py",
+            "python3 -m pytest -calternate.ini tests/test_example.py",
+            "python3 -m pytest -qc alternate.ini tests/test_example.py",
+            "python3 -m pytest --config-file=alternate.ini tests/test_example.py",
+            "python3 -m pytest --config-file alternate.ini tests/test_example.py",
+            "python3 -m pytest -c missing.ini tests/test_example.py",
+            "python3 -m pytest -c ../outside.ini tests/test_example.py",
+            "python3 -m pytest -c /etc/pytest.ini tests/test_example.py",
+            "python3 -m pytest -c sub/with_pp.ini tests/test_example.py",
+            "python3 -m pytest -o pythonpath= tests/test_example.py",
+            "python3 -m pytest -opythonpath= tests/test_example.py",
+            "python3 -m pytest -qo pythonpath= tests/test_example.py",
+            "python3 -m pytest --override-ini=pythonpath=other tests/test_example.py",
+            "python3 -m pytest --override-ini pythonpath=other tests/test_example.py",
+            "python3 -m pytest -o PYTHONPATH= tests/test_example.py",
+            "python3 -m pytest -o pythonpath=src -o pythonpath=other tests/test_example.py",
+            "python3 -m pytest --rootdir=tests tests/test_example.py",
+            "python3 -m pytest -c",
+            "python3 -m pytest -o",
+        ):
+            with self.subTest(refused=cmd):
+                self._assert_refused([cmd], repo, sha)
+
+        # Per-candidate evaluation flags the offending position in a multi-command list.
+        self._assert_refused(
+            [
+                "python3 -m pytest tests/test_example.py",
+                "python3 -m pytest -c alternate.ini tests/test_example.py",
+            ],
+            repo,
+            sha,
+            position=2,
+        )
+
+        # Explicit config with pythonpath=src, restoring -o pythonpath=src, or PYTHONPATH=src are accepted.
+        self._check(
+            [
+                "python3 -m pytest -c with_pp.ini tests/test_example.py",
+                "python3 -m pytest -c alternate.ini -o pythonpath=src tests/test_example.py",
+                "python3 -m pytest -o pythonpath=other -o pythonpath=src tests/test_example.py",
+                "PYTHONPATH=src python3 -m pytest -c alternate.ini tests/test_example.py",
+                "PYTHONPATH=src python3 -m pytest -o pythonpath= tests/test_example.py",
+            ],
+            repo,
+            sha,
+        )
+
+        # Without root pythonpath, -o pythonpath=src overrides config, while trailing chained tokens cannot spoof it.
+        repo_no_pp, sha_no_pp = self._make_git_repo(
+            "py-src-no-root-pp",
+            {
+                "pytest.ini": "[pytest]\naddopts = -q\n",
+                "src/pkg/__init__.py": "",
+                "tests/test_example.py": "import pkg\n",
+            },
+        )
+        self._check(["python3 -m pytest -o pythonpath=src tests/test_example.py"], repo_no_pp, sha_no_pp)
+        self._assert_refused(["python3 -m pytest -o pythonpath=other tests/test_example.py"], repo_no_pp, sha_no_pp)
+        self._assert_refused(
+            ["python3 -m pytest tests/test_example.py && echo -o pythonpath=src"],
+            repo_no_pp,
+            sha_no_pp,
+        )
 
     def test_parameterization_and_checkoutless_fallback(self) -> None:
         py_src, py_sha = self._make_git_repo("py-param", {"src/pkg/__init__.py": ""})
