@@ -35,7 +35,7 @@ for _entry in (str(_RELEASE_ROOT / "src"), str(_SCRIPT_DIR)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
-from workro import ops_config, policy, schema  # noqa: E402
+from workro import dispatch, ops_config, policy, schema  # noqa: E402
 import routing_config_store as rcs  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -281,24 +281,136 @@ def _read_regular(path: Path, limit: int, *, tail: bool = False) -> Optional[byt
         os.close(fd)
 
 
+_CANONICAL_PLANES = frozenset(ops_config.CANONICAL_PLANE_IDS)
+_PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
+_LANE_CAP_KEY = "max_inflight_dispatches_by_lane"
+_HOST_RESERVATIONS_FILE = "host-reservations.json"
+
+
 def _unique(values: List[str], value: Any, limit: int = 64) -> None:
     text = sanitize_text(value, limit)
     if text and text not in values:
         values.append(text)
 
 
-def _ledger_facts(path: Path) -> Dict[str, Any]:
-    """Whitelisted facts from one run ledger tail. The account field is never read."""
-    facts: Dict[str, Any] = {"nodes": [], "placements": [], "agents": [], "models": [], "rework_rounds": 0,
-                             "pr_number": None, "last_event": None, "last_event_at": None, "started_at": None}
+def _read_ledger_events(path: Path) -> List[Dict[str, Any]]:
+    """Read whitelisted JSON event objects from one ledger tail. Never raises."""
     data = _read_regular(path, LEDGER_TAIL_BYTES, tail=True)
+    events: List[Dict[str, Any]] = []
     for line in (data or b"").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if type(event) is not dict or type(event.get("type")) is not str:
+        if type(event) is dict and type(event.get("type")) is str:
+            events.append(event)
+    return events
+
+
+def _extract_inflight_seats(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Resolve open dispatches from parsed ledger events into sanitized seats by placement."""
+    if not events:
+        return {}
+    normalized: List[Mapping[str, Any]] = []
+    submit_ts: Dict[Tuple[str, Any, Any], Optional[float]] = {}
+    submit_node_ts: Dict[str, Optional[float]] = {}
+    unknown_ts: Dict[str, Optional[float]] = {}
+    unknown_kind: Dict[str, str] = {}
+    for ev in events:
+        if type(ev) is not dict or type(ev.get("type")) is not str:
             continue
+        kind = ev["type"]
+        if kind == "submit" and "status" not in ev and ev.get("state") in (None, "submitted"):
+            ev = {**ev, "status": "submitted"}
+        normalized.append(ev)
+        node = ev.get("node")
+        if type(node) is not str or not node:
+            continue
+        stamp = _epoch(ev.get("timestamp"))
+        if dispatch._is_open_submit(ev, kind):
+            submit_ts[(node, ev.get("fence"), ev.get("attempt"))] = stamp
+            submit_node_ts[node] = stamp
+        elif kind == "unknown_submitted":
+            unknown_ts[node] = stamp
+            unknown_kind[node] = "light" if ev.get("node_type") == "review" else "heavy"
+    try:
+        inflight, unknown_nodes = dispatch._resolve_inflight_entries(normalized)
+    except Exception:
+        return {}
+    by_plane: Dict[str, List[Dict[str, Any]]] = {}
+    for sub in inflight:
+        placement = sub.get("resolved_placement")
+        node = sub.get("node")
+        if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
+            continue
+        ts = submit_ts.get((node, sub.get("fence"), sub.get("attempt")))
+        if ts is None:
+            ts = submit_node_ts.get(node)
+        by_plane.setdefault(placement, []).append({
+            "node": sanitize_text(node, 96),
+            "placement": placement,
+            "kind": "light" if sub.get("node_type") == "review" else "heavy",
+            "age_s": _age(now, ts) if now is not None else None,
+        })
+    for node, (placement, _lane) in unknown_nodes.items():
+        if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
+            continue
+        ts = unknown_ts.get(node)
+        by_plane.setdefault(placement, []).append({
+            "node": sanitize_text(node, 96),
+            "placement": placement,
+            "kind": unknown_kind.get(node, "heavy"),
+            "age_s": _age(now, ts) if now is not None else None,
+        })
+    return by_plane
+
+
+def _cap_map(limits_doc: Optional[Mapping[str, Any]], key: str, *, min_val: int = 1) -> Dict[str, int]:
+    """Read a wrapped or unwrapped string->int cap map from limits.json. Fail-safe."""
+    if not isinstance(limits_doc, Mapping):
+        return {}
+    raw = limits_doc.get(key)
+    if type(raw) is not dict:
+        return {}
+    if "value" in raw:
+        raw = raw.get("value")
+        if type(raw) is not dict:
+            return {}
+    out: Dict[str, int] = {}
+    for name, val in raw.items():
+        if type(name) is str and name and type(val) is int and val >= min_val:
+            out[name] = val
+    return out
+
+
+def _limit_host_planes(limits_doc: Optional[Mapping[str, Any]]) -> frozenset:
+    """Return canonical plane IDs mapped to physical hosts in limits.json, if readable."""
+    if not isinstance(limits_doc, Mapping):
+        return frozenset()
+    raw = limits_doc.get("hosts")
+    if type(raw) is dict and "value" in raw:
+        raw = raw.get("value")
+    if type(raw) is not dict:
+        return frozenset()
+    out = set()
+    for entry in raw.values():
+        if type(entry) is dict and type(entry.get("placements")) is list:
+            for item in entry["placements"]:
+                if type(item) is str and item in _CANONICAL_PLANES:
+                    out.add(item)
+    return frozenset(out)
+
+
+def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: bool = False) -> Dict[str, Any]:
+    """Whitelisted facts from one run ledger tail. The account field is never read."""
+    facts: Dict[str, Any] = {"nodes": [], "placements": [], "agents": [], "models": [], "rework_rounds": 0,
+                             "pr_number": None, "last_event": None, "last_event_at": None, "started_at": None}
+    events = _read_ledger_events(path)
+    for event in events:
         kind = event["type"]
         _unique(facts["nodes"], event.get("node"), 96)
         if kind in ("route", "submit"):
@@ -315,6 +427,8 @@ def _ledger_facts(path: Path) -> Dict[str, Any]:
         if stamp is not None and facts["started_at"] is None:
             facts["started_at"] = stamp
         facts["last_event"], facts["last_event_at"] = sanitize_text(kind, 32), stamp
+    if collect_inflight:
+        facts["inflight_by_plane"] = _extract_inflight_seats(events, now=now)
     return facts
 
 
@@ -434,13 +548,58 @@ class Collector:
             seen.add(cursor)
         return rows
 
-    def _runs(self, now: float, deadline: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-        """Run cards from journal.json and the ledger tail. goal.md is never opened."""
+    def _read_config_object(self, filename: str) -> Optional[Dict[str, Any]]:
+        """Read one optional JSON object from config_dir without following symlinks. Never raises."""
+        raw = _read_regular(self.config_dir / filename, MAX_SOURCE_BYTES)
+        if raw is None:
+            return None
+        try:
+            doc = rcs.strict_json_loads(raw, require_object=True)
+        except (rcs.RoutingConfigError, ValueError, TypeError):
+            return None
+        return doc if type(doc) is dict else None
+
+    def _reservation_inflight_seats(
+        self, *, now: float, scanned_dirs: set,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Collect open dispatches from ledgers registered in host-reservations.json (read-only, fail-safe)."""
+        doc = self._read_config_object(_HOST_RESERVATIONS_FILE)
+        if doc is None:
+            return {}
+        candidates: List[str] = []
+        raw_dirs = doc.get("state_dirs")
+        if type(raw_dirs) is list:
+            candidates.extend(sd for sd in raw_dirs if type(sd) is str)
+        raw_entries = doc.get("entries")
+        if type(raw_entries) is dict:
+            for entry in raw_entries.values():
+                if type(entry) is dict and type(entry.get("state_dir")) is str:
+                    candidates.append(entry["state_dir"])
+        by_plane: Dict[str, List[Dict[str, Any]]] = {}
+        for sd in candidates:
+            if not sd or not os.path.isabs(sd):
+                continue
+            try:
+                resolved = os.path.realpath(sd)
+            except OSError:
+                continue
+            if resolved in scanned_dirs:
+                continue
+            scanned_dirs.add(resolved)
+            events = _read_ledger_events(Path(sd) / "ledger.jsonl")
+            for plane, rows in _extract_inflight_seats(events, now=now).items():
+                by_plane.setdefault(plane, []).extend(rows)
+        return by_plane
+
+    def _collect_runs(
+        self, now: float, deadline: float,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, Dict[str, List[Dict[str, Any]]], set]:
+        """Run cards and open ledger dispatches from journal.json and the ledger tail. goal.md is never opened."""
         runs_dir = self.state_root / "entry"
         try:
             names = [name for name in os.listdir(str(runs_dir)) if _RUN_ID_RE.fullmatch(name)]
         except FileNotFoundError:
-            return [], [], 0
+            return [], [], 0, {}, set()
         except OSError:
             raise CollectError("runs_unreadable") from None
         stamped = []
@@ -455,6 +614,8 @@ class Collector:
                 stamped.append((st.st_mtime, name))
         active, recent = [], []
         total_24h = 0
+        inflight_by_plane: Dict[str, List[Dict[str, Any]]] = {}
+        scanned_dirs: set = set()
         for mtime, name in sorted(stamped, reverse=True):
             if time.monotonic() >= deadline:
                 raise CollectError("timeout")
@@ -468,13 +629,22 @@ class Collector:
             in_day = now - mtime < DAY_S
             if in_day:
                 total_24h += 1
-            if journal.get("status") in ("running", "waiting"):
+            is_active = journal.get("status") in ("running", "waiting")
+            if is_active:
                 cards = active
             elif in_day and len(recent) < MAX_RECENT_RUNS:
                 cards = recent
             else:
                 continue
-            facts = _ledger_facts(runs_dir / name / "engine" / "ledger.jsonl")
+            engine_dir = runs_dir / name / "engine"
+            facts = _ledger_facts(engine_dir / "ledger.jsonl", now=now, collect_inflight=is_active)
+            if is_active:
+                try:
+                    scanned_dirs.add(os.path.realpath(str(engine_dir)))
+                except OSError:
+                    pass
+                for plane, rows in facts.get("inflight_by_plane", {}).items():
+                    inflight_by_plane.setdefault(plane, []).extend(rows)
             repo = journal.get("repo") if type(journal.get("repo")) is str else ""
             repo = repo if _OWNER_REPO_RE.fullmatch(repo) and sanitize_text(repo) == repo else ""
             number = facts["pr_number"]
@@ -500,6 +670,11 @@ class Collector:
                 "last_event": facts["last_event"],
                 "last_event_at": _iso(facts["last_event_at"]),
             })
+        return active, recent, total_24h, inflight_by_plane, scanned_dirs
+
+    def _runs(self, now: float, deadline: float) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Run cards from journal.json and the ledger tail. goal.md is never opened."""
+        active, recent, total_24h, _, _ = self._collect_runs(now, deadline)
         return active, recent, total_24h
 
     # -- assembly ---------------------------------------------------------
@@ -535,41 +710,138 @@ class Collector:
             "pr_url": _item_pr_url(raw),
         }
 
-    def _planes(self, hosts: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    def _planes(
+        self,
+        hosts: Optional[Mapping[str, Any]],
+        *,
+        cloud_seats: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+        scanned_dirs: Optional[Sequence[str]] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
         labels = self.cfg["plane_labels"]
+        eff_now = self._clock() if now is None else now
+        lanes_doc = self._read_config_object("lanes.json")
+        limits_doc = self._read_config_object("limits.json")
+        lanes_rows = lanes_doc.get("lanes") if type(lanes_doc) is dict and type(lanes_doc.get("lanes")) is list else None
+        placement_caps = _cap_map(limits_doc, _PLACEMENT_CAP_KEY, min_val=1)
+        lane_caps = _cap_map(limits_doc, _LANE_CAP_KEY, min_val=0)
+        limit_host_planes = _limit_host_planes(limits_doc)
+
+        merged_cloud_seats: Dict[str, List[Dict[str, Any]]] = {}
+        if isinstance(cloud_seats, Mapping):
+            for pl, rows in cloud_seats.items():
+                if pl not in _CANONICAL_PLANES or not isinstance(rows, Sequence):
+                    continue
+                for seat in rows:
+                    if not isinstance(seat, Mapping):
+                        continue
+                    age = seat.get("age_s")
+                    merged_cloud_seats.setdefault(pl, []).append({
+                        "node": sanitize_text(seat.get("node"), 96),
+                        "placement": pl,
+                        "kind": sanitize_text(seat.get("kind"), 16) or "heavy",
+                        "age_s": age if type(age) is int else None,
+                    })
+        if hosts is not None:
+            for pl, rows in self._reservation_inflight_seats(
+                now=eff_now, scanned_dirs=set(scanned_dirs or ()),
+            ).items():
+                merged_cloud_seats.setdefault(pl, []).extend(rows)
+
         planes = []
         for plane in ops_config.CANONICAL_PLANE_IDS:
+            live_lane_rows = (
+                [
+                    lane for lane in lanes_rows
+                    if type(lane) is dict and lane.get("placement") == plane
+                    and lane.get("status") == "live" and lane.get("paused") is not True
+                ]
+                if lanes_rows is not None
+                else []
+            )
+            live_lanes = len(live_lane_rows)
+
             mine = [host for host in (hosts or {}).values()
                     if type(host) is dict and type(host.get("placements")) is list and plane in host["placements"]]
-            seats = []
-            for host in mine:
-                for seat in host.get("engine_seats") or []:
-                    if type(seat) is dict and seat.get("placement") == plane:
-                        age = seat.get("age_s")
-                        seats.append({
-                            "node": sanitize_text(seat.get("node"), 96), "placement": plane,
-                            "kind": sanitize_text(seat.get("kind"), 16),
-                            "age_s": age if type(age) is int else None,
-                        })
-
-            def total(key: str) -> int:
-                return sum(host[key] for host in mine if type(host.get(key)) is int)
-
-            full = any(host.get("full") is True for host in mine)
-            heavy_full = any(host.get("heavy_full") is True for host in mine)
             if hosts is None:
-                status = "unknown"
-            elif not mine:
-                status = "unmapped"
-            else:
+                planes.append({
+                    "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": [plane],
+                    "inflight": 0, "cap": 0, "heavy_inflight": 0, "heavy_cap": 0,
+                    "full": False, "heavy_full": False, "status": "unknown", "seats": [],
+                    "mode": "host" if plane in limit_host_planes else "cloud",
+                    "live_lanes": live_lanes, "uncapped": False,
+                })
+                continue
+
+            if mine:
+                seats = []
+                for host in mine:
+                    for seat in host.get("engine_seats") or []:
+                        if type(seat) is dict and seat.get("placement") == plane:
+                            age = seat.get("age_s")
+                            seats.append({
+                                "node": sanitize_text(seat.get("node"), 96), "placement": plane,
+                                "kind": sanitize_text(seat.get("kind"), 16),
+                                "age_s": age if type(age) is int else None,
+                            })
+
+                def total(key: str) -> int:
+                    return sum(host[key] for host in mine if type(host.get(key)) is int)
+
+                full = any(host.get("full") is True for host in mine)
+                heavy_full = any(host.get("heavy_full") is True for host in mine)
                 status = "full" if full else "busy" if seats else "idle"
-            placements = [p for p in ops_config.CANONICAL_PLANE_IDS
-                          if any(p in host["placements"] for host in mine)] or [plane]
+                placements = [p for p in ops_config.CANONICAL_PLANE_IDS
+                              if any(p in host["placements"] for host in mine)] or [plane]
+                planes.append({
+                    "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": placements,
+                    "inflight": len(seats), "cap": total("max_total"),
+                    "heavy_inflight": sum(1 for seat in seats if seat["kind"] == "heavy"), "heavy_cap": total("max_heavy"),
+                    "full": full, "heavy_full": heavy_full, "status": status, "seats": seats,
+                    "mode": "host", "live_lanes": live_lanes, "uncapped": False,
+                })
+                continue
+
+            seats = list(merged_cloud_seats.get(plane, ()))
+            inflight = len(seats)
+            heavy_inflight = sum(1 for seat in seats if seat["kind"] == "heavy")
+            if lanes_rows is None:
+                cap: Optional[int] = 0
+                uncapped = False
+                full = False
+                status = "unmapped"
+            elif live_lanes == 0:
+                cap = 0
+                uncapped = False
+                full = False
+                status = "disabled"
+            else:
+                placement_cap = placement_caps.get(plane)
+                live_lane_ids = [lane["id"] for lane in live_lane_rows if type(lane.get("id")) is str and lane["id"]]
+                if len(live_lane_ids) == live_lanes and all(lid in lane_caps for lid in live_lane_ids):
+                    lane_cap_sum: Optional[int] = sum(lane_caps[lid] for lid in live_lane_ids)
+                else:
+                    lane_cap_sum = None
+                if placement_cap is not None and lane_cap_sum is not None:
+                    cap = min(placement_cap, lane_cap_sum)
+                    uncapped = False
+                elif placement_cap is not None:
+                    cap = placement_cap
+                    uncapped = False
+                elif lane_cap_sum is not None:
+                    cap = lane_cap_sum
+                    uncapped = False
+                else:
+                    cap = None
+                    uncapped = True
+                full = (not uncapped) and (cap is not None) and (inflight >= cap)
+                status = "full" if full else ("busy" if inflight > 0 else "idle")
             planes.append({
-                "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": placements,
-                "inflight": len(seats), "cap": total("max_total"),
-                "heavy_inflight": sum(1 for seat in seats if seat["kind"] == "heavy"), "heavy_cap": total("max_heavy"),
-                "full": full, "heavy_full": heavy_full, "status": status, "seats": seats,
+                "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": [plane],
+                "inflight": inflight, "cap": cap,
+                "heavy_inflight": heavy_inflight, "heavy_cap": 0,
+                "full": full, "heavy_full": False, "status": status, "seats": seats,
+                "mode": "cloud", "live_lanes": live_lanes, "uncapped": uncapped,
             })
         return planes
 
@@ -582,7 +854,7 @@ class Collector:
         bots += [(row["bot"], row["environment"]) for row in self.cfg["remote_bots"]]
         pool = ThreadPoolExecutor(max_workers=2 + len(bots), thread_name_prefix="live-board")
         try:
-            jobs = {"workro": pool.submit(self._runs, now, deadline), "occupancy": pool.submit(self._occupancy, deadline)}
+            jobs = {"workro": pool.submit(self._collect_runs, now, deadline), "occupancy": pool.submit(self._occupancy, deadline)}
             for bot, environment in bots:
                 jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
             results: Dict[str, Any] = {}
@@ -599,8 +871,8 @@ class Collector:
         finally:
             pool.shutdown(wait=False)
 
-        active, recent, total_24h = results.get("workro", ([], [], 0))
-        planes = self._planes(results.get("occupancy"))
+        active, recent, total_24h, entry_seats, scanned_dirs = results.get("workro", ([], [], 0, {}, set()))
+        planes = self._planes(results.get("occupancy"), cloud_seats=entry_seats, scanned_dirs=scanned_dirs, now=now)
 
         needs_you: List[Dict[str, Any]] = []
         groups = []
