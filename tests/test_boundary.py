@@ -531,6 +531,7 @@ def load_scannable_files(
     *,
     label: str,
     skip_docs: bool = False,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
 ) -> Tuple[List[Tuple[Path, str]], List[str]]:
     """Read every listed repo file; fail on any unreadable/missing file or zero files actually read."""
     violations: List[str] = []
@@ -540,15 +541,31 @@ def load_scannable_files(
     for rel in rel_files:
         if skip_docs and rel.parts and rel.parts[0] == "docs":
             continue
+        if file_cache is not None and rel in file_cache:
+            cached_text, err = file_cache[rel]
+            if err is not None:
+                violations.append(err)
+                continue
+            files_read += 1
+            if cached_text is not None:
+                loaded.append((rel, cached_text))
+            continue
         data, err = _read_listed_file(repo_root, rel)
         if err is not None:
+            if file_cache is not None:
+                file_cache[rel] = (None, err)
             violations.append(err)
             continue
         assert data is not None
         files_read += 1
         if b"\x00" in data:
+            if file_cache is not None:
+                file_cache[rel] = (None, None)
             continue
-        loaded.append((rel, data.decode("utf-8", errors="replace")))
+        text = data.decode("utf-8", errors="replace")
+        if file_cache is not None:
+            file_cache[rel] = (text, None)
+        loaded.append((rel, text))
 
     violations.extend(require_non_empty_read_count(files_read, label=label))
     return loaded, violations
@@ -621,10 +638,13 @@ def check_local_denylist(
     *,
     config_dir: Optional[Path] = None,
     files: Optional[Sequence[Path]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
 ) -> List[str]:
     """Fail if zero tracked files are actually read, any tracked file is unreadable, denylist.txt is tracked or invalid, or any entry matches."""
     rel_files = list(files) if files is not None else iter_tracked_files(repo_root)
-    loaded, violations = load_scannable_files(repo_root, rel_files, label="local_denylist")
+    loaded, violations = load_scannable_files(
+        repo_root, rel_files, label="local_denylist", file_cache=file_cache
+    )
 
     for rel in rel_files:
         if rel.name == "denylist.txt":
@@ -693,29 +713,43 @@ def check_secret_shapes(
     *,
     files: Optional[Sequence[Path]] = None,
     enabled_rules: Optional[Set[str]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
 ) -> List[str]:
     """Scan repo files for forbidden secret token shapes and key=value credentials."""
     rel_files = list(files) if files is not None else iter_repo_files(repo_root)
-    loaded, violations = load_scannable_files(repo_root, rel_files, label="secret_shapes")
+    loaded, violations = load_scannable_files(
+        repo_root, rel_files, label="secret_shapes", file_cache=file_cache
+    )
+    active_secret_patterns = [
+        (rule_name, pattern)
+        for rule_name, pattern in SECRET_PATTERNS
+        if enabled_rules is None or rule_name in enabled_rules
+    ]
+    check_kv = enabled_rules is None or "secret_kv_credential" in enabled_rules
     for rel, text in loaded:
         is_python = rel.suffix == ".py"
+        file_secret_patterns = [
+            (rule_name, pattern)
+            for rule_name, pattern in active_secret_patterns
+            if pattern.search(text)
+        ]
+        file_check_quoted = check_kv and bool(CRED_KV_QUOTED_RE.search(text))
+        file_check_unquoted = check_kv and (not is_python) and bool(CRED_KV_UNQUOTED_RE.search(text))
+        if not file_secret_patterns and not file_check_quoted and not file_check_unquoted:
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
-            for rule_name, pattern in SECRET_PATTERNS:
-                if enabled_rules is not None and rule_name not in enabled_rules:
-                    continue
+            for rule_name, pattern in file_secret_patterns:
                 if pattern.search(line):
                     violations.append(f"{rel.as_posix()}:{lineno}: matched {rule_name}")
 
-            if (
-                (enabled_rules is None or "secret_kv_credential" in enabled_rules)
-                and not _is_allowed_secret_shape_line(rel, line)
-            ):
-                for m in CRED_KV_QUOTED_RE.finditer(line):
-                    if not _is_placeholder_secret(m.group("val")):
-                        violations.append(
-                            f"{rel.as_posix()}:{lineno}: matched secret_kv_credential ({m.group('key')})"
-                        )
-                if not is_python:
+            if (file_check_quoted or file_check_unquoted) and not _is_allowed_secret_shape_line(rel, line):
+                if file_check_quoted:
+                    for m in CRED_KV_QUOTED_RE.finditer(line):
+                        if not _is_placeholder_secret(m.group("val")):
+                            violations.append(
+                                f"{rel.as_posix()}:{lineno}: matched secret_kv_credential ({m.group('key')})"
+                            )
+                if file_check_unquoted:
                     for m in CRED_KV_UNQUOTED_RE.finditer(line):
                         if not _is_placeholder_secret(m.group("val")):
                             violations.append(
@@ -724,11 +758,20 @@ def check_secret_shapes(
     return violations
 
 
-def check_email_addresses(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+def check_email_addresses(
+    repo_root: Path,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
+) -> List[str]:
     """Scan repo files for email addresses (allowing SCP-style git@host:org/repo remotes)."""
     rel_files = list(files) if files is not None else iter_repo_files(repo_root)
-    loaded, violations = load_scannable_files(repo_root, rel_files, label="email_addresses")
+    loaded, violations = load_scannable_files(
+        repo_root, rel_files, label="email_addresses", file_cache=file_cache
+    )
     for rel, text in loaded:
+        if "@" not in text or not EMAIL_RE.search(text):
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             for m in EMAIL_RE.finditer(line):
                 if SCP_GIT_REMOTE_RE.match(line[m.start() :]):
@@ -739,34 +782,57 @@ def check_email_addresses(repo_root: Path, *, files: Optional[Sequence[Path]] = 
     return violations
 
 
-def check_tailnet_hostnames(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+def check_tailnet_hostnames(
+    repo_root: Path,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
+) -> List[str]:
     """Scan repo files for private tailnet hostnames."""
     rel_files = list(files) if files is not None else iter_repo_files(repo_root)
-    loaded, violations = load_scannable_files(repo_root, rel_files, label="tailnet_hostnames")
+    loaded, violations = load_scannable_files(
+        repo_root, rel_files, label="tailnet_hostnames", file_cache=file_cache
+    )
     for rel, text in loaded:
+        if "." not in text or not TAILNET_RE.search(text):
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if TAILNET_RE.search(line):
                 violations.append(f"{rel.as_posix()}:{lineno}: tailnet hostname detected")
     return violations
 
 
-def check_users_paths(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+def check_users_paths(
+    repo_root: Path,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
+) -> List[str]:
     """Scan repo files outside docs/ for absolute macOS home paths."""
     rel_files = list(files) if files is not None else iter_repo_files(repo_root)
     loaded, violations = load_scannable_files(
-        repo_root, rel_files, label="users_paths", skip_docs=True
+        repo_root, rel_files, label="users_paths", skip_docs=True, file_cache=file_cache
     )
     for rel, text in loaded:
+        if _USERS_PATH_PREFIX not in text:
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if USERS_PATH_RE.search(line):
                 violations.append(f"{rel.as_posix()}:{lineno}: absolute user home path outside docs/")
     return violations
 
 
-def check_forbidden_dirs(repo_root: Path, *, files: Optional[Sequence[Path]] = None) -> List[str]:
+def check_forbidden_dirs(
+    repo_root: Path,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    file_cache: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = None,
+) -> List[str]:
     """Ensure no files exist under forbidden directories (hooks, plugins, preview, .claude*)."""
     rel_files = list(files) if files is not None else iter_repo_files(repo_root)
-    _, violations = load_scannable_files(repo_root, rel_files, label="forbidden_dirs")
+    _, violations = load_scannable_files(
+        repo_root, rel_files, label="forbidden_dirs", file_cache=file_cache
+    )
     for rel in rel_files:
         bad_parts = [part for part in rel.parts[:-1] if part in FORBIDDEN_DIR_NAMES]
         if bad_parts:
@@ -1741,14 +1807,16 @@ class TestRepoBoundaries(unittest.TestCase):
     """Positive checks that must pass on the actual Workro repository."""
 
     def test_repo_boundary_checks_pass(self) -> None:
+        repo_files = iter_repo_files(REPO_ROOT)
+        file_cache: Dict[Path, Tuple[Optional[str], Optional[str]]] = {}
         checks = (
-            ("secrets", check_secret_shapes),
-            ("emails", check_email_addresses),
-            ("tailnet", check_tailnet_hostnames),
-            ("users_paths", check_users_paths),
-            ("forbidden_dirs", check_forbidden_dirs),
+            ("secrets", lambda root: check_secret_shapes(root, files=repo_files, file_cache=file_cache)),
+            ("emails", lambda root: check_email_addresses(root, files=repo_files, file_cache=file_cache)),
+            ("tailnet", lambda root: check_tailnet_hostnames(root, files=repo_files, file_cache=file_cache)),
+            ("users_paths", lambda root: check_users_paths(root, files=repo_files, file_cache=file_cache)),
+            ("forbidden_dirs", lambda root: check_forbidden_dirs(root, files=repo_files, file_cache=file_cache)),
             ("stdlib_only", check_stdlib_only_imports),
-            ("test_discovery", check_test_discovery),
+            ("test_discovery", lambda root: check_test_discovery(root, files=repo_files)),
             ("pyproject", check_pyproject_no_deps),
             ("gitignore", check_gitignore_rules),
             ("ci", check_ci_workflow),
@@ -1761,7 +1829,7 @@ class TestRepoBoundaries(unittest.TestCase):
             self.assertGreater(len(tracked), 0)
             self.assertIn(Path("README.md"), tracked)
             self.assertIn(Path("src/workro/__init__.py"), tracked)
-            self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked))
+            self.assertEqual([], check_local_denylist(REPO_ROOT, files=tracked, file_cache=file_cache))
 
     def test_every_engine_module_is_named_by_other_shipped_code(self) -> None:
         shipped = [path for top in ("bin", "scripts", "skills", "src") for path in (REPO_ROOT / top).rglob("*")
