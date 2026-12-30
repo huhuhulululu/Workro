@@ -290,7 +290,7 @@ class RedVerifyReworkEndToEndTests(_WorkroRunRealEndToEndBase, unittest.TestCase
 
         events = ledger.Ledger(str(self.state_dir)).read_events()
         rev_nodes = [ev["node"] for ev in events if ev.get("type") == "submit" and ev.get("node_type") == "review"]
-        self.assertEqual(rev_nodes, ["r-rev", "r-rev-attempt-2"])
+        self.assertEqual(rev_nodes, ["r-rev-attempt-2"])
         self.assertEqual(sum(ev.get("type") == "reject" and ev.get("reason") == "review_rework" for ev in events), 1)
         accepted = [ev for ev in events if ev.get("type") == "accept" and ev.get("node") == "r-impl"]
         self.assertEqual([ev["sha"] for ev in accepted], [tips[2]])

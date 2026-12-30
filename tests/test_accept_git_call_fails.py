@@ -389,7 +389,11 @@ def failing(real):
         return real(argv, **kwargs)
     return run
 if {remote!r}:
-    exec_local.default_runner = failing(exec_local.default_runner)
+    real_accept = exec_local.accept_remote_writer
+    def accept_with_failing_fetch(*args, **kwargs):
+        kwargs.setdefault("runner", failing(exec_local.default_runner))
+        return real_accept(*args, **kwargs)
+    exec_local.accept_remote_writer = accept_with_failing_fetch
     sys.argv[0] = {script!r}
     runpy.run_path({script!r}, run_name="__main__")
 else:
