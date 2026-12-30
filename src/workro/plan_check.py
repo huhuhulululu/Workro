@@ -524,6 +524,46 @@ def _reject_unordered_overlaps(
             )
 
 
+def _reject_unmergeable_dependency_bases(
+    specs_by_id: Mapping[str, Mapping[str, Any]],
+    waves: Sequence[Sequence[str]],
+) -> None:
+    """Reject nodes whose file/interface parents lack a single covering ancestor tip."""
+    fi_ancestors: Dict[str, Set[str]] = {}
+    for wave in waves:
+        for node in wave:
+            spec = specs_by_id[node]
+            fi_parents = sorted({
+                edge["id"].strip()
+                for key in _DEP_KEYS
+                for edge in spec.get(key, ())
+                if isinstance(edge, Mapping)
+                and isinstance(edge.get("evidence"), Mapping)
+                and edge["evidence"].get("kind") in ("file", "interface")
+            })
+            if len(fi_parents) > 1:
+                covering = next(
+                    (
+                        parent
+                        for parent in fi_parents
+                        if all(dep == parent or dep in fi_ancestors[parent] for dep in fi_parents)
+                    ),
+                    None,
+                )
+                if covering is None:
+                    joined = ", ".join(repr(parent) for parent in fi_parents)
+                    raise GraphError(
+                        f"batch conflict: unmergeable_dependency_base on node {node!r}: "
+                        f"file/interface predecessors {joined} lack a single common covering parent; "
+                        f"serialize their file/interface chain or use resource edges for non-code ordering",
+                        code="unmergeable_dependency_base",
+                    )
+            inherited = set(fi_parents)
+            for parent in fi_parents:
+                inherited.update(fi_ancestors[parent])
+            fi_ancestors[node] = inherited
+
+
 def overlap_paths(allowed: Sequence[str], resources: Iterable[Tuple[str, str]]) -> List[str]:
     """Return the paths that count for a task's overlap: listed files, then generated artifacts."""
     return [*allowed, *sorted(name for kind, name in resources if kind == "generated_artifact")]
@@ -537,6 +577,7 @@ def prepare_dependency_batch(
     *,
     checkout: Optional[str | Path | Callable[[], str | Path]] = None,
     data_level: str = "normal",
+    reject_unmergeable_bases: bool = False,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
@@ -651,6 +692,8 @@ def prepare_dependency_batch(
                     missing_tests.setdefault(node, []).append(test)
 
     _reject_unordered_overlaps(deps, waves, files, resources)
+    if reject_unmergeable_bases:
+        _reject_unmergeable_dependency_bases({node: entry[2] for node, entry in entries.items()}, waves)
     if missing_tests:
         companions = [
             f"  companion-test {node}: {', '.join(tests)}"
@@ -2072,7 +2115,7 @@ def emit_task_specs(
         prompts_by_id[task_id] = raw_prompt
 
         allowed_files = _validate_str_list(task["allowed_files"], task_id, "allowed_files", allow_empty=False)
-        allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, None)
+        allowed_by_id[task_id] = _allowed_batch_paths(allowed_files, task_id, resolved_checkout)
         raw_verify = task.get("verify")
         is_auto_sentinel = type(raw_verify) is str and raw_verify == "auto"
         is_empty_verify = isinstance(raw_verify, (list, tuple)) and len(raw_verify) == 0

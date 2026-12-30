@@ -416,7 +416,23 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         raise refusal from exc
                     start_unknown_exc = None
                     try:
-                        _save_state(work_dir, state)
+                        try:
+                            _save_state(work_dir, state)
+                        except BaseException:
+                            if use_codex_lock:
+                                exec_local._finalize_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    status="rejected",
+                                    submitted=False,
+                                    dispatch_id=None,
+                                    receipt_fields=None,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                            raise
                         started = True
                         result = refused = None
                         try:

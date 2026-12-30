@@ -676,8 +676,11 @@ def _execute_local_locked(
         if dispatch.node_type not in NON_REPO_NODE_TYPES:
             assert target_repo_path is not None
 
+            worker_start_entered = False
+
             def _capture_worker_start(argv, **kwargs):
-                nonlocal receipt_fields
+                nonlocal receipt_fields, worker_start_entered
+                worker_start_entered = True
                 try:
                     reply = _invoke_runner(launch_runner, argv, **kwargs)
                 except subprocess.TimeoutExpired as exc:
@@ -722,7 +725,23 @@ def _execute_local_locked(
                 if prep_err is not None:
                     return _fail_before_submit(prep_err, exit_code=prep_rc)
 
-                worker_res = _launch_worker()
+                try:
+                    worker_res = _launch_worker()
+                except BaseException:
+                    if not worker_start_entered:
+                        _finalize_orca_oauth_codex_launch(
+                            eff_config_dir,
+                            runner=active_runner,
+                            orca_cmd=cfg.orca_cmd,
+                            status="rejected",
+                            submitted=False,
+                            dispatch_id=None,
+                            receipt_fields=None,
+                            account_handle=dispatch.account_handle,
+                            recorded_at=ts,
+                            timeout_s=eff_timeout_s,
+                        )
+                    raise
                 _finalize_orca_oauth_codex_launch(
                     eff_config_dir,
                     runner=active_runner,

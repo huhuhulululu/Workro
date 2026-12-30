@@ -258,23 +258,34 @@ def _high_risk_paths(repo: str) -> List[str]:
     return paths
 
 
-def _raise_risk(task: Dict[str, Any], listed: Sequence[str], notices: List[str]) -> None:
+def _raise_risk(
+    task: Dict[str, Any],
+    listed: Sequence[str],
+    notices: List[str],
+    *,
+    checkout: Optional[Path] = None,
+) -> None:
     """Check the whole list first. An invalid path can conflict with every listed path."""
     if not listed or task.get("risk") not in ("small", "normal"):
         return
     try:
         allowed = plan_check._validate_str_list(task.get("allowed_files"), task["id"], "allowed_files", allow_empty=False)
-        plan_check._allowed_batch_paths(allowed, task["id"], None)
+        canonical_allowed = plan_check._allowed_batch_paths(allowed, task["id"], checkout)
     except ValueError:
         return  # plan_check reports the malformed task.
-    hit = next((path for path in listed if any(plan_check.paths_conflict(own, path) for own in allowed)), None)
+    hit = next((path for path in listed if any(plan_check.paths_conflict(own, path) for own in canonical_allowed)), None)
     if hit is not None:
         task["risk"] = "high"
         notices.append(f"task {task['id']!r} may touch high-risk path {hit!r}: it gets the reviews of tier high\n")
 
 
 def _apply_repo_policy(
-    plan: Dict[str, Any], repo: str, *, data_level: Optional[str] = None, announce: bool = True,
+    plan: Dict[str, Any],
+    repo: str,
+    *,
+    data_level: Optional[str] = None,
+    announce: bool = True,
+    checkout: Optional[os.PathLike[str] | str] = None,
 ) -> List[str]:
     """Resolve task fields from repository policy and optionally defer notices until publication."""
     if data_level is None:
@@ -285,6 +296,7 @@ def _apply_repo_policy(
 
     _, required_placement = route.parse_run_placement_constraint(placement)
     high_risk_paths = _high_risk_paths(repo)
+    resolved_checkout = plan_check._resolve_checkout_dir(checkout)
     notices: List[str] = []
     for task in plan["tasks"]:
         if not isinstance(task, dict) or not isinstance(task.get("id"), str):
@@ -309,7 +321,7 @@ def _apply_repo_policy(
         task["data_level"] = data_level
         if placement is not None:
             task["placement_constraint"] = placement
-        _raise_risk(task, high_risk_paths, notices)
+        _raise_risk(task, high_risk_paths, notices, checkout=resolved_checkout)
     if announce:
         sys.stderr.writelines(notices)
     return notices
@@ -410,7 +422,9 @@ def _check_candidate(
     policy_exc = None
     if len(tasks) == len(plan["tasks"]):  # A non-object already failed the estimate check. Skip policy.
         try:
-            notices = _apply_repo_policy(candidate, repo_id, data_level=data_level, announce=False)
+            notices = _apply_repo_policy(
+                candidate, repo_id, data_level=data_level, announce=False, checkout=repo_path,
+            )
         except SplitRefused as exc:
             if est_exc is None or exc.kind not in ("data_level_policy_mismatch", "placement_constraint_policy_mismatch"):
                 raise
