@@ -395,6 +395,15 @@ class DependencyBatchTests(unittest.TestCase):
         self.validate_wave.assert_not_called()
 
         child = _spec("fast-child", ["src/shared.py"], depends_on=["fast-root", "slow-root"])
+        with self.assertRaises(GraphError) as error:
+            self.prepare(slow, fast, child)
+        self.assertEqual(error.exception.code, "unmergeable_dependency_base")
+        self.validate_wave.assert_not_called()
+
+        fast["shared_resources"] = ["deploy:fixture"]
+        child = _spec("fast-child", ["src/shared.py"], depends_on=["slow-root"])
+        child["shared_resources"] = ["deploy:fixture"]
+        child["depends_on"].append(_edge("fast-root", "resource", "deploy:fixture"))
         self.assertIsNotNone(self.prepare(slow, fast, child))
 
     def assert_rejected(self, reason: str, *specs: dict) -> None:

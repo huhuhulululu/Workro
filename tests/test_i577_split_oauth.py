@@ -452,7 +452,6 @@ class TestDiamondBaseCheck(unittest.TestCase):
                         "example/fixture",
                         self.validate_wave,
                         route.parse_run_placement_constraint,
-                        reject_unmergeable_bases=True,
                     )
                 self.assertEqual(ctx.exception.code, "unmergeable_dependency_base")
                 self.assertIn("'d'", str(ctx.exception))
@@ -480,7 +479,6 @@ class TestDiamondBaseCheck(unittest.TestCase):
                 "example/fixture",
                 self.validate_wave,
                 route.parse_run_placement_constraint,
-                reject_unmergeable_bases=True,
             )
         self.assertEqual(ctx_res.exception.code, "unmergeable_dependency_base")
         self.validate_wave.assert_not_called()
@@ -508,7 +506,6 @@ class TestDiamondBaseCheck(unittest.TestCase):
             "example/fixture",
             self.validate_wave,
             route.parse_run_placement_constraint,
-            reject_unmergeable_bases=True,
         )
         self.assertIsNotNone(dag_lin)
 
@@ -527,7 +524,6 @@ class TestDiamondBaseCheck(unittest.TestCase):
             "example/fixture",
             self.validate_wave,
             route.parse_run_placement_constraint,
-            reject_unmergeable_bases=True,
         )
         self.assertIsNotNone(dag_mix)
 

@@ -415,27 +415,14 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         _save_state(work_dir, state)
                         raise refusal from exc
                     start_unknown_exc = None
+                    runner_invoked = False
+                    guard_finalized = False
                     try:
-                        try:
-                            _save_state(work_dir, state)
-                        except BaseException:
-                            if use_codex_lock:
-                                exec_local._finalize_orca_oauth_codex_launch(
-                                    cfg_dir,
-                                    runner=runner,
-                                    orca_cmd=cfg.orca_cmd,
-                                    status="rejected",
-                                    submitted=False,
-                                    dispatch_id=None,
-                                    receipt_fields=None,
-                                    account_handle=guard_account_handle,
-                                    recorded_at=guard_recorded_at,
-                                    timeout_s=worker_timeout_s,
-                                )
-                            raise
+                        _save_state(work_dir, state)
                         started = True
                         result = refused = None
                         try:
+                            runner_invoked = True
                             result = exec_local._invoke_runner(start, argv, cwd=None, env=env, timeout=worker_timeout_s)
                             output = result.stdout
                         except subprocess.TimeoutExpired as exc:
@@ -489,10 +476,26 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                     recorded_at=guard_recorded_at,
                                     timeout_s=worker_timeout_s,
                                 )
+                            guard_finalized = True
                     finally:
-                        if lock_cm is not None:
-                            lock_cm.__exit__(None, None, None)
-                            lock_cm = None
+                        try:
+                            if use_codex_lock and not guard_finalized and not runner_invoked:
+                                exec_local._finalize_orca_oauth_codex_launch(
+                                    cfg_dir,
+                                    runner=runner,
+                                    orca_cmd=cfg.orca_cmd,
+                                    status="rejected",
+                                    submitted=False,
+                                    dispatch_id=None,
+                                    receipt_fields=None,
+                                    account_handle=guard_account_handle,
+                                    recorded_at=guard_recorded_at,
+                                    timeout_s=worker_timeout_s,
+                                )
+                        finally:
+                            if lock_cm is not None:
+                                lock_cm.__exit__(None, None, None)
+                                lock_cm = None
                     if start_unknown_exc is not None:
                         raise SplitRefused("split_start_unknown", f"split worker start failed. Inspect {work_dir}") from start_unknown_exc
                     if refused:

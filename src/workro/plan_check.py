@@ -524,6 +524,17 @@ def _reject_unordered_overlaps(
             )
 
 
+def _file_interface_parents(spec: Mapping[str, Any]) -> Set[str]:
+    return {
+        edge["id"].strip()
+        for key in _DEP_KEYS
+        for edge in spec.get(key, ())
+        if isinstance(edge, Mapping)
+        and isinstance(edge.get("evidence"), Mapping)
+        and edge["evidence"].get("kind") in ("file", "interface")
+    }
+
+
 def _reject_unmergeable_dependency_bases(
     specs_by_id: Mapping[str, Mapping[str, Any]],
     waves: Sequence[Sequence[str]],
@@ -532,15 +543,7 @@ def _reject_unmergeable_dependency_bases(
     fi_ancestors: Dict[str, Set[str]] = {}
     for wave in waves:
         for node in wave:
-            spec = specs_by_id[node]
-            fi_parents = sorted({
-                edge["id"].strip()
-                for key in _DEP_KEYS
-                for edge in spec.get(key, ())
-                if isinstance(edge, Mapping)
-                and isinstance(edge.get("evidence"), Mapping)
-                and edge["evidence"].get("kind") in ("file", "interface")
-            })
+            fi_parents = sorted(_file_interface_parents(specs_by_id[node]))
             if len(fi_parents) > 1:
                 covering = next(
                     (
@@ -577,7 +580,7 @@ def prepare_dependency_batch(
     *,
     checkout: Optional[str | Path | Callable[[], str | Path]] = None,
     data_level: str = "normal",
-    reject_unmergeable_bases: bool = False,
+    reject_unmergeable_bases: bool = True,
 ) -> Optional[Tuple[Dict[str, Tuple[int, str, Mapping[str, Any]]], Dict[str, Tuple[str, ...]]]]:
     """Return ``(entries, deps)`` when a spec declares dependencies, else None.
 
@@ -727,10 +730,7 @@ def drive_dependency_batch(pool: Any, worker: Any, entries: Mapping[str, Any], d
             upstream = next((failed[dep] for dep in deps[node] if dep in failed), None)
             if upstream is None:
                 spec = entries[node][2]
-                parents = {
-                    edge["id"].strip() for key in _DEP_KEYS for edge in spec.get(key, ())
-                    if edge["evidence"]["kind"] in ("file", "interface")
-                }
+                parents = _file_interface_parents(spec)
                 # One base commit must contain every producer revision. A parent
                 # can cover another via its own inherited base or the same tip.
                 base_parent = next((parent for parent in sorted(parents)

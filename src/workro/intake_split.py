@@ -263,14 +263,15 @@ def _raise_risk(
     listed: Sequence[str],
     notices: List[str],
     *,
-    checkout: Optional[Path] = None,
+    checkout: Optional[os.PathLike[str] | str] = None,
 ) -> None:
     """Check the whole list first. An invalid path can conflict with every listed path."""
     if not listed or task.get("risk") not in ("small", "normal"):
         return
     try:
+        resolved_checkout = plan_check._resolve_checkout_dir(checkout)
         allowed = plan_check._validate_str_list(task.get("allowed_files"), task["id"], "allowed_files", allow_empty=False)
-        canonical_allowed = plan_check._allowed_batch_paths(allowed, task["id"], checkout)
+        canonical_allowed = plan_check._allowed_batch_paths(allowed, task["id"], resolved_checkout)
     except ValueError:
         return  # plan_check reports the malformed task.
     hit = next((path for path in listed if any(plan_check.paths_conflict(own, path) for own in canonical_allowed)), None)
@@ -296,7 +297,6 @@ def _apply_repo_policy(
 
     _, required_placement = route.parse_run_placement_constraint(placement)
     high_risk_paths = _high_risk_paths(repo)
-    resolved_checkout = plan_check._resolve_checkout_dir(checkout)
     notices: List[str] = []
     for task in plan["tasks"]:
         if not isinstance(task, dict) or not isinstance(task.get("id"), str):
@@ -321,7 +321,7 @@ def _apply_repo_policy(
         task["data_level"] = data_level
         if placement is not None:
             task["placement_constraint"] = placement
-        _raise_risk(task, high_risk_paths, notices, checkout=resolved_checkout)
+        _raise_risk(task, high_risk_paths, notices, checkout=checkout)
     if announce:
         sys.stderr.writelines(notices)
     return notices
