@@ -290,6 +290,199 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         for plane in unknown_by_id.values():
             self.assertEqual(plane["status"], "unknown")
 
+    def test_large_ledger_over_512kib_retains_early_open_submission(self) -> None:
+        # Build an active run ledger > 512 KiB with an open submission before the tail boundary.
+        padding_line = json.dumps({
+            "type": "heartbeat",
+            "node": "n-pad",
+            "detail": "x" * 900,
+            "timestamp": _FROZEN_NOW - 50,
+        })
+        pad_count = 720  # ~700 KiB > LEDGER_TAIL_BYTES (524288)
+        early_events = [
+            {"type": "route", "node": "n-early-native", "placement": "agy_native_cloud", "lane": "agy-native",
+             "fence": 1, "timestamp": _FROZEN_NOW - 400},
+            {"type": "submit", "node": "n-early-native", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "agy_native_cloud", "node_type": "implement", "sample_ref": "ctx-early-1",
+             "timestamp": _FROZEN_NOW - 300},
+        ]
+        self.add_run("run-large-ledger", events=early_events)
+        ledger_path = self.cfg_dir / "state" / "entry" / "run-large-ledger" / "engine" / "ledger.jsonl"
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            for _ in range(pad_count):
+                fh.write(padding_line + "\n")
+        self.assertGreater(ledger_path.stat().st_size, lbs.LEDGER_TAIL_BYTES)
+        # Confirm the display tail alone misses the early submit, while normal snapshot retains it.
+        tail_events = lbs._read_ledger_events(ledger_path)
+        self.assertEqual(lbs._extract_inflight_seats(tail_events, now=_FROZEN_NOW), {})
+
+        by_id = self._planes_by_id()
+        native = by_id["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["status"], native["full"]), (1, 4, "busy", False))
+        self.assertEqual(
+            native["seats"],
+            [{"node": "n-early-native", "placement": "agy_native_cloud", "kind": "heavy", "age_s": 300}],
+        )
+
+        # Standalone > 512 KiB ledger in host-reservations.json also replays completely and tolerates a torn tail.
+        standalone = self.root / "standalone-large"
+        standalone.mkdir()
+        standalone_ledger = standalone / "ledger.jsonl"
+        with standalone_ledger.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "submit", "node": "n-early-claude", "attempt": 1, "fence": 1, "status": "submitted",
+                "placement": "claude_cloud", "node_type": "review", "sample_ref": "ctx-early-c",
+                "timestamp": _FROZEN_NOW - 240,
+            }) + "\n")
+            for _ in range(pad_count):
+                fh.write(padding_line + "\n")
+            fh.write('{"type": "heartbeat", "partial": ')  # torn append fragment without newline
+        self.assertGreater(standalone_ledger.stat().st_size, lbs.LEDGER_TAIL_BYTES)
+        _write_private(
+            self.cfg_dir / "host-reservations.json",
+            {"state_dirs": [str(standalone)], "entries": {}},
+        )
+        by_id = self._planes_by_id()
+        claude = by_id["claude_cloud"]
+        self.assertEqual((claude["inflight"], claude["status"]), (1, "busy"))
+        self.assertEqual(
+            claude["seats"],
+            [{"node": "n-early-claude", "placement": "claude_cloud", "kind": "light", "age_s": 240}],
+        )
+
+        # Appending a matching receipt to the > 512 KiB entry ledger invalidates the stat cache and settles the seat.
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "receipt", "node": "n-early-native", "attempt": 1, "fence": 1,
+                "placement": "agy_native_cloud", "sample_ref": "ctx-early-1",
+                "status": "completed", "exit_code": 0, "timestamp": _FROZEN_NOW - 5,
+            }) + "\n")
+        by_id = self._planes_by_id()
+        native = by_id["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["status"], native["seats"]), (0, "idle", []))
+
+    def test_shared_plane_caps_bound_capacity_and_shared_bucket_full_status(self) -> None:
+        # Checked-in style limits.json: plane_caps.value.cloud == 3 and vm == 3, no placement/lane overrides.
+        _write_private(
+            self.cfg_dir / "limits.json",
+            {
+                "hosts": {
+                    "host-local": {"placements": ["local"], "max_total": 3, "max_heavy": 1},
+                    "host-remote": {"placements": ["remote-a", "agy_cloud"], "max_total": 2, "max_heavy": 1},
+                },
+                "plane_caps": {
+                    "value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+                    "source": "fixture",
+                },
+            },
+        )
+        by_id = self._planes_by_id()
+        for cloud_plane in ("claude_cloud", "cursor_cloud", "agy_native_cloud"):
+            row = by_id[cloud_plane]
+            self.assertEqual(
+                (row["cap"], row["uncapped"], row["full"], row["status"]),
+                (3, False, False, "idle"),
+                cloud_plane,
+            )
+        self.assertEqual(
+            (by_id["vm_free"]["cap"], by_id["vm_free"]["uncapped"], by_id["vm_free"]["status"]),
+            (3, False, "idle"),
+        )
+
+        # 3 inflight cloud dispatches spread across cloud placements hit the shared cloud bucket cap (3/3 -> full).
+        self.add_run(
+            "run-cloud-shared",
+            events=[
+                {"type": "submit", "node": "n-c1", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "claude_cloud", "sample_ref": "ctx-sc1", "timestamp": _FROZEN_NOW - 60},
+                {"type": "submit", "node": "n-c2", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "cursor_cloud", "sample_ref": "ctx-sc2", "timestamp": _FROZEN_NOW - 50},
+                {"type": "submit", "node": "n-c3", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "agy_native_cloud", "sample_ref": "ctx-sc3", "timestamp": _FROZEN_NOW - 40},
+            ],
+        )
+        by_id = self._planes_by_id()
+        for cloud_plane in ("claude_cloud", "cursor_cloud", "agy_native_cloud"):
+            row = by_id[cloud_plane]
+            self.assertEqual(
+                (row["inflight"], row["cap"], row["uncapped"], row["full"], row["status"]),
+                (1, 3, False, True, "full"),
+                cloud_plane,
+            )
+        # VM bucket is unaffected by cloud bucket saturation.
+        self.assertEqual((by_id["vm_free"]["full"], by_id["vm_free"]["status"]), (False, "idle"))
+
+        # Combining plane_caps with lane cap takes min(bucket_cap, lane_cap).
+        _write_private(
+            self.cfg_dir / "limits.json",
+            {
+                "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}, "source": "fixture"},
+                "max_inflight_dispatches_by_lane": {"value": {"agy-native": 4, "claude-cloud": 2}, "source": "fixture"},
+            },
+        )
+        by_id = self._planes_by_id()
+        self.assertEqual((by_id["agy_native_cloud"]["cap"], by_id["agy_native_cloud"]["uncapped"]), (3, False))
+        self.assertEqual((by_id["claude_cloud"]["cap"], by_id["claude_cloud"]["uncapped"]), (2, False))
+
+        # Omitting cloud from plane_caps.value (pure-cloud uncapped) leaves cap=None, uncapped=True when unoverridden.
+        _write_private(
+            self.cfg_dir / "limits.json",
+            {
+                "plane_caps": {"value": {"remote": 2, "vm": 2, "local": 3}, "source": "fixture"},
+            },
+        )
+        by_id = self._planes_by_id()
+        for cloud_plane in ("claude_cloud", "cursor_cloud", "agy_native_cloud"):
+            row = by_id[cloud_plane]
+            self.assertEqual((row["cap"], row["uncapped"], row["full"], row["status"]), (None, True, False, "busy"))
+
+    def test_timed_paused_until_excludes_future_or_invalid_and_allows_expired_lanes(self) -> None:
+        lanes = copy.deepcopy(_m424_lanes())
+        future_ts = lbs._iso(_FROZEN_NOW + 3600)
+        past_ts = lbs._iso(_FROZEN_NOW - 60)
+        for row in lanes["lanes"]:
+            if row["id"] == "claude-cloud":
+                row["paused_until"] = future_ts
+            elif row["id"] == "cursor-cloud":
+                row["paused_until"] = past_ts
+            elif row["id"] == "deepseek-vm":
+                row["paused_until"] = "not-a-timestamp"
+        # Add a second live lane on agy_native_cloud with a future paused_until and its own lane cap;
+        # it must be excluded from both live_lanes and derived lane capacity.
+        lanes["lanes"].append({
+            "id": "agy-native-paused", "agent": "agy", "placement": "agy_native_cloud",
+            "status": "live", "paused_until": future_ts,
+        })
+        _write_private(self.cfg_dir / "lanes.json", lanes)
+        limits = copy.deepcopy(_m424_limits())
+        limits["max_inflight_dispatches_by_lane"]["value"]["agy-native-paused"] = 2
+        _write_private(self.cfg_dir / "limits.json", limits)
+
+        by_id = self._planes_by_id()
+        # Future paused_until on sole live lane -> disabled (NOT idle), live_lanes == 0.
+        self.assertEqual(
+            (by_id["claude_cloud"]["live_lanes"], by_id["claude_cloud"]["status"],
+             by_id["claude_cloud"]["cap"], by_id["claude_cloud"]["uncapped"]),
+            (0, "disabled", 0, False),
+        )
+        # Past (expired) paused_until -> active live lane, status == idle.
+        self.assertEqual(
+            (by_id["cursor_cloud"]["live_lanes"], by_id["cursor_cloud"]["status"],
+             by_id["cursor_cloud"]["cap"], by_id["cursor_cloud"]["uncapped"]),
+            (1, "idle", None, True),
+        )
+        # Invalid/unparseable paused_until -> fail-closed matching route._lane_paused -> disabled.
+        self.assertEqual(
+            (by_id["vm_free"]["live_lanes"], by_id["vm_free"]["status"], by_id["vm_free"]["cap"]),
+            (0, "disabled", 0),
+        )
+        # Second paused lane on agy_native_cloud excluded from both count and cap sum (4, not 6).
+        self.assertEqual(
+            (by_id["agy_native_cloud"]["live_lanes"], by_id["agy_native_cloud"]["cap"],
+             by_id["agy_native_cloud"]["status"]),
+            (1, 4, "idle"),
+        )
+
 
 class CloudVmPlanesUiRenderTest(unittest.TestCase):
     """Node DOM-harness test verifying cloud/VM plane card rendering and status labels."""
