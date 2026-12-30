@@ -504,17 +504,37 @@ class PreflightGateStaticChecksTests(unittest.TestCase):
                 self.assertEqual(rejected, [])
 
     def test_leak_scan_absent_at_base_skips_check8_only_and_deleting_on_tip_cannot_bypass(self) -> None:
-        # Without scripts/leak_scan.py at <wbase>, check 8 is skipped while checks 1-7 still enforce.
+        # Without scripts/leak_scan.py at <wbase>, check 8 runs the built-in stdlib diff fallback
+        # (blocking newly introduced leaks while clean diffs pass) and checks 1-7 still enforce.
         wt, bare, base_sha = self._init_repo_and_remote(with_leak_scan=False)
         email_tip = self._commit_and_push(
             wt, bare, "workro/no-scanner", {"src/app.py": f"val = {mail_address('op', 'example.org')!r}\n"},
         )
+        for remote in (False, True):
+            with self.assertRaises(accept.ReviewRejected) as ctx:
+                preflight_gate.check_writer_revision(
+                    "run1-impl",
+                    repo=REPO_KEY,
+                    base_sha=base_sha,
+                    tip_sha=email_tip,
+                    allowed_files=["src/app.py"],
+                    risk="small",
+                    accept_policy=self._policy(),
+                    remote_writer=remote,
+                    writer_worktree=str(wt),
+                    branch="workro/no-scanner",
+                    push_url=bare.as_uri(),
+                    state_dir=str(self.state_dir),
+                )
+            self.assertIn("leak_detected", str(ctx.exception))
+        _run_git(wt, self.env, "checkout", "-q", "main")
+        clean_tip = self._commit_and_push(wt, bare, "workro/no-scanner-clean", {"src/app.py": "def value():\n    return 2\n"})
         self._run_both_modes(
             wt,
             bare,
-            "workro/no-scanner",
+            "workro/no-scanner-clean",
             base_sha=base_sha,
-            tip_sha=email_tip,
+            tip_sha=clean_tip,
             allowed_files=["src/app.py"],
             risk="small",
             accept_policy=self._policy(),

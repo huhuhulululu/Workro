@@ -66,6 +66,30 @@ _SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset(
     }
 )
 
+_SK_PREFIX = "sk" + "-"
+_GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
+_GHPAT_PREFIX = "github_" + "pat_"
+_AKIA_PREFIX = "AK" + "IA"
+_SLACK_PREFIX = "xox" + "[baprs]-"
+_PEM_BEGIN = "-" * 5 + "BE" + "GIN "
+_PRIVATE_KEY_WORDS = "PRI" + "VATE " + "KE" + "Y"
+_PEM_END = "-" * 5
+_HEX40_QUICK = re.compile(r"[0-9a-fA-F]{40}")
+_HEX_PAT_KEY = (
+    r"(?:(?<![A-Za-z0-9])(?i:"
+    r"api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|"
+    r"token|secret|pat|password|passwd|credentials?|authorization|auth|bearer"
+    r")|(?<=[a-z])(?:ApiKey|AccessKey|SecretKey|AuthKey|PrivateKey|Token|Secret|Pat|Password|Passwd|Credentials?))"
+)
+_HEX_PAT_PREFIX = (
+    r"(?:"
+    + _HEX_PAT_KEY
+    + r"""["']?\s*(?::=|==|[:=])\s*["']?(?:(?i:bearer|token)\s+)?"""
+    + r"|(?<![A-Za-z0-9])(?i:bearer)\s+"
+    + r"|(?<![A-Za-z0-9])--(?i:(?:[a-z0-9_-]{1,24}-)?(?:token|secret|pat|api-key|password))\s+[\"']?"
+    + r")"
+)
+
 _LEAK_PATTERNS: Dict[str, re.Pattern] = {
     "email": re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"
@@ -74,6 +98,19 @@ _LEAK_PATTERNS: Dict[str, re.Pattern] = {
     "private-host": re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"),
     "home-path": re.compile(_HOME_PREFIX_PATTERN),
     "private-ip": _PRIVATE_IPV4,
+    "secret-sk": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{12,}"),
+    "secret-akia": re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    "secret-github": re.compile(
+        r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{16,}"
+        r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{16,}"
+    ),
+    "secret-slack": re.compile(r"(?<![A-Za-z0-9_-])" + _SLACK_PREFIX + r"[A-Za-z0-9-]{10,}"),
+    "secret-private-key": re.compile(
+        _PEM_BEGIN + r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)* ){0,6}" + _PRIVATE_KEY_WORDS + r"(?: [A-Z0-9]+){0,3}" + _PEM_END
+    ),
+    "secret-hex-pat": re.compile(
+        _HEX_PAT_PREFIX + r"(?<![A-Za-z0-9])(?P<secret>[0-9a-fA-F]{40})(?![A-Za-z0-9])"
+    ),
     "slash-token": re.compile(r"[A-Za-z0-9_+/-]+={0,2}"),
     "entropy-token": re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]+={0,2}"),
 }
@@ -83,6 +120,7 @@ _DIFF_WHITESPACE_OFF = (
     "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-cr-at-eol"
 )
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+_DIFF_BINARY_RE = re.compile(r"^Binary files .+ and b/(.+) differ$")
 
 
 def append_writer_self_check(text: str) -> str:
@@ -183,33 +221,94 @@ def _concatenated_tailnet_suffixes(line: str):
                 yield match.group()
 
 
-def _blob_has_leak(name: str, data: bytes, allowed: Mapping[str, Sequence[re.Pattern]]) -> bool:
-    encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
-    file_patterns = [
+def _file_patterns_for(name: str) -> List[Tuple[str, re.Pattern]]:
+    return [
         (kind, pattern)
         for kind, pattern in _LEAK_PATTERNS.items()
         if not (name == _SYNTHETIC_SHAPES_PATH and kind in _SYNTHETIC_SHAPES_EXEMPT_KINDS)
     ]
+
+
+def _line_has_leak(
+    line: str,
+    file_patterns: Sequence[Tuple[str, re.Pattern]],
+    allow_rules: Sequence[re.Pattern],
+) -> bool:
+    for kind, pattern in file_patterns:
+        if kind == "secret-hex-pat" and not _HEX40_QUICK.search(line):
+            continue
+        values = [
+            match.group("secret") if kind == "secret-hex-pat" else match.group()
+            for match in pattern.finditer(line)
+        ]
+        if kind == "tailnet-suffix":
+            values.extend(_concatenated_tailnet_suffixes(line))
+        for value in values:
+            if kind == "private-host" and not value.rstrip(".").lower().endswith(_PRIVATE_HOST_SUFFIXES):
+                continue
+            if kind == "slash-token" and "/" not in value:
+                continue
+            label = "entropy-token" if kind == "slash-token" else kind
+            if label == "entropy-token" and not _high_entropy(value):
+                continue
+            if any(rule.fullmatch(value) for rule in allow_rules):
+                continue
+            return True
+    return False
+
+
+def _blob_has_leak(name: str, data: bytes, allowed: Mapping[str, Sequence[re.Pattern]]) -> bool:
+    encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
+    file_patterns = _file_patterns_for(name)
     allow_rules = allowed.get(name, ())
     for encoding in encodings:
         text = data.decode(encoding, errors="replace")
         for line in text.splitlines():
-            for kind, pattern in file_patterns:
-                values = [match.group() for match in pattern.finditer(line)]
-                if kind == "tailnet-suffix":
-                    values.extend(_concatenated_tailnet_suffixes(line))
-                for value in values:
-                    if kind == "private-host" and not value.rstrip(".").lower().endswith(_PRIVATE_HOST_SUFFIXES):
-                        continue
-                    if kind == "slash-token" and "/" not in value:
-                        continue
-                    label = "entropy-token" if kind == "slash-token" else kind
-                    if label == "entropy-token" and not _high_entropy(value):
-                        continue
-                    if any(rule.fullmatch(value) for rule in allow_rules):
-                        continue
-                    return True
+            if _line_has_leak(line, file_patterns, allow_rules):
+                return True
     return False
+
+
+def _diff_has_leak(
+    diff_text: str,
+    allowed: Mapping[str, Sequence[re.Pattern]],
+) -> Tuple[bool, List[str]]:
+    """Scan added lines of a unified diff for leaks; also return any changed binary paths."""
+    current_path: Optional[str] = None
+    file_patterns: List[Tuple[str, re.Pattern]] = []
+    allow_rules: Sequence[re.Pattern] = ()
+    binary_paths: List[str] = []
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            current_path = None
+            file_patterns = []
+            allow_rules = ()
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            target = line[4:]
+            if target == "/dev/null":
+                current_path = None
+                file_patterns = []
+                allow_rules = ()
+            else:
+                current_path = target[2:] if target.startswith("b/") else target
+                file_patterns = _file_patterns_for(current_path)
+                allow_rules = allowed.get(current_path, ())
+            continue
+        if not in_hunk and line.startswith("Binary files "):
+            match = _DIFF_BINARY_RE.match(line)
+            if match:
+                binary_paths.append(match.group(1))
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if in_hunk and line.startswith("+") and current_path is not None:
+            if _line_has_leak(line[1:], file_patterns, allow_rules):
+                return True, binary_paths
+    return False, binary_paths
 
 
 def _git_safe_argv(git_cmd: str, repo_dir: str, *args: str) -> List[str]:
@@ -497,7 +596,8 @@ def _check_repo_revision(
         except Exception:  # includes RecursionError and MemoryError
             _refuse(impl_id, "syntax_error", on_reject)
 
-    # 8. leak_detected (active only when scripts/leak_scan.py exists at <wbase>)
+    # 8. leak_detected: full-blob scan when scripts/leak_scan.py exists at <wbase>,
+    # else built-in stdlib diff scan on added lines (plus any binary changed blobs).
     res, err = _run_git_text(
         git_cmd,
         repo_dir,
@@ -509,16 +609,16 @@ def _check_repo_revision(
     )
     if err or res is None:
         _refuse(impl_id, "leak_detected", on_reject)
-    if res.returncode != 0:
+    has_repo_scanner = res.returncode == 0
+    if not has_repo_scanner:
         # cat-file cannot distinguish a missing path from a broken object.
         # Only a successful, empty tree lookup proves the scanner is absent.
         tree, err = _run_git_text(
             git_cmd, repo_dir, ("ls-tree", "-z", norm_base, "--", "scripts/leak_scan.py"),
             cwd=cwd, env=env, timeout_s=timeout_s, git_runner=git_runner,
         )
-        if not err and tree is not None and tree.returncode == 0 and not tree.stdout:
-            return
-        _refuse(impl_id, "leak_detected", on_reject)
+        if err or tree is None or tree.returncode != 0 or tree.stdout:
+            _refuse(impl_id, "leak_detected", on_reject)
     try:
         allowed_rules = _load_base_allowlist(
             git_cmd,
@@ -531,7 +631,36 @@ def _check_repo_revision(
         )
     except (OSError, UnicodeError, ValueError):
         _refuse(impl_id, "leak_detected", on_reject)
-    for path in non_deleted:
+    if has_repo_scanner:
+        scan_blobs = non_deleted
+    else:
+        diff_res, diff_err = _run_git_text(
+            git_cmd,
+            repo_dir,
+            (
+                "-c",
+                "core.quotepath=off",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "-U0",
+                norm_base,
+                norm_tip,
+            ),
+            cwd=cwd,
+            env=env,
+            timeout_s=timeout_s,
+            git_runner=git_runner,
+        )
+        if diff_err or diff_res is None or diff_res.returncode != 0:
+            _refuse(impl_id, "leak_detected", on_reject)
+        found_leak, binary_paths = _diff_has_leak(diff_res.stdout, allowed_rules)
+        if found_leak:
+            _refuse(impl_id, "leak_detected", on_reject)
+        non_deleted_set = set(non_deleted)
+        scan_blobs = [p for p in binary_paths if p in non_deleted_set]
+    for path in scan_blobs:
         if path in blob_cache:
             blob = blob_cache[path]
         else:
