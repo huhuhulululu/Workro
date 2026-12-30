@@ -17,7 +17,7 @@ from workro import slots
 from workro.host_reservations import (
     HostReservationError, counts, register_state_dir, registry_path, release, reserve,
 )
-from workro.ledger import Ledger, LedgerError
+from workro.ledger import Ledger
 
 NOW = 1000.0
 BAD_ROWS = (b"{torn\n", b"[1]\n", b'{"type":"not_an_event"}\n', b"\xff\n", b'{"type":"not_an_event"}')
@@ -104,9 +104,9 @@ class AppendTest(unittest.TestCase):
         self.ledger.append(_submit("n1"))
         with _ledger_opens_as(self.ledger, _FullDiskNoCut), self.assertRaisesRegex(OSError, "first error"):
             self.ledger.append(_submit("n2"))
-        # The bytes stay as a fragment, which the next append removes.
-        with self.assertRaises(LedgerError):
-            self.ledger.read_events()
+        # The bytes stay as a fragment on disk (skipped by read_events), which the next append removes.
+        self.assertTrue(self.path.read_bytes().endswith(_line(_submit("n2"))[:_FullDiskNoCut.room]))
+        self.assertEqual([e["node"] for e in self.ledger.read_events()], ["n1"])
         self.ledger.append(_submit("n3"))
         self.assertEqual([e["node"] for e in self.ledger.read_events()], ["n1", "n3"])
 

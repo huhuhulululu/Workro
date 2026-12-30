@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, suppress
 import fcntl
+import io
 import json
 import math
 import os
@@ -718,19 +719,31 @@ class Ledger:
         with self.exclusive_lock():
             if not os.path.exists(self.path):
                 return []
+            with open(self.path, "rb") as fh:
+                data = fh.read()
+            head, sep, tail = data.rpartition(b"\n")
+            skipped_tail = bool(sep and tail.strip() and is_append_fragment(tail))
+            body = head + sep if skipped_tail else data
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise LedgerError(f"corrupt UTF-8 in ledger: {exc}") from exc
             events = []
-            with open(self.path, "r", encoding="utf-8") as fh:
-                for lineno, raw in enumerate(fh, start=1):
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise LedgerError(
-                            f"corrupt JSONL at line {lineno}: {exc}"
-                        ) from exc
-                    if not isinstance(obj, dict):
-                        raise LedgerError(f"non-dict ledger line at {lineno}")
-                    events.append(obj)
+            for lineno, raw in enumerate(io.StringIO(text, newline=None), start=1):
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    raise LedgerError(
+                        f"corrupt JSONL at line {lineno}: {exc}"
+                    ) from exc
+                if not isinstance(obj, dict):
+                    raise LedgerError(f"non-dict ledger line at {lineno}")
+                events.append(obj)
+            if skipped_tail and not events:
+                raise LedgerError(
+                    "corrupt JSONL: incomplete trailing fragment without prior valid events"
+                )
             return events
