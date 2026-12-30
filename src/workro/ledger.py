@@ -622,6 +622,21 @@ def is_append_fragment(tail):
         return True
 
 
+def _clone_json_value(val):
+    if type(val) is dict:
+        return {k: _clone_json_value(v) for k, v in val.items()}
+    if type(val) is list:
+        return [_clone_json_value(v) for v in val]
+    return val
+
+
+def _clone_event(ev):
+    return {
+        k: (v if type(v) not in (dict, list) else _clone_json_value(v))
+        for k, v in ev.items()
+    }
+
+
 class Ledger:
     """Single-writer flock-protected append-only JSONL ledger."""
 
@@ -634,6 +649,12 @@ class Ledger:
         self._lock_depth = 0
         self._lock_file = None
         self.last_lock_wait_s = 0.0
+        self._read_cache_key = None
+        self._read_cache_events = None
+
+    def _invalidate_read_cache(self):
+        self._read_cache_key = None
+        self._read_cache_events = None
 
     @contextmanager
     def exclusive_lock(self):
@@ -690,37 +711,49 @@ class Ledger:
             )
         data = ("\n".join(lines) + "\n").encode("utf-8")
         with self.exclusive_lock():
-            # Unbuffered, so that closing the file cannot write the rest of a failed append again.
-            with open(self.path, "a+b", buffering=0) as out:
-                size = out.seek(0, os.SEEK_END)
-                if size:
-                    out.seek(size - 1)
-                    if out.read(1) != b"\n":
-                        out.seek(0)
-                        tail = out.read().rpartition(b"\n")[2]
-                        if is_append_fragment(tail):
-                            size -= len(tail)
-                            out.truncate(size)
-                        else:
-                            data = b"\n" + data
-                try:
-                    rest = memoryview(data)
-                    while rest:
-                        rest = rest[out.write(rest):]
-                    os.fsync(out.fileno())
-                except BaseException:
-                    with suppress(OSError):
-                        out.truncate(size)
+            self._invalidate_read_cache()
+            try:
+                # Unbuffered, so that closing the file cannot write the rest of a failed append again.
+                with open(self.path, "a+b", buffering=0) as out:
+                    size = out.seek(0, os.SEEK_END)
+                    if size:
+                        out.seek(size - 1)
+                        if out.read(1) != b"\n":
+                            out.seek(0)
+                            tail = out.read().rpartition(b"\n")[2]
+                            if is_append_fragment(tail):
+                                size -= len(tail)
+                                out.truncate(size)
+                            else:
+                                data = b"\n" + data
+                    try:
+                        rest = memoryview(data)
+                        while rest:
+                            rest = rest[out.write(rest):]
                         os.fsync(out.fileno())
-                    raise
+                    except BaseException:
+                        with suppress(OSError):
+                            out.truncate(size)
+                            os.fsync(out.fileno())
+                        raise
+            finally:
+                self._invalidate_read_cache()
 
     def read_events(self):
         """Read all committed ledger events under the single-writer lock."""
         with self.exclusive_lock():
-            if not os.path.exists(self.path):
+            try:
+                st = os.stat(self.path)
+            except FileNotFoundError:
+                self._invalidate_read_cache()
                 return []
+            stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if self._read_cache_events is not None and self._read_cache_key == stat_key:
+                return [_clone_event(ev) for ev in self._read_cache_events]
+            self._invalidate_read_cache()
             with open(self.path, "rb") as fh:
                 data = fh.read()
+                st_after = os.fstat(fh.fileno())
             head, sep, tail = data.rpartition(b"\n")
             skipped_tail = bool(sep and tail.strip() and is_append_fragment(tail))
             body = head + sep if skipped_tail else data
@@ -746,4 +779,11 @@ class Ledger:
                 raise LedgerError(
                     "corrupt JSONL: incomplete trailing fragment without prior valid events"
                 )
+            if (
+                not skipped_tail
+                and (st_after.st_mtime_ns, st_after.st_size, st_after.st_ino) == stat_key
+                and st_after.st_size == len(data)
+            ):
+                self._read_cache_key = stat_key
+                self._read_cache_events = tuple(_clone_event(ev) for ev in events)
             return events
