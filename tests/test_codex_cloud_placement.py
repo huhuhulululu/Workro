@@ -490,6 +490,134 @@ class CodexCloudArgvEnvAndConfigValidationTests(unittest.TestCase):
                 (None, "missing_codex_home"),
             )
 
+    def test_worker_identity_config_parsing_inheritance_defaults_and_rejection(self) -> None:
+        default_email = mail_address("noreply", "users.noreply.github.com")
+        custom_email = mail_address("bot-cc", "example.test")
+        orca_email = mail_address("bot-orca", "example.test")
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            wt = root / "worktree"
+            wt.mkdir()
+            h1 = root / "homes" / "acct-cloud-1"
+            h1.mkdir(parents=True)
+
+            # 1. Defaults to Workro + noreply address when omitted
+            cfg_default = exec_local_config.parse_codex_cloud_lane_config(
+                {"worktree": str(wt), "codex_homes": [str(h1)]},
+            )
+            self.assertEqual(cfg_default.identity_name, "Workro")
+            self.assertEqual(cfg_default.identity_email, default_email)
+
+            # 2. Accepts explicit valid worker_identity
+            cfg_custom = exec_local_config.parse_codex_cloud_lane_config(
+                {
+                    "worktree": str(wt),
+                    "codex_homes": [str(h1)],
+                    "worker_identity": {"name": "Workro CI", "email": custom_email},
+                },
+            )
+            self.assertEqual(cfg_custom.identity_name, "Workro CI")
+            self.assertEqual(cfg_custom.identity_email, custom_email)
+
+            # 3. Inherits fallback_worker_identity (orca.worker_identity) when lane omits worker_identity
+            cfg_inherited = exec_local_config.parse_codex_cloud_lane_config(
+                {"worktree": str(wt), "codex_homes": [str(h1)]},
+                fallback_worker_identity={"name": "Workro Orca", "email": orca_email},
+            )
+            self.assertEqual(cfg_inherited.identity_name, "Workro Orca")
+            self.assertEqual(cfg_inherited.identity_email, orca_email)
+
+            # Explicit lane worker_identity takes precedence over fallback
+            cfg_override = exec_local_config.parse_codex_cloud_lane_config(
+                {
+                    "worktree": str(wt),
+                    "codex_homes": [str(h1)],
+                    "worker_identity": {"name": "Workro CI", "email": custom_email},
+                },
+                fallback_worker_identity={"name": "Workro Orca", "email": orca_email},
+            )
+            self.assertEqual((cfg_override.identity_name, cfg_override.identity_email), ("Workro CI", custom_email))
+
+            # Malformed fallback falls back cleanly to default
+            cfg_bad_fb = exec_local_config.parse_codex_cloud_lane_config(
+                {"worktree": str(wt), "codex_homes": [str(h1)]},
+                fallback_worker_identity={"name": "Bad$(id)", "email": "not-an-email"},
+            )
+            self.assertEqual((cfg_bad_fb.identity_name, cfg_bad_fb.identity_email), ("Workro", default_email))
+
+            # 4. load_codex_cloud_config inherits doc["orca"]["worker_identity"] from local-exec.json
+            local_exec = {
+                "orca": {"worker_identity": {"name": "Workro Orca", "email": orca_email}},
+                "remote_dispatch_by_lane": {
+                    "codex-cloud": {"worktree": str(wt), "codex_homes": [str(h1)]},
+                },
+            }
+            (cfg_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
+            loaded, err = exec_local_config.load_codex_cloud_config(config_dir=cfg_dir)
+            self.assertIsNone(err)
+            self.assertIsNotNone(loaded)
+            self.assertEqual((loaded.identity_name, loaded.identity_email), ("Workro Orca", orca_email))
+
+            # 5. Rejects malformed, injection, control-char, angle-bracket, bad-email, and secret worker_identity
+            secret_tok = "sk" + "-" + "0123456789abcdef0123"
+            bad_identities = (
+                "not-a-dict",
+                {},
+                {"name": "Workro"},
+                {"email": custom_email},
+                {"name": "Workro", "email": custom_email, "extra": "x"},
+                {"name": "", "email": custom_email},
+                {"name": " Workro ", "email": custom_email},
+                {"name": "Workro\nInjected", "email": custom_email},
+                {"name": "Workro <x>", "email": custom_email},
+                {"name": "Workro$(id)", "email": custom_email},
+                {"name": 'Workro"; rm -rf /', "email": custom_email},
+                {"name": "Workro`id`", "email": custom_email},
+                {"name": secret_tok, "email": custom_email},
+                {"name": "Workro", "email": "not-an-email"},
+                {"name": "Workro", "email": f"{custom_email};id"},
+                {"name": "Workro", "email": f"<{custom_email}>"},
+                {"name": "Workro", "email": mail_address(secret_tok, "example.test")},
+            )
+            for bad in bad_identities:
+                with self.subTest(bad_identity=bad):
+                    with self.assertRaises(exec_local.ExecLocalError) as ctx:
+                        exec_local_config.parse_codex_cloud_lane_config(
+                            {"worktree": str(wt), "codex_homes": [str(h1)], "worker_identity": bad},
+                        )
+                    self.assertEqual(ctx.exception.code, "invalid_codex_worker_identity")
+
+    def test_codex_cloud_implement_instructions_enforce_neutral_identity(self) -> None:
+        base_sha = "a" * 40
+        branch = "workro/t-ident"
+        default_email = mail_address("noreply", "users.noreply.github.com")
+        text = remote_dispatch._codex_cloud_implement_instructions(branch, base_sha)
+        self.assertIn(f'git config user.name "Workro" && git config user.email "{default_email}"', text)
+        self.assertIn('GIT_AUTHOR_NAME="Workro"', text)
+        self.assertIn(f'GIT_AUTHOR_EMAIL="{default_email}"', text)
+        self.assertIn('GIT_COMMITTER_NAME="Workro"', text)
+        self.assertIn(f'GIT_COMMITTER_EMAIL="{default_email}"', text)
+        self.assertIn("Co-authored-by:", text)
+        self.assertIn(f"git log --format='%an <%ae> | %cn <%ce>' {base_sha}..HEAD", text)
+        self.assertIn(f"Workro <{default_email}>", text)
+        self.assertIn("BEFORE `git push`", text)
+
+        custom_email = mail_address("ci-bot", "example.test")
+        custom_text = remote_dispatch._codex_cloud_implement_instructions(
+            branch, base_sha, identity_name="CI Bot", identity_email=custom_email,
+        )
+        self.assertIn(f'git config user.name "CI Bot" && git config user.email "{custom_email}"', custom_text)
+        self.assertIn(f'GIT_AUTHOR_EMAIL="{custom_email}"', custom_text)
+        self.assertIn(f'GIT_COMMITTER_EMAIL="{custom_email}"', custom_text)
+
+        with self.assertRaises(exec_local.ExecLocalError) as bad_ctx:
+            remote_dispatch._codex_cloud_implement_instructions(
+                branch, base_sha, identity_name="Bad$(id)", identity_email=custom_email,
+            )
+        self.assertEqual(bad_ctx.exception.code, "invalid_codex_worker_identity")
+
 
 class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
@@ -500,8 +628,8 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         subprocess.run(["git", "clone", "-q", str(self.bare_origin), str(self.worktree)], check=True)
         self.pusher = self.root / "pusher"
         subprocess.run(["git", "clone", "-q", str(self.bare_origin), str(self.pusher)], check=True)
-        self.git(self.pusher, "config", "user.name", "Workro Bot")
-        self.git(self.pusher, "config", "user.email", mail_address("workro-bot", "example.invalid"))
+        self.git(self.pusher, "config", "user.name", exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_NAME)
+        self.git(self.pusher, "config", "user.email", exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL)
 
         self.homes_root = self.root / "codex-homes"
         self.home_1 = self.homes_root / "acct-cloud-1"
@@ -572,7 +700,12 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         self.git(self.pusher, "checkout", "-q", "--detach", self.base_sha)
         (self.pusher / "src" / "app.py").write_text(content, encoding="utf-8")
         self.git(self.pusher, "add", "src/app.py")
-        self.git(self.pusher, "commit", "-qm", msg)
+        self.git(
+            self.pusher,
+            "-c", f"user.name={exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_NAME}",
+            "-c", f"user.email={exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL}",
+            "commit", "-qm", msg,
+        )
         sha = self.git(self.pusher, "rev-parse", "HEAD")
         self.git(self.pusher, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
         return sha
@@ -1579,6 +1712,310 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         race_events = ledger_race.read_events()
         self.assertEqual(len([ev for ev in race_events if ev["type"] == "receipt"]), 1, race_events)
         self.assertEqual(len([ev for ev in race_events if ev["type"] == "worker_release"]), 1, race_events)
+
+    def _push_commits_with_identities(
+        self,
+        branch: str,
+        commits: list[tuple[str, str, str, str, str, str]],
+    ) -> str:
+        self.git(self.pusher, "checkout", "-q", "--detach", self.base_sha)
+        for content, msg, a_name, a_email, c_name, c_email in commits:
+            (self.pusher / "src" / "app.py").write_text(content, encoding="utf-8")
+            self.git(self.pusher, "add", "src/app.py")
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME=a_name,
+                GIT_AUTHOR_EMAIL=a_email,
+                GIT_COMMITTER_NAME=c_name,
+                GIT_COMMITTER_EMAIL=c_email,
+            )
+            subprocess.run(
+                ["git", "-C", str(self.pusher), "commit", "-qm", msg],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        sha = self.git(self.pusher, "rev-parse", "HEAD")
+        self.git(self.pusher, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def test_post_push_commit_identity_verification_and_fail_closed_behavior(self) -> None:
+        neutral_name = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_NAME
+        neutral_email = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
+        person_email = mail_address("person", "example.test")
+        bob_email = mail_address("bob", "example.test")
+
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        lock_probe_code = (
+            "import json, sys, time\n"
+            "from workro.ledger import Ledger\n"
+            "led = Ledger(sys.argv[1])\n"
+            "t0 = time.monotonic()\n"
+            "with led.exclusive_lock():\n"
+            "    elapsed = time.monotonic() - t0\n"
+            "print(json.dumps({'elapsed': elapsed}))\n"
+        )
+        lock_probe_env = dict(os.environ, PYTHONPATH=src_dir)
+
+        def _make_ok_runner(push_fn, seen_prompts: list[str] | None = None):
+            def _run(argv, *, cwd=None, env=None, timeout=None):
+                if seen_prompts is not None:
+                    seen_prompts.append(argv[-1])
+                pushed = push_fn()
+                stdout = _jsonl(
+                    {"type": "thread.started", "thread_id": "thr_synth_idchk"},
+                    {"type": "turn.started"},
+                    {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": f"Pushed {pushed}"}},
+                    {"type": "turn.completed"},
+                )
+                return exec_local.CommandResult(0, stdout, "")
+            return _run
+
+        # 1. Neutral multi-commit range passes BOTH _execute_codex_cloud and _collect_codex_cloud
+        #    without mutating self.worktree, and lock is NOT held during git log identity check.
+        wt_head_before = self.git(self.worktree, "rev-parse", "HEAD")
+        ok_branch = f"workro/{remote_dispatch._cloud_task('t-id-ok', 1)}"
+        ok_commits = [
+            ("print('c1')\n", "Commit 1", neutral_name, neutral_email, neutral_name, neutral_email),
+            ("print('c2')\n", "Commit 2", neutral_name, neutral_email.upper(), neutral_name, neutral_email),
+        ]
+        state_ok = str(self.root / "state-id-ok")
+        ledger_ok = Ledger(state_ok)
+        seen_prompts: list[str] = []
+        exec_log_probes: list[dict] = []
+
+        def probing_exec_git(argv, *, cwd=None, env=None, timeout=None):
+            if "log" in argv and not exec_log_probes:
+                probe = subprocess.run(
+                    [sys.executable, "-c", lock_probe_code, state_ok],
+                    env=lock_probe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=True,
+                )
+                exec_log_probes.append(json.loads(probe.stdout))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        res_ok = remote_dispatch.execute_remote(
+            self._record(task_id="t-id-ok", node_id="n-id-ok"),
+            placement="codex_cloud",
+            ledger=ledger_ok,
+            handover={"node": "n-id-ok", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=_make_ok_runner(lambda: self._push_commits_with_identities(ok_branch, ok_commits), seen_prompts),
+            git_runner=probing_exec_git,
+            now=1700001000.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.exit_code), ("completed", True, 0), res_ok)
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
+        self.assertEqual(len(exec_log_probes), 1)
+        self.assertLess(exec_log_probes[0]["elapsed"], 1.0, exec_log_probes[0])
+        self.assertEqual(self.git(self.worktree, "rev-parse", "HEAD"), wt_head_before)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn(f'git config user.name "{neutral_name}" && git config user.email "{neutral_email}"', seen_prompts[0])
+        self.assertIn(f'GIT_AUTHOR_EMAIL="{neutral_email}"', seen_prompts[0])
+
+        # Collect path on the same neutral multi-commit branch also passes and runs unlocked
+        state_col_ok = str(self.root / "state-id-col-ok")
+        ledger_col_ok = Ledger(state_col_ok)
+        sub_col_ok = self._record(task_id="t-id-ok", node_id="n-id-col-ok", branch=ok_branch)
+        did_col_ok = remote_dispatch._codex_cloud_dispatch_id(sub_col_ok, None)
+        ledger_col_ok.append(remote_dispatch._event(
+            sub_col_ok, "codex_cloud", 1700001005.0, "submit",
+            state="submitted", status="submitted", sample_ref=did_col_ok,
+            branch=ok_branch, exit_code=0, reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default",
+        ))
+        ex_col_ok = exec_local._result_from_dispatch(
+            sub_col_ok, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=did_col_ok,
+        )
+        col_log_probes: list[dict] = []
+
+        def probing_col_git(argv, *, cwd=None, env=None, timeout=None):
+            if "log" in argv and not col_log_probes:
+                probe = subprocess.run(
+                    [sys.executable, "-c", lock_probe_code, state_col_ok],
+                    env=lock_probe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=True,
+                )
+                col_log_probes.append(json.loads(probe.stdout))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        col_ok = remote_dispatch.collect_remote(
+            ex_col_ok, ledger=ledger_col_ok, placement="codex_cloud", config_dir=self.config_dir,
+            git_runner=probing_col_git, now=1700001010.0,
+        )
+        self.assertEqual((col_ok.outcome, col_ok.exit_code), ("pushed", 0), col_ok)
+        self.assertEqual(len(col_log_probes), 1)
+        self.assertLess(col_log_probes[0]["elapsed"], 1.0, col_log_probes[0])
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_col_ok), 0)
+
+        # 2. Non-neutral author, committer, or Co-authored-by on ANY commit in base..tip is rejected fail-closed
+        #    in BOTH _execute_codex_cloud and _collect_codex_cloud, releasing the seat cleanly.
+        bad_cases = (
+            (
+                "personal-author",
+                [
+                    ("print('bad-a1')\n", "First commit", "Alice", person_email, neutral_name, neutral_email),
+                    ("print('bad-a2')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "personal-committer",
+                [
+                    ("print('bad-c1')\n", "First commit", neutral_name, neutral_email, "Alice", person_email),
+                    ("print('bad-c2')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "personal-coauthor",
+                [
+                    (
+                        "print('bad-co1')\n",
+                        f"First commit\n\nCo-authored-by: Bob <{bob_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co2')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "personal-name-neutral-email-coauthor",
+                [
+                    (
+                        "print('bad-co3')\n",
+                        f"First commit\n\nCo-authored-by: Personal Name <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co4')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "neutral-coauthor",
+                [
+                    (
+                        "print('bad-co5')\n",
+                        f"First commit\n\nCo-authored-by: {neutral_name} <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co6')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "indented-lowercase-coauthor",
+                [
+                    (
+                        "print('bad-co7')\n",
+                        f"First commit\n\n  co-authored-by : {neutral_name} <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co8')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+        )
+        for idx, (label, commits) in enumerate(bad_cases):
+            with self.subTest(case=label):
+                br = f"workro/{remote_dispatch._cloud_task(f't-id-{label}', 1)}"
+                ledger_exec = Ledger(str(self.root / f"state-exec-{label}"))
+                res_bad = remote_dispatch.execute_remote(
+                    self._record(task_id=f"t-id-{label}", node_id=f"n-id-{label}"),
+                    placement="codex_cloud",
+                    ledger=ledger_exec,
+                    handover={"node": f"n-id-{label}", "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    runner=_make_ok_runner(lambda b=br, cs=commits: self._push_commits_with_identities(b, cs)),
+                    now=1700001100.0 + idx,
+                )
+                self.assertEqual(
+                    (res_bad.status, res_bad.submitted, res_bad.exit_code, res_bad.reason),
+                    ("failed", True, 1, "codex_cloud_non_neutral_commit_identity"),
+                    res_bad,
+                )
+                self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_exec), 0)
+
+                # Collect path against the same pushed branch also rejects fail-closed and releases the seat
+                ledger_col = Ledger(str(self.root / f"state-col-{label}"))
+                sub_col = self._record(task_id=f"t-id-{label}", node_id=f"n-col-{label}", branch=br)
+                did_col = remote_dispatch._codex_cloud_dispatch_id(sub_col, None)
+                ledger_col.append(remote_dispatch._event(
+                    sub_col, "codex_cloud", 1700001200.0 + idx, "submit",
+                    state="submitted", status="submitted", sample_ref=did_col,
+                    branch=br, exit_code=0, reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default",
+                ))
+                ex_col = exec_local._result_from_dispatch(
+                    sub_col, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=did_col,
+                )
+                col_bad = remote_dispatch.collect_remote(
+                    ex_col, ledger=ledger_col, placement="codex_cloud", config_dir=self.config_dir,
+                    now=1700001210.0 + idx,
+                )
+                self.assertEqual(
+                    (col_bad.outcome, col_bad.exit_code, col_bad.reason),
+                    ("failed", 1, "codex_cloud_non_neutral_commit_identity"),
+                    col_bad,
+                )
+                self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_col), 0)
+
+        # 3. Transient git fetch / log failure fails closed (NEVER marks completed/pushed)
+        for fail_cmd in ("fetch", "log"):
+            with self.subTest(transient_fail=fail_cmd):
+                br_tf = f"workro/{remote_dispatch._cloud_task(f't-id-fail-{fail_cmd}', 1)}"
+                pushed_tf = self._push_commits_with_identities(br_tf, ok_commits)
+
+                def failing_git(argv, *, cwd=None, env=None, timeout=None, target=fail_cmd, target_br=br_tf):
+                    if target == "fetch" and "fetch" in argv and f"+refs/heads/{target_br}:refs/heads/fetched" in argv:
+                        return exec_local.CommandResult(128, "", "transient git error")
+                    if target == "log" and "log" in argv:
+                        return exec_local.CommandResult(128, "", "transient git error")
+                    return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+                ledger_tf_exec = Ledger(str(self.root / f"state-tf-exec-{fail_cmd}"))
+                res_tf = remote_dispatch.execute_remote(
+                    self._record(task_id=f"t-id-fail-{fail_cmd}", node_id=f"n-tf-exec-{fail_cmd}"),
+                    placement="codex_cloud",
+                    ledger=ledger_tf_exec,
+                    handover={"node": f"n-tf-exec-{fail_cmd}", "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    runner=_make_ok_runner(lambda s=pushed_tf: s),
+                    git_runner=failing_git,
+                    now=1700001300.0,
+                )
+                self.assertEqual(res_tf.status, "unknown_submitted", res_tf)
+                self.assertEqual(res_tf.reason, "codex_cloud_identity_check_failed", res_tf)
+                self.assertNotEqual(res_tf.status, "completed")
+
+                ledger_tf_col = Ledger(str(self.root / f"state-tf-col-{fail_cmd}"))
+                sub_tf = self._record(task_id=f"t-id-fail-{fail_cmd}", node_id=f"n-tf-col-{fail_cmd}", branch=br_tf)
+                did_tf = remote_dispatch._codex_cloud_dispatch_id(sub_tf, None)
+                ledger_tf_col.append(remote_dispatch._event(
+                    sub_tf, "codex_cloud", 1700001310.0, "submit",
+                    state="submitted", status="submitted", sample_ref=did_tf,
+                    branch=br_tf, exit_code=0, reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default",
+                ))
+                ex_tf = exec_local._result_from_dispatch(
+                    sub_tf, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=did_tf,
+                )
+                col_tf = remote_dispatch.collect_remote(
+                    ex_tf, ledger=ledger_tf_col, placement="codex_cloud", config_dir=self.config_dir,
+                    git_runner=failing_git, now=1700001320.0,
+                )
+                self.assertEqual((col_tf.outcome, col_tf.exit_code, col_tf.reason), ("failed", None, "codex_cloud_identity_check_failed"), col_tf)
+                self.assertGreater(exec_local_config._count_ledger_submitted_unsettled(ledger_tf_col), 0)
 
 
 if __name__ == "__main__":

@@ -604,8 +604,19 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
 CODEX_CLOUD_DEFAULT_LANE = "codex-cloud"
 CODEX_CLOUD_DEFAULT_BIN = "codex"
 CODEX_CLOUD_DEFAULT_WAIT_TIMEOUT_S = 5400.0
+CODEX_CLOUD_DEFAULT_IDENTITY_NAME = "Workro"
+CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL = "@".join(("noreply", "users.noreply.github.com"))
 _CODEX_CLOUD_ENV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CODEX_CLOUD_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CODEX_CLOUD_IDENTITY_KEYS: FrozenSet[str] = frozenset({"name", "email"})
+_CODEX_CLOUD_IDENTITY_NAME_BANNED: FrozenSet[str] = frozenset({
+    "<", ">", '"', "'", "`", "$", "\\", ";", "|", "&", "(", ")", "{", "}", "[", "]", "*", "?", "~", "!", "#",
+    "\n", "\r", "\x00",
+})
+_CODEX_CLOUD_IDENTITY_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 CODEX_CLOUD_ONLY_KEYS: FrozenSet[str] = frozenset({
     "codex_bin",
     "env_id",
@@ -627,6 +638,7 @@ CODEX_CLOUD_LANE_KEYS: FrozenSet[str] = frozenset({
     "account_ids",
     "wait_timeout_s",
     "base",
+    "worker_identity",
 })
 
 
@@ -639,6 +651,8 @@ class CodexCloudConfig:
     account_homes: Mapping[str, str]
     wait_timeout_s: float = CODEX_CLOUD_DEFAULT_WAIT_TIMEOUT_S
     base: Optional[str] = None
+    identity_name: str = CODEX_CLOUD_DEFAULT_IDENTITY_NAME
+    identity_email: str = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
 
 
 def is_codex_cloud_lane_entry(lane_key: Any, entry: Any) -> bool:
@@ -706,11 +720,35 @@ def _validate_codex_account_id(raw: Any) -> str:
     return raw
 
 
+def _validate_codex_worker_identity(raw: Any) -> Tuple[str, str]:
+    if type(raw) is not dict or set(raw) != _CODEX_CLOUD_IDENTITY_KEYS:
+        raise ExecLocalError("invalid codex-cloud worker_identity", code="invalid_codex_worker_identity")
+    name = raw.get("name")
+    email = raw.get("email")
+    if (
+        not _is_canonical_str(name)
+        or len(name) > 120
+        or any(ch in _CODEX_CLOUD_IDENTITY_NAME_BANNED or ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or _contains_secret_shape(name)
+    ):
+        raise ExecLocalError("invalid codex-cloud worker_identity name", code="invalid_codex_worker_identity")
+    if (
+        not _is_canonical_str(email)
+        or len(email) > 254
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in email)
+        or not _CODEX_CLOUD_IDENTITY_EMAIL_RE.fullmatch(email)
+        or _contains_secret_shape(email)
+    ):
+        raise ExecLocalError("invalid codex-cloud worker_identity email", code="invalid_codex_worker_identity")
+    return name, email
+
+
 def parse_codex_cloud_lane_config(
     entry: Any,
     *,
     repo: Optional[str] = None,
     repos_map: Optional[Mapping[str, str]] = None,
+    fallback_worker_identity: Any = None,
     check_exec: bool = False,
     check_dirs: bool = True,
     require_worktree: bool = True,
@@ -848,6 +886,19 @@ def parse_codex_cloud_lane_config(
     if not merged_homes and not merged_account_homes:
         raise ExecLocalError("codex-cloud requires at least one validated CODEX_HOME", code="missing_codex_home")
 
+    raw_identity = entry.get("worker_identity")
+    if raw_identity is not None:
+        identity_name, identity_email = _validate_codex_worker_identity(raw_identity)
+    elif fallback_worker_identity is not None:
+        try:
+            identity_name, identity_email = _validate_codex_worker_identity(fallback_worker_identity)
+        except ExecLocalError:
+            identity_name = CODEX_CLOUD_DEFAULT_IDENTITY_NAME
+            identity_email = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
+    else:
+        identity_name = CODEX_CLOUD_DEFAULT_IDENTITY_NAME
+        identity_email = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
+
     return CodexCloudConfig(
         codex_bin=codex_bin,
         worktree=eff_worktree,
@@ -856,6 +907,8 @@ def parse_codex_cloud_lane_config(
         account_homes=MappingProxyType(merged_account_homes),
         wait_timeout_s=wait_timeout_s,
         base=eff_base,
+        identity_name=identity_name,
+        identity_email=identity_email,
     )
 
 
@@ -889,10 +942,13 @@ def load_codex_cloud_config(
             entry = by_lane[CODEX_CLOUD_DEFAULT_LANE]
         if entry is None:
             return None, "missing_codex_cloud_config"
+        raw_orca = doc.get("orca")
+        orca_identity = raw_orca.get("worker_identity") if type(raw_orca) is dict else None
         cfg = parse_codex_cloud_lane_config(
             entry,
             repo=repo,
             repos_map=repos_map,
+            fallback_worker_identity=orca_identity,
             check_exec=check_exec,
             check_dirs=check_dirs,
             require_worktree=require_worktree,
