@@ -9,6 +9,8 @@ from .scheduler_graph import (
     review_upstream_map, has_valid_mainline, paths_overlap, _resolve_now, _node_feature_key,
     fill_priority, resolve_review_exclusion, classify_bound_receipt, _resolve_claimed_and_model,
     _normalize_family, replay_lineage, _validate_implement_provenance,
+    normalize_path, _normalize_overlap_path, _has_glob_meta,
+    extract_shared_resources, _PATH_NORMALIZED_RESOURCE_KINDS,
 )
 
 
@@ -59,6 +61,90 @@ def _live_claim(st, fence):
     )
 
 
+def _parse_overlap_entry(raw_path):
+    """Classify a validated path/glob into (norm_path, prefix_tuple, is_glob, overlap_path)."""
+    norm_path = normalize_path(raw_path)
+    overlap_path = _normalize_overlap_path(norm_path)
+    segs = tuple(overlap_path.split("/"))
+    if not _has_glob_meta(segs):
+        return (norm_path, segs, False, overlap_path)
+    if segs[-1] == "**" and not _has_glob_meta(segs[:-1]):
+        return (norm_path, segs[:-1], False, overlap_path)
+    lit_len = 0
+    for seg in segs:
+        if "*" in seg or "?" in seg or "[" in seg:
+            break
+        lit_len += 1
+    return (norm_path, segs[:lit_len], True, overlap_path)
+
+
+class _PathOverlapIndex:
+    """Prefix-indexed path/glob overlap detector equivalent to pairwise paths_overlap."""
+
+    __slots__ = ("_exact_nodes", "_exact_desc", "_glob_nodes", "_glob_desc")
+
+    def __init__(self):
+        self._exact_nodes = {}
+        self._exact_desc = {}
+        self._glob_nodes = {}
+        self._glob_desc = {}
+
+    def add_entry(self, nid, entry):
+        norm_path, prefix, is_glob, overlap_path = entry
+        item = (nid, norm_path, overlap_path)
+        nodes_map = self._glob_nodes if is_glob else self._exact_nodes
+        desc_map = self._glob_desc if is_glob else self._exact_desc
+        nodes_map.setdefault(prefix, []).append(item)
+        for depth in range(len(prefix)):
+            desc_map.setdefault(prefix[:depth], []).append(item)
+
+    def add_entries(self, nid, entries):
+        for entry in entries:
+            self.add_entry(nid, entry)
+
+    def find_conflict(self, nid, entries, ancestors):
+        """Return (other_nid, other_norm_path, norm_path) for first unordered overlap, or None."""
+        if not entries:
+            return None
+        anc_nid = ancestors[nid]
+        exact_nodes = self._exact_nodes
+        exact_desc = self._exact_desc
+        glob_nodes = self._glob_nodes
+        glob_desc = self._glob_desc
+        for norm_path, prefix, is_glob, overlap_path in entries:
+            for depth in range(len(prefix) + 1):
+                key = prefix[:depth]
+                bucket = exact_nodes.get(key)
+                if bucket:
+                    for other_nid, other_norm, other_ov in bucket:
+                        if other_nid == nid or other_nid in anc_nid or nid in ancestors[other_nid]:
+                            continue
+                        if not is_glob or paths_overlap(other_ov, overlap_path):
+                            return (other_nid, other_norm, norm_path)
+                gbucket = glob_nodes.get(key)
+                if gbucket:
+                    for other_nid, other_norm, other_ov in gbucket:
+                        if other_nid == nid or other_nid in anc_nid or nid in ancestors[other_nid]:
+                            continue
+                        if paths_overlap(other_ov, overlap_path):
+                            return (other_nid, other_norm, norm_path)
+            dbucket = exact_desc.get(prefix)
+            if dbucket:
+                for other_nid, other_norm, other_ov in dbucket:
+                    if other_nid == nid or other_nid in anc_nid or nid in ancestors[other_nid]:
+                        continue
+                    if not is_glob or paths_overlap(other_ov, overlap_path):
+                        return (other_nid, other_norm, norm_path)
+            gdbucket = glob_desc.get(prefix)
+            if gdbucket:
+                for other_nid, other_norm, other_ov in gdbucket:
+                    if other_nid == nid or other_nid in anc_nid or nid in ancestors[other_nid]:
+                        continue
+                    if paths_overlap(other_ov, overlap_path):
+                        return (other_nid, other_norm, norm_path)
+        return None
+
+
 class Scheduler:
     """Durable, ledger-backed batch scheduler with atomic claims, leases, and fencing."""
 
@@ -75,11 +161,15 @@ class Scheduler:
         self.ledger = ledger
         validate_graph(
             nodes, approved_plans=approved_plans, check_owned_files=False,
-            check_overlaps=check_overlaps, enforce_high_risk_topology=enforce_high_risk_topology,
+            check_overlaps=False, enforce_high_risk_topology=enforce_high_risk_topology,
         )
         self.nodes = {n["id"]: dict(n) for n in nodes}
         self._node_order = [n["id"] for n in nodes]
         self._ancestors = _compute_ancestors(self.nodes)
+        self._owned_entries = {
+            nid: tuple(_parse_overlap_entry(p) for p in (node.get("owned_files") or ()))
+            for nid, node in self.nodes.items()
+        }
         self.review_upstreams = review_upstream_map(self.nodes, self._ancestors, writer_bindings)
         self.gateway_groups = dict(gateway_groups or {})
         self.candidate_families = None if candidate_families is None else frozenset(candidate_families)
@@ -90,9 +180,9 @@ class Scheduler:
             nid for nid, node in self.nodes.items() if not has_valid_mainline(node)
         )
         if check_overlaps:
-            validate_graph(
-                nodes, approved_plans=approved_plans, unowned=self._unowned(self._replay_locked()),
-            )
+            self._check_shared_resource_overlaps()
+            snap = self._replay_locked()
+            self._check_owned_file_overlaps(snap)
 
     @staticmethod
     def _unowned(snapshot):
@@ -101,17 +191,90 @@ class Scheduler:
             if state["status"] in ("failed", "needs_human", "released")
         }
 
-    def _ownership_conflict(self, node_id, owners):
-        owned = self.nodes[node_id].get("owned_files") or ()
+    def _build_overlap_index(self, node_ids):
+        index = _PathOverlapIndex()
+        owned_entries = self._owned_entries
+        for nid in node_ids:
+            entries = owned_entries.get(nid)
+            if entries:
+                index.add_entries(nid, entries)
+        return index
+
+    def _check_shared_resource_overlaps(self):
         ancestors = self._ancestors
-        return any(
-            other != node_id and other not in ancestors[node_id] and node_id not in ancestors[other]
-            and any(
-                paths_overlap(left, right) for left in owned
-                for right in (self.nodes[other].get("owned_files") or ())
-            )
-            for other in owners
-        )
+        exact_owners = {}
+        path_indices = {}
+        for nid in self._node_order:
+            raw = self.nodes[nid].get("shared_resources")
+            if raw is None:
+                continue
+            shared = extract_shared_resources(self.nodes[nid])
+            if not shared:
+                continue
+            anc_nid = ancestors[nid]
+            for kind, name in shared:
+                key = (kind, name)
+                prev = exact_owners.get(key)
+                if prev:
+                    for other_nid in prev:
+                        if other_nid != nid and other_nid not in anc_nid and nid not in ancestors[other_nid]:
+                            _fail(
+                                f"nodes {other_nid!r} and {nid!r} conflict on shared_resources {[key]!r} without hard_deps ordering",
+                                "overlapping_shared_resources",
+                            )
+                if kind in _PATH_NORMALIZED_RESOURCE_KINDS:
+                    idx = path_indices.get(kind)
+                    if idx is None:
+                        idx = path_indices[kind] = _PathOverlapIndex()
+                    entry = _parse_overlap_entry(name)
+                    conflict = idx.find_conflict(nid, (entry,), ancestors)
+                    if conflict is not None:
+                        other_nid, other_norm, _norm = conflict
+                        other_key = (kind, _normalize_overlap_path(other_norm))
+                        pair = sorted({other_key, key})
+                        _fail(
+                            f"nodes {other_nid!r} and {nid!r} conflict on shared_resources {pair!r} without hard_deps ordering",
+                            "overlapping_shared_resources",
+                        )
+                    idx.add_entry(nid, entry)
+                exact_owners.setdefault(key, []).append(nid)
+
+    def _check_owned_file_overlaps(self, snapshot):
+        unowned = self._unowned(snapshot)
+        states = snapshot["states"]
+        ancestors = self._ancestors
+        owned_entries = self._owned_entries
+        index = _PathOverlapIndex()
+        pending = []
+        for nid in self._node_order:
+            if nid in unowned:
+                continue
+            entries = owned_entries[nid]
+            if not entries:
+                continue
+            if states[nid]["done"]:
+                # Already-settled nodes cannot concurrently conflict with each other;
+                # keep them indexed so active/idle nodes still reject undeclared overlaps.
+                index.add_entries(nid, entries)
+            else:
+                pending.append((nid, entries))
+        for nid, entries in pending:
+            conflict = index.find_conflict(nid, entries, ancestors)
+            if conflict is not None:
+                other_nid, other_norm, norm_path = conflict
+                _fail(
+                    f"nodes {other_nid!r} and {nid!r} have overlapping owned_files ({other_norm!r}, {norm_path!r}) without hard_deps ordering",
+                    "overlapping_owned_files",
+                )
+            index.add_entries(nid, entries)
+
+    def _ownership_conflict(self, node_id, owners, *, index=None):
+        entries = self._owned_entries.get(node_id)
+        if not entries:
+            return False
+        if index is None:
+            index = self._build_overlap_index(owners)
+        return index.find_conflict(node_id, entries, self._ancestors) is not None
 
     def _event_matches_node(self, event, nid):
         node_graph, ev_graph = self.nodes[nid].get("graph"), event.get("graph")
@@ -344,12 +507,18 @@ class Scheduler:
         ready_nodes, blocked_reviews = [], {}
         unowned = self._unowned(snap)
         owners = states.keys() - unowned
+        owners_index = None
         for nid in self._node_order:
             node, st = self.nodes[nid], states[nid]
             if st["active"] or st["done"] or st["unknown_submitted"]:
                 continue
-            if st["status"] == "released" or (nid in unowned and self._ownership_conflict(nid, owners)):
+            if st["status"] == "released":
                 continue
+            if nid in unowned:
+                if owners_index is None:
+                    owners_index = self._build_overlap_index(owners)
+                if self._ownership_conflict(nid, owners, index=owners_index):
+                    continue
             if nid in self.shelved_mainline_nodes or _node_feature_key(node) in shelved:
                 continue
             if not all(states[dep]["done"] for dep in self._ancestors[nid]):
@@ -500,9 +669,10 @@ class Scheduler:
             running_stacked = self._active_stacked_layers(snap["states"])
             fence, events, claims = snap["max_fence"], [], []
             owners = snap["states"].keys() - self._unowned(snap)
+            owners_index = self._build_overlap_index(owners)
             for node in ready_nodes:
                 nid = node["id"]
-                if self._ownership_conflict(nid, owners):
+                if self._ownership_conflict(nid, owners, index=owners_index):
                     continue
                 if node["type"] == "implement":
                     if self.review_drafts > 3 or running_stacked >= 1:
@@ -511,6 +681,7 @@ class Scheduler:
                         running_stacked += 1
                 fence += 1
                 owners.add(nid)
+                owners_index.add_entries(nid, self._owned_entries[nid])
                 ev, view = self._mint_claim(snap, nid, ts, lease_seconds, fence)
                 events.append(ev)
                 claims.append(view)
