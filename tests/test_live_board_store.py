@@ -519,7 +519,7 @@ class StrictJsonAndConstantsTest(unittest.TestCase):
         self.assertEqual(store_mod.CORE_DISABLED_MODELS, ("auto", "fast", "default", "inherit"))
         self.assertEqual(store_mod.STAGE_COPY_ALLOWLIST, (
             "routing.json", "lanes.json", "limits.json", "readings-map.json", "keyallow-map.json", "local-exec.json",
-            "repo-policy.json", "deploy.json", "capacity.json", "live-board.json",
+            "repo-policy.json", "legacy-repo-policy.json", "deploy.json", "capacity.json", "live-board.json",
         ))
         self.assertEqual(stat.S_IMODE(STORE_PATH.stat().st_mode) & 0o111, 0)
 
