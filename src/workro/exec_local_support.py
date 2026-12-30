@@ -801,6 +801,9 @@ def _is_adopted_claude_branch(sub_ev: Mapping[str, Any], rec_ev: Mapping[str, An
     )
 
 
+_LOCAL_DEAD_TERMINAL_STATES: FrozenSet[str] = frozenset({
+    "failed", "stopped", "errored", "dead", "cancelled", "canceled",
+})
 _STOPPED_WORKER_STATES: FrozenSet[str] = frozenset({
     "stopped", "dead", "failed", "errored", "cancelled", "canceled", "abandoned", "exited", "killed", "terminated",
 })
@@ -813,6 +816,72 @@ _DEAD_WORKER_LIVENESS: FrozenSet[str] = frozenset({
 _RECLAIMABLE_TERMINAL_STATES: FrozenSet[str] = frozenset({
     "reclaimable", "released",
 })
+
+
+def _has_released_terminal_state(
+    result: Mapping[str, Any],
+    worker: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Return True only when at least one terminalState is present and every present value is 'released'."""
+    values: List[Any] = []
+    if result.get("terminalState") is not None:
+        values.append(result.get("terminalState"))
+    eff_worker = worker if worker is not None else (
+        result.get("worker") if isinstance(result.get("worker"), Mapping) else None
+    )
+    if eff_worker is not None and eff_worker.get("terminalState") is not None:
+        values.append(eff_worker.get("terminalState"))
+    projection = result.get("projection")
+    resource = projection.get("resource") if isinstance(projection, Mapping) else None
+    if isinstance(resource, Mapping) and resource.get("terminalState") is not None:
+        values.append(resource.get("terminalState"))
+    return bool(values) and all(_is_canonical_str(v) and v.lower() == _RELEASED_TERMINAL_STATE for v in values)
+
+
+def is_dead_released_worker_show(
+    result: Mapping[str, Any],
+    *,
+    expected_dispatch_id: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Return ``(True, norm_state)`` only when worker-show proves a dead terminal state AND terminalState='released'."""
+    if not isinstance(result, Mapping):
+        return False, None
+    raw_did = _shown_dispatch_id(result)
+    if expected_dispatch_id is not None and raw_did is not None and raw_did != expected_dispatch_id:
+        return False, None
+    raw_stage = _shown_field(result, "stage")
+    if isinstance(raw_stage, str) and raw_stage.strip().lower() == "server_record":
+        return False, None
+    worker = result.get("worker") if isinstance(result.get("worker"), Mapping) else None
+    if result.get("waitingOnHuman") is True or (worker is not None and worker.get("waitingOnHuman") is True):
+        return False, None
+    seen_liveness: Optional[str] = None
+    for block in (result, worker):
+        if not isinstance(block, Mapping) or block.get("liveness") is None:
+            continue
+        raw_lv = block["liveness"]
+        if not _is_canonical_str(raw_lv):
+            return False, None
+        lv = raw_lv.lower()
+        if lv not in _DEAD_WORKER_LIVENESS and lv != "unverifiable":
+            return False, None
+        if seen_liveness is not None and lv != seen_liveness:
+            return False, None
+        seen_liveness = lv
+    top_state = result.get("state")
+    nested_state = worker.get("state") if worker is not None else None
+    states = [s for s in (top_state, nested_state) if s is not None]
+    if not states or not all(_is_canonical_str(s) for s in states):
+        return False, None
+    norm_states = {s.lower() for s in states}
+    if len(norm_states) != 1:
+        return False, None
+    norm_state = next(iter(norm_states))
+    if norm_state not in _LOCAL_DEAD_TERMINAL_STATES:
+        return False, None
+    if not _has_released_terminal_state(result, worker):
+        return False, None
+    return True, norm_state
 
 
 def _resolve_orca_worker_show_argv(
@@ -950,6 +1019,13 @@ def _read_orca_worker_stopped(
             norm_state = raw_state.lower()
             if _is_settled_terminal_worker(result, worker, norm_state, liveness):
                 return True, norm_state, result
+            if (
+                liveness == "unverifiable"
+                and norm_state in _STOPPED_WORKER_STATES
+                and not (worker is not None and worker.get("waitingOnHuman") is True)
+                and _has_released_terminal_state(result, worker)
+            ):
+                return True, norm_state, result
         return False, "worker_still_live", result
     if raw_state is not None:
         if not _is_canonical_str(raw_state):
@@ -966,7 +1042,7 @@ def _read_orca_worker_stopped(
 
 # ---------- Confirmed operator stop (workro stop, release --verify-stopped) ----------
 
-_TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled"})
+_TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled", "stopped"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
 _IDENTITY_LOOKUP_LIMIT = 400
@@ -1638,28 +1714,29 @@ def confirm_orca_operator_stop(
         return STOP_UNCONFIRMED, "orca_origin_task_id_missing"
     if not _is_valid_orca_id(run_id):
         return STOP_UNCONFIRMED, "orca_origin_run_id_missing"
+    task_update_failed = False
     if end_task:
         try:
             update_argv = _stop_check_task_update_argv(command, task_id, run_id, status="failed")
         except ValueError:
             return STOP_UNCONFIRMED, "orca_task_update_failed"
         if _orca_json_call(active_runner, update_argv, env=caller_env, timeout_s=timeout_s) is None:
-            return STOP_UNCONFIRMED, "orca_task_update_failed"
+            task_update_failed = True
     try:
         list_argv = _stop_check_task_list_argv(command, run_id)
     except ValueError:
-        return STOP_UNCONFIRMED, "orca_task_list_failed"
+        return STOP_UNCONFIRMED, "orca_task_update_failed" if task_update_failed else "orca_task_list_failed"
     list_doc = _orca_json_call(active_runner, list_argv, env=caller_env, timeout_s=timeout_s)
     task_rows = _task_rows(list_doc.get("result")) if list_doc is not None else None
     if task_rows is None:
-        return STOP_UNCONFIRMED, "orca_task_list_failed"
+        return STOP_UNCONFIRMED, "orca_task_update_failed" if task_update_failed else "orca_task_list_failed"
     own_tasks = [row for row in task_rows if isinstance(row, Mapping) and row.get("id") == task_id]
     if not own_tasks:
-        return STOP_UNCONFIRMED, "orca_task_list_missing_task"
+        return STOP_UNCONFIRMED, "orca_task_update_failed" if task_update_failed else "orca_task_list_missing_task"
     for row in own_tasks:
         status = row.get("status")
         if not (_is_canonical_str(status) and status.lower() in _TERMINAL_TASK_STATUSES):
-            return STOP_UNCONFIRMED, "orca_task_not_terminal"
+            return STOP_UNCONFIRMED, "orca_task_update_failed" if task_update_failed else "orca_task_not_terminal"
 
     # The dispatch's own run on the side that runs it. A remote dispatch lives in a destination run with
     # its own id on the remote server, so its full worker-show there names the run to list; a local

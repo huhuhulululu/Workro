@@ -46,8 +46,12 @@ _LANE_EXCLUSION_REASONS = (
     "no_legal_candidate", "data_level_local_only", "two_reviewer_families_unavailable",
 )
 # Review workers that died without a verdict. Other orca_worker_* reasons stay terminal.
+_LOCAL_DEAD_WITHOUT_REPORT_REASONS = frozenset({
+    "worker_failed_without_report", "worker_stopped_without_report",
+})
 _REVIEW_DEAD_REASONS = frozenset({
     "orca_worker_dead", "orca_worker_errored", "orca_worker_stopped",
+    "worker_failed_without_report", "worker_stopped_without_report",
     "review_verdict_missing", "review_verdict_late", "review_leg_timeout", "operator_stopped",
     "review_unparseable",
 })
@@ -2757,6 +2761,141 @@ def record_review_leg_failure(
             ])
         else:
             history.append(receipt)
+        return receipt
+
+
+def settle_dead_local_worker(
+    history: Ledger,
+    node_id: str,
+    *,
+    reason: str,
+    attempt: Optional[int] = None,
+    dispatch_id: Optional[str] = None,
+    now: Optional[float] = None,
+    release_reason: str = "worker_terminal_released",
+) -> Optional[Dict[str, Any]]:
+    """Atomically settle an unsettled local submit confirmed dead+released without a worker_done message.
+
+    Re-reads the ledger under ``history.exclusive_lock()`` so concurrent settlement never writes
+    duplicate ``receipt`` or ``worker_release`` rows, and never settles ``unknown_submitted``.
+    """
+    if reason not in _LOCAL_DEAD_WITHOUT_REPORT_REASONS and reason not in _REVIEW_DEAD_REASONS:
+        raise ValueError(f"unexpected dead local worker reason: {reason!r}")
+    ts = exec_local._resolve_now(now)
+    with history.exclusive_lock():
+        events = history.read_events()
+        ci = latest_scheduler_claim_index(events, node_id)
+        tail = events[ci + 1:] if ci >= 0 else events
+        match_sub = lambda ev: (
+            ev.get("node") == node_id
+            and _is_open_submit(ev)
+            and (dispatch_id is None or ev.get("sample_ref") == dispatch_id)
+            and (attempt is None or ev.get("attempt") in (None, attempt))
+        )
+        si = _rfind(tail, match_sub)
+        if si >= 0:
+            sub_ev = tail[si]
+            post_sub = [ev for ev in tail[si + 1:] if ev.get("node") == node_id]
+        else:
+            gi = _rfind(events, match_sub)
+            if gi < 0:
+                return None
+            sub_ev = events[gi]
+            post_sub = [ev for ev in events[gi + 1:] if ev.get("node") == node_id]
+        sub_att = sub_ev.get("attempt")
+        sub_fence = sub_ev.get("fence")
+        sub_did = sub_ev.get("sample_ref")
+
+        def _matches_sub(ev: Mapping[str, Any]) -> bool:
+            if sub_att is not None and ev.get("attempt") not in (None, sub_att):
+                return False
+            if sub_fence is not None and ev.get("fence") not in (None, sub_fence):
+                return False
+            if sub_did is not None and ev.get("sample_ref") not in (None, sub_did):
+                return False
+            return True
+
+        if any(ev.get("type") == "unknown_submitted" and _matches_sub(ev) for ev in post_sub):
+            return None
+        existing_rec = next(
+            (
+                ev for ev in reversed(post_sub)
+                if ev.get("type") == "receipt"
+                and _matches_sub(ev)
+                and (not is_before_submit_receipt(ev) or _scheduler.is_needs_human_receipt(ev))
+            ),
+            None,
+        )
+        if existing_rec is not None:
+            return dict(existing_rec)
+        if any(
+            ev.get("type") == "worker_release"
+            and ev.get("status") in _scheduler.CONFIRMED_WORKER_RELEASE_STATUSES
+            and _matches_sub(ev)
+            for ev in post_sub
+        ):
+            return None
+
+        rt_ev = next((ev for ev in reversed(tail) if ev.get("node") == node_id and ev.get("type") == "route"), {})
+        if not rt_ev:
+            _, rt_found = latest_route_event(events, node_id)
+            rt_ev = dict(rt_found) if rt_found else {}
+        base_fields: Dict[str, Any] = {
+            key: sub_ev[key]
+            for key in _REVIEW_LEG_FAILURE_COPY_FIELDS
+            if key in sub_ev and sub_ev[key] is not None
+        }
+        base_fields["node"] = node_id
+        eff_attempt = base_fields.get("attempt")
+        if not exec_local._is_strict_int(eff_attempt) or eff_attempt < 1:
+            claim_att = events[ci].get("attempt") if ci >= 0 else None
+            if exec_local._is_strict_int(claim_att) and claim_att >= 1:
+                eff_attempt = claim_att
+            elif exec_local._is_strict_int(attempt) and attempt >= 1:
+                eff_attempt = attempt
+            else:
+                eff_attempt = 1
+        base_fields["attempt"] = eff_attempt
+        if "fence" not in base_fields and ci >= 0:
+            claim_fence = events[ci].get("fence")
+            if exec_local._is_strict_int(claim_fence) and claim_fence >= 1:
+                base_fields["fence"] = claim_fence
+        if "sample_ref" not in base_fields and isinstance(dispatch_id, str) and dispatch_id.strip():
+            base_fields["sample_ref"] = dispatch_id.strip()
+        if "lane" not in base_fields:
+            lane_val = rt_ev.get("lane")
+            if isinstance(lane_val, str) and lane_val.strip():
+                base_fields["lane"] = lane_val.strip()
+        if "placement" not in base_fields:
+            pl_val = rt_ev.get("placement")
+            if isinstance(pl_val, str) and pl_val.strip():
+                base_fields["placement"] = pl_val.strip()
+        receipt: Dict[str, Any] = {
+            **base_fields,
+            "type": "receipt",
+            "state": "failed",
+            "status": "failed",
+            "reason": reason,
+            "exit_code": 1,
+            "timestamp": ts,
+        }
+        worker_release: Dict[str, Any] = {
+            **base_fields,
+            "type": "worker_release",
+            "state": "released",
+            "status": "released",
+            "reason": release_reason,
+            "exit_code": 0,
+            "timestamp": ts,
+        }
+        attempt_release: Dict[str, Any] = {
+            **base_fields,
+            "type": "release",
+            "status": "attempt_failed",
+            "reason": reason,
+            "timestamp": ts,
+        }
+        history.append_many([receipt, worker_release, attempt_release])
         return receipt
 
 
