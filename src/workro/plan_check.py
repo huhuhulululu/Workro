@@ -2027,7 +2027,7 @@ def _pyproject_pytest_ini_options(doc: Mapping[str, Any]) -> Optional[Mapping[st
     return ini_opts if isinstance(ini_opts, Mapping) else None
 
 
-def _pythonpath_entries_include(raw_pp: Any, norm_dir: str) -> bool:
+def _pythonpath_entries_include(raw_pp: Any, norm_dir: str, *, config_dir: str = "") -> bool:
     entries: List[str] = []
     if isinstance(raw_pp, str):
         entries = raw_pp.split()
@@ -2035,10 +2035,70 @@ def _pythonpath_entries_include(raw_pp: Any, norm_dir: str) -> bool:
         for item in raw_pp:
             if isinstance(item, str):
                 entries.append(item)
-    return any(posixpath.normpath(entry.strip()) == norm_dir for entry in entries if entry.strip())
+    for raw_entry in entries:
+        entry = raw_entry.strip()
+        if not entry or "\x00" in entry or "\\" in entry or entry.startswith("/"):
+            continue
+        if posixpath.normpath(entry) == norm_dir:
+            return True
+        if config_dir and posixpath.normpath(posixpath.join(config_dir, entry)) == norm_dir:
+            return True
+    return False
 
 
-def _inspect_pytest_config(text: str, filename: str, norm_dir: str) -> Optional[bool]:
+def _ancestor_dirs(rel_dir: str) -> List[str]:
+    if not rel_dir or rel_dir == ".":
+        return [""]
+    parts = [seg for seg in rel_dir.split("/") if seg and seg != "."]
+    dirs: List[str] = []
+    for idx in range(len(parts), 0, -1):
+        dirs.append("/".join(parts[:idx]))
+    dirs.append("")
+    return dirs
+
+
+def _common_ancestor_dir(rel_dirs: Sequence[str]) -> str:
+    if not rel_dirs:
+        return ""
+    split_dirs = [d.split("/") if d else [] for d in rel_dirs]
+    prefix: List[str] = []
+    for parts in zip(*split_dirs):
+        if len(set(parts)) == 1:
+            prefix.append(parts[0])
+        else:
+            break
+    return "/".join(prefix)
+
+
+def _normalize_pytest_target(raw_token: str) -> Optional[str]:
+    """Normalize a pytest CLI target token to a repo-relative path (``""`` for repo root), or None if unsafe."""
+    if not isinstance(raw_token, str):
+        return None
+    raw_path = raw_token.split("::", 1)[0]
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        return None
+    if raw_path.startswith("/") or PureWindowsPath(raw_path).drive:
+        return None
+    trimmed = raw_path.rstrip("/")
+    if not trimmed:
+        return None
+    if ".." in trimmed.split("/"):
+        return None
+    norm = posixpath.normpath(trimmed)
+    if norm == ".":
+        return ""
+    if norm == ".." or norm.startswith("/") or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _inspect_pytest_config(
+    text: str,
+    filename: str,
+    norm_dir: str,
+    *,
+    config_dir: str = "",
+) -> Optional[bool]:
     """Evaluate a candidate pytest config file under pytest's precedence rules.
 
     Returns ``None`` when ``filename`` does not contain the pytest section that
@@ -2053,7 +2113,7 @@ def _inspect_pytest_config(text: str, filename: str, norm_dir: str) -> Optional[
         ini_opts = _pyproject_pytest_ini_options(doc)
         if ini_opts is None:
             return None
-        return _pythonpath_entries_include(ini_opts.get("pythonpath"), norm_dir)
+        return _pythonpath_entries_include(ini_opts.get("pythonpath"), norm_dir, config_dir=config_dir)
 
     if text.startswith("\ufeff"):
         text = text[1:]
@@ -2067,13 +2127,13 @@ def _inspect_pytest_config(text: str, filename: str, norm_dir: str) -> Optional[
         if not parser.has_section("pytest"):
             return False
         raw = parser.get("pytest", "pythonpath", fallback=None) or ""
-        return _pythonpath_entries_include(raw, norm_dir)
+        return _pythonpath_entries_include(raw, norm_dir, config_dir=config_dir)
 
     section = "pytest" if filename == "tox.ini" else "tool:pytest"
     if not parser.has_section(section):
         return None
     raw = parser.get(section, "pythonpath", fallback=None) or ""
-    return _pythonpath_entries_include(raw, norm_dir)
+    return _pythonpath_entries_include(raw, norm_dir, config_dir=config_dir)
 
 
 def _pytest_config_includes_pythonpath(text: str, filename: str, norm_dir: str) -> bool:
@@ -2106,26 +2166,75 @@ def _git_base_has_python_src(
     return any(line.endswith(".py") for line in ls_probe.stdout.splitlines())
 
 
-def _git_base_pytest_has_pythonpath(
-    git_cmd: str, repo_path: Any, base_sha: str, norm_dir: str, env: Any,
-) -> bool:
-    """Return True if the effective root pytest config in ``base_sha`` configures ``pythonpath`` with ``norm_dir``."""
+def _git_base_pytest_dir_has_pythonpath(
+    git_cmd: str,
+    repo_path: Any,
+    base_sha: str,
+    rel_dir: str,
+    norm_dir: str,
+    env: Any,
+) -> Optional[bool]:
+    """Inspect a single directory in ``base_sha`` for an active pytest config.
+
+    Returns ``None`` when ``rel_dir`` does not exist in ``base_sha`` or has no
+    active pytest config (so pytest continues searching upward), ``True`` when
+    its active config includes ``norm_dir`` in ``pythonpath``, and ``False``
+    when its active config omits ``norm_dir`` or cannot be safely verified.
+    """
+    if rel_dir:
+        try:
+            dir_probe = subprocess.run(
+                [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", rel_dir],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        if dir_probe.returncode != 0:
+            return False
+        dir_lines = dir_probe.stdout.splitlines()
+        if not dir_lines:
+            return None
+        if len(dir_lines) != 1:
+            return False
+        meta, sep, path_part = dir_lines[0].partition("\t")
+        if not sep or path_part != rel_dir:
+            return False
+        parts = meta.split()
+        if len(parts) < 2 or parts[0] != "040000" or parts[1] != "tree":
+            return False
+        tree_ref = f"{base_sha}:{rel_dir}"
+    else:
+        tree_ref = str(base_sha)
+
     try:
-        top = subprocess.run(
-            [git_cmd, "-C", str(repo_path), "ls-tree", "--name-only", str(base_sha)],
+        listing = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "ls-tree", tree_ref],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    if top.returncode != 0:
+    if listing.returncode != 0:
         return False
-    present = set(top.stdout.splitlines())
-    for name in _PYTEST_CONFIG_FILES:
-        if name not in present:
+
+    entries: Dict[str, Tuple[str, str]] = {}
+    for line in listing.stdout.splitlines():
+        meta, sep, name = line.partition("\t")
+        if not sep:
             continue
+        parts = meta.split()
+        if len(parts) >= 2:
+            entries[name] = (parts[0], parts[1])
+
+    for name in _PYTEST_CONFIG_FILES:
+        if name not in entries:
+            continue
+        mode, obj_type = entries[name]
+        if mode not in ("100644", "100755") or obj_type != "blob":
+            return False
+        blob_ref = f"{base_sha}:{rel_dir}/{name}" if rel_dir else f"{base_sha}:{name}"
         try:
             blob = subprocess.run(
-                [git_cmd, "-C", str(repo_path), "show", f"{base_sha}:{name}"],
+                [git_cmd, "-C", str(repo_path), "show", blob_ref],
                 env=env, capture_output=True, timeout=15, check=False,
             )
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -2136,28 +2245,154 @@ def _git_base_pytest_has_pythonpath(
             text = blob.stdout.decode("utf-8")
         except UnicodeDecodeError:
             return False
-        verdict = _inspect_pytest_config(text, name, norm_dir)
+        verdict = _inspect_pytest_config(text, name, norm_dir, config_dir=rel_dir)
         if verdict is not None:
             return verdict
-    return False
+    return None
+
+
+def _git_base_pytest_has_pythonpath(
+    git_cmd: str, repo_path: Any, base_sha: str, norm_dir: str, env: Any,
+) -> bool:
+    """Return True if the effective root pytest config in ``base_sha`` configures ``pythonpath`` with ``norm_dir``."""
+    return _git_base_pytest_dir_has_pythonpath(git_cmd, repo_path, base_sha, "", norm_dir, env) is True
+
+
+def _git_base_target_start_dir(
+    git_cmd: str,
+    repo_path: Any,
+    base_sha: str,
+    norm_target: str,
+    env: Any,
+) -> Optional[str]:
+    """Return the repo-relative starting directory for pytest config discovery on ``norm_target``, or None if unsafe."""
+    if not norm_target:
+        return ""
+    try:
+        probe = subprocess.run(
+            [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", norm_target],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0:
+        return None
+    lines = probe.stdout.splitlines()
+    if not lines:
+        return posixpath.dirname(norm_target)
+    if len(lines) != 1:
+        return None
+    meta, sep, path_part = lines[0].partition("\t")
+    if not sep or path_part != norm_target:
+        return None
+    parts = meta.split()
+    if len(parts) < 2:
+        return None
+    mode, obj_type = parts[0], parts[1]
+    if mode == "120000":
+        return None
+    if obj_type == "tree":
+        return norm_target
+    if obj_type == "blob":
+        return posixpath.dirname(norm_target)
+    return None
+
+
+def _git_base_pytest_has_pythonpath_for_targets(
+    git_cmd: str,
+    repo_path: Any,
+    base_sha: str,
+    targets: Sequence[str],
+    norm_dir: str,
+    env: Any,
+    dir_cache: Dict[str, Optional[bool]],
+) -> bool:
+    """Return True only when the effective pytest config in ``base_sha`` for ``targets`` includes ``norm_dir``."""
+    def _resolve_from_dir(start_dir: str) -> bool:
+        for cur_dir in _ancestor_dirs(start_dir):
+            if cur_dir not in dir_cache:
+                dir_cache[cur_dir] = _git_base_pytest_dir_has_pythonpath(
+                    git_cmd, repo_path, base_sha, cur_dir, norm_dir, env
+                )
+            verdict = dir_cache[cur_dir]
+            if verdict is not None:
+                return verdict
+        return False
+
+    if not targets:
+        return _resolve_from_dir("")
+
+    target_dirs: List[str] = []
+    for raw_target in targets:
+        norm_target = _normalize_pytest_target(raw_target)
+        if norm_target is None:
+            return False
+        start_dir = _git_base_target_start_dir(git_cmd, repo_path, base_sha, norm_target, env)
+        if start_dir is None:
+            return False
+        target_dirs.append(start_dir)
+
+    common_dir = _common_ancestor_dir(target_dirs)
+    if not _resolve_from_dir(common_dir):
+        return False
+    for td in dict.fromkeys(target_dirs):
+        if td != common_dir and not _resolve_from_dir(td):
+            return False
+    return True
 
 
 _PYTEST_SHORT_BOOL_OPTS = frozenset({"v", "q", "x", "s", "l", "V", "h"})
-_PYTEST_SHORT_VALUE_OPTS = frozenset({"k", "m", "r", "W", "p"})
+_PYTEST_SHORT_VALUE_OPTS = frozenset({"k", "m", "r", "W", "p", "n"})
+_PYTEST_LONG_VALUE_OPTS = frozenset({
+    "--maxfail",
+    "--tb",
+    "--capture",
+    "--show-capture",
+    "--junitxml",
+    "--junit-prefix",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--confcutdir",
+    "--basetemp",
+    "--durations",
+    "--durations-min",
+    "--import-mode",
+    "--color",
+    "--code-highlight",
+    "--log-level",
+    "--log-format",
+    "--log-date-format",
+    "--log-cli-level",
+    "--log-cli-format",
+    "--log-cli-date-format",
+    "--log-file",
+    "--log-file-level",
+    "--log-file-format",
+    "--log-file-date-format",
+    "--pythonwarnings",
+    "--assert",
+    "--lfnf",
+    "--last-failed-no-failures",
+    "--cache-show",
+    "--verbosity",
+    "--numprocesses",
+})
 _SHELL_CONTROL_TOKENS = frozenset({"&&", "||", ";", "|", "&"})
 
 
 def _parse_pytest_config_overrides(
     tail: Sequence[str],
-) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
-    """Parse pytest CLI args for config overrides affecting ``pythonpath``.
+) -> Tuple[bool, Optional[str], Optional[str], Optional[str], List[str]]:
+    """Parse pytest CLI args for config overrides and positional target paths affecting ``pythonpath``.
 
-    Returns ``(invalid, rootdir, config_file, override_pythonpath)`` for the
-    pytest invocation tokens up to ``--`` or any shell control operator.
+    Returns ``(invalid, rootdir, config_file, override_pythonpath, targets)`` for
+    the pytest invocation tokens up to any shell control operator.
     """
     rootdir: Optional[str] = None
     config_file: Optional[str] = None
     override_pythonpath: Optional[str] = None
+    targets: List[str] = []
 
     def _record_override(raw_opt: str) -> bool:
         nonlocal override_pythonpath
@@ -2172,12 +2407,28 @@ def _parse_pytest_config_overrides(
     n = len(tail)
     while idx < n:
         tok = tail[idx]
-        if tok == "--" or tok in _SHELL_CONTROL_TOKENS:
+        if tok in _SHELL_CONTROL_TOKENS:
+            break
+        if tok == "--":
+            idx += 1
+            while idx < n:
+                pos_tok = tail[idx]
+                if pos_tok in _SHELL_CONTROL_TOKENS:
+                    break
+                if pos_tok.endswith((";", "&", "|")):
+                    cleaned = pos_tok.rstrip(";&|")
+                    if cleaned:
+                        targets.append(cleaned)
+                    break
+                targets.append(pos_tok)
+                idx += 1
             break
         if tok.startswith("--"):
+            if tok == "--pyargs":
+                return True, rootdir, config_file, override_pythonpath, targets
             if tok == "--config-file":
                 if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
-                    return True, rootdir, config_file, override_pythonpath
+                    return True, rootdir, config_file, override_pythonpath, targets
                 config_file = tail[idx + 1]
                 idx += 2
                 continue
@@ -2187,25 +2438,30 @@ def _parse_pytest_config_overrides(
                 continue
             if tok == "--override-ini":
                 if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
-                    return True, rootdir, config_file, override_pythonpath
+                    return True, rootdir, config_file, override_pythonpath, targets
                 if not _record_override(tail[idx + 1]):
-                    return True, rootdir, config_file, override_pythonpath
+                    return True, rootdir, config_file, override_pythonpath, targets
                 idx += 2
                 continue
             if tok.startswith("--override-ini="):
                 if not _record_override(tok[len("--override-ini="):]):
-                    return True, rootdir, config_file, override_pythonpath
+                    return True, rootdir, config_file, override_pythonpath, targets
                 idx += 1
                 continue
             if tok == "--rootdir":
                 if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
-                    return True, rootdir, config_file, override_pythonpath
+                    return True, rootdir, config_file, override_pythonpath, targets
                 rootdir = tail[idx + 1]
                 idx += 2
                 continue
             if tok.startswith("--rootdir="):
                 rootdir = tok[len("--rootdir="):]
                 idx += 1
+                continue
+            if tok in _PYTEST_LONG_VALUE_OPTS:
+                if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
+                    return True, rootdir, config_file, override_pythonpath, targets
+                idx += 2
                 continue
             idx += 1
             continue
@@ -2220,7 +2476,7 @@ def _parse_pytest_config_overrides(
                         config_file = rest
                     else:
                         if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
-                            return True, rootdir, config_file, override_pythonpath
+                            return True, rootdir, config_file, override_pythonpath, targets
                         config_file = tail[idx + 1]
                         consumed_next = True
                     break
@@ -2229,11 +2485,11 @@ def _parse_pytest_config_overrides(
                         opt_val = rest
                     else:
                         if idx + 1 >= n or tail[idx + 1] in _SHELL_CONTROL_TOKENS:
-                            return True, rootdir, config_file, override_pythonpath
+                            return True, rootdir, config_file, override_pythonpath, targets
                         opt_val = tail[idx + 1]
                         consumed_next = True
                     if not _record_override(opt_val):
-                        return True, rootdir, config_file, override_pythonpath
+                        return True, rootdir, config_file, override_pythonpath, targets
                     break
                 if flag in _PYTEST_SHORT_VALUE_OPTS:
                     if not rest and idx + 1 < n and tail[idx + 1] not in _SHELL_CONTROL_TOKENS:
@@ -2246,10 +2502,14 @@ def _parse_pytest_config_overrides(
             idx += 2 if consumed_next else 1
             continue
         if tok.endswith((";", "&", "|")):
+            cleaned = tok.rstrip(";&|")
+            if cleaned:
+                targets.append(cleaned)
             break
+        targets.append(tok)
         idx += 1
 
-    return False, rootdir, config_file, override_pythonpath
+    return False, rootdir, config_file, override_pythonpath, targets
 
 
 def _git_base_explicit_pytest_config_has_pythonpath(
@@ -2301,12 +2561,12 @@ def _pytest_candidate_has_pythonpath(
     base_sha: str,
     norm_dir: str,
     env: Any,
-    root_config_cache: Optional[bool],
-) -> Tuple[bool, Optional[bool]]:
+    dir_config_cache: Dict[str, Optional[bool]],
+) -> bool:
     """Evaluate whether a single pytest invocation effectively configures ``pythonpath`` with ``norm_dir``."""
-    invalid, rootdir, config_file, override_pythonpath = _parse_pytest_config_overrides(tail)
+    invalid, rootdir, config_file, override_pythonpath, targets = _parse_pytest_config_overrides(tail)
     if invalid:
-        return False, root_config_cache
+        return False
     if rootdir is not None:
         raw_rd = rootdir.strip()
         if (
@@ -2317,24 +2577,21 @@ def _pytest_candidate_has_pythonpath(
             or PureWindowsPath(raw_rd).drive
             or posixpath.normpath(raw_rd) != "."
         ):
-            return False, root_config_cache
+            return False
     norm_cfg: Optional[str] = None
     if config_file is not None:
         norm_cfg = _normalize_repo_path(config_file)
         if norm_cfg is None or posixpath.dirname(norm_cfg) != "":
-            return False, root_config_cache
+            return False
     if override_pythonpath is not None:
-        return _pythonpath_entries_include(override_pythonpath, norm_dir), root_config_cache
+        return _pythonpath_entries_include(override_pythonpath, norm_dir)
     if norm_cfg is not None:
-        return (
-            _git_base_explicit_pytest_config_has_pythonpath(
-                git_cmd, repo_path, base_sha, norm_cfg, norm_dir, env
-            ),
-            root_config_cache,
+        return _git_base_explicit_pytest_config_has_pythonpath(
+            git_cmd, repo_path, base_sha, norm_cfg, norm_dir, env
         )
-    if root_config_cache is None:
-        root_config_cache = _git_base_pytest_has_pythonpath(git_cmd, repo_path, base_sha, norm_dir, env)
-    return root_config_cache, root_config_cache
+    return _git_base_pytest_has_pythonpath_for_targets(
+        git_cmd, repo_path, base_sha, targets, norm_dir, env, dir_config_cache
+    )
 
 
 def check_verify_commands(
@@ -2397,20 +2654,20 @@ def check_verify_commands(
         return pinned
 
     if any(kind == "pytest" for _, kind, _ in candidates):
-        root_pytest_pp: Optional[bool] = None
+        dir_config_cache: Dict[str, Optional[bool]] = {}
         remaining: List[Tuple[int, str, List[str]]] = []
         for pos, kind, tail in candidates:
             if kind != "pytest":
                 remaining.append((pos, kind, tail))
                 continue
-            exempt, root_pytest_pp = _pytest_candidate_has_pythonpath(
+            exempt = _pytest_candidate_has_pythonpath(
                 tail,
                 git_cmd,
                 repo_path,
                 base_sha,
                 norm_dir,
                 env,
-                root_pytest_pp,
+                dir_config_cache,
             )
             if not exempt:
                 remaining.append((pos, kind, tail))
@@ -2751,11 +3008,94 @@ def _pyproject_declares_pytest(text: str) -> bool:
     return False
 
 
+def _checkout_pytest_dir_has_pythonpath(
+    root: Path,
+    rel_dir: str,
+    norm_dir: str = "src",
+) -> Optional[bool]:
+    """Inspect a single checkout directory inside ``root`` for an active pytest config."""
+    if rel_dir:
+        candidate_dir = root / rel_dir
+        if not os.path.lexists(candidate_dir):
+            return None
+        if _safe_checkout_dir(root, rel_dir) is None:
+            return False
+    for name in _PYTEST_CONFIG_FILES:
+        rel_file = f"{rel_dir}/{name}" if rel_dir else name
+        candidate_file = root / rel_file
+        if not os.path.lexists(candidate_file):
+            continue
+        if _safe_checkout_file(root, rel_file) is None:
+            return False
+        text = _read_safe_checkout_text(root, rel_file)
+        if text is None:
+            return False
+        verdict = _inspect_pytest_config(text, name, norm_dir, config_dir=rel_dir)
+        if verdict is not None:
+            return verdict
+    return None
+
+
+def _checkout_pytest_has_pythonpath_for_targets(
+    root: Path,
+    targets: Sequence[str],
+    norm_dir: str = "src",
+) -> bool:
+    """Return True only when the effective pytest config for ``targets`` includes ``norm_dir``."""
+    cache: Dict[str, Optional[bool]] = {}
+
+    def _resolve_from_dir(start_dir: str) -> bool:
+        for cur_dir in _ancestor_dirs(start_dir):
+            if cur_dir not in cache:
+                cache[cur_dir] = _checkout_pytest_dir_has_pythonpath(root, cur_dir, norm_dir)
+            verdict = cache[cur_dir]
+            if verdict is not None:
+                return verdict
+        return False
+
+    if not targets:
+        return _resolve_from_dir("")
+
+    target_dirs: List[str] = []
+    for raw_target in targets:
+        norm_target = _normalize_pytest_target(raw_target)
+        if norm_target is None:
+            return False
+        if not norm_target:
+            target_dirs.append("")
+            continue
+        candidate = root / norm_target
+        if os.path.lexists(candidate):
+            if _safe_checkout_dir(root, norm_target) is not None:
+                target_dirs.append(norm_target)
+                continue
+            if _safe_checkout_file(root, norm_target) is None:
+                return False
+        target_dirs.append(posixpath.dirname(norm_target))
+
+    common_dir = _common_ancestor_dir(target_dirs)
+    if not _resolve_from_dir(common_dir):
+        return False
+    for td in dict.fromkeys(target_dirs):
+        if td != common_dir and not _resolve_from_dir(td):
+            return False
+    return True
+
+
 def _checkout_pytest_info(root: Path, test_imports: Mapping[str, Set[str]]) -> Tuple[bool, bool]:
     """Return ``(uses_pytest, configures_src_pythonpath)`` for a repository checkout."""
     uses_pytest = False
-    has_src_pp = False
-    for marker in ("pytest.ini", ".pytest.ini", "conftest.py", "tests/conftest.py", "test/conftest.py"):
+    for marker in (
+        "pytest.ini",
+        ".pytest.ini",
+        "conftest.py",
+        "tests/pytest.ini",
+        "tests/.pytest.ini",
+        "tests/conftest.py",
+        "test/pytest.ini",
+        "test/.pytest.ini",
+        "test/conftest.py",
+    ):
         if _safe_checkout_file(root, marker) is not None:
             uses_pytest = True
             break
@@ -2783,17 +3123,7 @@ def _checkout_pytest_info(root: Path, test_imports: Mapping[str, Set[str]]) -> T
         if parser.has_section(section):
             uses_pytest = True
 
-    for name in _PYTEST_CONFIG_FILES:
-        if name not in config_texts:
-            continue
-        text = config_texts[name]
-        if text is None:
-            has_src_pp = False
-            break
-        verdict = _inspect_pytest_config(text, name, "src")
-        if verdict is not None:
-            has_src_pp = verdict
-            break
+    has_src_pp = _checkout_pytest_dir_has_pythonpath(root, "", "src") is True
 
     if not uses_pytest and any("pytest.py" in sources for sources in test_imports.values()):
         uses_pytest = True
@@ -3773,10 +4103,17 @@ def _suggest_targeted_verify_from_index(
                 if matched and _is_pytest_test_file(test_path):
                     pytest_targets.add(test_path)
         has_py_src = _checkout_has_python_src(root)
-        prefix = "PYTHONPATH=src " if (has_py_src and not pytest_has_src_pp) else ""
         if pytest_targets:
-            commands.append(f"{prefix}python3 -m pytest {' '.join(sorted(pytest_targets))}")
+            sorted_targets = sorted(pytest_targets)
+            target_has_src_pp = (
+                _checkout_pytest_has_pythonpath_for_targets(root, sorted_targets, "src")
+                if has_py_src
+                else False
+            )
+            prefix = "PYTHONPATH=src " if (has_py_src and not target_has_src_pp) else ""
+            commands.append(f"{prefix}python3 -m pytest {' '.join(sorted_targets)}")
         elif any(_is_python_relevant_path(path) for path in normalized_paths):
+            prefix = "PYTHONPATH=src " if (has_py_src and not pytest_has_src_pp) else ""
             commands.append(f"{prefix}python3 -m pytest")
     else:
         if root is not None and test_imports and allowed_py:
