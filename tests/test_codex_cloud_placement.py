@@ -6,6 +6,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,7 +21,7 @@ from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.synthetic_shapes import mail_address
 from workro import (
     accept, cli, dispatch, doctor, exec_local, exec_local_config, exec_local_report,
-    policy, readings, remote_dispatch, rework_writer, route, slot_hold, slots,
+    keyallow, policy, readings, remote_dispatch, rework_writer, route, slot_hold, slots,
 )
 from workro.ledger import Ledger
 
@@ -228,6 +231,123 @@ class CodexCloudRoutingAndConcurrencyTests(unittest.TestCase):
         res_phi = route.route(node_phi, cfg_phi, snap_phi, NOW)
         self.assertIsNone(res_phi.get("placement"))
         self.assertEqual(res_phi.get("reason"), policy.DATA_LEVEL_NO_MODEL_REASON)
+
+    def test_codex_cloud_oauth_lane_routing_keyallow_and_dispatch_validation(self) -> None:
+        # Real-shape OAuth reading rows alongside non-oauth rows:
+        # route.py selects codex_cloud with key="oauth" and account="acct-cloud-1" (no launch_model).
+        rating = {
+            **make_rating(
+                "rate-codex-oauth",
+                task_type="implement",
+                agent="codex",
+                family="openai",
+                group="openai",
+                model="gpt-6.3-astra",
+                priority=0,
+            ),
+            "tier": "S",
+            "launch_model": "gw/codex/gpt-6.3-astra",
+        }
+        cc_oauth_lane = {
+            **make_lane(
+                "codex-cloud-oauth",
+                agent="codex",
+                placement="codex_cloud",
+                priority=0,
+                account_lane="codex",
+                key="oauth",
+            ),
+            "account_ref": "acct-cloud-1",
+        }
+        remote_gw_lane = make_lane(
+            "codex-remote-gw",
+            agent="codex",
+            placement="remote-a",
+            priority=1,
+            account_lane="codex",
+            key="gateway",
+        )
+        oauth_acct = {
+            **make_account("acct-cloud-1", lane="codex", family="openai", group="openai", paid=False, windows={"5h": 80, "7d": 70}),
+            "account_source": "orca_oauth",
+        }
+        non_oauth_acct = make_account("acct-gw-1", lane="codex", family="openai", group="openai", paid=False, windows={"5h": 90, "7d": 90})
+
+        config, snapshot = build_env(
+            [rating],
+            [cc_oauth_lane, remote_gw_lane],
+            [oauth_acct, non_oauth_acct],
+            key_allow=[{"lane": "codex", "key": "gateway", "accounts": ["acct-gw-1"], "models": ["gpt-6.3-astra"]}],
+        )
+        config["limits"] = _limits_doc(cloud=None)
+        config["orca_remote"] = orca_remote(agents=("codex",), repo=REPO_KEY)
+        snapshot["capacity_fresh"] = True
+        node = {**make_node(task_type="implement", risk="small", repo=REPO_KEY), "est_lines": 40, "owned_files": ["src/app.py"]}
+
+        res = route.route(node, config, snapshot, NOW)
+        self.assertEqual((res.get("lane_id"), res.get("placement"), res.get("account")), ("codex-cloud-oauth", "codex_cloud", "acct-cloud-1"), res)
+        self.assertNotIn("launch_model", res)
+        self.assertFalse(any(e["reason"] == "oauth_lane_forbids_paid" for e in res["excluded"]), res)
+        self.assertFalse(
+            any(e["cand"].startswith("codex-cloud-oauth/gpt-6.3-astra/acct-cloud-1") and e["reason"] == "oauth_account_source_mismatch"
+                for e in res["excluded"]),
+            res,
+        )
+
+        # keyallow.extract_lane_keys succeeds (does not return None) for codex_cloud + key="oauth".
+        extracted = keyallow.extract_lane_keys(config["lanes"])
+        self.assertEqual(extracted, {"codex": ("gateway",)})
+        self.assertEqual(keyallow.extract_lane_keys({"lanes": [cc_oauth_lane]}), {})
+
+        # Paid account on codex_cloud oauth lane is rejected with oauth_lane_forbids_paid.
+        paid_oauth_acct = {
+            **make_account("acct-cloud-1", lane="codex", family="openai", group="openai", paid=True, windows={"balance": 50}),
+            "account_source": "orca_oauth",
+        }
+        cfg_paid, snap_paid = build_env([rating], [cc_oauth_lane], [paid_oauth_acct], paid_accounts={"openai": ["acct-cloud-1"]})
+        cfg_paid["limits"] = _limits_doc(cloud=None)
+        snap_paid["capacity_fresh"] = True
+        res_paid = route.route(node, cfg_paid, snap_paid, NOW)
+        self.assertIsNone(res_paid.get("placement"), res_paid)
+        self.assertIn({"cand": "codex-cloud-oauth/gpt-6.3-astra/acct-cloud-1", "reason": "oauth_lane_forbids_paid"}, res_paid["excluded"])
+
+        # Missing account_source="orca_oauth" on codex_cloud oauth lane is rejected with oauth_account_source_mismatch.
+        no_src_acct = make_account("acct-cloud-1", lane="codex", family="openai", group="openai", paid=False, windows={"5h": 80, "7d": 70})
+        cfg_ns, snap_ns = build_env([rating], [cc_oauth_lane], [no_src_acct])
+        cfg_ns["limits"] = _limits_doc(cloud=None)
+        snap_ns["capacity_fresh"] = True
+        res_ns = route.route(node, cfg_ns, snap_ns, NOW)
+        self.assertIsNone(res_ns.get("placement"), res_ns)
+        self.assertIn({"cand": "codex-cloud-oauth/gpt-6.3-astra/acct-cloud-1", "reason": "oauth_account_source_mismatch"}, res_ns["excluded"])
+
+        # _is_invalid_oauth_lane still rejects other agents and other placements with key="oauth".
+        self.assertFalse(route._is_invalid_oauth_lane(cc_oauth_lane))
+        for bad_agent in ("claude", "cursor", "agy", "grok"):
+            bad = make_lane(f"{bad_agent}-oauth", agent=bad_agent, placement="codex_cloud", key="oauth")
+            self.assertTrue(route._is_invalid_oauth_lane(bad), bad_agent)
+            self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_agent)
+        for bad_pl in ("remote-a", "vm_free", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud"):
+            bad = make_lane(f"codex-oauth-{bad_pl}", agent="codex", placement=bad_pl, key="oauth")
+            self.assertTrue(route._is_invalid_oauth_lane(bad), bad_pl)
+            self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_pl)
+
+        # dispatch._non_paid_launch_error (dispatch.py:396) accepts codex_cloud + key="oauth" + paid=False + no launch_model.
+        consumed = {
+            "lane": "codex-cloud-oauth",
+            "agent": "codex",
+            "family": "openai",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+            "account": "acct-cloud-1",
+            "group": "openai",
+            "paid": False,
+        }
+        with patch.object(dispatch, "_policy_doc", return_value=(config["lanes"], None)):
+            self.assertIsNone(dispatch._non_paid_launch_error([rating], consumed, "implement", "small"))
+            self.assertEqual(
+                dispatch._non_paid_launch_error([rating], {**consumed, "launch_model": "gw/codex/gpt-6.3-astra"}, "implement", "small"),
+                "route_launch_model_mismatch",
+            )
 
 
 class CodexCloudArgvEnvAndConfigValidationTests(unittest.TestCase):
@@ -554,8 +674,10 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
             return exec_local.CommandResult(0, stdout, "")
 
         ledger = Ledger(str(self.root / "state-writer-ok"))
+        rec = self._record(model="gpt-6.3-astra")
+        expected_did = remote_dispatch._codex_cloud_dispatch_id(rec, None)
         res = remote_dispatch.execute_remote(
-            self._record(model="gpt-6.3-astra"),
+            rec,
             placement="codex_cloud",
             ledger=ledger,
             handover={"node": "n-cc", "data_level": "normal"},
@@ -564,7 +686,7 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
             now=1700000100.0,
         )
         self.assertEqual((res.status, res.submitted, res.exit_code), ("completed", True, 0), res)
-        self.assertEqual(res.dispatch_id, "thr_synth_writer_01")
+        self.assertEqual(res.dispatch_id, expected_did)
         self.assertEqual(res.branch, expected_branch)
         self.assertEqual(len(captured), 1)
         call = captured[0]
@@ -576,11 +698,19 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         for bad_flag in ("model_reasoning_effort", "service_tier", "--sandbox", "--profile"):
             self.assertFalse(any(bad_flag in tok for tok in call["argv"][:-1]), (bad_flag, call["argv"]))
 
-        # Ledger is cleanly settled (zero unsettled submits)
+        # Ledger is cleanly settled (zero unsettled submits) with matching deterministic sample_ref
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger), 0)
         events = ledger.read_events()
+        submit_ev = next(ev for ev in events if ev["type"] == "submit")
         receipt = next(ev for ev in events if ev["type"] == "receipt")
+        rel = next(ev for ev in events if ev["type"] == "worker_release")
+        self.assertEqual(submit_ev["sample_ref"], expected_did)
+        self.assertEqual(receipt["sample_ref"], expected_did)
+        self.assertEqual(rel["sample_ref"], expected_did)
+        self.assertTrue(submit_ev["reason"].startswith(remote_dispatch._CODEX_CLOUD_BINDING_PREFIX))
+        self.assertIn("effort=cloud_default(requested=high)", submit_ev["reason"])
         self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(receipt["reason"], "pushed")
         self.assertEqual(receipt["placement"], "codex_cloud")
         self.assertTrue(accept._normalize_git_sha(receipt["commit"]))
         self.assertNotEqual(receipt["commit"], self.base_sha)
@@ -863,6 +993,205 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
                 )
                 self.assertEqual((res_err.status, res_err.submitted, res_err.reason), ("failed", True, want_reason), res_err)
                 self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_err), 0)
+
+    def test_ledger_lock_released_during_codex_cloud_exec_and_pre_spawn_submit_visible(self) -> None:
+        state_dir = str(self.root / "state-concurrent-lock")
+        ledger = Ledger(state_dir)
+        rec = self._record(task_id="t-conc", node_id="n-conc", effort="medium")
+        expected_branch = f"workro/{remote_dispatch._cloud_task('t-conc', 1)}"
+        expected_did = remote_dispatch._codex_cloud_dispatch_id(rec, None)
+
+        runner_entered = threading.Event()
+        allow_finish = threading.Event()
+        result_box: list[exec_local.ExecutionResult] = []
+        err_box: list[BaseException] = []
+
+        def slow_codex(argv, *, cwd=None, env=None, timeout=None):
+            runner_entered.set()
+            self.assertTrue(allow_finish.wait(timeout=10.0), "timed out waiting for probe release")
+            pushed_sha = self._push_commit_on_branch(expected_branch, "print('concurrent codex cloud')\n")
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_conc_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": f"Pushed {pushed_sha}"}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        def worker_thread() -> None:
+            try:
+                result_box.append(
+                    remote_dispatch.execute_remote(
+                        rec,
+                        placement="codex_cloud",
+                        ledger=ledger,
+                        handover={"node": "n-conc", "data_level": "normal"},
+                        config_dir=self.config_dir,
+                        runner=slow_codex,
+                        now=1700000500.0,
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced in main thread
+                err_box.append(exc)
+
+        thread = threading.Thread(target=worker_thread, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(runner_entered.wait(timeout=10.0), "fake codex runner never started")
+
+            # From a SECOND OS process (separate open file description for fcntl.flock):
+            # (a) acquire ledger.exclusive_lock() immediately (< 1s) while runner is blocked, AND
+            # (b) observe the pre-spawn submit row in ledger.jsonl before the runner finishes.
+            src_dir = str(Path(__file__).resolve().parents[1] / "src")
+            probe_code = (
+                "import json, sys, time\n"
+                "from workro.ledger import Ledger\n"
+                "led = Ledger(sys.argv[1])\n"
+                "t0 = time.monotonic()\n"
+                "with led.exclusive_lock():\n"
+                "    elapsed = time.monotonic() - t0\n"
+                "    events = led.read_events()\n"
+                "submits = [ev for ev in events if ev.get('type') == 'submit']\n"
+                "receipts = [ev for ev in events if ev.get('type') == 'receipt']\n"
+                "print(json.dumps({'elapsed': elapsed, 'submits': submits, 'receipts': receipts}))\n"
+            )
+            probe_env = dict(os.environ, PYTHONPATH=src_dir)
+            probe = subprocess.run(
+                [sys.executable, "-c", probe_code, state_dir],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=True,
+            )
+            info = json.loads(probe.stdout)
+            self.assertLess(info["elapsed"], 1.0, info)
+            self.assertEqual(len(info["submits"]), 1, info)
+            self.assertEqual(len(info["receipts"]), 0, info)
+            mid_sub = info["submits"][0]
+            self.assertEqual(mid_sub["status"], "submitted")
+            self.assertEqual(mid_sub["placement"], "codex_cloud")
+            self.assertEqual(mid_sub["sample_ref"], expected_did)
+            self.assertEqual(mid_sub["branch"], expected_branch)
+            self.assertEqual(
+                mid_sub["reason"],
+                f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default(requested=medium)",
+            )
+        finally:
+            allow_finish.set()
+            thread.join(timeout=15.0)
+
+        self.assertFalse(err_box, err_box)
+        self.assertEqual(len(result_box), 1)
+        res = result_box[0]
+        self.assertEqual((res.status, res.submitted, res.exit_code, res.dispatch_id), ("completed", True, 0, expected_did), res)
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger), 0)
+        final_events = ledger.read_events()
+        submits = [ev for ev in final_events if ev["type"] == "submit"]
+        receipts = [ev for ev in final_events if ev["type"] == "receipt"]
+        releases = [ev for ev in final_events if ev["type"] == "worker_release"]
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(submits[0]["sample_ref"], expected_did)
+        self.assertEqual(receipts[0]["sample_ref"], expected_did)
+        self.assertEqual(releases[0]["sample_ref"], expected_did)
+        self.assertEqual(receipts[0]["status"], "completed")
+        self.assertEqual(receipts[0]["reason"], "pushed")
+
+    def test_pre_spawn_submit_error_settlement_and_effort_recording(self) -> None:
+        # 1. Spawn OSError settles the pre-written submit with matching sample_ref and releases the seat.
+        def raise_oserror(argv, *, cwd=None, env=None, timeout=None):
+            raise FileNotFoundError("codex binary missing")
+
+        ledger_os = Ledger(str(self.root / "state-spawn-oserror"))
+        rec_os = self._record(task_id="t-oserr", node_id="n-oserr", effort="high")
+        did_os = remote_dispatch._codex_cloud_dispatch_id(rec_os, None)
+        res_os = remote_dispatch.execute_remote(
+            rec_os,
+            placement="codex_cloud",
+            ledger=ledger_os,
+            handover={"node": "n-oserr", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=raise_oserror,
+            now=1700000600.0,
+        )
+        self.assertEqual((res_os.status, res_os.submitted, res_os.reason, res_os.dispatch_id), ("failed", True, "codex_cloud_exec_failed", did_os))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_os), 0)
+        os_events = ledger_os.read_events()
+        os_sub = next(ev for ev in os_events if ev["type"] == "submit")
+        os_rec = next(ev for ev in os_events if ev["type"] == "receipt")
+        os_rel = next(ev for ev in os_events if ev["type"] == "worker_release")
+        self.assertEqual((os_sub["sample_ref"], os_rec["sample_ref"], os_rel["sample_ref"]), (did_os, did_os, did_os))
+        self.assertTrue(os_sub["reason"].startswith(remote_dispatch._CODEX_CLOUD_BINDING_PREFIX))
+        self.assertIn("effort=cloud_default(requested=high)", os_sub["reason"])
+
+        # 2. Spawn ExecLocalError also settles cleanly with matching sample_ref.
+        def raise_exec_err(argv, *, cwd=None, env=None, timeout=None):
+            raise exec_local.ExecLocalError("blocked", "codex_cloud_spawn_blocked")
+
+        ledger_ex = Ledger(str(self.root / "state-spawn-execerr"))
+        rec_ex = self._record(task_id="t-exerr", node_id="n-exerr", effort="low")
+        did_ex = remote_dispatch._codex_cloud_dispatch_id(rec_ex, None)
+        res_ex = remote_dispatch.execute_remote(
+            rec_ex,
+            placement="codex_cloud",
+            ledger=ledger_ex,
+            handover={"node": "n-exerr", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=raise_exec_err,
+            now=1700000610.0,
+        )
+        self.assertEqual((res_ex.status, res_ex.submitted, res_ex.reason, res_ex.dispatch_id), ("failed", True, "codex_cloud_spawn_blocked", did_ex))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ex), 0)
+        ex_sub = next(ev for ev in ledger_ex.read_events() if ev["type"] == "submit")
+        self.assertEqual(ex_sub["reason"], f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default(requested=low)")
+
+        # 3. Timeout appends ONLY unknown_submitted (no double-write of submit) with matching sample_ref.
+        def raise_timeout(argv, *, cwd=None, env=None, timeout=None):
+            raise subprocess.TimeoutExpired(argv, timeout or 10)
+
+        ledger_to = Ledger(str(self.root / "state-single-submit-timeout"))
+        rec_to = self._record(task_id="t-to2", node_id="n-to2", effort="high")
+        did_to = remote_dispatch._codex_cloud_dispatch_id(rec_to, None)
+        res_to = remote_dispatch.execute_remote(
+            rec_to,
+            placement="codex_cloud",
+            ledger=ledger_to,
+            handover={"node": "n-to2", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=raise_timeout,
+            now=1700000620.0,
+        )
+        self.assertEqual((res_to.status, res_to.reason, res_to.dispatch_id), ("unknown_submitted", "codex_cloud_timeout", did_to))
+        to_events = ledger_to.read_events()
+        to_submits = [ev for ev in to_events if ev["type"] == "submit"]
+        to_unknowns = [ev for ev in to_events if ev["type"] == "unknown_submitted"]
+        self.assertEqual(len(to_submits), 1)
+        self.assertEqual(len(to_unknowns), 1)
+        self.assertEqual(to_submits[0]["sample_ref"], did_to)
+        self.assertEqual(to_unknowns[0]["sample_ref"], did_to)
+
+        # 4. _collect_codex_cloud crash recovery works with the new effort-annotated submit_reason.
+        branch = f"workro/{remote_dispatch._cloud_task('t-rec2', 1)}"
+        pushed_sha = self._push_commit_on_branch(branch, "print('recovered effort submit')\n")
+        ledger_rec = Ledger(str(self.root / "state-collect-rec-effort"))
+        sub_rec = self._record(task_id="t-rec2", node_id="n-rec2", branch=branch, effort="high")
+        rec_did = remote_dispatch._codex_cloud_dispatch_id(sub_rec, None)
+        ledger_rec.append(remote_dispatch._event(
+            sub_rec, "codex_cloud", 1700000630.0, "submit",
+            state="submitted", status="submitted", sample_ref=rec_did,
+            branch=branch, exit_code=0,
+            reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default(requested=high)",
+        ))
+        ex_rec = exec_local._result_from_dispatch(
+            sub_rec, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=rec_did,
+        )
+        col = remote_dispatch.collect_remote(
+            ex_rec, ledger=ledger_rec, placement="codex_cloud", config_dir=self.config_dir, now=1700000640.0,
+        )
+        self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_rec), 0)
 
 
 if __name__ == "__main__":

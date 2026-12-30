@@ -1755,6 +1755,7 @@ class TestTrustedOAuthLaneKeys(unittest.TestCase):
         lanes_cfg = {
             "lanes": [
                 self._lane("codex-oauth-local", agent="codex", account_lane="codex", placement="local", key="oauth"),
+                self._lane("codex-oauth-cloud", agent="codex", account_lane="codex", placement="codex_cloud", key="oauth"),
                 self._lane("codex-remote", agent="codex", account_lane="codex", placement="remote-a", key="gateway"),
                 self._lane("claude-direct", agent="claude", account_lane="claude", placement="local", key="direct"),
             ]
@@ -1765,11 +1766,20 @@ class TestTrustedOAuthLaneKeys(unittest.TestCase):
         only_oauth = {"lanes": [self._lane("codex-oauth-local")]}
         self.assertEqual(keyallow.extract_lane_keys(only_oauth), {})
 
+        only_cloud_oauth = {"lanes": [self._lane("codex-oauth-cloud", placement="codex_cloud")]}
+        self.assertEqual(keyallow.extract_lane_keys(only_cloud_oauth), {})
+
     def test_extract_lane_keys_fails_closed_on_illegal_non_forbidden_oauth_row(self):
         illegal_cases = (
             ("wrong_agent", self._lane("claude-oauth", agent="claude", account_lane="claude", placement="local", key="oauth")),
+            ("wrong_agent_codex_cloud", self._lane("claude-oauth-cc", agent="claude", account_lane="claude", placement="codex_cloud", key="oauth")),
             ("remote_placement", self._lane("codex-oauth-remote", agent="codex", account_lane="codex", placement="remote-a", key="oauth")),
             ("vm_placement", self._lane("codex-oauth-vm", agent="codex", account_lane="codex", placement="vm_pro", key="oauth")),
+            ("vm_free_placement", self._lane("codex-oauth-vmfree", agent="codex", account_lane="codex", placement="vm_free", key="oauth")),
+            ("claude_cloud_placement", self._lane("codex-oauth-ccloud", agent="codex", account_lane="codex", placement="claude_cloud", key="oauth")),
+            ("cursor_cloud_placement", self._lane("codex-oauth-cursor", agent="codex", account_lane="codex", placement="cursor_cloud", key="oauth")),
+            ("agy_cloud_placement", self._lane("codex-oauth-agy", agent="codex", account_lane="codex", placement="agy_cloud", key="oauth")),
+            ("agy_native_cloud_placement", self._lane("codex-oauth-agyn", agent="codex", account_lane="codex", placement="agy_native_cloud", key="oauth")),
             ("missing_placement", {k: v for k, v in self._lane("codex-oauth-no-place").items() if k != "placement"}),
         )
         for label, bad_lane in illegal_cases:

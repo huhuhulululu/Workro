@@ -3364,38 +3364,18 @@ def _execute_codex_cloud(
 
         child_env = build_codex_cloud_env(codex_home)
         before_load = load_telemetry.sample_local_load()
-        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg.codex_bin)))
-
-        active_runner = runner or exec_local.default_runner
-        try:
-            cmd_res = exec_local._invoke_runner(
-                active_runner,
-                argv,
-                cwd=cfg.worktree,
-                env=child_env,
-                timeout=float(eff_timeout),
-            )
-        except (FileNotFoundError, PermissionError, OSError):
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:codex_cloud_exec_failed"))
-            return _done(dispatch, "before_submit_point", "codex_cloud_exec_failed", spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-        except subprocess.TimeoutExpired:
-            rec_ts = ts if now is not None else time.time()
-            did = _codex_cloud_dispatch_id(dispatch, None)
-            uncertain = dataclasses.replace(dispatch, branch=expected_branch)
-            ledger.append_many([
-                _event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=did, branch=expected_branch, reason=_CODEX_CLOUD_BINDING_PREFIX, local_load_before=before_load),
-                _unknown_submitted_row(uncertain, placement, rec_ts, "codex_cloud_timeout", sample_ref=did, branch=expected_branch),
-            ])
-            return _done(uncertain, "unknown_submitted", "codex_cloud_timeout", dispatch_id=did, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-        except exec_local.ExecLocalError as exc:
-            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{exc.code}"))
-            return _done(dispatch, "before_submit_point", exc.code, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-
-        rec_ts = ts if now is not None else time.time()
-        load_delta = load_telemetry.delta_from_before(before_load)
-        parsed = parse_codex_cloud_jsonl(cmd_res.stdout, cmd_res.stderr)
-        did = _codex_cloud_dispatch_id(dispatch, parsed.thread_id)
+        did = _codex_cloud_dispatch_id(dispatch, None)
+        submit_reason = f"{_CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default(requested={dispatch.effort})"
         sub = dataclasses.replace(dispatch, branch=expected_branch)
+        claim_ev = _event(
+            dispatch,
+            placement,
+            ts,
+            "claim",
+            state="write_ahead",
+            status="write_ahead",
+            reason=exec_local._entry_binding_tag(cfg.codex_bin),
+        )
         submit_ev = _event(
             sub,
             placement,
@@ -3406,46 +3386,258 @@ def _execute_codex_cloud(
             sample_ref=did,
             branch=expected_branch,
             exit_code=0,
-            reason=_CODEX_CLOUD_BINDING_PREFIX,
+            reason=submit_reason,
             local_load_before=before_load,
         )
-        ledger.append(submit_ev)
-
-        clean_turn_ok = (
-            cmd_res.returncode == 0
-            and parsed.turn_completed
-            and not parsed.turn_failed
-            and not parsed.error_message
-        )
-        grpc_err = (
-            parsed.grpc_error_code
-            if (
-                isinstance(parsed.grpc_error_code, int)
-                and not isinstance(parsed.grpc_error_code, bool)
-                and _CODEX_GRPC_MIN_ERROR_CODE <= parsed.grpc_error_code <= _CODEX_GRPC_MAX_ERROR_CODE
-                and (not clean_turn_ok or parsed.grpc_error_explicit)
+        try:
+            ledger.append_many([claim_ev, submit_ev])
+        except (_ledger.LedgerError, OSError):
+            submit_landed = _rows_landed_state(ledger, [submit_ev])
+            if submit_landed is False:
+                claim_landed = _rows_landed_state(ledger, [claim_ev])
+                if claim_landed is not False:
+                    try:
+                        _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, "ledger_write_failed")])
+                    except (_ledger.LedgerError, OSError):
+                        return _done(dispatch, "rejected", "ledger_write_failed", slot_kept=True, spec_file=spec_file)
+                return _done(dispatch, "rejected", "ledger_write_failed", spec_file=spec_file)
+            if submit_landed is True:
+                try:
+                    _append_terminal_rows(
+                        ledger,
+                        _failed_terminal_rows(
+                            sub,
+                            placement,
+                            ts,
+                            "ledger_write_failed",
+                            sample_ref=did,
+                            branch=expected_branch,
+                            exit_code=1,
+                            worker_release_reason="codex_cloud_released",
+                        ),
+                    )
+                    return _done(
+                        sub,
+                        "failed",
+                        "ledger_write_failed",
+                        dispatch_id=did,
+                        exit_code=1,
+                        submitted=True,
+                        spec_file=spec_file,
+                        submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                    )
+                except (_ledger.LedgerError, OSError):
+                    pass
+            return _done(
+                sub,
+                "unknown_submitted",
+                "ledger_write_failed",
+                dispatch_id=did,
+                spec_file=spec_file,
+                submit_point=CODEX_CLOUD_SUBMIT_POINT,
             )
-            else None
-        )
-        fail_reason: Optional[str] = None
-        if grpc_err == 7:
-            fail_reason = "codex_cloud_grpc_permission_denied"
-        elif grpc_err is not None:
-            fail_reason = f"codex_cloud_grpc_error_{grpc_err}"
-        elif cmd_res.returncode != 0:
-            fail_reason = f"codex_cloud_exit_{cmd_res.returncode}"
-        elif parsed.turn_failed:
-            fail_reason = "codex_cloud_turn_failed"
 
-        if fail_reason is not None:
-            fail_rc = cmd_res.returncode if cmd_res.returncode != 0 else 1
+    # Release ledger.exclusive_lock() before running codex exec --cloud and post-run git ls-remote
+    # so concurrent readers/writers on this run's ledger are never blocked during cloud execution.
+    active_runner = runner or exec_local.default_runner
+    phase2_outcome = "failed"
+    phase2_reason = "codex_cloud_exec_failed"
+    phase2_exit_code: Optional[int] = 1
+    phase2_commit: Optional[str] = None
+    phase2_verdict_raw: Optional[bytes] = None
+    load_delta = None
+    try:
+        try:
+            cmd_res = exec_local._invoke_runner(
+                active_runner,
+                argv,
+                cwd=cfg.worktree,
+                env=child_env,
+                timeout=float(eff_timeout),
+            )
+        except (FileNotFoundError, PermissionError, OSError):
+            phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_exec_failed", 1
+            cmd_res = None
+        except subprocess.TimeoutExpired:
+            phase2_outcome, phase2_reason, phase2_exit_code = "unknown_submitted", "codex_cloud_timeout", None
+            cmd_res = None
+        except exec_local.ExecLocalError as exc:
+            phase2_outcome, phase2_reason, phase2_exit_code = "failed", exc.code, 1
+            cmd_res = None
+
+        if cmd_res is not None:
+            load_delta = load_telemetry.delta_from_before(before_load)
+            parsed = parse_codex_cloud_jsonl(cmd_res.stdout, cmd_res.stderr)
+            clean_turn_ok = (
+                cmd_res.returncode == 0
+                and parsed.turn_completed
+                and not parsed.turn_failed
+                and not parsed.error_message
+            )
+            grpc_err = (
+                parsed.grpc_error_code
+                if (
+                    isinstance(parsed.grpc_error_code, int)
+                    and not isinstance(parsed.grpc_error_code, bool)
+                    and _CODEX_GRPC_MIN_ERROR_CODE <= parsed.grpc_error_code <= _CODEX_GRPC_MAX_ERROR_CODE
+                    and (not clean_turn_ok or parsed.grpc_error_explicit)
+                )
+                else None
+            )
+            fail_reason: Optional[str] = None
+            if grpc_err == 7:
+                fail_reason = "codex_cloud_grpc_permission_denied"
+            elif grpc_err is not None:
+                fail_reason = f"codex_cloud_grpc_error_{grpc_err}"
+            elif cmd_res.returncode != 0:
+                fail_reason = f"codex_cloud_exit_{cmd_res.returncode}"
+            elif parsed.turn_failed:
+                fail_reason = "codex_cloud_turn_failed"
+
+            if fail_reason is not None:
+                phase2_outcome = "failed"
+                phase2_reason = fail_reason
+                phase2_exit_code = cmd_res.returncode if cmd_res.returncode != 0 else 1
+            elif is_review:
+                assert review_writer_branch and review_tip and review_diff_sha256
+                verdict_raw, v_err = _extract_codex_cloud_review_verdict(
+                    parsed.final_message,
+                    repo=dispatch.target_repo_key,
+                    base=eff_base,
+                    tip=review_tip,
+                    expected_diff_sha256=review_diff_sha256,
+                )
+                if v_err or not verdict_raw:
+                    phase2_outcome, phase2_reason, phase2_exit_code = "failed", (v_err or "invalid_review_verdict"), 1
+                else:
+                    cur_tip, tip_err = _ls_remote_commit(
+                        dispatch.target_repo_key,
+                        review_writer_branch,
+                        config_dir=config_dir,
+                        git_runner=git_runner,
+                    )
+                    if tip_err or cur_tip != review_tip:
+                        reason_out = (
+                            "remote_writer_revision_unavailable"
+                            if tip_err == "remote_commit_not_found"
+                            else (
+                                tip_err
+                                if tip_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded")
+                                else "review_tip_mismatch"
+                            )
+                        )
+                        phase2_outcome, phase2_reason, phase2_exit_code = "failed", reason_out, 1
+                    else:
+                        phase2_outcome = "review_ready"
+                        phase2_verdict_raw = verdict_raw
+                        phase2_exit_code = 0
+            else:
+                # Implement writer: verify pushed branch SHA via git ls-remote.
+                commit_sha, ref_err = _ls_remote_commit(
+                    dispatch.target_repo_key,
+                    expected_branch,
+                    config_dir=config_dir,
+                    git_runner=git_runner,
+                )
+                if ref_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded"):
+                    phase2_outcome, phase2_reason, phase2_exit_code = "unknown_submitted", f"codex_cloud_{ref_err}", None
+                elif ref_err == "remote_commit_not_found" or not commit_sha:
+                    phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_no_delivery", 1
+                elif commit_sha == eff_base:
+                    phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_no_new_commit", 1
+                else:
+                    phase2_outcome = "completed"
+                    phase2_commit = commit_sha
+                    phase2_exit_code = 0
+    except Exception:
+        phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_exec_failed", 1
+
+    rec_ts = ts if now is not None else time.time()
+    try:
+        with ledger.exclusive_lock():
+            if phase2_outcome == "unknown_submitted":
+                _append_terminal_rows(
+                    ledger,
+                    [_unknown_submitted_row(sub, placement, rec_ts, phase2_reason, sample_ref=did, branch=expected_branch)],
+                )
+                return _done(
+                    sub,
+                    "unknown_submitted",
+                    phase2_reason,
+                    dispatch_id=did,
+                    spec_file=spec_file,
+                    submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                )
+            if phase2_outcome == "review_ready":
+                assert review_tip and phase2_verdict_raw is not None
+                report_path, fin_err = _commit_recorded_verdict(ledger, sub, submit_ev, phase2_verdict_raw)
+                if fin_err or not report_path:
+                    reason_out = fin_err or "review_verdict_write_failed"
+                    _append_terminal_rows(
+                        ledger,
+                        _failed_terminal_rows(
+                            sub, placement, rec_ts, reason_out,
+                            sample_ref=did, branch=expected_branch, exit_code=1,
+                            worker_release_reason="codex_cloud_released",
+                        ),
+                    )
+                    return _done(
+                        sub, "failed", reason_out,
+                        dispatch_id=did, exit_code=1, submitted=True,
+                        spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                    )
+                _append_terminal_rows(
+                    ledger,
+                    [
+                        _terminal_receipt_row(
+                            sub, placement, rec_ts, "completed", "ok",
+                            exit_code=0, sample_ref=did, branch=expected_branch,
+                            commit=review_tip, report_path=report_path, local_load_delta=load_delta,
+                        ),
+                        _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
+                    ],
+                )
+                return _done(
+                    sub,
+                    "completed",
+                    None,
+                    dispatch_id=did,
+                    exit_code=0,
+                    receipt={"commit": review_tip, "branch": expected_branch, "report_path": report_path},
+                    spec_file=spec_file,
+                    submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                )
+            if phase2_outcome == "completed":
+                assert phase2_commit is not None
+                _append_terminal_rows(
+                    ledger,
+                    [
+                        _terminal_receipt_row(
+                            sub, placement, rec_ts, "completed", "pushed",
+                            exit_code=0, sample_ref=did, branch=expected_branch,
+                            commit=phase2_commit, local_load_delta=load_delta,
+                        ),
+                        _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
+                    ],
+                )
+                return _done(
+                    sub,
+                    "completed",
+                    None,
+                    dispatch_id=did,
+                    exit_code=0,
+                    receipt={"commit": phase2_commit, "branch": expected_branch},
+                    spec_file=spec_file,
+                    submit_point=CODEX_CLOUD_SUBMIT_POINT,
+                )
+            fail_rc = phase2_exit_code if phase2_exit_code not in (None, 0) else 1
             _append_terminal_rows(
                 ledger,
                 _failed_terminal_rows(
                     sub,
                     placement,
                     rec_ts,
-                    fail_reason,
+                    phase2_reason,
                     sample_ref=did,
                     branch=expected_branch,
                     exit_code=fail_rc,
@@ -3455,138 +3647,19 @@ def _execute_codex_cloud(
             return _done(
                 sub,
                 "failed",
-                fail_reason,
+                phase2_reason,
                 dispatch_id=did,
                 exit_code=fail_rc,
                 submitted=True,
                 spec_file=spec_file,
                 submit_point=CODEX_CLOUD_SUBMIT_POINT,
             )
-
-        if is_review:
-            assert review_writer_branch and review_tip and review_diff_sha256
-            verdict_raw, v_err = _extract_codex_cloud_review_verdict(
-                parsed.final_message,
-                repo=dispatch.target_repo_key,
-                base=eff_base,
-                tip=review_tip,
-                expected_diff_sha256=review_diff_sha256,
-            )
-            if v_err or not verdict_raw:
-                reason_out = v_err or "invalid_review_verdict"
-                _append_terminal_rows(
-                    ledger,
-                    _failed_terminal_rows(
-                        sub, placement, rec_ts, reason_out,
-                        sample_ref=did, branch=expected_branch, exit_code=1,
-                        worker_release_reason="codex_cloud_released",
-                    ),
-                )
-                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-
-            cur_tip, tip_err = _ls_remote_commit(
-                dispatch.target_repo_key,
-                review_writer_branch,
-                config_dir=config_dir,
-                git_runner=git_runner,
-            )
-            if tip_err or cur_tip != review_tip:
-                reason_out = "remote_writer_revision_unavailable" if tip_err == "remote_commit_not_found" else (tip_err if tip_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded") else "review_tip_mismatch")
-                _append_terminal_rows(
-                    ledger,
-                    _failed_terminal_rows(
-                        sub, placement, rec_ts, reason_out,
-                        sample_ref=did, branch=expected_branch, exit_code=1,
-                        worker_release_reason="codex_cloud_released",
-                    ),
-                )
-                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-
-            report_path, fin_err = _commit_recorded_verdict(ledger, sub, submit_ev, verdict_raw)
-            if fin_err or not report_path:
-                reason_out = fin_err or "review_verdict_write_failed"
-                _append_terminal_rows(
-                    ledger,
-                    _failed_terminal_rows(
-                        sub, placement, rec_ts, reason_out,
-                        sample_ref=did, branch=expected_branch, exit_code=1,
-                        worker_release_reason="codex_cloud_released",
-                    ),
-                )
-                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-
-            _append_terminal_rows(
-                ledger,
-                [
-                    _terminal_receipt_row(
-                        sub, placement, rec_ts, "completed", "ok",
-                        exit_code=0, sample_ref=did, branch=expected_branch,
-                        commit=review_tip, report_path=report_path, local_load_delta=load_delta,
-                    ),
-                    _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
-                ],
-            )
-            return _done(
-                sub,
-                "completed",
-                None,
-                dispatch_id=did,
-                exit_code=0,
-                receipt={"commit": review_tip, "branch": expected_branch, "report_path": report_path},
-                spec_file=spec_file,
-                submit_point=CODEX_CLOUD_SUBMIT_POINT,
-            )
-
-        # Implement writer: verify pushed branch SHA via git ls-remote.
-        commit_sha, ref_err = _ls_remote_commit(
-            dispatch.target_repo_key,
-            expected_branch,
-            config_dir=config_dir,
-            git_runner=git_runner,
-        )
-        if ref_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded"):
-            unk_reason = f"codex_cloud_{ref_err}"
-            _append_terminal_rows(ledger, [_unknown_submitted_row(sub, placement, rec_ts, unk_reason, sample_ref=did, branch=expected_branch)])
-            return _done(sub, "unknown_submitted", unk_reason, dispatch_id=did, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-        if ref_err == "remote_commit_not_found" or not commit_sha:
-            _append_terminal_rows(
-                ledger,
-                _failed_terminal_rows(
-                    sub, placement, rec_ts, "codex_cloud_no_delivery",
-                    sample_ref=did, branch=expected_branch, exit_code=1,
-                    worker_release_reason="codex_cloud_released",
-                ),
-            )
-            return _done(sub, "failed", "codex_cloud_no_delivery", dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-        if commit_sha == eff_base:
-            _append_terminal_rows(
-                ledger,
-                _failed_terminal_rows(
-                    sub, placement, rec_ts, "codex_cloud_no_new_commit",
-                    sample_ref=did, branch=expected_branch, exit_code=1,
-                    worker_release_reason="codex_cloud_released",
-                ),
-            )
-            return _done(sub, "failed", "codex_cloud_no_new_commit", dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
-
-        _append_terminal_rows(
-            ledger,
-            [
-                _terminal_receipt_row(
-                    sub, placement, rec_ts, "completed", "pushed",
-                    exit_code=0, sample_ref=did, branch=expected_branch,
-                    commit=commit_sha, local_load_delta=load_delta,
-                ),
-                _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
-            ],
-        )
+    except (_ledger.LedgerError, OSError):
         return _done(
             sub,
-            "completed",
-            None,
+            "unknown_submitted",
+            "ledger_write_failed",
             dispatch_id=did,
-            exit_code=0,
-            receipt={"commit": commit_sha, "branch": expected_branch},
             spec_file=spec_file,
             submit_point=CODEX_CLOUD_SUBMIT_POINT,
         )
