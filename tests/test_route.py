@@ -2133,7 +2133,6 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
         risk="normal",
         node_type="review",
         writer_family="openai",
-        bundle_assign=False,
     ):
         lanes = [route_lane("cursor-local", agent="cursor", account_lane="cursor", entry="cursor-agent")]
         rmap_lanes = {
@@ -2162,13 +2161,6 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "group_members": group_members,
             "model_tiers": {"gpt-5.4": "L", "grok-4": "L", "composer-1": "L"},
         }
-        if bundle_assign:
-            routing["tier_table"] = [{"task_type": node_type, "tier": "high"}]
-            routing["model_family"] = [
-                {"prefix": "grok", "family": "xai"},
-                {"prefix": "composer", "family": "cursor"},
-                {"prefix": "gpt-", "family": "openai"},
-            ]
         node = {
             "id": "n-mf-1",
             "type": node_type,
@@ -2177,9 +2169,7 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
             "stages": [{"name": node_type}],
             "data": node_data(),
         }
-        if bundle_assign:
-            node["bundle_assign"] = True
-        elif node_type == "review":
+        if node_type == "review":
             node["writer"] = verified_writer(writer_family)
 
         config = {
@@ -2354,64 +2344,6 @@ class LaneModelFamiliesRouteTest(unittest.TestCase):
         self.assertNotIn(
             {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
             res_one["excluded"],
-        )
-
-        # (c) Bundle high-tier review pair: same two-family vs one-family distinction.
-        writer_rating = self._rating(
-            "oai-w", "codex", "openai", "openai", "gpt-5.4",
-            priority=0, task_type="implement", roles=["writer"], tiers=["high"],
-        )
-        cur_grok_r = self._rating(
-            "cur-grok-r", "cursor", "xai", "cursor", "grok-4.7",
-            priority=0, task_type="implement", roles=["reviewer"], tiers=["high"],
-        )
-        cur_comp_r = self._rating(
-            "cur-comp-r", "cursor", "cursor", "cursor", "composer",
-            priority=1, task_type="implement", roles=["reviewer"], tiers=["high"],
-        )
-        grk_grok_r = self._rating(
-            "grk-grok-r", "grok", "xai", "xai", "grok-4.7",
-            priority=1, task_type="implement", roles=["reviewer"], tiers=["high"],
-        )
-
-        b_node_two, b_cfg_two, b_snap_two = self._build_env(
-            ratings=[writer_rating, cur_grok_r, cur_comp_r],
-            accounts=[
-                self._codex_account("acct-oai-1"),
-                self._cursor_account("acct-cur-1", pct=90),
-                self._cursor_account("acct-cur-2", pct=80),
-            ],
-            model_families=mf,
-            include_grok_lane=False,
-            include_codex_lane=True,
-            risk="high",
-            node_type="implement",
-            bundle_assign=True,
-        )
-        b_res_two = route(b_node_two, b_cfg_two, b_snap_two, self.NOW)
-        self.assertEqual(b_res_two["writer"]["family"], "openai", b_res_two)
-        self.assertEqual({r["family"] for r in b_res_two["reviewers"]}, {"xai", "cursor"})
-        self.assertEqual({r["model"] for r in b_res_two["reviewers"]}, {"grok-4.7", "composer"})
-
-        b_node_one, b_cfg_one, b_snap_one = self._build_env(
-            ratings=[writer_rating, cur_grok_r, grk_grok_r],
-            accounts=[
-                self._codex_account("acct-oai-1"),
-                self._cursor_account("acct-cur-1", pct=90),
-                self._grok_account("acct-grok-1", pct=85),
-            ],
-            model_families=mf,
-            include_grok_lane=True,
-            include_codex_lane=True,
-            risk="high",
-            node_type="implement",
-            bundle_assign=True,
-        )
-        b_res_one = route(b_node_one, b_cfg_one, b_snap_one, self.NOW)
-        self.assertEqual(b_res_one["reason"], "insufficient_reviewers", b_res_one)
-        self.assertNotIn(
-            {"cand": "cursor-local/grok-4.7/acct-cur-1", "reason": "account_family_mismatch"},
-            b_res_one["excluded"],
         )
 
     def test_high_risk_multiple_writer_lineages_route_both_blind_steps(self):
@@ -2767,23 +2699,6 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         # Counts equal to a cap stay legal while the reading says enough.
         result, _ = local_row("implement", {"active_workers": 3, "external_procs": 12, "state": "enough"})
         self.assertEqual(result["lane_id"], "grok-local", result)
-
-    def test_bundle_assign_review_at_local_capacity_returns_backpressure(self):
-        # Finding 2: bundle_assign=True on a review node still returns backpressure when local review lanes hit local_capacity.
-        node, config, snapshot = self._build_env(local_state="exhausted")
-        self._pause_agy_cloud(config)
-        node["bundle_assign"] = True
-        res = route(node, config, snapshot, self.NOW)
-        self.assertIsNone(res["placement"], res)
-        self.assertEqual(res["reason"], "backpressure", res)
-        self.assertIn(
-            {"cand": "agy-cloud/gemini-2.5-pro", "reason": "lane_paused"},
-            res["excluded"],
-        )
-        self.assertIn(
-            {"cand": "grok-local/grok-4/acct-b1", "reason": "local_capacity"},
-            res["excluded"],
-        )
 
     def test_agy_cloud_is_selected_for_grok_writer_when_it_is_the_only_live_off_machine_cross_family_lane(self):
         node, config, snapshot = self._build_env(writer_family="xai", include_local_review_lanes=False)

@@ -2883,7 +2883,6 @@ class VendoredVmAssetsSmokeTests(unittest.TestCase):
         shell_scripts = [
             scripts_dir / "vm" / "provider.sh",
             scripts_dir / "vm" / "providers" / "instabox.sh",
-            scripts_dir / "vm" / "free-breaker.sh",
         ]
         for script in shell_scripts:
             with self.subTest(script=script.relative_to(VENDOR_ROOT).as_posix()):
@@ -2892,6 +2891,8 @@ class VendoredVmAssetsSmokeTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_vm_provider_and_free_breaker_fail_closed(self):
+        from workro.vm_adapter import VMPlaneBreaker
+
         vm_dir = VENDOR_ROOT / "scripts" / "vm"
         env = {"PATH": os.environ.get("PATH", os.defpath)}
 
@@ -2903,13 +2904,10 @@ class VendoredVmAssetsSmokeTests(unittest.TestCase):
         p_deny = subprocess.run([str(vm_dir / "provider.sh"), "instabox", "create", "acct-1"], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(p_deny.returncode, 2)
 
-        # free-breaker.sh classifies return codes cleanly.
-        fb = subprocess.run(
-            ["bash", "-c", f'. "{vm_dir / "free-breaker.sh"}" && free_breaker_classify_create 0 && printf : && free_breaker_classify_create 5'],
-            env=env, capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(fb.returncode, 0, fb.stderr)
-        self.assertEqual(fb.stdout.strip(), "ok:env_fail")
+        # Inlined Python VMPlaneBreaker classifies return codes cleanly.
+        with tempfile.TemporaryDirectory() as tmp_state:
+            breaker = VMPlaneBreaker(state_base=os.path.realpath(tmp_state))
+            self.assertEqual(f"{breaker.classify_rc(0)}:{breaker.classify_rc(5)}", "ok:env_fail")
 
 
 class VendoredLegacyDigestTests(unittest.TestCase):

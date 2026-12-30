@@ -10,7 +10,9 @@ restarts is the caller's ledger responsibility.
 import base64
 import binascii
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import fcntl
 import fnmatch
 import hashlib
 import io
@@ -1252,8 +1254,13 @@ def check_vm_suitability(
     return VMSuitabilityResult(True, None, False, ())
 
 
+_BREAKER_NUM_RE = re.compile(r"^[0-9]{1,18}$")
+_BREAKER_TS_RE = re.compile(r"^[0-9]{1,18}(?: [0-9]{1,18})*$")
+_BREAKER_RC_MAP = {0: "ok", 2: "abort", 3: "skip_account", 4: "skip_account"}
+
+
 class VMPlaneBreaker:
-    """Thin wrapper over vendor/legacy/scripts/vm/free-breaker.sh scoped strictly to the VM plane.
+    """Inlined stdlib Python VM-plane circuit breaker using fcntl locking and 2-line state file.
 
     rc 5 from the VM provider trips the VM-plane breaker only; other planes (cloud, remote, local)
     continue routing, and no global abort (no exit 23) is ever raised.
@@ -1270,12 +1277,11 @@ class VMPlaneBreaker:
         lock_name: str = "vm-plane-breaker",
         timeout: float = 15.0,
     ):
+        del breaker_script
         self.state_base = _validate_state_base(state_base)
         self.vm_state = os.path.join(self.state_base, "vm")
         os.makedirs(self.state_base, mode=0o700, exist_ok=True)
         os.makedirs(self.vm_state, mode=0o700, exist_ok=True)
-        raw_script = breaker_script if breaker_script is not None else (default_legacy_vm_dir() / "free-breaker.sh")
-        self.breaker_script = _validate_script_file(raw_script, require_exec=False)
         for name, val in (("window_s", window_s), ("threshold", threshold), ("cooldown_s", cooldown_s)):
             if type(val) is not int or val < 1:
                 raise ValueError(f"{name} must be an int >= 1")
@@ -1289,82 +1295,178 @@ class VMPlaneBreaker:
         self.lock_name = lock_name
         self.timeout = float(timeout)
         self.state_file = Path(self.vm_state) / "vm-plane-breaker.state"
-        self._env = {
-            "PATH": os.environ.get("PATH") or os.defpath,
-            "WORKRO_VM_STATE_BASE": self.state_base,
-            "VM_STATE": self.vm_state,
-        }
+        self._lock_dir = Path(self.vm_state) / "locks"
+        self._lock_file = self._lock_dir / f"{self.lock_name}.lock"
 
-    def _invoke(self, snippet: str, *args: str) -> Tuple[Optional[int], str]:
-        script_path = _validate_script_file(self.breaker_script, require_exec=False)
-        argv = ["/bin/bash", "-c", snippet, "_", script_path, *args]
-        rc, raw, _, _ = _run_proc_capped(argv, self.timeout, self._env, 4096)
-        text = "" if raw is None else raw.decode("utf-8", errors="replace").strip()
-        return rc, text
+    @contextmanager
+    def _locked(self):
+        fd: Optional[int] = None
+        try:
+            if os.path.islink(self._lock_dir):
+                raise OSError("breaker lock dir is symlink")
+            os.makedirs(self._lock_dir, mode=0o700, exist_ok=True)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self._lock_file), flags, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("breaker lock is not a regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+
+    def _read_state(self) -> Optional[Tuple[int, List[int]]]:
+        try:
+            st = os.lstat(self.state_file)
+        except FileNotFoundError:
+            return 0, []
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        if not os.access(self.state_file, os.R_OK | os.W_OK):
+            return None
+        try:
+            fd = os.open(str(self.state_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return None
+                raw = os.read(fd, 65537)
+            finally:
+                os.close(fd)
+        except OSError:
+            return None
+        if len(raw) > 65536 or not raw.endswith(b"\n"):
+            return None
+        parts = raw.split(b"\n")
+        if len(parts) != 3 or parts[2] != b"":
+            return None
+        try:
+            l1 = parts[0].decode("ascii")
+            l2 = parts[1].decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if not _BREAKER_NUM_RE.match(l1):
+            return None
+        if l2 and not _BREAKER_TS_RE.match(l2):
+            return None
+        return int(l1), ([int(t) for t in l2.split(" ")] if l2 else [])
+
+    def _write_state(self, open_until: int, ts_list: Sequence[int]) -> bool:
+        if os.path.islink(self.state_file) or os.path.isdir(self.state_file):
+            return False
+        payload = f"{open_until}\n{' '.join(str(t) for t in ts_list)}\n".encode("ascii")
+        tmp_path: Optional[str] = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=self.state_file.name + ".", dir=str(self.state_file.parent))
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, self.state_file)
+            tmp_path = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _status_from_open(open_until: int, ts: int) -> PlaneBreakerStatus:
+        if open_until > 0 and ts < open_until:
+            return PlaneBreakerStatus(
+                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_open"
+            )
+        return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
 
     def classify_rc(self, rc: int) -> str:
         if type(rc) is not int:
             return "env_fail"
-        code, out = self._invoke('. "$1" && free_breaker_classify_create "$2"', str(rc))
-        if code == 0 and out in ("ok", "abort", "skip_account", "env_fail"):
-            return out
-        return "env_fail"
+        return _BREAKER_RC_MAP.get(rc, "env_fail")
 
     def check(self, plane: str = VM_PLANE, *, now: Optional[int] = None, dry_run: bool = False) -> PlaneBreakerStatus:
         if plane != VM_PLANE:
             return PlaneBreakerStatus(plane=plane, open=False, allow_routing=True, global_abort=False, reason="ok")
-        ts = int(time.time()) if now is None else int(now)
-        rc, _ = self._invoke(
-            '. "$1" && free_breaker_check "$2" "$3" "$4" "$5" "vm-plane-breaker"',
-            str(self.state_file),
-            self.lock_name,
-            str(ts),
-            "1" if dry_run else "0",
-        )
-        if rc == 0:
+        if dry_run and not os.path.lexists(self.state_file):
             return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
-        if rc == 3:
+        ts = int(time.time()) if now is None else int(now)
+        try:
+            with self._locked():
+                parsed = self._read_state()
+                if parsed is None:
+                    return PlaneBreakerStatus(
+                        plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
+                    )
+                open_until, _ = parsed
+                if open_until > 0:
+                    if ts < open_until:
+                        return self._status_from_open(open_until, ts)
+                    if not dry_run and not self._write_state(0, ()):
+                        return PlaneBreakerStatus(
+                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
+                        )
+                return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
+        except OSError:
             return PlaneBreakerStatus(
-                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_open"
+                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
             )
-        return PlaneBreakerStatus(
-            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
-        )
 
     def record_provider_rc(self, rc: int, *, now: Optional[int] = None) -> PlaneBreakerStatus:
         ts = int(time.time()) if now is None else int(now)
         cls = self.classify_rc(rc)
         if cls == "ok":
-            self._invoke(
-                '. "$1" && free_breaker_reset "$2" "$3"',
-                str(self.state_file),
-                self.lock_name,
-            )
+            if self.state_file.is_file() and not self.state_file.is_symlink():
+                try:
+                    with self._locked():
+                        parsed = self._read_state()
+                        if parsed is not None and parsed[1]:
+                            self._write_state(parsed[0], ())
+                except OSError:
+                    pass
             st = self.check(VM_PLANE, now=ts, dry_run=True)
             return PlaneBreakerStatus(
                 plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
                 global_abort=False, reason=st.reason, classification="ok", tripped_by_rc=None,
             )
         if cls == "env_fail":
-            rec_rc, _ = self._invoke(
-                '. "$1" && free_breaker_record_env_fail "$2" "$3" "$4" "$5" "$6" "$7" "vm-plane-breaker"',
-                str(self.state_file),
-                self.lock_name,
-                str(ts),
-                str(self.window_s),
-                str(self.threshold),
-                str(self.cooldown_s),
-            )
-            st = self.check(VM_PLANE, now=ts, dry_run=True)
-            if rec_rc != 0:
+            try:
+                with self._locked():
+                    parsed = self._read_state()
+                    if parsed is None:
+                        return PlaneBreakerStatus(
+                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
+                            reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
+                        )
+                    open_until, ts_list = parsed
+                    ou = open_until if open_until > ts else 0
+                    kept = [t for t in ts_list if max(0, ts - t) < self.window_s]
+                    kept.append(ts)
+                    if len(kept) >= self.threshold:
+                        ou = max(ou, ts + self.cooldown_s)
+                    if not self._write_state(ou, kept):
+                        return PlaneBreakerStatus(
+                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
+                            reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
+                        )
+                    st = self._status_from_open(ou, ts)
+                    return PlaneBreakerStatus(
+                        plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing, global_abort=False,
+                        reason=st.reason, classification="env_fail", tripped_by_rc=(rc if st.open else None),
+                    )
+            except OSError:
                 return PlaneBreakerStatus(
                     plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
                     reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
                 )
-            return PlaneBreakerStatus(
-                plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing, global_abort=False,
-                reason=st.reason, classification="env_fail", tripped_by_rc=(rc if st.open else None),
-            )
         st = self.check(VM_PLANE, now=ts, dry_run=True)
         return PlaneBreakerStatus(
             plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,

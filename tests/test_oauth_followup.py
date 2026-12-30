@@ -27,7 +27,6 @@ from tests._helpers_accept_exec import (
 from tests._helpers_route import build_env, make_lane, make_node, make_rating
 from tests.cli_harness import write_synthetic_repo_policy
 import tests.test_oauth_codex_select as oauth_select_mod
-import tests.test_route_bundle as route_bundle_mod
 from workro import exec_local, host_reservations, orca_probe, readings, route, split_worker
 from workro.exec_local import CommandResult, LANE_IMPLEMENT, execute_local
 from workro.intake_split import SplitRefused
@@ -861,59 +860,6 @@ class OAuthShadowPaidFallbackTests(unittest.TestCase):
             res = route.route(node, cfg, snap, _NOW_ISO)
             self.assertNotEqual(res.get("account"), paid_acct, res)
             self.assertIn("key_not_allowed", self._paid_exclusion_reasons(res, paid_acct))
-
-    def test_bundle_assign_shadow_respects_paid_allow(self) -> None:
-        members = [oauth_select_mod._oauth_handle(f"raw-codex-b{i}") for i in range(1, 5)]
-        for allow_paid in (True, False):
-            with self.subTest(paid_allow=allow_paid):
-                task = route_bundle_mod.base_task()
-                rules = route_bundle_mod.synth_rules()
-                if not allow_paid:
-                    rules["paid_allow"] = []
-                pool = [
-                    route_bundle_mod.cand(
-                        "w-paid", family="openai", paid=True, quota_group="paid-oai",
-                        model="gpt-5.4", roles=["writer"], priority=0,
-                    ),
-                    route_bundle_mod.cand("w-free", family="google", roles=["writer"], priority=1),
-                    route_bundle_mod.cand("r-a", family="anthropic", roles=["reviewer"]),
-                ]
-                config, snapshot = route_bundle_mod._pool_to_fixtures(pool, rules)
-                config["routing"]["group_members"]["paid-oai"] = list(members)
-                config["lanes"]["lanes"].append({
-                    "id": "codex-oauth-local",
-                    "agent": "codex",
-                    "account_lane": "codex",
-                    "placement": "local",
-                    "status": "live",
-                    "entry": "entry",
-                    "submit_point": "submit",
-                    "probe": "probe",
-                    "reject_codes": ["blocked"],
-                    "key": "oauth",
-                })
-                config["readings_map"]["lanes"]["codex"] = {"required_windows": ["5h", "7d"]}
-                snapshot["accounts"] = [a for a in snapshot["accounts"] if a.get("account") != "acct-sub-exhausted"]
-                for m in members:
-                    snapshot["accounts"].append({
-                        "lane": "codex", "account": m, "group": "paid-oai", "family": "openai",
-                        "state": "exhausted", "paid": False, "windows": {"5h": 0, "7d": 0},
-                        "account_source": "orca_oauth",
-                    })
-                snapshot["accounts"].append({
-                    "lane": "codex", "account": "acct-shadow-bundle", "group": "paid-oai", "family": "openai",
-                    "state": "enough", "paid": False, "windows": {"5h": 95, "7d": 95},
-                })
-                res = route.route(route_bundle_mod._task_to_node(task), config, snapshot, route_bundle_mod.BUNDLE_NOW)
-                if allow_paid:
-                    self.assertEqual((res.get("writer") or {}).get("cand"), "w-paid", res)
-                else:
-                    self.assertNotEqual((res.get("writer") or {}).get("cand"), "w-paid", res)
-                    self.assertTrue(
-                        any(e.get("cand") == "w-paid" and e.get("reason") == "paid_not_allowed"
-                            for e in res.get("excluded", [])),
-                        res,
-                    )
 
 
 class ServerRecordAndGuardHygieneTests(unittest.TestCase):

@@ -789,7 +789,6 @@ class ScopeCheckUnitTests(unittest.TestCase):
         companion = set(result.get("companion_tests", {}).get("workro.route", []))
         for required in (
             "tests/test_route.py",
-            "tests/test_route_bundle.py",
             "tests/test_route_dims.py",
         ):
             self.assertIn(required, companion)

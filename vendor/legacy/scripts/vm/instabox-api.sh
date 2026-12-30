@@ -796,10 +796,6 @@ vm_apply_delete() { # <账户> <机器> <allow 0|1>
   esac
 }
 
-vm_list() { # <账户> → VM_BODY（GET /machines）
-  vm_call "$1" GET /machines
-}
-
 # ---------- 直接执行 ----------
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -u

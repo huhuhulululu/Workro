@@ -817,23 +817,6 @@ class DeepSeekRankingEscalationAndGuardTests(unittest.TestCase):
         self.assertEqual(res_writer["reason"], "no_legal_candidate", res_writer)
         self.assertIn({"cand": f"deepseek-local/{DS_MODEL}", "reason": "writer_family"}, res_writer["excluded"])
 
-    def test_bundle_dual_role_cannot_make_deepseek_a_reviewer(self):
-        cfg, snap = self._public_env_with_deepseek_and_grok(include_codex_local=True)
-        routing = cfg["routing"]
-        routing["tier_table"] = _load_public_routing()["tier_table"]
-        ratings = {r["id"]: r for r in routing["ratings"]}
-        ds, codex = ratings["implement-deepseek"], ratings["implement-codex"]
-        routing["ratings"] = [ds, codex]
-        ds.update(roles=["writer", "reviewer"], tiers=["bounded_fix"])
-        codex.update(roles=["writer"], tiers=["bounded_fix"])
-        node = _impl_node(bundle_assign=True, size={"estimate_lines": 30})
-        refused = route.route(node, cfg, snap, NOW_ISO)
-        self.assertEqual(refused.get("reason"), "insufficient_reviewers", refused)
-        codex["roles"].append("reviewer")
-        picked = route.route(node, cfg, snap, NOW_ISO)
-        self.assertEqual(picked["writer"]["family"], "deepseek", picked)
-        self.assertEqual([r["family"] for r in picked["reviewers"]], ["openai"])
-
     def test_preflight_distinguishes_unconfigured_pool_from_inactive_lane(self):
         cfg, _ = _deepseek_env()
         routing, lanes = cfg["routing"], cfg["lanes"]

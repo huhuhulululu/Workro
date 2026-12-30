@@ -5,7 +5,6 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fnmatch
-from itertools import combinations
 import json
 import math
 import os
@@ -536,7 +535,7 @@ def _placement_rule_reason(lane, *, restricted, constraint, node_type, orca_remo
         trusted_host_verify=False,
     ):
         return NATIVE_CLOUD_LOCAL_BAN_REASON
-    if node_type == "review" and (placement == "vm_pro" or not _review_placement_deliverable(lane, orca_remote_cfg, cursor_environments)):
+    if node_type == "review" and not _review_placement_deliverable(lane, orca_remote_cfg, cursor_environments):
         return "review_placement_not_deliverable"
     return vm_placement_refusal(placement, node_type)
 
@@ -2471,22 +2470,6 @@ def _build_item(candidate, disabled_models=frozenset()):
         "submit_point": lane["submit_point"], "reject_codes": list(lane["reject_codes"]), "decided_by": {
             "capability_rating": rating["id"], "source": rating["source"], }, }
 
-def _model_family_gate_reason(family, model, routing):
-    if type(family) is not str or family != family.strip() or not _valid_family(family):
-        return "missing_family"
-    derived = _derive_family_from_model(model, routing)
-    if derived is None:
-        return "unknown_model"
-    if derived != family:
-        return "family_mismatch"
-    return None
-
-def _rating_metered_type_invalid(rating):
-    if not isinstance(rating, dict) or "metered" not in rating:
-        return False
-    metered = rating.get("metered")
-    return metered is not None and type(metered) is not bool
-
 def _paid_allow_matches(family, model, quota_group, paid_allow):
     if not isinstance(paid_allow, list):
         return False
@@ -2507,54 +2490,6 @@ def _paid_allow_matches(family, model, quota_group, paid_allow):
         if entry_family == family and entry_group == quota and model_str.startswith(prefix):
             return True
     return False
-
-def _duplicate_rating_ids(ratings):
-    return _seen_duplicate(ratings, "id")
-
-def _bundle_task_precheck(node, routing):
-    """Bundle task-level checks before candidate filtering; return refusal reason or None."""
-    unk = _unknown_submitted_outcome(node)
-    if unk is not None:
-        return unk
-    if "round" in node and not _count_ok(node["round"], 1):
-        return "invalid_round"
-    if node.get("round", 1) == 3 and _bundle_valid_prior_family(node.get("prior_writer_family")) is None:
-        return "missing_prior_writer_family"
-    return None
-
-def _legal_tuple_to_bundle_candidate(entry, node_work_kinds=frozenset()):
-    rating, lane, account, _remaining, norm_model, _norm_effort = entry[:6]
-    metered = rating.get("metered") is True if isinstance(rating, dict) else False
-    paid = account.get("paid") is True or metered
-    rating_id = rating["id"]
-    return { "id": rating_id, "slot": (rating_id, lane["id"], account["account"]), "family": rating["family"],
-        "account": account["account"], "lane_id": lane["id"], "model": norm_model,
-        "roles": list(rating.get("roles") or ()), "tiers": list(rating.get("tiers") or ()),
-        "priority": rating.get("priority", 999), "lane_priority": _priority(lane),
-        "work_kind_rank": _work_kind_rank(rating, node_work_kinds),
-        "lane_vendor": _norm_str(rating.get("lane_vendor")) or _norm_str(lane.get("placement")), "paid": paid,
-        "metered": metered, "rating": rating, "account_row": account, "_tuple": entry, }
-
-def _bundle_apply_extra_exclusions(legal_candidates, routing):
-    """Bundle-only exclusions on route-gated candidates (model_family, paid_allow, metered)."""
-    excluded, kept = [], []
-    paid_allow = routing.get("paid_allow") if isinstance(routing, dict) else None
-    for cand in legal_candidates:
-        rating, label = cand.get("rating") or {}, cand.get("id")
-        if not isinstance(rating.get("roles"), list):
-            continue
-        account_row = cand.get("account_row") or {}
-        paid_lane = account_row.get("paid") is True or rating.get("metered") is True
-        reason = ("invalid_paid_flag" if _rating_metered_type_invalid(rating) else
-                  _model_family_gate_reason(cand.get("family"), cand.get("model"), routing))
-        if reason is None and paid_lane and not _paid_allow_matches(
-                cand.get("family"), cand.get("model"), account_row.get("group"), paid_allow):
-            reason = "paid_not_allowed"
-        if reason is not None:
-            excluded.append(_row(label, reason))
-            continue
-        kept.append(cand)
-    return kept, excluded
 
 def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset(), first_seat_ok=None):
     primary = second = None
@@ -2792,8 +2727,7 @@ def _without_last_resort(config):
     return {**config, "routing": {**routing, "ratings": [r for r in ratings if not _is_last_resort(r)]}}
 
 def _high_risk_review_node(node):
-    return (isinstance(node, dict) and _norm_str(node.get("type")) == "review"
-            and node.get("risk") == "high" and node.get("bundle_assign") is not True)
+    return isinstance(node, dict) and _norm_str(node.get("type")) == "review" and node.get("risk") == "high"
 
 _INFLIGHT_CAP_REASONS = frozenset({"lane_inflight_cap", "plane_inflight_cap"})
 
@@ -2898,7 +2832,6 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if data_level_local_only:
         node = _apply_local_only_node_data(node)
         raw_data = node.get("data")
-    bundle_assign = node.get("bundle_assign") is True
     data = raw_data if isinstance(raw_data, dict) else {}
 
     if "no_model_read" in data and data["no_model_read"] != []:
@@ -3049,13 +2982,6 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
     if not readings_valid and not oauth_paid_only_invalid:
         return stop("readings_invalid")
 
-    if bundle_assign:
-        if _duplicate_rating_ids(ratings):
-            return stop("id_collision")
-        bundle_task_err = _bundle_task_precheck(node, routing)
-        if bundle_task_err is not None:
-            return stop(bundle_task_err)
-
     if not _valid_lanes_config(raw_lanes_cfg):
         return stop("invalid_lanes_config", _invalid_lanes_excluded(raw_lanes_cfg))
 
@@ -3186,7 +3112,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         inferred_model_family = infer_family_from_model(norm_model) if norm_model is not None else None
         deepseek_rating = rating_family == "deepseek" or inferred_model_family == "deepseek"
         lineage_reason = derived_family = None
-        if node_type == "review" and not bundle_assign and norm_model is not None:
+        if node_type == "review" and norm_model is not None:
             derived_family = inferred_model_family
             lineage_reason = ("unknown_model" if derived_family is None else
                               "family_mismatch" if derived_family != rating_family else None)
@@ -3194,15 +3120,14 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             inferred_model_family
             if node_type == "implement" and writer_excluded and norm_model is not None else None
         )
-        bundle_reviewer_only = bundle_assign and "writer" not in (rating.get("roles") or ())
         catalog_tier, avoided = _catalog_effort_tier(
             model_tiers_map.get(norm_model), norm_effort,
-            "review" if bundle_reviewer_only else node_type, configured_tiers.get(norm_model),
+            node_type, configured_tiers.get(norm_model),
         )
         rating_model_tier = _effective_rating_tier(catalog_tier, rating_tier_overrides.get(idx))
         tier_excess = 0
         below_min_tier = avoided or (deepseek_rating and node_type == "review")
-        if not avoided and enforce_writer_tier and effective_min_tier is not None and not bundle_reviewer_only:
+        if not avoided and enforce_writer_tier and effective_min_tier is not None:
             if rating_model_tier is not None:
                 if rating_model_tier < effective_min_tier:
                     below_min_tier = True
@@ -3231,8 +3156,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 lambda: "invalid_family" if not _valid_family(rating_family) else None,
                 lambda: "writer_family" if rating_family in forbidden else None,
                 lambda: "excluded_writer_family" if (
-                    not bundle_reviewer_only
-                    and (rating_family in writer_excluded or writer_inferred_family in writer_excluded)) else None,
+                    rating_family in writer_excluded or writer_inferred_family in writer_excluded) else None,
                 lambda: "work_kind_mismatch" if (
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
@@ -3314,6 +3238,8 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 in_cooldown = _unparsed_or(account.get("cooldown_until"), now_dt, lambda instant, now: instant > now)
                 paid_key = (account.get("lane"), account.get("account"), account.get("group"))
                 ds_members = _trusted_group_members(routing, rating_group) if is_deepseek_cand else None
+                agy_5h_blocked = _is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config)
+                local_excl = local_reason if lane.get("placement") == "local" else None
                 acct_reason = _or_reason(
                     lambda: "invalid_account" if (
                         acct_name is None or _reading_identity_bad(account)
@@ -3322,24 +3248,14 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     lambda: "invalid_account" if acct_name in invalid_accounts else None,
                     lambda: "sibling_account" if _last_resort and acct_name in _excluded_accounts else None,
                     lambda: "writer_family" if acct_family in forbidden or derived_family in forbidden else None,
-                    lambda: "excluded_writer_family" if (
-                        not bundle_reviewer_only and acct_family in writer_excluded) else None,
+                    lambda: "excluded_writer_family" if acct_family in writer_excluded else None,
                     lambda: "account_family_mismatch" if (
                         not _valid_family(acct_family) or acct_family != rating_family) else None,
                     lambda: lineage_reason,
-                    lambda: "deepseek_requires_gateway" if is_deepseek_cand and lane.get("key") != "gateway" else None,
-                    lambda: "deepseek_invalid_group_launch_model" if is_deepseek_cand and not _deepseek_group_launch_ok(
-                        lane, rating, norm_model, disabled_models) else None,
-                    lambda: "deepseek_account_lane_mismatch" if is_deepseek_cand and (
-                        expected_account_lane != "deepseek" or _norm_str(account.get("lane")) != "deepseek") else None,
-                    lambda: "deepseek_family_mismatch" if is_deepseek_cand and (
-                        rating_family != "deepseek" or inferred_model_family != "deepseek") else None,
                     lambda: "deepseek_forbids_paid" if is_deepseek_cand and (
                         paid_val is not False or _deepseek_in_paid_accounts(routing, rating_group, acct_name)) else None,
                     lambda: "deepseek_untrusted_member" if is_deepseek_cand and (
                         ds_members is None or acct_name not in ds_members) else None,
-                    lambda: "deepseek_1214_evidence_required" if is_deepseek_cand and not deepseek_1214_version_evidence_ok(
-                        catalog_entries, norm_model, norm_effort) else None,
                     lambda: "oauth_account_source_mismatch" if not _account_source_matches_lane(trusted_oauth_lane, account) else None,
                     lambda: "payment_unknown" if not _is_exact_bool(paid_val) else None,
                     lambda: "capacity_" + state if state != "enough" else None,
@@ -3349,12 +3265,11 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                         paid_readings.get(paid_key), parsed_accounts, unread_rows, rating_group,
                         routing, paid_register, windows_spec, readings_map,
                         lane_list, invalid_accounts, raw_rows_by_key) else None,
-                    lambda: "agy_claude_5h_threshold" if (
-                        node_type == "review" and _is_agy_claude(rating, lane, account)
-                        and not _agy_claude_5h_ok(account, config)) else None,
-                    lambda: local_reason if lane.get("placement") == "local" else None,
-                    lambda: "agy_claude_5h_threshold" if (
-                        _is_agy_claude(rating, lane, account) and not _agy_claude_5h_ok(account, config)) else None,
+                    lambda: (
+                        ("agy_claude_5h_threshold" if agy_5h_blocked else local_excl)
+                        if node_type == "review"
+                        else (local_excl or ("agy_claude_5h_threshold" if agy_5h_blocked else None))
+                    ),
                 )
 
                 if acct_reason:
@@ -3629,21 +3544,6 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
             not needs_two or _partition_high_risk(local_capacity_blocked, task_id=task_id, disabled_models=disabled_models) is not None))
         return stop("backpressure" if backpressure else "no_legal_candidate", excluded)
 
-    if bundle_assign:
-        bundle_legal = [_legal_tuple_to_bundle_candidate(entry, node_work_kinds) for entry in candidates]
-        bundle_legal, bundle_extra_excluded = _bundle_apply_extra_exclusions(bundle_legal, routing)
-        excluded.extend(bundle_extra_excluded)
-        tier, tier_err = resolve_tier(node, routing)
-        if tier is None:
-            return stop(tier_err or "unknown_task_tier", excluded)
-        bundle_pick = _select_bundle(node, bundle_legal, routing, tier)
-        rows = _dedupe_excluded(excluded + bundle_pick.get("excluded", []))
-        if not bundle_pick.get("ok"):
-            return stop(bundle_pick["reason"], rows)
-        return stamped(_build_item(bundle_pick["writer_tuple"], disabled_models), rows, writer=bundle_pick["writer"],
-                       reviewers=bundle_pick["reviewers"], final_round_rescue=bundle_pick.get("final_round_rescue"),
-                       fallback=bundle_pick["fallback"])
-
     if needs_two:
         chosen = _partition_high_risk(candidates, task_id=task_id, disabled_models=disabled_models,
                                       first_seat_ok=(lambda c: not _is_last_resort(c[0])) if _last_resort else None)
@@ -3655,56 +3555,6 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
         chosen["last_resort"] = True
     return stamped(chosen, single_legal_candidate=len(candidates) == 1)
 
-# --- Bundle tier / topology / fallback selection (post-gate legal candidates only) ---
-
-def _derive_family_from_model(model, rules):
-    model_str = _norm_str(model)
-    mapping = rules.get("model_family") if isinstance(rules, dict) else None
-    if model_str is None or not isinstance(mapping, list):
-        return None
-    matches = []
-    for entry in mapping:
-        if not isinstance(entry, dict):
-            continue
-        prefix, family = _norm_str(entry.get("prefix")), _norm_str(entry.get("family"))
-        if prefix and family and _valid_family(family) and model_str.startswith(prefix):
-            matches.append(family)
-    unique = set(matches)
-    return next(iter(unique)) if len(unique) == 1 else None
-
-def resolve_tier(task, rules):
-    """Map task type and optional size to a capability tier via rules tier_table."""
-    bad = (None, "unknown_task_tier")
-    if not isinstance(task, dict) or not isinstance(rules, dict):
-        return bad
-    task_type = _norm_str(task.get("type"))
-    size, lines = task.get("size"), None
-    if task_type is None:
-        return bad
-    if size is not None:
-        raw = size.get("estimate_lines") if isinstance(size, dict) else None
-        if not isinstance(size, dict) or "estimate_lines" not in size or not _count_ok(raw):
-            return bad
-        lines = raw
-    table = rules.get("tier_table")
-    if not isinstance(table, list):
-        return bad
-    matched = []
-    for entry in table:
-        if not isinstance(entry, dict) or _norm_str(entry.get("task_type")) != task_type:
-            continue
-        max_lines, min_lines = entry.get("max_lines"), entry.get("min_lines")
-        if (max_lines is not None or min_lines is not None) and lines is None:
-            continue
-        if (max_lines is not None and (not _count_ok(max_lines) or lines > max_lines)
-                or min_lines is not None and (not _count_ok(min_lines) or lines < min_lines)):
-            continue
-        tier = _norm_str(entry.get("tier"))
-        if tier is not None:
-            matched.append(tier)
-    if len(set(matched)) > 1:
-        return None, "tier_ambiguous"
-    return (matched[0], None) if matched else bad
 
 def _dedupe_excluded(excluded):
     seen, out = set(), []
@@ -3717,183 +3567,3 @@ def _dedupe_excluded(excluded):
         seen.add(key)
         out.append(_row(*key))
     return out
-
-def _unknown_submitted_outcome(task):
-    """Refuse unknown-submitted tasks; idle/normal status values stay legal."""
-    if not isinstance(task, dict):
-        return None
-    val = task.get("unknown_submitted")
-    if val is True:
-        return "unknown_submitted"
-    if val is not None and val is not False:
-        return "invalid_task"
-    for field in ("submit_state", "status"):
-        if field not in task:
-            continue
-        field_val = task[field]
-        if field_val is None or field_val is False:
-            continue
-        if field_val == "unknown_submitted":
-            return "unknown_submitted"
-        if not isinstance(field_val, str):
-            return "invalid_task"
-    return None
-
-def _bundle_cand_id(candidate):
-    return _norm_str(candidate.get("id")) if isinstance(candidate, dict) else None
-
-def _bundle_slot(candidate):
-    slot = candidate.get("slot") if isinstance(candidate, dict) else None
-    return slot if isinstance(slot, tuple) and len(slot) == 3 else None
-
-def _bundle_sort_key(candidate, *, writer=False):
-    return ( candidate.get("work_kind_rank", 0), candidate.get("lane_priority", 999) if writer else 0,
-        _priority({"priority": candidate.get("priority", 999)}), _bundle_cand_id(candidate) or "", )
-
-def _bundle_list_has(candidate, key, value):
-    items = candidate.get(key) if isinstance(candidate, dict) else None
-    return isinstance(items, list) and value in items
-
-def _bundle_pick_refuse(reason, excluded=None):
-    return {"ok": False, "reason": reason, "excluded": _dedupe_excluded(excluded) if excluded else []}
-
-def _bundle_slot_assignment(candidate):
-    return { "cand": _bundle_cand_id(candidate), "family": candidate.get("family"), "account": candidate.get("account"),
-        "model": candidate.get("model"), "lane_vendor": candidate.get("lane_vendor"),
-        "paid": candidate.get("paid") is True, }
-
-def _bundle_filter_role_tier(legal_candidates, tier, role):
-    excluded, kept = [], []
-    for raw in legal_candidates:
-        if not _bundle_list_has(raw, "roles", role):
-            continue
-        if role == "reviewer" and raw.get("family") == "deepseek":
-            excluded.append(_row(_bundle_cand_id(raw), "below_min_tier"))
-            continue
-        if not _bundle_list_has(raw, "tiers", tier):
-            excluded.append(_row(_bundle_cand_id(raw), "tier_mismatch"))
-            continue
-        kept.append(raw)
-    kept.sort(key=lambda candidate: _bundle_sort_key(candidate, writer=role == "writer"))
-    return kept, excluded
-
-def _bundle_needed_reviewer_count(risk):
-    return 1 if risk in ("small", "normal") else 2
-
-def _bundle_valid_prior_family(value):
-    fam = _norm_str(value)
-    if fam is None or not _valid_family(fam):
-        return None
-    return fam
-
-def _bundle_validate_topology(writer_cand, reviewer_cands, risk, prior_family, round_num):
-    writer_fam, writer_acct = writer_cand.get("family"), writer_cand.get("account")
-    writer_slot = _bundle_slot(writer_cand)
-    if writer_slot is None:
-        return False
-    if round_num == 3 and prior_family is not None and writer_fam == prior_family:
-        return False
-    if len(reviewer_cands) != _bundle_needed_reviewer_count(risk):
-        return False
-    seen_slots, seen_families, seen_accounts = {writer_slot}, {writer_fam}, {writer_acct}
-    for reviewer in reviewer_cands:
-        rev_slot, rev_fam, rev_acct = _bundle_slot(reviewer), reviewer.get("family"), reviewer.get("account")
-        if rev_slot is None or rev_slot in seen_slots or rev_fam in seen_families or rev_acct in seen_accounts:
-            return False
-        seen_slots.add(rev_slot)
-        seen_families.add(rev_fam)
-        seen_accounts.add(rev_acct)
-    return True
-
-def _bundle_reviewer_combos(pool, needed, writer):
-    if needed > len(pool):
-        return []
-    writer_fam, writer_acct = writer.get("family"), writer.get("account")
-    combos = [ combo for combo in combinations(pool, needed)
-        if len(set(fams := [item.get("family") for item in combo])) == needed and writer_fam not in fams
-        and len(set(accts := [item.get("account") for item in combo])) == needed and writer_acct not in accts ]
-    combos.sort(key=lambda combo: tuple(_bundle_sort_key(item) for item in combo))
-    return combos
-
-def _bundle_search(writers, reviewers_pool, risk, round_num, prior_family):
-    for writer in writers:
-        needed = _bundle_needed_reviewer_count(risk)
-        for combo in _bundle_reviewer_combos(reviewers_pool, needed, writer):
-            if _bundle_validate_topology(writer, combo, risk, prior_family, round_num):
-                return writer, list(combo)
-    return None, None
-
-def _bundle_value_set(writer, reviewers, getter):
-    values = {getter(writer)}
-    values.update(getter(reviewer) for reviewer in reviewers)
-    values.discard(None)
-    return values
-
-def _bundle_assigned_slots(writer, reviewer_cands):
-    return _bundle_value_set(writer, reviewer_cands, _bundle_slot)
-
-def _bundle_assigned_accounts(writer, reviewer_cands):
-    return _bundle_value_set(writer, reviewer_cands, lambda cand: cand.get("account"))
-
-def _bundle_build_fallback(primary, pool, substitution_ok):
-    primary_slot = _bundle_slot(primary)
-    used_slots = {primary_slot}
-    alternates = []
-    for cand in pool:
-        slot = _bundle_slot(cand)
-        if slot in used_slots:
-            continue
-        if not substitution_ok(cand):
-            continue
-        alternates.append(cand)
-        used_slots.add(slot)
-    return alternates
-
-def _select_bundle(task, legal_candidates, routing, tier):
-    """Pick writer/reviewers/rescue/fallback from route-gated legal candidates."""
-    risk, round_num = task.get("risk", "normal"), task.get("round", 1)
-    prior_family = _bundle_valid_prior_family(task.get("prior_writer_family")) if round_num == 3 else None
-    writers, ex_w = _bundle_filter_role_tier(legal_candidates, tier, "writer")
-    reviewers_pool, ex_r = _bundle_filter_role_tier(legal_candidates, tier, "reviewer")
-    all_excluded = ex_w + ex_r
-    if not writers:
-        return _bundle_pick_refuse("no_writer_candidate", all_excluded)
-    search_writers = [writer for writer in writers if writer.get("family") != prior_family] if round_num == 3 else writers
-    if round_num == 3 and not search_writers:
-        return _bundle_pick_refuse("insufficient_rescue_writer", all_excluded)
-    writer, reviewer_cands = _bundle_search(search_writers, reviewers_pool, risk, round_num, prior_family)
-    if writer is None:
-        return _bundle_pick_refuse("insufficient_reviewers", all_excluded)
-    assigned_slots = _bundle_assigned_slots(writer, reviewer_cands)
-    assigned_accounts = _bundle_assigned_accounts(writer, reviewer_cands)
-
-    def writer_substitution_ok(cand):
-        slot = _bundle_slot(cand)
-        return (slot is not None and slot not in assigned_slots and cand.get("account") not in assigned_accounts
-                and _bundle_validate_topology(cand, reviewer_cands, risk, prior_family, round_num))
-
-    def assigned_rows(pool, primary, ok):
-        return [_bundle_slot_assignment(item) for item in _bundle_build_fallback(primary, pool, ok)]
-
-    def reviewer_ok(slot_idx):
-        def ok(cand, slot_idx=slot_idx, fixed=reviewer_cands, accounts=assigned_accounts):
-            slot, current = _bundle_slot(cand), fixed[slot_idx]
-            slot_acct = current.get("account")
-            other_slots = _bundle_assigned_slots(writer, fixed) - {_bundle_slot(current)}
-            other_accounts = accounts - ({slot_acct} if slot_acct is not None else set())
-            if slot is None or slot in other_slots or cand.get("account") in other_accounts:
-                return False
-            replaced = list(fixed)
-            replaced[slot_idx] = cand
-            return _bundle_validate_topology(writer, replaced, risk, prior_family, round_num)
-        return ok
-
-    rescue_pool = search_writers if round_num == 3 else ()
-    return {"ok": True, "writer": _bundle_slot_assignment(writer), "writer_tuple": writer["_tuple"],
-            "reviewers": [_bundle_slot_assignment(item) for item in reviewer_cands],
-            "final_round_rescue": _bundle_slot_assignment(writer) if round_num == 3 else None,
-            "fallback": {"writer": assigned_rows(writers, writer, writer_substitution_ok),
-                         "reviewers": [assigned_rows(reviewers_pool, primary, reviewer_ok(idx))
-                                       for idx, primary in enumerate(reviewer_cands)],
-                         "final_round_rescue": assigned_rows(rescue_pool, writer, writer_substitution_ok) if round_num == 3 else []},
-            "excluded": all_excluded}

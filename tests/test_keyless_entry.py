@@ -1676,10 +1676,11 @@ class KeylessEntryTests(unittest.TestCase):
             self.assertEqual(len(creates), 1)
 
     def test_vendored_provider_dispatcher_and_free_breaker_smoke(self):
+        import tempfile
+        from workro.vm_adapter import VMPlaneBreaker
+
         provider_sh = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "provider.sh"
-        breaker_sh = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "free-breaker.sh"
         self.assertTrue(provider_sh.is_file())
-        self.assertTrue(breaker_sh.is_file())
 
         # provider.sh --list discovers vendored instabox provider.
         p_list = subprocess.run([str(provider_sh), "--list"], capture_output=True, text=True, timeout=10)
@@ -1696,20 +1697,13 @@ class KeylessEntryTests(unittest.TestCase):
         )
         self.assertEqual(p_deny.returncode, 2)
 
-        # free-breaker.sh classifies create return codes cleanly.
-        fb = subprocess.run(
-            [
-                "bash",
-                "-c",
-                f'. "{breaker_sh}" && for c in 0 2 3 4 5; do printf "%s:%s\\n" "$c" "$(free_breaker_classify_create "$c")"; done',
-            ],
-            env={"PATH": os.environ.get("PATH", os.defpath)},
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(fb.returncode, 0, fb.stderr)
-        self.assertEqual(fb.stdout.strip().splitlines(), ["0:ok", "2:abort", "3:skip_account", "4:skip_account", "5:env_fail"])
+        # Inlined VMPlaneBreaker classifies create return codes cleanly.
+        with tempfile.TemporaryDirectory() as tmp_state:
+            breaker = VMPlaneBreaker(state_base=os.path.realpath(tmp_state))
+            self.assertEqual(
+                [f"{c}:{breaker.classify_rc(c)}" for c in (0, 2, 3, 4, 5)],
+                ["0:ok", "2:abort", "3:skip_account", "4:skip_account", "5:env_fail"],
+            )
 
     def _load_shim_module(self):
         spec = importlib.util.spec_from_file_location("workro_keyless_entry_mod", str(SHIM_PATH))
