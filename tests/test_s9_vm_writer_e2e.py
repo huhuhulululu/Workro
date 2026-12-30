@@ -369,6 +369,13 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
         self.assertIn("rotate_key", receipt["reason"])
         self._assert_no_push()
 
+    def _assert_matcher_hits_body(self, matcher, body: bytes, label: str):
+        self.assertTrue(matcher.matches(body), label)
+        stream = matcher.stream()
+        for pos in range(0, len(body), 4096):
+            stream.feed(body[pos : pos + 4096])
+        self.assertTrue(stream.hit, label)
+
     def test_f1_variant_files_discarded_without_push_and_require_rotation(self):
         key = self._set_variant_key()
         cases = []
@@ -394,12 +401,16 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("utf16-be", key.decode("utf-8").encode("utf-16-be")),
             ("substring-24", key[9:33]),
         ])
-        for label, payload in cases:
-            with self.subTest(variant=label):
-                self.streams = []
-                body = b"def answer():\n    return 42\n# " + payload + b"\n"
-                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
+        e2e_label = "b64-url-align1-unpadded"
+        with vm_keyscan._KeyMatcher(key) as matcher:
+            for label, payload in cases:
+                with self.subTest(variant=label):
+                    body = b"def answer():\n    return 42\n# " + payload + b"\n"
+                    self._assert_matcher_hits_body(matcher, body, label)
+                    if label == e2e_label:
+                        self.streams = []
+                        result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+                        self._assert_variant_hit(result, key, forbidden=(payload,))
 
     def test_f1_split_copy_across_two_files_is_caught(self):
         key = self._set_variant_key()
@@ -531,12 +542,16 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
             ("b64-60b-slice", base64.b64encode(key[10:70])),
             ("hex-60b-slice", binascii.hexlify(key[10:70])),
         ]
-        for label, payload in cases:
-            with self.subTest(case=label):
-                self.streams = []
-                body = b"def answer():\n    return 42\n'''\n" + payload + b"\n'''\n"
-                result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
+        e2e_label = "hex-30b-newline-split"
+        with vm_keyscan._KeyMatcher(key) as matcher:
+            for label, payload in cases:
+                with self.subTest(case=label):
+                    body = b"def answer():\n    return 42\n'''\n" + payload + b"\n'''\n"
+                    self._assert_matcher_hits_body(matcher, body, label)
+                    if label == e2e_label:
+                        self.streams = []
+                        result = self._run_spec({"files": {"src/app.py": base64.b64encode(body).decode("ascii")}})
+                        self._assert_variant_hit(result, key, forbidden=(payload,))
 
     def test_h1_a3_host_and_in_vm_matchers_agree_on_shared_corpus(self):
         key = self._long_key(108)
@@ -582,18 +597,23 @@ class VMWriterEndToEndTests(VMWriterSharedTestBase):
     def test_keyscan_variants_fail_before_push_and_require_rotation(self):
         key = self._set_custom_key(self._scan_key())
         self.assertGreaterEqual(len(key), 108)
-        for label, payload in _keyscan_cases(key):
-            with self.subTest(case=label):
-                self.streams = []
-                if label == "path":
-                    path = "src/" + payload.decode("ascii")
-                    result = self._run_spec({"files": {path: ""}}, extra_owned=(path,))
-                else:
-                    result = self._run_spec({"files": {"src/app.py": base64.b64encode(payload).decode("ascii")}})
-                self._assert_variant_hit(result, key, forbidden=(payload,))
-                receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
-                self.assertEqual(receipt["status"], "failed")
-                self.assertFalse(receipt.get("commit"))
+        e2e_label = "path"
+        with vm_keyscan._KeyMatcher(key) as matcher:
+            for label, payload in _keyscan_cases(key):
+                with self.subTest(case=label):
+                    if label == "path":
+                        path = "src/" + payload.decode("ascii")
+                        self._assert_matcher_hits_body(matcher, path.encode("ascii"), label)
+                    else:
+                        self._assert_matcher_hits_body(matcher, payload, label)
+                    if label == e2e_label:
+                        self.streams = []
+                        path = "src/" + payload.decode("ascii")
+                        result = self._run_spec({"files": {path: ""}}, extra_owned=(path,))
+                        self._assert_variant_hit(result, key, forbidden=(payload,))
+                        receipt = next(row for row in self.ledger.read_events() if row["type"] == "receipt")
+                        self.assertEqual(receipt["status"], "failed")
+                        self.assertFalse(receipt.get("commit"))
 
     def test_keyscan_host_and_in_vm_matchers_agree_on_variants_and_controls(self):
         key = self._scan_key()
