@@ -743,16 +743,20 @@ CACHE_SETTING = r"(?m)^\s*(?:- )?cache\S*:"
 class MergeGateWorkflowTests(unittest.TestCase):
     def test_every_job_merges_on_full_history_and_only_the_test_jobs_install_pytest(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotIn("actions/cache", text)
         self.assertNotRegex(text, CACHE_SETTING)
         for name in ("plan", "part", "join"):
             with self.subTest(job=name):
                 lines = job_lines(WORKFLOW, name)
-                # The merge of the heads needs their merge bases.
+                # The merge of the heads needs their merge bases; blobless filter avoids historical blobs.
                 self.assertEqual(job_depths(WORKFLOW, name), ["fetch-depth: 0"])
+                self.assertIn("filter: blob:none", lines)
                 self.assertEqual(lines.count('python-version: "3.12"'), 1)
                 # The join reads the part results with the standard library only.
-                self.assertEqual([line for line in lines if "pip" in line], [] if name == "join" else [PIP_INSTALL])
+                self.assertEqual([line for line in lines if "pip" in line and line.startswith("run:")], [] if name == "join" else [PIP_INSTALL])
+                if name == "join":
+                    self.assertNotIn("uses: actions/cache@v4", lines)
+                else:
+                    self.assertIn("uses: actions/cache@v4", lines)
 
     def test_the_weight_table_names_each_existing_file_once(self):
         table = GATE.read_text(encoding="utf-8").split("# gate-weights: start\n", 1)[1].split("# gate-weights: end\n", 1)[0]
@@ -764,8 +768,8 @@ class MergeGateWorkflowTests(unittest.TestCase):
             self.assertEqual(bool(entry[2]), entry[1] in ("tests/test_s1b_go.py", SERIAL_FILE), entry[0])
         whole = {entry[1]: int(entry[3]) for entry in entries if not entry[2]}
         self.assertEqual(whole["tests/test_vm_writer_identity.py"], 57)
-        # A whole file is listed from 50 measured seconds on.
-        self.assertGreaterEqual(min(whole.values()), 50)
+        # A heavy whole file is listed from 5 measured seconds on.
+        self.assertGreaterEqual(min(whole.values()), 5)
 
     def test_i_workflow_boundary(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -795,10 +799,13 @@ class MergeGateWorkflowTests(unittest.TestCase):
             steps = _parse_yaml_mapping_sequence(yaml_children(job, "steps"))
             uses = [use for step in steps for use in step.get("uses", [])]
             self.assertLessEqual({"actions/checkout@v4", "actions/setup-python@v5"}, set(uses))
-            self.assertLessEqual(set(uses), {
+            allowed_uses = {
                 "actions/checkout@v4", "actions/setup-python@v5",
                 "actions/upload-artifact@v4", "actions/download-artifact@v4",
-            })
+            }
+            if name != "join":
+                allowed_uses.add("actions/cache@v4")
+            self.assertLessEqual(set(uses), allowed_uses)
             uploads += [(name, step) for step in steps if step.get("uses") == ["actions/upload-artifact@v4"]]
             if name == "plan":
                 self.assertEqual(steps[0]["id"], ["started"])
@@ -816,7 +823,6 @@ class MergeGateWorkflowTests(unittest.TestCase):
         self.assertIn("pattern: merge-gate-part-${{ github.run_attempt }}-*", names)
         self.assertNotIn("continue-on-error", text)
         self.assertNotIn("secrets.", text)
-        self.assertNotIn("actions/cache", text)
 
 
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
@@ -1215,7 +1221,7 @@ class CIFanOutTests(_HostedGateFixture):
         slow_files = {f"tests/test_{name}.py" for name in slow}
         self.assertEqual([len(slow_files.intersection(part["files"])) for part in plan["parts"]], [1] * PART_COUNT)
         sizes = [len(part["files"]) for part in plan["parts"]]
-        self.assertEqual((min(sizes), max(sizes)), (1, 3), sizes)
+        self.assertEqual((min(sizes), max(sizes)), (1, 5), sizes)
 
     def test_the_class_fixture_file_fills_its_part(self):
         ordinary = {f"ordinary_{number}": 40 for number in range(16)}
@@ -1494,7 +1500,6 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
 
     def test_only_the_planning_jobs_fetch_history_and_no_job_caches_pip(self):
         text = CI_WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotIn("actions/cache", text)
         self.assertNotRegex(text, CACHE_SETTING)
         on_pull_request = "fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}"
         for name, depth, installs in (
@@ -1507,7 +1512,14 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             with self.subTest(job=name):
                 lines = job_lines(CI_WORKFLOW, name)
                 self.assertEqual(job_depths(CI_WORKFLOW, name), [depth])
-                self.assertEqual([line for line in lines if "pip" in line], [PIP_INSTALL] * installs)
+                self.assertEqual(
+                    [line for line in lines if "pip" in line and line.startswith("run:")],
+                    [PIP_INSTALL] * installs,
+                )
+                if installs:
+                    self.assertIn("uses: actions/cache@v4", lines)
+                else:
+                    self.assertNotIn("uses: actions/cache@v4", lines)
         # Python 3.12 runs the steps of Python 3.9.
         for stage in ("plan", "part"):
             self.assertIn(f"steps: &ubuntu-{stage}-steps", job_lines(CI_WORKFLOW, f"{stage}-py39"))

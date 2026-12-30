@@ -52,6 +52,101 @@ def import_names(tree, package=()):
             yield from (f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
 
 
+def _iter_module_level_stmts(stmts):
+    """Yield statements at module scope (descending into if/try/with/loop, not def/class bodies)."""
+    try_star = getattr(ast, "TryStar", ())
+    for node in stmts:
+        yield node
+        if isinstance(node, (ast.If, ast.Try, ast.With, ast.For, ast.While)) or (
+            try_star and isinstance(node, try_star)
+        ):
+            yield from _iter_module_level_stmts(getattr(node, "body", ()))
+            yield from _iter_module_level_stmts(getattr(node, "orelse", ()))
+            yield from _iter_module_level_stmts(getattr(node, "finalbody", ()))
+            for handler in getattr(node, "handlers", ()):
+                yield from _iter_module_level_stmts(handler.body)
+
+
+def _import_from_names(node, package=()):
+    if node.level > len(package):
+        return
+    module = node.module or ""
+    if node.level:
+        prefix = ".".join(package[:len(package) - node.level + 1])
+        module = f"{prefix}.{module}" if module else prefix
+    yield module
+    yield from (f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
+
+
+def top_level_import_names(tree, package=()):
+    """Yield only module-scope import names, skipping lazy imports inside def/class bodies."""
+    for node in _iter_module_level_stmts(tree.body):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            yield from _import_from_names(node, package)
+
+
+def _literal_all_names(tree):
+    names = set()
+    for node in _iter_module_level_stmts(tree.body):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                for elt in value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        names.add(elt.value)
+    return names
+
+
+def _facade_reexport_imports(rel, tree, package=()):
+    """Yield top-level imports that a non-test module re-exports as a facade.
+
+    Prevents lazy/function-body imports and ordinary consumer imports from
+    transitively exploding across the entire codebase, while preserving
+    re-export facades (__init__.py, pure shim modules, wildcard `from X import *`,
+    explicit `__all__` re-exports, and subclassed prefix submodules like
+    `scheduler.py` wrapping `scheduler_runtime.py`).
+    """
+    if rel.name == "__init__.py":
+        yield from top_level_import_names(tree, package)
+        return
+    stmts = list(_iter_module_level_stmts(tree.body))
+    has_defs = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in stmts)
+    if not has_defs:
+        yield from top_level_import_names(tree, package)
+        return
+
+    exported = _literal_all_names(tree)
+    subclassed_names = set()
+    for node in stmts:
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    subclassed_names.add(base.id)
+
+    stem_prefix = f"{rel.stem}_"
+    for node in stmts:
+        if not isinstance(node, ast.ImportFrom) or node.level > len(package):
+            continue
+        if any(alias.name == "*" for alias in node.names):
+            yield from _import_from_names(node, package)
+            continue
+        module_leaf = (node.module or "").rsplit(".", 1)[-1]
+        for alias in node.names:
+            bound = alias.asname or alias.name
+            if bound in exported or (module_leaf.startswith(stem_prefix) and bound in subclassed_names):
+                yield from _import_from_names(node, package)
+                break
+
+
 def read_test(test, *, _ast_cache=None):
     root = Path(os.path.realpath(os.getcwd()))
     resolved = Path(os.path.realpath(test))
@@ -166,13 +261,11 @@ def _is_dependency_seed(path):
     if path.suffix != ".py" or not path.parts:
         return False
     parts = path.parts
-    if parts[:2] == ("src", "workro") or parts[0] == "scripts":
-        return True
-    return parts[0] == "tests" and not is_test(path)
+    return parts[:2] == ("src", "workro") or parts[0] in ("scripts", "tests")
 
 
 _GRAPH_CACHE_ENV = "WORKRO_SELECT_GRAPH"
-_GRAPH_CACHE_VERSION = 1
+_GRAPH_CACHE_VERSION = 2
 
 
 def _read_python_source_and_ast(path, root, *, ast_cache=None):
@@ -208,6 +301,17 @@ def _module_fingerprints(root, repo_modules):
     return fingerprints
 
 
+def _validate_reverse_map(raw_map, valid_keys):
+    if not isinstance(raw_map, dict) or set(raw_map) != valid_keys:
+        return None
+    parsed = {}
+    for mod, deps in raw_map.items():
+        if not isinstance(deps, list) or not all(isinstance(dep, str) and dep in valid_keys for dep in deps):
+            return None
+        parsed[mod] = set(deps)
+    return parsed
+
+
 def _load_reverse_deps_cache(cache_path, root, fingerprints):
     if cache_path is None or cache_path.is_symlink() or not cache_path.is_file():
         return None
@@ -222,19 +326,15 @@ def _load_reverse_deps_cache(cache_path, root, fingerprints):
         or payload.get("files") != fingerprints
     ):
         return None
-    raw_deps = payload.get("reverse_deps")
     valid_keys = set(fingerprints)
-    if not isinstance(raw_deps, dict) or set(raw_deps) != valid_keys:
+    facade_deps = _validate_reverse_map(payload.get("facade_reverse_deps"), valid_keys)
+    test_deps = _validate_reverse_map(payload.get("test_reverse_deps"), valid_keys)
+    if facade_deps is None or test_deps is None:
         return None
-    reverse_deps = {}
-    for mod, deps in raw_deps.items():
-        if not isinstance(deps, list) or not all(isinstance(dep, str) and dep in valid_keys for dep in deps):
-            return None
-        reverse_deps[mod] = set(deps)
-    return reverse_deps
+    return facade_deps, test_deps
 
 
-def _save_reverse_deps_cache(cache_path, root, fingerprints, reverse_deps):
+def _save_reverse_deps_cache(cache_path, root, fingerprints, facade_reverse_deps, test_reverse_deps):
     if cache_path is None or cache_path.is_symlink():
         return
     parent = cache_path.parent
@@ -244,7 +344,8 @@ def _save_reverse_deps_cache(cache_path, root, fingerprints, reverse_deps):
         "version": _GRAPH_CACHE_VERSION,
         "root": str(root),
         "files": fingerprints,
-        "reverse_deps": {mod: sorted(deps) for mod, deps in reverse_deps.items()},
+        "facade_reverse_deps": {mod: sorted(deps) for mod, deps in facade_reverse_deps.items()},
+        "test_reverse_deps": {mod: sorted(deps) for mod, deps in test_reverse_deps.items()},
     }
     tmp_path = None
     try:
@@ -304,8 +405,64 @@ def _resolve_import_targets(importer, imports, repo_modules):
                     yield mod_rel
 
 
+def _tests_only_reverse_deps(root, test_modules, seeds, *, ast_cache=None):
+    """Build exact reverse-import edges reachable from test-only seeds without parsing unrelated files."""
+    active_mods = {seed for seed in seeds if seed in test_modules}
+    if not active_mods:
+        return {}
+    texts = {}
+    for rel_posix, rel in test_modules.items():
+        full = root / rel
+        resolved = Path(os.path.realpath(full))
+        if ast_cache is not None and resolved in ast_cache:
+            texts[rel_posix] = ast_cache[resolved][0]
+        else:
+            with tokenize.open(full) as source:
+                texts[rel_posix] = source.read()
+
+    active_stems = {test_modules[mod].stem for mod in active_mods}
+    active_init_dirs = set()
+    parsed = set()
+    test_reverse_deps = {mod: set() for mod in test_modules}
+
+    while active_stems or active_init_dirs:
+        next_stems = set()
+        next_init_dirs = set()
+        for rel_posix, rel in test_modules.items():
+            if rel_posix in parsed:
+                continue
+            text = texts[rel_posix]
+            matches_dir = bool(active_init_dirs) and any(p in active_init_dirs for p in rel.parents)
+            if not matches_dir and not any(stem in text for stem in active_stems):
+                continue
+            parsed.add(rel_posix)
+            tree = _read_python_ast(root / rel, root, ast_cache=ast_cache)
+            imports = import_names(tree, _module_package(rel))
+            deps = set(_resolve_import_targets(rel, imports, test_modules))
+            for dep in deps:
+                test_reverse_deps[dep].add(rel_posix)
+            if deps & active_mods:
+                active_mods.add(rel_posix)
+                if rel.name == "__init__.py":
+                    next_init_dirs.add(rel.parent)
+                    if rel.parent.name:
+                        next_stems.add(rel.parent.name)
+                else:
+                    next_stems.add(rel.stem)
+        active_stems = next_stems
+        active_init_dirs = next_init_dirs
+
+    return test_reverse_deps
+
+
 def module_dependents(changed_paths, repo_root, *, _ast_cache=None):
-    """Return sorted repo-relative POSIX test paths transitively depending on changed Python modules."""
+    """Return sorted repo-relative POSIX test paths depending on changed Python modules.
+
+    For source/script edits, traverses top-level facade re-exports (never lazy
+    in-function imports or arbitrary consumer chains), shared test helpers, and
+    direct test importers. For edited `tests/test_*.py` files, also follows
+    cross-test imports so dependent test suites are selected.
+    """
     root = Path(os.path.realpath(os.fspath(repo_root)))
     seeds = set()
     for raw_path in changed_paths:
@@ -322,8 +479,11 @@ def module_dependents(changed_paths, repo_root, *, _ast_cache=None):
     if not seeds:
         return []
 
+    tests_only = all(seed.startswith("tests/") and not seed.endswith("/__init__.py") for seed in seeds)
+    scan_bases = (Path("tests"),) if tests_only else (Path("src/workro"), Path("scripts"), Path("tests"))
+
     repo_modules = {}
-    for base in (Path("src/workro"), Path("scripts"), Path("tests")):
+    for base in scan_bases:
         base_dir = root / base
         if not base_dir.is_dir():
             continue
@@ -336,37 +496,101 @@ def module_dependents(changed_paths, repo_root, *, _ast_cache=None):
             rel = file_path.relative_to(root)
             repo_modules[rel.as_posix()] = rel
 
-    cache_path = _graph_cache_path()
-    fingerprints = _module_fingerprints(root, repo_modules) if cache_path is not None else None
-    reverse_deps = (
-        _load_reverse_deps_cache(cache_path, root, fingerprints)
-        if cache_path is not None
-        else None
-    )
-    if reverse_deps is None:
-        reverse_deps = {mod: set() for mod in repo_modules}
-        for rel_posix, rel in repo_modules.items():
-            tree = _read_python_ast(root / rel, root, ast_cache=_ast_cache)
-            imports = import_names(tree, _module_package(rel))
-            for dep in _resolve_import_targets(rel, imports, repo_modules):
-                reverse_deps[dep].add(rel_posix)
-        if cache_path is not None and fingerprints is not None:
-            _save_reverse_deps_cache(cache_path, root, fingerprints, reverse_deps)
+    if tests_only:
+        facade_reverse_deps = {}
+        test_reverse_deps = _tests_only_reverse_deps(root, repo_modules, seeds, ast_cache=_ast_cache)
+    else:
+        cache_path = _graph_cache_path()
+        fingerprints = _module_fingerprints(root, repo_modules) if cache_path is not None else None
+        cached_graphs = (
+            _load_reverse_deps_cache(cache_path, root, fingerprints)
+            if cache_path is not None
+            else None
+        )
+        if cached_graphs is None:
+            facade_reverse_deps = {mod: set() for mod in repo_modules}
+            test_reverse_deps = {mod: set() for mod in repo_modules}
+            for rel_posix, rel in repo_modules.items():
+                tree = _read_python_ast(root / rel, root, ast_cache=_ast_cache)
+                package = _module_package(rel)
+                if rel.parts[0] == "tests":
+                    imports = import_names(tree, package)
+                    for dep in _resolve_import_targets(rel, imports, repo_modules):
+                        test_reverse_deps[dep].add(rel_posix)
+                else:
+                    imports = _facade_reexport_imports(rel, tree, package)
+                    for dep in _resolve_import_targets(rel, imports, repo_modules):
+                        facade_reverse_deps[dep].add(rel_posix)
+            if cache_path is not None and fingerprints is not None:
+                _save_reverse_deps_cache(
+                    cache_path, root, fingerprints, facade_reverse_deps, test_reverse_deps
+                )
+        else:
+            facade_reverse_deps, test_reverse_deps = cached_graphs
 
-    seen = set()
-    pending = [seed for seed in seeds if seed in repo_modules]
-    while pending:
-        current = pending.pop()
-        if current in seen:
+    code_seeds = []
+    helper_seeds = []
+    test_seeds = []
+    for seed in seeds:
+        if seed not in repo_modules:
             continue
-        seen.add(current)
-        pending.extend(reverse_deps.get(current, ()))
+        rel = repo_modules[seed]
+        if rel.parts[0] != "tests":
+            code_seeds.append(seed)
+        elif is_test(rel):
+            test_seeds.append(seed)
+        else:
+            helper_seeds.append(seed)
 
-    return sorted(
-        mod
-        for mod in seen
-        if mod.startswith("tests/") and is_test(Path(mod))
-    )
+    selected_tests = set()
+    pending_helpers = list(helper_seeds)
+
+    # 1) Source/script seeds -> transitive facade re-exports -> direct test & helper importers.
+    seen_code = set()
+    pending_code = list(code_seeds)
+    while pending_code:
+        current = pending_code.pop()
+        if current in seen_code:
+            continue
+        seen_code.add(current)
+        pending_code.extend(facade_reverse_deps.get(current, ()))
+
+    for mod in seen_code:
+        for importer in test_reverse_deps.get(mod, ()):
+            if is_test(repo_modules[importer]):
+                selected_tests.add(importer)
+            else:
+                pending_helpers.append(importer)
+
+    # 2) Shared test helpers -> transitive helper chain -> direct test importers.
+    seen_helpers = set()
+    while pending_helpers:
+        current = pending_helpers.pop()
+        if current in seen_helpers:
+            continue
+        seen_helpers.add(current)
+        for importer in test_reverse_deps.get(current, ()):
+            if is_test(repo_modules[importer]):
+                selected_tests.add(importer)
+            elif importer not in seen_helpers:
+                pending_helpers.append(importer)
+
+    # 3) Edited test_*.py seeds -> transitive cross-test/helper dependents (excluding
+    #    unreferenced self seeds so module_dependents returns actual dependents).
+    seen_from_tests = set()
+    pending_from_tests = []
+    for seed in test_seeds:
+        pending_from_tests.extend(test_reverse_deps.get(seed, ()))
+    while pending_from_tests:
+        current = pending_from_tests.pop()
+        if current in seen_from_tests:
+            continue
+        seen_from_tests.add(current)
+        if is_test(repo_modules[current]):
+            selected_tests.add(current)
+        pending_from_tests.extend(test_reverse_deps.get(current, ()))
+
+    return sorted(selected_tests)
 
 
 def select_tests(paths, *, _ast_cache=None):

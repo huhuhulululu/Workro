@@ -5,8 +5,8 @@ set -euo pipefail
 # indexes, plan, part, or join. WORKRO_GATE_PART_COUNT overrides the default of 8 parts
 # (1 for single-part CI selections, or >= 3 for fan-out).
 PART_COUNT=8
-# A line "# weight <path> <seconds>" holds the measured seconds of a whole file of 50 seconds or
-# more. Any other whole file weighs its number of cases.
+# A line "# weight <path> <seconds>" holds the measured seconds of a heavy whole file (5 seconds
+# or more). Any other whole file uses a calibrated per-case estimate (ceil(cases * 0.25s)).
 # A line "# weight <node-id> <seconds>" holds the measured time of one case of the two files that
 # are planned by case. The lines may be old: a missing case gets a middle weight and an unknown
 # name is ignored.
@@ -32,6 +32,8 @@ PART_COUNT=8
 # weight tests/test_s358_data_level.py 76
 # weight tests/test_automerge.py 67
 # weight tests/test_cloud_review_delivery.py 65
+# weight tests/test_vendor_legacy_smoke.py 59
+# weight tests/test_accept_remote_guard.py 57
 # weight tests/test_vm_writer_identity.py 57
 # weight tests/test_s9_agy_cloud_ask.py 56
 # weight tests/test_s9_rework_writer_fallback.py 55
@@ -39,6 +41,21 @@ PART_COUNT=8
 # weight tests/test_cursor_refusal.py 53
 # weight tests/test_s9_intake_split.py 50
 # weight tests/test_workro_run_datalevel.py 50
+# weight tests/test_cli.py 47
+# weight tests/test_ops_scripts.py 44
+# weight tests/test_capacity_cli.py 36
+# weight tests/test_preflight_gate.py 27
+# weight tests/test_ship.py 20
+# weight tests/test_s1b_bot_repo.py 18
+# weight tests/test_dispatch.py 16
+# weight tests/test_boundary.py 15
+# weight tests/test_exec_local.py 15
+# weight tests/test_accept.py 13
+# weight tests/test_s2_entry_ship.py 11
+# weight tests/test_vm_adapter.py 11
+# weight tests/test_s9_host_occupancy.py 10
+# weight tests/test_plan_check.py 9
+# weight tests/test_scheduler.py 7
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_engine_pin_kill_resume_refusals_and_old_journals 76
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_fanout_fanin 74
 # weight tests/test_s1b_go.py::GoEndToEndTests::test_gowave_three_waves_risk_checkout_and_no_deps 66
@@ -335,6 +352,7 @@ gate_python() {
 from collections import Counter
 from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -354,9 +372,15 @@ SERIAL_FILE = 'tests/test_workro_run.py'
 SPLIT_FILE = 'tests/test_s1b_go.py'
 # Seconds of a case that the weight table does not know.
 MIDDLE_SECONDS = {SPLIT_FILE: 30, SERIAL_FILE: 5}
+# Calibrated fallback seconds per test case for unweighted whole/partial files.
+DEFAULT_CASE_SECONDS = 0.25
 # The class fixture of this whole file keeps one worker busy for this long.
 FIXTURE_FILE = 'tests/test_w4_regate.py'
 FIXTURE_SECONDS = 150
+
+
+def file_seconds(path, count, weights):
+    return weights.get(path, max(1, math.ceil(count * DEFAULT_CASE_SECONDS)))
 TREE = re.compile(r'[0-9a-f]{40}')
 DURATION = r' in [0-9]+\.[0-9]{2}s(?: \([0-9]+:[0-9]{2}:[0-9]{2}\))?'
 # The final record must match GATE_SUMMARY in src/workro/ship.py. Individual
@@ -546,11 +570,11 @@ def pack(collected, weights, partial_files=()):
     if fixture_placed:
         # long_load[LEAK_INDEX] already reserved FIXTURE_SECONDS for the class fixture;
         # only add any whole-file weight above that floor so it is not double-counted.
-        fixture_cost = max(FIXTURE_SECONDS, weights.get(FIXTURE_FILE, counts[FIXTURE_FILE]))
+        fixture_cost = max(FIXTURE_SECONDS, file_seconds(FIXTURE_FILE, counts[FIXTURE_FILE], weights))
         total_load[LEAK_INDEX] += fixture_cost - FIXTURE_SECONDS
-    items = [(weights.get(path, count), 0, path, None) for path, count in counts.items() if path not in placed]
-    items += [(len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
-    for cost, kind, name, cases in sorted(items, key=lambda item: (-item[0], item[1], item[2])):
+    items = [(file_seconds(path, count, weights), count, 0, path, None) for path, count in counts.items() if path not in placed]
+    items += [(max(1, math.ceil(len(cases) * DEFAULT_CASE_SECONDS)), len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
+    for cost, count, kind, name, cases in sorted(items, key=lambda item: (-item[0], -item[1], item[2], item[3])):
         # Balance combined long-case and file seconds across parts; on a tie prefer
         # the part with the fewest long seconds so small selections spread out first.
         index = min(total_load, key=lambda item: (total_load[item], long_load[item], item))
@@ -666,7 +690,11 @@ def write_share(path, run_id, attempt, tree, index, scratch):
     serial_items = [nid for nid in part['cases'] if file_of(nid) == SERIAL_FILE]
     # pytest starts the files in this order: single cases first, then the slowest whole file.
     weights = read_weights()
-    suite_items.sort(key=lambda item: (0, 0) if '::' in item else (1, -weights.get(item, plan['files'][item])))
+    suite_items.sort(
+        key=lambda item: (0, 0, 0)
+        if '::' in item
+        else (1, -file_seconds(item, plan['files'][item], weights), -plan['files'][item])
+    )
     (scratch / 'share-suite').write_bytes(b''.join(item.encode() + b'\0' for item in suite_items))
     (scratch / 'share-serial').write_bytes(b''.join(item.encode() + b'\0' for item in serial_items))
     if part['leak']:
