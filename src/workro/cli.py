@@ -2027,6 +2027,7 @@ class _GoDeps:
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
+        self._base_branches = {}
         self._peer_wait_duration = entry_wait.DEFAULT_WAIT_DEADLINE_S
         self._peer_wait_deadline_at = None
         self.split_via = ""  # How the last split got its plan: passed_through or model.
@@ -2339,7 +2340,66 @@ class _GoDeps:
             imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, ref])
             if imp.returncode != 0 or run_g(["-C", repo_path, "cat-file", "-e", f"{sha}^{{commit}}"], t=15).returncode != 0:
                 raise _GoBaseShaTryFailed()
-        return sha
+        return sha, branch
+
+    def _entry_run_dir(self, journal=None):
+        run_id = (journal.get("run") if isinstance(journal, dict) else None) or getattr(self, "_run", "")
+        state_root = getattr(self, "_state_root", "")
+        if state_root and isinstance(run_id, str) and run_id and Path(run_id).name == run_id and run_id not in (".", ".."):
+            candidate = Path(state_root) / "entry" / run_id
+            if journal is None or candidate.is_dir():
+                return candidate
+        if isinstance(journal, dict) and isinstance(journal.get("state_dir"), str) and journal["state_dir"]:
+            return Path(journal["state_dir"]).parent
+        return None
+
+    def _record_base_branch(self, repo, sha, branch):
+        from . import delivery, entry
+        if not isinstance(branch, str) or not delivery.accept._is_valid_branch_name(branch):
+            return
+        cache = getattr(self, "_base_branches", None)
+        if cache is None:
+            cache = self._base_branches = {}
+        cache[(repo, sha)] = branch
+        run_dir = self._entry_run_dir()
+        if run_dir is not None and not run_dir.is_symlink() and run_dir.is_dir():
+            path = run_dir / "entry-base-branch.json"
+            if not path.is_symlink():
+                try:
+                    entry._write_json(path, {"repo": repo, "base_sha": sha, "base_branch": branch})
+                except OSError:
+                    pass
+
+    def _drive_base_branch(self, journal):
+        from . import delivery
+        is_valid = delivery.accept._is_valid_branch_name
+        repo = journal.get("repo")
+        base_sha = journal.get("base_sha")
+        cache = getattr(self, "_base_branches", None)
+        if isinstance(cache, dict):
+            cached = cache.get((repo, base_sha))
+            if isinstance(cached, str) and is_valid(cached):
+                return cached
+        run_dir = self._entry_run_dir(journal)
+        if run_dir is not None and not run_dir.is_symlink() and run_dir.is_dir():
+            path = run_dir / "entry-base-branch.json"
+            try:
+                if not path.is_symlink() and path.is_file():
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(doc, dict)
+                        and doc.get("repo") == repo
+                        and doc.get("base_sha") == base_sha
+                        and isinstance(doc.get("base_branch"), str)
+                        and is_valid(doc["base_branch"])
+                    ):
+                        return doc["base_branch"]
+            except (OSError, ValueError):
+                pass
+        explicit = journal.get("base_branch")
+        if isinstance(explicit, str) and is_valid(explicit):
+            return explicit
+        return None
 
     def base_sha(self, repo):
         from . import delivery, dispatch as workro_dispatch, entry, plan_check as workro_plan_check
@@ -2369,7 +2429,9 @@ class _GoDeps:
             last_exc = None
             for attempt in range(1, _GO_BASE_FETCH_TRIES + 1):
                 try:
-                    return self._base_sha_try(cfg, repo_path, remote, push_url, resume)
+                    sha, branch = self._base_sha_try(cfg, repo_path, remote, push_url, resume)
+                    self._record_base_branch(repo, sha, branch)
+                    return sha
                 except entry.PhaseRefused:
                     raise
                 except (_GoBaseShaTryFailed, subprocess.TimeoutExpired, OSError) as exc:
@@ -2528,8 +2590,10 @@ class _GoDeps:
         )
         try: data_level, _ = intake_split._derive_split_data_level(journal["repo"])
         except intake_split.SplitRefused as exc: raise entry.PhaseRefused(exc.kind, self.resume_command(journal)) from exc
+        base_branch = self._drive_base_branch(journal)
         cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
                "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
+               *(("--base-branch", base_branch) if base_branch and base_branch != "main" else ()),
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
                "--engine-pin", info.commit, "--timeout", str(DRIVE_TIMEOUT_SECONDS), "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])

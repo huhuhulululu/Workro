@@ -248,6 +248,99 @@ class D706DefaultBranchDetectionTests(unittest.TestCase):
             sha = deps.base_sha(repo_key)
         self.assertEqual(sha, main_sha)
 
+    def _capture_drive_cmd(self, deps, *, home: Path, cfg: Path, state_dir: Path, repo_key: str, run_id: str, base_sha: str) -> list[str]:
+        from workro import intake_split
+
+        info = mock.Mock(checkout=Path("/engine"), commit="c" * 40)
+        journal = {
+            "run": run_id,
+            "repo": repo_key,
+            "checkout": deps._checkout,
+            "state_dir": str(state_dir),
+            "base_sha": base_sha,
+            "risk": "small",
+            "engine_commit": "c" * 40,
+            "engine_prepared": True,
+        }
+        spec_path = str(state_dir.parent / "plan" / "task-1.spec.json")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.dict(os.environ, {"HOME": str(home), "WORKRO_CONFIG_DIR": str(cfg)}), \
+             mock.patch.object(deps, "_prepare_launch", return_value=(info, {})), \
+             mock.patch.object(deps, "_children_from_ledger", side_effect=[None, []]), \
+             mock.patch.object(intake_split, "_derive_split_data_level", return_value=("normal", None)), \
+             mock.patch.object(cli.subprocess, "run", return_value=done) as run_mock:
+            deps.drive(run_id, [spec_path], journal)
+        run_mock.assert_called_once()
+        return list(run_mock.call_args.args[0])
+
+    def test_drive_propagates_detected_master_branch_to_workro_run(self) -> None:
+        root, home, cfg, _, _, repo_key, tip_sha, deps, _ = self._setup_repo(
+            "master", set_origin_head=False, set_remote_head=True,
+        )
+        run_id = "run-branch-test"
+        with mock.patch.dict(os.environ, {"HOME": str(home), "WORKRO_CONFIG_DIR": str(cfg)}):
+            sha = deps.base_sha(repo_key)
+        self.assertEqual(sha, tip_sha)
+
+        cmd = self._capture_drive_cmd(
+            deps, home=home, cfg=cfg, state_dir=root / "state" / "entry" / run_id / "engine",
+            repo_key=repo_key, run_id=run_id, base_sha=sha,
+        )
+        self.assertEqual(cmd[cmd.index("--base-sha") + 1], tip_sha)
+        self.assertIn("--base-branch", cmd)
+        self.assertEqual(cmd[cmd.index("--base-branch") + 1], "master")
+
+    def test_drive_propagates_detected_develop_branch_across_resume(self) -> None:
+        root, home, cfg, _, checkout, repo_key, tip_sha, deps1, _ = self._setup_repo(
+            "develop", set_origin_head=False, set_remote_head=True,
+        )
+        run_id = "run-branch-test"
+        run_dir = root / "state" / "entry" / run_id
+        (run_dir / "engine").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(home), "WORKRO_CONFIG_DIR": str(cfg)}):
+            sha = deps1.base_sha(repo_key)
+        self.assertEqual(sha, tip_sha)
+
+        # Simulate a fresh process resuming directly into drive without re-running base_sha().
+        resumed = cli._GoDeps(mock.Mock(resume=run_id, repo=repo_key), root / "state", None, None, None, None)
+        resumed._checkout = str(checkout)
+        cmd = self._capture_drive_cmd(
+            resumed, home=home, cfg=cfg, state_dir=run_dir / "engine",
+            repo_key=repo_key, run_id=run_id, base_sha=sha,
+        )
+        self.assertEqual(cmd[cmd.index("--base-sha") + 1], tip_sha)
+        self.assertIn("--base-branch", cmd)
+        self.assertEqual(cmd[cmd.index("--base-branch") + 1], "develop")
+
+        # Negative: tampered/mismatched sidecar must never inject an invalid or stale --base-branch.
+        (run_dir / "entry-base-branch.json").write_text(
+            json.dumps({"repo": repo_key, "base_sha": sha, "base_branch": "--upload-pack=evil"}),
+            encoding="utf-8",
+        )
+        bad_resumed = cli._GoDeps(mock.Mock(resume=run_id, repo=repo_key), root / "state", None, None, None, None)
+        bad_resumed._checkout = str(checkout)
+        cmd_bad = self._capture_drive_cmd(
+            bad_resumed, home=home, cfg=cfg, state_dir=run_dir / "engine",
+            repo_key=repo_key, run_id=run_id, base_sha=sha,
+        )
+        self.assertNotIn("--base-branch", cmd_bad)
+
+    def test_drive_omits_redundant_base_branch_when_default_is_main(self) -> None:
+        root, home, cfg, _, _, repo_key, tip_sha, deps, _ = self._setup_repo(
+            "main", set_origin_head=False, set_remote_head=True,
+        )
+        run_id = "run-branch-test"
+        with mock.patch.dict(os.environ, {"HOME": str(home), "WORKRO_CONFIG_DIR": str(cfg)}):
+            sha = deps.base_sha(repo_key)
+        self.assertEqual(sha, tip_sha)
+
+        cmd = self._capture_drive_cmd(
+            deps, home=home, cfg=cfg, state_dir=root / "state" / "entry" / run_id / "engine",
+            repo_key=repo_key, run_id=run_id, base_sha=sha,
+        )
+        self.assertEqual(cmd[cmd.index("--base-sha") + 1], tip_sha)
+        self.assertNotIn("--base-branch", cmd)
+
 
 class D602ReconcileStatusPerfTests(unittest.TestCase):
     """(C) D6-02: O(N) forward indexing for reconcile and status gateway_usage."""
