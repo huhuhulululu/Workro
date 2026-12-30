@@ -18,7 +18,7 @@ from unittest import mock
 from tests.test_live_board_server import _BoardBase, lbs
 from tests.test_live_board_store import _write_private
 from tests.test_live_board_ui import INDEX_HTML, extract_non_json_scripts, parse_html
-from workro import dispatch, host_reservations
+from workro import dispatch, host_reservations, ops_config, route
 
 _FROZEN_NOW = 1_700_000_000.0
 
@@ -1080,6 +1080,109 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         self.assertEqual((by_id["agy_cloud"]["mode"], by_id["agy_cloud"]["live_lanes"], by_id["agy_cloud"]["status"]),
                          ("host", 0, "idle"))
 
+    def test_codex_cloud_plane_label_disabled_uncapped_capped_and_shared_cloud_bucket(self) -> None:
+        self.assertIn("codex_cloud", ops_config.CANONICAL_PLANE_IDS)
+        self.assertEqual(lbs.DEFAULT_PLANE_LABELS["codex_cloud"], "GPT 云端")
+        self.assertEqual(route._plane_of("codex_cloud"), "cloud")
+
+        # 1. Without a live codex-cloud lane, codex_cloud shows default label "GPT 云端" and "disabled".
+        by_id = self._planes_by_id()
+        row = by_id["codex_cloud"]
+        self.assertEqual(
+            (row["label"], row["mode"], row["status"], row["inflight"], row["cap"],
+             row["uncapped"], row["live_lanes"], row["full"]),
+            ("GPT 云端", "cloud", "disabled", 0, 0, False, 0, False),
+        )
+
+        # Custom plane_labels override for codex_cloud validates in ops_config.
+        cfg_override = self.load(plane_labels={"codex_cloud": "GPT 云"})
+        self.assertEqual(cfg_override["plane_labels"]["codex_cloud"], "GPT 云")
+
+        # 2. With a live codex-cloud lane and uncapped cloud plane (plus global max_inflight_dispatches),
+        # codex_cloud reports idle and 0/uncapped both before and after route.PURE_VENDOR_CLOUD_PLACEMENTS includes it.
+        lanes = copy.deepcopy(_workstation_lanes())
+        lanes["lanes"].append({"id": "codex-cloud", "agent": "codex", "placement": "codex_cloud", "status": "live"})
+        _write_private(self.cfg_dir / "lanes.json", lanes)
+        limits = copy.deepcopy(_workstation_limits())
+        limits["max_inflight_dispatches"] = {"value": 2, "source": "fixture"}
+        _write_private(self.cfg_dir / "limits.json", limits)
+
+        for route_pure in (
+            route.PURE_VENDOR_CLOUD_PLACEMENTS - frozenset({"codex_cloud"}),
+            route.PURE_VENDOR_CLOUD_PLACEMENTS | frozenset({"codex_cloud"}),
+        ):
+            with mock.patch.object(route, "PURE_VENDOR_CLOUD_PLACEMENTS", route_pure):
+                by_id = self._planes_by_id()
+                row = by_id["codex_cloud"]
+                self.assertEqual(
+                    (row["label"], row["mode"], row["status"], row["inflight"], row["cap"],
+                     row["uncapped"], row["live_lanes"], row["full"]),
+                    ("GPT 云端", "cloud", "idle", 0, None, True, 1, False),
+                )
+
+        # 3. Active codex_cloud submission shows busy + uncapped and does not charge capped_total.
+        self.add_run(
+            "run-codex-cloud-1",
+            events=[
+                {"type": "route", "node": "n-codex-1", "placement": "codex_cloud", "lane": "codex-cloud",
+                 "fence": 1, "timestamp": _FROZEN_NOW - 75},
+                {"type": "submit", "node": "n-codex-1", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "codex_cloud", "lane": "codex-cloud", "node_type": "implement",
+                 "sample_ref": "ctx-codex-1", "timestamp": _FROZEN_NOW - 45},
+            ],
+        )
+        by_id = self._planes_by_id()
+        row = by_id["codex_cloud"]
+        self.assertEqual(
+            (row["label"], row["status"], row["inflight"], row["cap"], row["uncapped"], row["full"]),
+            ("GPT 云端", "busy", 1, None, True, False),
+        )
+        self.assertEqual(
+            row["seats"],
+            [{"node": "n-codex-1", "placement": "codex_cloud", "kind": "heavy", "age_s": 45}],
+        )
+        # Local has 1 host seat and max_inflight_dispatches is 2, so uncapped codex_cloud seat leaves vm_free idle.
+        self.assertEqual((by_id["vm_free"]["full"], by_id["vm_free"]["status"]), (False, "idle"))
+
+        # 4. Lane cap constrains codex_cloud (capped: 1/2 busy, then 1/1 full).
+        capped_limits = copy.deepcopy(_workstation_limits())
+        capped_limits["max_inflight_dispatches_by_lane"]["value"]["codex-cloud"] = 2
+        _write_private(self.cfg_dir / "limits.json", capped_limits)
+        row = self._planes_by_id()["codex_cloud"]
+        self.assertEqual((row["status"], row["inflight"], row["cap"], row["uncapped"], row["full"]),
+                         ("busy", 1, 2, False, False))
+
+        capped_limits["max_inflight_dispatches_by_lane"]["value"]["codex-cloud"] = 1
+        _write_private(self.cfg_dir / "limits.json", capped_limits)
+        row = self._planes_by_id()["codex_cloud"]
+        self.assertEqual((row["status"], row["inflight"], row["cap"], row["uncapped"], row["full"]),
+                         ("full", 1, 1, False, True))
+
+        # 5. Shared plane_caps.value.cloud == 2 maps codex_cloud into the "cloud" bucket with claude_cloud.
+        _write_private(
+            self.cfg_dir / "limits.json",
+            {
+                "hosts": _workstation_limits()["hosts"],
+                "plane_caps": {"value": {"cloud": 2, "remote": 2, "vm": 2, "local": 3}, "source": "fixture"},
+            },
+        )
+        self.add_run(
+            "run-claude-shared-with-codex",
+            events=[
+                {"type": "submit", "node": "n-claude-sh", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "claude_cloud", "lane": "claude-cloud", "sample_ref": "ctx-cs1",
+                 "timestamp": _FROZEN_NOW - 20},
+            ],
+        )
+        by_id = self._planes_by_id()
+        for cloud_plane in ("claude_cloud", "codex_cloud"):
+            pl = by_id[cloud_plane]
+            self.assertEqual(
+                (pl["inflight"], pl["cap"], pl["uncapped"], pl["full"], pl["status"]),
+                (1, 2, False, True, "full"),
+                cloud_plane,
+            )
+
 
 class CloudVmPlanesUiRenderTest(unittest.TestCase):
     """Node DOM-harness test verifying cloud/VM plane card rendering, metric wrapping CSS, and status labels."""
@@ -1213,6 +1316,102 @@ const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r
         with tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir())) as tmp_dir:
             real_dir = os.path.realpath(tmp_dir)
             tmp_js = Path(real_dir) / "plane_ui_probe.js"
+            tmp_js.write_text(probe, encoding="utf-8")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": real_dir, "TMPDIR": real_dir}
+            result = subprocess.run(
+                [self.node_bin, str(tmp_js)], capture_output=True, text=True, timeout=60, cwd=real_dir, env=env,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_codex_cloud_card_renders_gpt_label_uncapped_and_disabled(self) -> None:
+        if self.node_bin is None:
+            self.skipTest("node is not available on PATH")
+
+        probe = (
+            r"""
+const assert = require('assert');
+class FakeNode {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.style = {};
+    this.hidden = false; this.disabled = false; this.className = ''; this.value = ''; this.type = ''; this.ownText = '';
+    const classes = new Set();
+    this.classList = { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) };
+  }
+  get textContent() { return this.ownText + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = []; this.ownText = String(v); }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { this.children.push(c); return c; }
+  removeChild(c) { this.children.splice(this.children.indexOf(c), 1); return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  focus() {}
+}
+const nodesById = {};
+global.document = {
+  readyState: 'complete', documentElement: new FakeNode('html'), addEventListener() {},
+  getElementById: (id) => (nodesById[id] = nodesById[id] || new FakeNode('div')),
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (text) => { const n = new FakeNode('#text'); n.textContent = text; return n; }
+};
+global.window = {
+  location: { search: '' }, localStorage: { getItem() { return null; }, setItem() {} },
+  matchMedia: () => ({ matches: false }), setInterval: () => 1, clearInterval() {}
+};
+const frames = [
+  {
+    schema_version: 1, generated_at: '2026-12-30T10:00:00Z', cached: false, cache_age_ms: 0, read_only: true, host: 'host-local',
+    summary: { needs_you_total: 0, in_progress_items: 0, waiting_items: 0, planned_items: 0, workro_active_runs: 0, workro_24h_runs: 0, anomalies_count: 0 },
+    planes: [
+      { id: 'codex_cloud', label: 'GPT 云端', placements: ['codex_cloud'], inflight: 0, cap: null, heavy_inflight: 0, heavy_cap: 0, full: false, heavy_full: false, status: 'idle', seats: [], mode: 'cloud', live_lanes: 1, uncapped: true }
+    ],
+    anomalies: [], mainline: { bots_queried: 0, bots_failed: [], needs_you: [], groups: [] },
+    routing: { active_runs: [], recent_runs: [] }, sources: { workro_ok: true, occupancy_ok: true, orca_items_ok: true, errors: [] }
+  },
+  {
+    schema_version: 1, generated_at: '2026-12-30T10:01:00Z', cached: false, cache_age_ms: 0, read_only: true, host: 'host-local',
+    summary: { needs_you_total: 0, in_progress_items: 0, waiting_items: 0, planned_items: 0, workro_active_runs: 0, workro_24h_runs: 0, anomalies_count: 0 },
+    planes: [
+      { id: 'codex_cloud', label: 'GPT 云端', placements: ['codex_cloud'], inflight: 0, cap: 0, heavy_inflight: 0, heavy_cap: 0, full: false, heavy_full: false, status: 'disabled', seats: [], mode: 'cloud', live_lanes: 0, uncapped: false }
+    ],
+    anomalies: [], mainline: { bots_queried: 0, bots_failed: [], needs_you: [], groups: [] },
+    routing: { active_runs: [], recent_runs: [] }, sources: { workro_ok: true, occupancy_ok: true, orca_items_ok: true, errors: [] }
+  }
+];
+let frameIdx = 0;
+global.fetch = async (url) => {
+  if (url.startsWith('/api/snapshot')) return { ok: true, status: 200, json: async () => frames[Math.min(frameIdx++, frames.length - 1)] };
+  return { ok: true, status: 200, json: async () => ({}) };
+};
+const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r)); };
+"""
+            + "\n" + self.page_js
+            + r"""
+(async () => {
+  await settle();
+  const readCard = () => {
+    const card = document.getElementById('planes-grid').children[0];
+    const title = card.children[0].children[0].textContent;
+    const nums = card.children.find((c) => c.className === 'plane-numbers').children.map((s) => s.textContent);
+    return { title, text: card.textContent, nums };
+  };
+  const live = readCard();
+  assert.strictEqual(live.title, 'GPT 云端');
+  assert.ok(live.text.includes('空闲'), live.text);
+  assert.deepStrictEqual(live.nums, ['总席位 0/不限', '1 条车道']);
+
+  const refreshBtn = document.getElementById('btn-refresh');
+  for (const fn of (refreshBtn.listeners.click || [])) fn();
+  await settle();
+  const disabled = readCard();
+  assert.strictEqual(disabled.title, 'GPT 云端');
+  assert.ok(disabled.text.includes('未启用'), disabled.text);
+  assert.deepStrictEqual(disabled.nums, ['总席位 0/0', '0 条车道']);
+})().catch((err) => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+"""
+        )
+        with tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir())) as tmp_dir:
+            real_dir = os.path.realpath(tmp_dir)
+            tmp_js = Path(real_dir) / "codex_cloud_ui_probe.js"
             tmp_js.write_text(probe, encoding="utf-8")
             env = {"PATH": os.environ.get("PATH", ""), "HOME": real_dir, "TMPDIR": real_dir}
             result = subprocess.run(
