@@ -9,6 +9,7 @@ acquiring or releasing capacity.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ import re
 import shlex
 import stat
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -50,7 +52,10 @@ LOCK_FILENAME = "host-reservations.lock"
 REGISTRY_VERSION = 1
 DEFAULT_LOCK_TIMEOUT_S = 5.0
 DEFAULT_RESERVE_TTL_S = 120.0
+SETTLED_STATE_DIR_PRUNE_AGE_S = 3600.0
 _LOCK_POLL_INTERVAL_S = 0.01
+_MAX_LEDGER_SUMMARY_CACHE = 2048
+_MAX_LEDGER_EVENTS_CACHE = 256
 
 _VALID_ENTRY_STATES = frozenset({"reserved", "live", "unknown"})
 _CONFIRMED_RELEASES = tuple(CONFIRMED_WORKER_RELEASE_STATUSES)
@@ -63,7 +68,30 @@ _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
 DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
 
-_RegistryLedgers = Dict[str, List[Dict[str, Any]]]
+
+@dataclass(frozen=True)
+class _LedgerSummary:
+    sig: Optional[Tuple[int, int, int, int, int]]
+    mtime: float
+    event_count: int
+    unsettled_host_seats: Tuple[Tuple[str, Dict[str, Any]], ...]
+    unsettled_reconcile: Tuple[Dict[str, Any], ...]
+    settled_terminal: bool
+
+
+_EMPTY_LEDGER_SUMMARY = _LedgerSummary(
+    sig=None,
+    mtime=0.0,
+    event_count=0,
+    unsettled_host_seats=(),
+    unsettled_reconcile=(),
+    settled_terminal=False,
+)
+_LEDGER_CACHE_LOCK = threading.Lock()
+_LEDGER_SUMMARY_CACHE: "OrderedDict[Tuple[str, bool], _LedgerSummary]" = OrderedDict()
+_LEDGER_EVENTS_CACHE: "OrderedDict[Tuple[str, bool], Tuple[Tuple[int, int, int, int, int], Tuple[Dict[str, Any], ...]]]" = OrderedDict()
+
+_RegistryLedgers = Dict[str, Union[List[Dict[str, Any]], _LedgerSummary]]
 
 
 @dataclass
@@ -649,41 +677,67 @@ def _read_registry_locked(cfg_dir: Union[Path, int]) -> Dict[str, Any]:
     return {"version": REGISTRY_VERSION, "entries": entries, "state_dirs": state_dirs, "released": released}
 
 
-def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None:
-    rpath = cfg_dir / REGISTRY_FILENAME
-    if os.path.lexists(rpath) and os.path.islink(rpath):
-        raise HostReservationError("reservation registry must not be a symlink", code="registry_unreadable")
+def _atomic_write_registry_locked(cfg_dir: Union[Path, int], doc: Mapping[str, Any]) -> None:
+    dir_fd = cfg_dir if isinstance(cfg_dir, int) else None
+    if dir_fd is not None:
+        try:
+            if stat.S_ISLNK(os.lstat(REGISTRY_FILENAME, dir_fd=dir_fd).st_mode):
+                raise HostReservationError("reservation registry must not be a symlink", code="registry_unreadable")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise HostReservationError(f"cannot inspect reservation registry: {exc}", code="registry_unreadable") from exc
+    else:
+        rpath = cfg_dir / REGISTRY_FILENAME
+        if os.path.lexists(rpath) and os.path.islink(rpath):
+            raise HostReservationError("reservation registry must not be a symlink", code="registry_unreadable")
     payload = (
         json.dumps(doc, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    tmp_path = os.path.join(os.fspath(cfg_dir), f".{REGISTRY_FILENAME}.tmp.{os.getpid()}.{time.time_ns()}")
+    tmp_name = f".{REGISTRY_FILENAME}.tmp.{os.getpid()}.{time.time_ns()}"
+    tmp_path: Union[str, Path] = tmp_name if dir_fd is not None else os.path.join(os.fspath(cfg_dir), tmp_name)
     fd = -1
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if dir_fd is not None:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        else:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, rpath)
+        if dir_fd is not None:
+            os.replace(tmp_name, REGISTRY_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.replace(tmp_path, cfg_dir / REGISTRY_FILENAME)
     except OSError as exc:
         if fd >= 0:
             os.close(fd)
         try:
-            os.unlink(tmp_path)
+            if dir_fd is not None:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            else:
+                os.unlink(tmp_path)
         except OSError:
             pass
         raise HostReservationError(f"failed persisting reservation registry: {exc}", code="registry_write_failed") from exc
     # Best-effort parent directory fsync for crash durability.
-    dir_fd = -1
-    try:
-        dir_fd = os.open(cfg_dir, os.O_RDONLY)
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        if dir_fd >= 0:
-            os.close(dir_fd)
+    if dir_fd is not None:
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    else:
+        sync_fd = -1
+        try:
+            sync_fd = os.open(cfg_dir, os.O_RDONLY)
+            os.fsync(sync_fd)
+        except OSError:
+            pass
+        finally:
+            if sync_fd >= 0:
+                os.close(sync_fd)
 
 
 # ---------- Pool Cap Resolution ----------
@@ -795,30 +849,62 @@ def _resolve_pool_cap(
 # ---------- Read-Only Ledger Scanning & Reconciliation ----------
 
 
-def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = False) -> List[Dict[str, Any]]:
+def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _ledger_lstat(ledger_file: str) -> Optional[os.stat_result]:
+    try:
+        st = os.lstat(ledger_file)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HostReservationError(f"cannot read ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise HostReservationError(f"ledger must be a regular file: {ledger_file}", code="ledger_unreadable")
+    return st
+
+
+def _read_ledger_events_with_meta(
+    state_dir: str, *, ignore_fragment: bool = False,
+) -> Tuple[List[Dict[str, Any]], Optional[os.stat_result], bool]:
     """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
 
-    ``ignore_fragment`` drops a last line that an unfinished append left without its newline.
+    Returns ``(events, stable_stat_or_None, had_fragment)``. ``stable_stat`` is populated only when
+    the file's size and mtime did not change during the read and no torn fragment was trimmed.
     """
     ledger_file = os.path.join(state_dir, "ledger.jsonl")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(ledger_file, flags)
     except FileNotFoundError:
-        return []
+        return [], None, False
     except OSError as exc:
         raise HostReservationError(f"cannot read ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
 
+    had_fragment = False
+    stable_st: Optional[os.stat_result] = None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
             raise HostReservationError(f"ledger must be a regular file: {ledger_file}", code="ledger_unreadable")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             data = fh.read()
+            st_after = os.fstat(fh.fileno())
+        raw_len = len(data)
         tail = data.rpartition(b"\n")[2]
         if ignore_fragment and tail and is_append_fragment(tail):
+            had_fragment = True
             data = data[:-len(tail)]
         lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
+        if (
+            not had_fragment
+            and st_before.st_size == st_after.st_size == raw_len
+            and st_before.st_mtime_ns == st_after.st_mtime_ns
+            and st_before.st_ino == st_after.st_ino
+        ):
+            stable_st = st_after
     except (OSError, UnicodeDecodeError) as exc:
         raise HostReservationError(f"failed reading ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
     finally:
@@ -840,7 +926,39 @@ def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = Fals
         if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
             raise HostReservationError(f"unknown ledger event type at line {lineno} of {ledger_file}", code="ledger_unreadable")
         events.append(obj)
+    return events, stable_st, had_fragment
+
+
+def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = False) -> List[Dict[str, Any]]:
+    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
+
+    ``ignore_fragment`` drops a last line that an unfinished append left without its newline.
+    Uses a stat-validated in-process cache keyed by ``(path, dev, ino, mtime_ns, ctime_ns, size)``.
+    """
+    ledger_file = os.path.join(state_dir, "ledger.jsonl")
+    st = _ledger_lstat(ledger_file)
+    if st is None:
+        return []
+    sig = _stat_sig(st)
+    cache_key = (ledger_file, bool(ignore_fragment))
+    with _LEDGER_CACHE_LOCK:
+        cached = _LEDGER_EVENTS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _LEDGER_EVENTS_CACHE.move_to_end(cache_key)
+            return [dict(ev) for ev in cached[1]]
+
+    events, stable_st, had_fragment = _read_ledger_events_with_meta(state_dir, ignore_fragment=ignore_fragment)
+    if stable_st is not None and not had_fragment:
+        frozen = tuple(dict(ev) for ev in events)
+        with _LEDGER_CACHE_LOCK:
+            _LEDGER_EVENTS_CACHE[cache_key] = (_stat_sig(stable_st), frozen)
+            _LEDGER_EVENTS_CACHE.move_to_end(cache_key)
+            while len(_LEDGER_EVENTS_CACHE) > _MAX_LEDGER_EVENTS_CACHE:
+                _LEDGER_EVENTS_CACHE.popitem(last=False)
     return events
+
+
+_DEFAULT_READ_LEDGER_EVENTS_READONLY = _read_ledger_events_readonly
 
 
 def _event_task_id(ev: Mapping[str, Any]) -> Optional[str]:
@@ -1231,19 +1349,211 @@ def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
     return sum(item["pool"] == "local" and item["host"] == "local" for item in _extract_unsettled_ledger_attempts(events))
 
 
-def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mapping[str, Any]]]:
+def _is_ledger_settled_terminal(events: Sequence[Mapping[str, Any]], *, has_unsettled: bool) -> bool:
+    """Return True iff the ledger has terminal settlement evidence and no open/unsettled work."""
+    if not events or has_unsettled:
+        return False
+    has_terminal = False
+    open_nodes: Set[str] = set()
+    for ev in events:
+        kind = ev.get("type")
+        node = ev.get("node")
+        node_tok = node if _is_canonical_token(node) else None
+        if kind in ("claim", "route", "reject"):
+            if node_tok is not None:
+                open_nodes.add(node_tok)
+            else:
+                return False
+            continue
+        if kind in ("handover", "graph_accepted"):
+            continue
+        if kind in ("accept", "merge", "cancel", "graph_rejected"):
+            has_terminal = True
+            if node_tok is not None:
+                open_nodes.discard(node_tok)
+            elif kind in ("merge", "cancel", "graph_rejected"):
+                open_nodes.clear()
+            continue
+        if kind == "release":
+            has_terminal = True
+            if node_tok is not None:
+                open_nodes.discard(node_tok)
+            continue
+        if kind == "worker_release" and ev.get("status") in _CONFIRMED_RELEASES:
+            has_terminal = True
+            if node_tok is not None:
+                open_nodes.discard(node_tok)
+            continue
+        if kind == "receipt":
+            if _is_pre_submit_terminal(ev):
+                if node_tok is not None:
+                    open_nodes.discard(node_tok)
+                continue
+            if not _is_unknown_receipt(ev) and ev.get("state") != "writer_unconfirmed":
+                has_terminal = True
+                if node_tok is not None:
+                    open_nodes.discard(node_tok)
+            continue
+        if kind == "dispatch_failed":
+            if node_tok is not None:
+                open_nodes.discard(node_tok)
+            continue
+    return has_terminal and not open_nodes
+
+
+def _summarize_ledger_events(
+    events: Sequence[Mapping[str, Any]], *, st: Optional[os.stat_result],
+) -> _LedgerSummary:
+    unsettled_rec_list = _extract_unsettled_ledger_attempts(events, host_seats=False)
+    if unsettled_rec_list:
+        unsettled_host_list = _extract_unsettled_ledger_attempts(events, host_seats=True)
+    else:
+        # host_seats=True is strictly more permissive at settling, so empty host_seats=False implies empty host_seats=True.
+        unsettled_host_list = []
+    unsettled_host = tuple((att["placement"], dict(att["event"])) for att in unsettled_host_list)
+    unsettled_rec = tuple(dict(att, event=dict(att["event"])) for att in unsettled_rec_list)
+    settled_terminal = _is_ledger_settled_terminal(events, has_unsettled=bool(unsettled_rec or unsettled_host))
+    return _LedgerSummary(
+        sig=_stat_sig(st) if st is not None else None,
+        mtime=float(st.st_mtime) if st is not None else 0.0,
+        event_count=len(events),
+        unsettled_host_seats=unsettled_host,
+        unsettled_reconcile=unsettled_rec,
+        settled_terminal=settled_terminal,
+    )
+
+
+def _read_ledger_summary_cached(state_dir: str, *, ignore_fragment: bool = True) -> _LedgerSummary:
+    """Return a stat-validated cached summary of unsettled attempts and settlement state for state_dir."""
+    if _read_ledger_events_readonly is not _DEFAULT_READ_LEDGER_EVENTS_READONLY:
+        try:
+            events = _read_ledger_events_readonly(state_dir, ignore_fragment=ignore_fragment)
+        except TypeError:
+            events = _read_ledger_events_readonly(state_dir)
+        return _summarize_ledger_events(events, st=None)
+
+    ledger_file = os.path.join(state_dir, "ledger.jsonl")
+    st = _ledger_lstat(ledger_file)
+    if st is None:
+        return _EMPTY_LEDGER_SUMMARY
+    sig = _stat_sig(st)
+    cache_key = (ledger_file, bool(ignore_fragment))
+    with _LEDGER_CACHE_LOCK:
+        cached = _LEDGER_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached.sig == sig:
+            _LEDGER_SUMMARY_CACHE.move_to_end(cache_key)
+            return cached
+
+    events, stable_st, had_fragment = _read_ledger_events_with_meta(state_dir, ignore_fragment=ignore_fragment)
+    summary = _summarize_ledger_events(events, st=stable_st)
+    if stable_st is not None and not had_fragment:
+        with _LEDGER_CACHE_LOCK:
+            _LEDGER_SUMMARY_CACHE[cache_key] = summary
+            _LEDGER_SUMMARY_CACHE.move_to_end(cache_key)
+            while len(_LEDGER_SUMMARY_CACHE) > _MAX_LEDGER_SUMMARY_CACHE:
+                _LEDGER_SUMMARY_CACHE.popitem(last=False)
+    return summary
+
+
+def _is_prunable_settled_state_dir(
+    sd: str,
+    summary: _LedgerSummary,
+    *,
+    now: float,
+    prune_age_s: float = SETTLED_STATE_DIR_PRUNE_AGE_S,
+) -> bool:
+    """Return True iff sd is provably settled, terminal, inactive, and aged beyond prune_age_s."""
+    if not summary.settled_terminal or summary.unsettled_host_seats or summary.unsettled_reconcile:
+        return False
+    if summary.sig is None or summary.mtime <= 0.0:
+        return False
+    if now - summary.mtime < prune_age_s:
+        return False
+    tmp_dir = os.path.join(sd, "tmp")
+    try:
+        with os.scandir(tmp_dir) as it:
+            if any(True for _ in it):
+                return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    parent = os.path.dirname(sd)
+    journal_path = os.path.join(parent, "journal.json")
+    run_lock_path = os.path.join(parent, "run.lock")
+    if os.path.lexists(journal_path):
+        jfd = -1
+        try:
+            jfd = os.open(journal_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            if not stat.S_ISREG(os.fstat(jfd).st_mode):
+                return False
+            with os.fdopen(jfd, "r", encoding="utf-8") as jfh:
+                jfd = -1
+                jdoc = json.loads(jfh.read(65536))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return False
+        finally:
+            if jfd >= 0:
+                os.close(jfd)
+        if not isinstance(jdoc, dict) or jdoc.get("status") != "done":
+            return False
+    elif os.path.lexists(run_lock_path):
+        return False
+    return True
+
+
+def _registry_doc_with_dirs(doc: Mapping[str, Any], kept_dirs: List[str]) -> Dict[str, Any]:
+    new_doc: Dict[str, Any] = {
+        "version": REGISTRY_VERSION,
+        "entries": dict(doc["entries"]),
+        "state_dirs": kept_dirs,
+    }
+    if doc.get("released"):
+        new_doc["released"] = list(doc["released"])
+    return new_doc
+
+
+def unsettled_submissions_locked(cfg_fd: Union[Path, int]) -> Iterator[Tuple[str, str, Mapping[str, Any]]]:
     """Yield state directory, resolved placement and submission under the caller's host lock.
 
     Pool reconciliation can close a terminal and mark its reservation released.
     Only matching ledger events can settle the submission for host occupancy.
     """
     doc = _read_registry_locked(cfg_fd)
-    directories = set(doc["state_dirs"])
-    directories.update(entry["state_dir"] for entry in doc["entries"].values())
+    active_entry_dirs = {entry["state_dir"] for entry in doc["entries"].values()}
+    released_marker_dirs = {rel["state_dir"] for rel in doc.get("released", [])}
+    state_dirs_set = set(doc["state_dirs"])
+    directories = state_dirs_set | active_entry_dirs
+    now = time.time()
+
+    results: List[Tuple[str, str, Dict[str, Any]]] = []
+    prunable: Set[str] = set()
     for state_dir in sorted(directories):
-        events = _read_ledger_events_readonly(state_dir, ignore_fragment=True)
-        for attempt in _extract_unsettled_ledger_attempts(events, host_seats=True):
-            yield state_dir, attempt["placement"], attempt["event"]
+        can_prune = (
+            state_dir in state_dirs_set
+            and state_dir not in active_entry_dirs
+            and state_dir not in released_marker_dirs
+        )
+        if can_prune and not os.path.lexists(state_dir):
+            prunable.add(state_dir)
+            continue
+        summary = _read_ledger_summary_cached(state_dir, ignore_fragment=True)
+        for placement, event in summary.unsettled_host_seats:
+            results.append((state_dir, placement, dict(event)))
+        if can_prune and _is_prunable_settled_state_dir(state_dir, summary, now=now):
+            prunable.add(state_dir)
+
+    if prunable:
+        kept_dirs = [sd for sd in doc["state_dirs"] if sd not in prunable]
+        if kept_dirs != doc["state_dirs"]:
+            try:
+                _atomic_write_registry_locked(cfg_fd, _registry_doc_with_dirs(doc, kept_dirs))
+            except HostReservationError as exc:
+                if exc.code != "registry_write_failed":
+                    raise
+
+    for item in results:
+        yield item
 
 
 @contextmanager
@@ -1259,8 +1569,9 @@ def _registry_with_answers(
     """Hold the host lock with a fresh registry and Orca's answers, which are asked for without the lock.
 
     With no local worker candidates, the first hold is the only one. The launcher must still own its lock
-    in each hold. An explicit release selects its target with ``only``. Other callers check all tracked
-    ledgers before the first question and read them again with the registry for the seat decision.
+    in each hold. An explicit release selects its target with ``only``. Other callers check only the
+    queried entries' ledgers before the first question and read all tracked ledgers (via stat-cached
+    summaries for non-entry directories) with the registry for the seat decision.
     """
     def read() -> Dict[str, Any]:
         if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
@@ -1270,10 +1581,17 @@ def _registry_with_answers(
     def read_ledgers(doc: Mapping[str, Any]) -> _RegistryLedgers:
         if only is not None:  # Explicit release reads its own ledger when writing a release marker.
             return {}
-        entry_dirs = [entry["state_dir"] for entry in doc["entries"].values()]
-        directories = dict.fromkeys([*doc["state_dirs"], *entry_dirs, *extra_state_dirs])
-        return {sd: _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
-                for sd in directories}
+        entry_dir_set = {entry["state_dir"] for entry in doc["entries"].values()}
+        directories = dict.fromkeys([*doc["state_dirs"], *entry_dir_set, *extra_state_dirs])
+        out: _RegistryLedgers = {}
+        for sd in directories:
+            if sd in entry_dir_set:
+                out[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
+            elif os.path.isdir(sd):
+                out[sd] = _read_ledger_summary_cached(sd, ignore_fragment=True)
+            else:
+                out[sd] = _EMPTY_LEDGER_SUMMARY
+        return out
 
     with _host_lock(cfg_dir, lock_timeout_s):
         doc = read()
@@ -1287,9 +1605,12 @@ def _registry_with_answers(
             yield doc, answers, read_ledgers(doc)
             return
 
-    ledgers = read_ledgers(doc)
+    ask_ledgers: Dict[str, List[Dict[str, Any]]] = {}
+    if only is None:
+        for sd in dict.fromkeys(entry["state_dir"] for entry in to_ask):
+            ask_ledgers[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
     for entry in to_ask:
-        if only is None and _replay_entry_state(entry, ledgers[entry["state_dir"]]) is None:
+        if only is None and _replay_entry_state(entry, ask_ledgers[entry["state_dir"]]) is None:
             continue
         answers.exited[entry["attempt_token"]] = _local_worker_exited(entry, runner=runner)
 
@@ -1308,19 +1629,25 @@ def _reconcile_registry(
     runner: Optional[Callable[..., Any]] = None,
     terminal_closer: Optional[Callable[[str, str], bool]] = None,
     reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    protected_dirs: Sequence[str] = (),
 ) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
     """Reconcile reservations and count unsettled attempts across tracked ledgers."""
     entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
     tracked_dirs = list(events_by_dir)
     released_markers: List[Dict[str, Any]] = [dict(r) for r in doc.get("released", [])]
+    protected_set = set(protected_dirs)
     dirty = tracked_dirs != doc["state_dirs"]
 
     # 1. Reconcile each registry entry against its own ledger.
     surviving_entries: Dict[str, Dict[str, Any]] = {}
     for token, entry in entries.items():
         sd = entry["state_dir"]
+        raw_data = events_by_dir[sd]
+        ev_for_entry = raw_data if isinstance(raw_data, list) else (
+            _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
+        )
         updated, add_marker = _evaluate_entry_against_events(
-            entry, events_by_dir[sd], now=now, cfg_dir=cfg_dir, answers=answers,
+            entry, ev_for_entry, now=now, cfg_dir=cfg_dir, answers=answers,
             runner=runner, terminal_closer=terminal_closer, reap_report=reap_report,
         )
         if updated is None:
@@ -1333,10 +1660,9 @@ def _reconcile_registry(
         dirty |= updated != entry
         surviving_entries[token] = updated
 
-    # Prune nonexistent state_dirs that have no surviving entries.
     active_entry_dirs = {e["state_dir"] for e in surviving_entries.values()}
-    kept_dirs = [sd for sd in tracked_dirs if sd in active_entry_dirs or os.path.isdir(sd)]
-    if kept_dirs != tracked_dirs:
+    existing_dirs = [sd for sd in tracked_dirs if sd in active_entry_dirs or os.path.isdir(sd)]
+    if existing_dirs != tracked_dirs:
         dirty = True
 
     # 2. Count distinct active attempts per (host, pool) across registry entries + all ledgers.
@@ -1351,12 +1677,20 @@ def _reconcile_registry(
     # entry or an explicit matching-fence release marker.
     used_release_indices: Set[int] = set()
     unsettled_by_dir: Dict[str, List[Dict[str, Any]]] = {}
-    for sd in kept_dirs:
-        ev_list = events_by_dir.get(sd, ())
-        if not ev_list:
-            continue
+    summaries_by_dir: Dict[str, _LedgerSummary] = {}
+    for sd in existing_dirs:
+        raw_data = events_by_dir.get(sd)
+        if isinstance(raw_data, _LedgerSummary):
+            summaries_by_dir[sd] = raw_data
+            if not raw_data.unsettled_reconcile:
+                continue
+            unsettled = [dict(att, event=dict(att["event"])) for att in raw_data.unsettled_reconcile]
+        else:
+            ev_list = raw_data or ()
+            if not ev_list:
+                continue
+            unsettled = _extract_unsettled_ledger_attempts(ev_list)
         dir_entries = entries_by_dir.get(sd, ())
-        unsettled = _extract_unsettled_ledger_attempts(ev_list)
         counted_unsettled: List[Dict[str, Any]] = []
         for attempt in unsettled:
             if any(
@@ -1383,6 +1717,28 @@ def _reconcile_registry(
     if kept_released != released_markers:
         dirty = True
 
+    # 3. Auto-prune settled/terminal historical state_dirs past threshold while preserving active/fresh dirs.
+    released_marker_dirs = {rel["state_dir"] for rel in kept_released}
+    kept_dirs: List[str] = []
+    for sd in existing_dirs:
+        if (
+            sd in active_entry_dirs
+            or sd in protected_set
+            or sd in released_marker_dirs
+            or sd in unsettled_by_dir
+        ):
+            kept_dirs.append(sd)
+            continue
+        summary = summaries_by_dir.get(sd)
+        if summary is None and os.path.isdir(sd):
+            summary = _read_ledger_summary_cached(sd, ignore_fragment=True)
+        if summary is not None and _is_prunable_settled_state_dir(sd, summary, now=now):
+            dirty = True
+            continue
+        kept_dirs.append(sd)
+    if kept_dirs != doc["state_dirs"]:
+        dirty = True
+
     new_doc: Dict[str, Any] = {
         "version": REGISTRY_VERSION,
         "entries": surviving_entries,
@@ -1390,7 +1746,11 @@ def _reconcile_registry(
     }
     if kept_released:
         new_doc["released"] = kept_released
-    return new_doc, pair_counts, unsettled_by_dir, {sd: len(events) for sd, events in events_by_dir.items()}, dirty
+    ledger_sizes = {
+        sd: (data.event_count if isinstance(data, _LedgerSummary) else len(data))
+        for sd, data in events_by_dir.items()
+    }
+    return new_doc, pair_counts, unsettled_by_dir, ledger_sizes, dirty
 
 
 # ---------- Public API ----------
@@ -1408,9 +1768,36 @@ def register_state_dir(
     cfg_dir = _resolve_validated_config_dir(config_dir, create=True)
     with _host_lock(cfg_dir, timeout):
         doc = _read_registry_locked(cfg_dir)
-        if norm_state_dir not in doc["state_dirs"]:
-            doc["state_dirs"].append(norm_state_dir)
-            _atomic_write_registry_locked(cfg_dir, doc)
+        active_entry_dirs = {entry["state_dir"] for entry in doc["entries"].values()}
+        released_marker_dirs = {rel["state_dir"] for rel in doc.get("released", [])}
+        now = time.time()
+        kept_dirs: List[str] = []
+        pruned = False
+        for sd in doc["state_dirs"]:
+            if sd == norm_state_dir or sd in active_entry_dirs or sd in released_marker_dirs:
+                kept_dirs.append(sd)
+                continue
+            if not os.path.lexists(sd):
+                pruned = True
+                continue
+            try:
+                st = _ledger_lstat(os.path.join(sd, "ledger.jsonl"))
+                if st is None or now - float(st.st_mtime) < SETTLED_STATE_DIR_PRUNE_AGE_S:
+                    kept_dirs.append(sd)
+                    continue
+                summary = _read_ledger_summary_cached(sd, ignore_fragment=True)
+            except HostReservationError:
+                kept_dirs.append(sd)
+                continue
+            if _is_prunable_settled_state_dir(sd, summary, now=now):
+                pruned = True
+                continue
+            kept_dirs.append(sd)
+        added = norm_state_dir not in kept_dirs
+        if added:
+            kept_dirs.append(norm_state_dir)
+        if added or pruned:
+            _atomic_write_registry_locked(cfg_dir, _registry_doc_with_dirs(doc, kept_dirs))
 
 
 def reserve(
@@ -1487,7 +1874,7 @@ def reserve(
         ) as (doc, answers, ledgers):
             reconciled, pair_counts, unsettled_by_dir, ledger_sizes, dirty = _reconcile_registry(
                 doc, cfg_dir=cfg_dir, events_by_dir=ledgers, now=ts, answers=answers,
-                runner=runner, terminal_closer=terminal_closer,
+                runner=runner, terminal_closer=terminal_closer, protected_dirs=(norm_state_dir,),
             )
             entries = reconciled["entries"]
             existing = entries.get(attempt_token)

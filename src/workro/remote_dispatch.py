@@ -2072,12 +2072,13 @@ def _rows_landed_state(ledger: _ledger.Ledger, rows: Sequence[Mapping[str, Any]]
         want = [json.loads(json.dumps(r, ensure_ascii=True, allow_nan=False, separators=(",", ":"))) for r in rows]
     except (ValueError, TypeError):
         return False
+    n = len(want)
     for _ in range(_LEDGER_READ_TRIES):
         try:
             events = ledger.read_events()
         except (_ledger.LedgerError, OSError, ValueError, TypeError):
             continue
-        return events[-len(want):] == want
+        return any(events[i:i + n] == want for i in range(len(events) - n, -1, -1))
     return None
 
 
@@ -2560,95 +2561,107 @@ def _execute_vm_free_writer(dispatch: exec_local.DispatchRecord, *, placement: s
                     return _done(dispatch, "rejected", "ledger_write_failed", slot_kept=True)
             return _reject_unlinking(dispatch, "ledger_write_failed", spec_file, tarball)
 
-        submit_kw = dict(sample_ref=vm_task_id, branch=branch_out, binding=f"vm_writer:{VM_FREE_PLACEMENT}", before_load=before_load)
-        # submitted: True (submit row durable), False (not written) or None (written state unknown).
-        state: Dict[str, Any] = {"submitted": False, "sub": dispatch, "ledger_error": None, "ledger_fault": False}
+    # Release ledger.exclusive_lock() before invoking writer.execute() so concurrent readers/writers
+    # on this run's ledger are never blocked during VM acquire, execution, or release.
+    submit_kw = dict(sample_ref=vm_task_id, branch=branch_out, binding=f"vm_writer:{VM_FREE_PLACEMENT}", before_load=before_load)
+    # submitted: True (submit row durable), False (not written) or None (written state unknown).
+    state: Dict[str, Any] = {"submitted": False, "sub": dispatch, "ledger_error": None, "ledger_fault": False}
 
-        def on_submit() -> Optional[str]:
-            # The last gate before the VM runs: engine recheck, then the shared final policy gate.
-            try:
+    def on_submit() -> Optional[str]:
+        # The last gate before the VM runs: engine recheck, then the shared final policy gate.
+        try:
+            with ledger.exclusive_lock():
                 if pre_submit_check is not None and (gate_err := pre_submit_check()):
                     return gate_err
                 if gate_err := _gate_and_deadline(final_gate, submit_deadline, mono, _VM_WRITER_TIMEOUT_REASON):
                     state["ledger_fault"] = gate_err == _FINAL_GATE_IO_REASON
                     return gate_err
-            except (_ledger.LedgerError, OSError):
-                state["ledger_fault"] = True
-                return _FINAL_GATE_IO_REASON
-            try:
-                state["sub"] = _append_submit(ledger, dispatch, placement, ts, **submit_kw)
-            except (_ledger.LedgerError, OSError):
-                # Never run the VM on a ledger that just failed. A submit row that landed before the
-                # error is settled against the VM release like any other submitted attempt.
-                state["ledger_error"], state["ledger_fault"] = "ledger_write_failed", True
-                sub, row = _submit_row(dispatch, placement, ts, **submit_kw)
-                landed = _rows_landed_state(ledger, [row])
-                state["sub"], state["submitted"] = (sub if landed is not False else dispatch), landed
-                return "ledger_write_failed"
-            state["submitted"] = True
-            return None
+                try:
+                    state["sub"] = _append_submit(ledger, dispatch, placement, ts, **submit_kw)
+                except (_ledger.LedgerError, OSError):
+                    # Never run the VM on a ledger that just failed. A submit row that landed before the
+                    # error is settled against the VM release like any other submitted attempt.
+                    state["ledger_error"], state["ledger_fault"] = "ledger_write_failed", True
+                    sub, row = _submit_row(dispatch, placement, ts, **submit_kw)
+                    landed = _rows_landed_state(ledger, [row])
+                    state["sub"], state["submitted"] = (sub if landed is not False else dispatch), landed
+                    return "ledger_write_failed"
+                state["submitted"] = True
+                return None
+        except (_ledger.LedgerError, OSError):
+            state["ledger_fault"] = True
+            return _FINAL_GATE_IO_REASON
 
-        started = _resolve_clock_ts(now, clock)
-        attempt = vm_adapter.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=eff_base, deadline=started + float(eff_timeout), started_at=started)
+    started = _resolve_clock_ts(now, clock)
+    attempt = vm_adapter.Attempt(lane_id=dispatch.lane, task_id=dispatch.task_id, attempt=dispatch.attempt_id, base_sha=eff_base, deadline=started + float(eff_timeout), started_at=started)
+    try:
+        res = writer.execute(
+            attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
+            fence=dispatch.fence or 1, writer_spec=spec_file, image=writer_config.image,
+            extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
+            owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
+            on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
+            expected_model=dispatch.model, expected_family=dispatch.family, require_identity=True,
+            launch_model=dispatch.launch_model,
+        )
+    except (OSError, ValueError):
+        # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
+        res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
+    finally:
+        _unlink_quiet(tarball)
+    if res.status == "succeeded":
+        id_ok, id_reason, canon_model, canon_family = vm_writer_cmd.verify_vm_writer_identity(
+            expected_model=dispatch.model,
+            expected_family=dispatch.family,
+            actual_model=res.actual_model,
+            actual_family=res.actual_family,
+        )
+        if not id_ok or not canon_model or not canon_family:
+            res = dataclasses.replace(
+                res,
+                status="failed",
+                reason=id_reason or vm_writer_cmd.VM_WRITER_IDENTITY_MISSING,
+                receipt=None,
+                delivery=None,
+                actual_model=canon_model,
+                actual_family=canon_family,
+            )
+        else:
+            res = dataclasses.replace(res, actual_model=canon_model, actual_family=canon_family)
+    if (lease.last_acquire is not None
+            and lease.last_acquire.status == "leased"
+            and not lease.last_acquire._consumed):
         try:
-            res = writer.execute(
-                attempt, task=writer_task, branch_out=branch_out, base_repo=repo_path, push_url=push_url,
-                fence=dispatch.fence or 1, writer_spec=spec_file, image=writer_config.image,
-                extra_run_args=["--tarball", tarball, "--suite-cmd", suite_cmd],
-                owned_files=list(dispatch.owned_files), now_fn=lambda: _resolve_clock_ts(now, clock), git_cmd=lcfg.git_cmd,
-                on_submit=on_submit, push_credential=lcfg.push_credential, credential_repo_roots=tuple(lcfg.repos.values()),
-                expected_model=dispatch.model, expected_family=dispatch.family, require_identity=True,
-                launch_model=dispatch.launch_model,
-            )
+            rel = lease.release(lease.last_acquire, timeout=writer.cleanup_timeout_s)
+            if rel.status == "released":
+                res = dataclasses.replace(res, released=True)
         except (OSError, ValueError):
-            # The adapter's own cleanup ran; the lease adapter's recorded acquire/release outcomes decide the slot.
-            res = vm_adapter.VMWriterResult(status="failed", reason="vm_entry_failed", vm_task_id=vm_task_id)
-        finally:
-            _unlink_quiet(tarball)
-        if res.status == "succeeded":
-            id_ok, id_reason, canon_model, canon_family = vm_writer_cmd.verify_vm_writer_identity(
-                expected_model=dispatch.model,
-                expected_family=dispatch.family,
-                actual_model=res.actual_model,
-                actual_family=res.actual_family,
+            pass
+    elif (lease.last_acquire is None and lease.last_release is None
+          and not res.released and res.contract_lease is not None
+          and vm_adapter._clean_token(res.contract_lease.holder)):
+        try:
+            rel = lease.release(
+                vm_adapter.LeaseResult("leased", handle=res.contract_lease.holder),
+                timeout=writer.cleanup_timeout_s,
             )
-            if not id_ok or not canon_model or not canon_family:
-                res = dataclasses.replace(
-                    res,
-                    status="failed",
-                    reason=id_reason or vm_writer_cmd.VM_WRITER_IDENTITY_MISSING,
-                    receipt=None,
-                    delivery=None,
-                    actual_model=canon_model,
-                    actual_family=canon_family,
-                )
-            else:
-                res = dataclasses.replace(res, actual_model=canon_model, actual_family=canon_family)
-        if (lease.last_acquire is not None
-                and lease.last_acquire.status == "leased"
-                and not lease.last_acquire._consumed):
-            try:
-                rel = lease.release(lease.last_acquire, timeout=writer.cleanup_timeout_s)
-                if rel.status == "released":
-                    res = dataclasses.replace(res, released=True)
-            except (OSError, ValueError):
-                pass
-        elif (lease.last_acquire is None and lease.last_release is None
-              and not res.released and res.contract_lease is not None
-              and vm_adapter._clean_token(res.contract_lease.holder)):
-            try:
-                rel = lease.release(
-                    vm_adapter.LeaseResult("leased", handle=res.contract_lease.holder),
-                    timeout=writer.cleanup_timeout_s,
-                )
-                if rel.status == "released":
-                    res = dataclasses.replace(res, released=True)
-            except (OSError, ValueError):
-                pass
+            if rel.status == "released":
+                res = dataclasses.replace(res, released=True)
+        except (OSError, ValueError):
+            pass
+    try:
+        with ledger.exclusive_lock():
+            if state["submitted"] is None:
+                # The submit append raised and the ledger could not be read back then: read it again now.
+                state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]])
+            return _record_vm_writer_outcome(res, lease=lease, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger_fault=state["ledger_fault"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
+    except (_ledger.LedgerError, OSError):
+        _, vm_uncertain = lease.vm_state(res)
         if state["submitted"] is None:
-            # The submit append raised and the ledger could not be read back then: read it again now.
-            state["submitted"] = _rows_landed_state(ledger, [_submit_row(dispatch, placement, ts, **submit_kw)[1]])
-        return _record_vm_writer_outcome(res, lease=lease, dispatch=dispatch, sub=state["sub"], submitted=state["submitted"], ledger_error=state["ledger_error"], ledger_fault=state["ledger_fault"], ledger=ledger, placement=placement, ts=ts, vm_task_id=vm_task_id, branch_out=branch_out, spec_file=spec_file)
+            vm_uncertain = True
+        rec = state["sub"] if state["submitted"] is not False else dispatch
+        held = state["submitted"] or vm_uncertain
+        return _done(rec, "unknown_submitted" if held else "before_submit_point", "ledger_write_failed", dispatch_id=vm_task_id if held else None, spec_file=spec_file, submit_point=VM_WRITER_SUBMIT_POINT)
 
 
 def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, submitted: Optional[bool], ledger_error: Optional[str], ledger: _ledger.Ledger, placement: str, ts: float, vm_task_id: str, branch_out: str, spec_file: str, ledger_fault: bool = False) -> exec_local.ExecutionResult:
