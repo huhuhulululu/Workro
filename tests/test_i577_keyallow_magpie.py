@@ -71,6 +71,60 @@ class TestMagpieGroupsParserP0AndD2(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(keyallow.parse_groups_output(text))
 
+    def test_p0_0_group_named_note_prefix_contradiction_still_fails_closed(self) -> None:
+        stdout = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "  note: backup   group/backup    smart   gw/codex/model-x (not served: Provider is off)\n"
+        )
+        self.assertIsNone(keyallow.parse_groups_output(stdout))
+
+    def test_p0_0_group_named_note_or_footer_prefix_with_unique_route_is_parsed(self) -> None:
+        stdout = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "  note: backup   group/backup    smart   gw/grok/model-y\n"
+            "  removed: old   group/old       smart   gw/cursor/model-z\n"
+            "    note: real indented note still skipped\n"
+            "  note: two-space note still skipped\n"
+            "\n"
+            "  found groups are off · magpie group auto on brings them back\n"
+        )
+        catalog = keyallow.parse_groups_output(stdout)
+        self.assertIsNotNone(catalog)
+        assert catalog is not None
+        self.assertEqual([g.display_name for g in catalog.groups], ["Primary Pool", "note: backup", "removed: old"])
+        self.assertEqual([g.group_id for g in catalog.groups], ["group/primary", "group/backup", "group/old"])
+        self.assertEqual(
+            catalog.status_map(),
+            {
+                ("gw", "codex", "model-x", None): True,
+                ("gw", "grok", "model-y", None): True,
+                ("gw", "cursor", "model-z", None): True,
+            },
+        )
+        self.assertEqual(catalog.degraded_groups, ())
+        self.assertEqual(catalog.degraded_routes, ())
+        self.assertEqual(catalog.degraded_member_count, 0)
+
+    def test_p0_0_group_named_note_prefix_degraded_or_after_blank_not_silently_skipped(self) -> None:
+        degraded_stdout = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "  note: backup   group/backup    smart   gw/grok/model-y (future-flag)\n"
+        )
+        catalog = keyallow.parse_groups_output(degraded_stdout)
+        self.assertIsNotNone(catalog)
+        assert catalog is not None
+        self.assertEqual(catalog.status_map(), {("gw", "codex", "model-x", None): True})
+        self.assertEqual(catalog.degraded_groups, ("group/backup",))
+        self.assertEqual(catalog.degraded_routes, (("gw", "grok", "model-y", None),))
+        self.assertEqual(catalog.degraded_member_count, 1)
+
+        post_blank_stdout = (
+            "  Primary Pool   group/primary   smart   gw/codex/model-x\n"
+            "\n"
+            "  note: backup   group/backup    smart   gw/grok/model-y\n"
+        )
+        self.assertIsNone(keyallow.parse_groups_output(post_blank_stdout))
+
     def test_d2_01_paren_aware_split_preserves_not_exposed_middle_dot(self) -> None:
         stdout = (
             "  Coding Pool   group/coding   order · stays turn   "

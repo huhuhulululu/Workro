@@ -480,15 +480,17 @@ def parse_groups_output(stdout: str):
             if not seen_any_group: return None
             in_footer = True
             continue
+        parsed = _parse_group_line_detailed(raw_line)
         if in_footer:
+            if parsed is not None: return None
             if _is_footer_line(raw_line) or _is_note_subline(raw_line): continue
             return None
-        if seen_any_group and _is_note_subline(raw_line): continue
-        if seen_any_group and _is_footer_line(raw_line):
-            in_footer = True
-            continue
-        parsed = _parse_group_line_detailed(raw_line)
-        if parsed is None: return None
+        if parsed is None:
+            if seen_any_group and _is_note_subline(raw_line): continue
+            if seen_any_group and _is_footer_line(raw_line):
+                in_footer = True
+                continue
+            return None
         group_id, group, line_degraded_routes, line_degraded_count, group_degraded = parsed
         if group_id in seen_group_ids: return None
         seen_group_ids.add(group_id)
