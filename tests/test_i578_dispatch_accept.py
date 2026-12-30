@@ -333,6 +333,87 @@ class RemoteVerifyGroupsHomeIsolationTests(unittest.TestCase):
         self.assertFalse(res_link.accepted)
         self.assertEqual(res_link.reason, "scratch_unavailable")
 
+    def test_verify_groups_cleans_nested_mode_000_dirs_and_preserves_failure(self) -> None:
+        trace_file = self.root / "locked-trace.jsonl"
+        outside_dir = self.root / "outside-ro-dir"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_file = self.root / "outside-ro-file.txt"
+        outside_file.write_text("keep-me\n", encoding="utf-8")
+        os.chmod(outside_file, 0o400)
+        os.chmod(outside_dir, 0o500)
+        self.addCleanup(lambda: os.chmod(outside_dir, 0o700) if outside_dir.exists() else None)
+        self.addCleanup(lambda: os.chmod(outside_file, 0o600) if outside_file.exists() else None)
+
+        lock_and_fail = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib, sys; "
+                "home = pathlib.Path(os.environ['HOME']); "
+                "sub = home / 'locked' / 'sub'; "
+                "sub.mkdir(parents=True); "
+                "target = sub / 'file.txt'; "
+                "target.write_text('payload', encoding='utf-8'); "
+                f"os.symlink({str(outside_dir)!r}, home / 'ext_dir_link'); "
+                f"os.symlink({str(outside_file)!r}, home / 'ext_file_link'); "
+                "os.chmod(target, 0o000); "
+                "os.chmod(sub, 0o000); "
+                "os.chmod(home / 'locked', 0o000); "
+                f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['fail', str(home)]) + '\\n'); "
+                "print('FAIL: locked nested directory test'); "
+                "sys.exit(3)"
+            ),
+        ]
+
+        res = self._guard(verify_groups=[[lock_and_fail]])
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, "verify_failed")
+        self.assertEqual(res.decision["verify_commands_run"], 1)
+        self.assertEqual(res.decision["verify_exit_code"], 3)
+
+        rows = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 1)
+        temp_home = rows[0][1]
+        self.assertFalse(os.path.exists(temp_home), "nested mode 000 temp HOME must be fully removed")
+        self.assertTrue(outside_dir.is_dir())
+        self.assertTrue(outside_file.is_file())
+        self.assertEqual(os.stat(outside_dir).st_mode & 0o777, 0o500)
+        self.assertEqual(os.stat(outside_file).st_mode & 0o777, 0o400)
+
+    def test_verify_groups_cleans_locked_home_on_pass_and_never_masks_result(self) -> None:
+        trace_file = self.root / "locked-pass-trace.jsonl"
+        lock_home_and_pass = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = pathlib.Path(os.environ['HOME']); "
+                "sub = home / 'locked' / 'sub'; "
+                "sub.mkdir(parents=True); "
+                "(sub / 'file.txt').write_text('ok', encoding='utf-8'); "
+                "os.chmod(sub, 0o000); "
+                "os.chmod(home / 'locked', 0o000); "
+                "os.chmod(home, 0o000); "
+                f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(str(home)) + '\\n')"
+            ),
+        ]
+
+        res = self._guard(verify_groups=[[lock_home_and_pass]])
+        self.assertTrue(res.accepted, res.decision)
+        self.assertEqual(res.reason, "ok")
+        self.assertEqual(res.decision["verify_commands_run"], 1)
+        self.assertEqual(res.decision["verify_exit_code"], 0)
+        temp_home = json.loads(trace_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(os.path.exists(temp_home), "chmod 000 temp HOME itself must be removed")
+
+        # Even if rmtree keeps failing with OSError, cleanup must not mask the verification decision.
+        fail_cmd = [sys.executable, "-c", "import sys; sys.exit(4)"]
+        with patch("workro.accept_remote.shutil.rmtree", side_effect=PermissionError("persistent")):
+            res_masked = self._guard(verify_groups=[[fail_cmd]])
+        self.assertFalse(res_masked.accepted)
+        self.assertEqual(res_masked.reason, "verify_failed")
+        self.assertEqual(res_masked.decision["verify_exit_code"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

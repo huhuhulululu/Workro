@@ -341,20 +341,52 @@ def _parse_remote_verify_command(raw: Any) -> Optional[Tuple[List[str], Dict[str
     return argv, env_ov, display
 
 
-def _rmtree_isolated_home(path: str) -> None:
-    def _on_error(func: Any, target: str, _exc_info: Any) -> None:
-        with contextlib.suppress(OSError):
-            if not os.path.islink(target):
-                os.chmod(target, 0o700 if os.path.isdir(target) else 0o600)
-        parent = os.path.dirname(target)
-        if parent:
+def _restore_isolated_home_permissions(root: str) -> None:
+    """Restore owner permissions inside an isolated temp HOME without following symlinks."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
             with contextlib.suppress(OSError):
-                if not os.path.islink(parent):
-                    os.chmod(parent, 0o700)
-        with contextlib.suppress(OSError):
-            func(target)
+                os.chmod(current, 0o700)
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                with contextlib.suppress(OSError):
+                                    os.chmod(entry.path, 0o600)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        elif stat.S_ISREG(st.st_mode):
+            with contextlib.suppress(OSError):
+                os.chmod(current, 0o600)
 
-    shutil.rmtree(path, onerror=_on_error)
+
+def _rmtree_isolated_home(path: str) -> None:
+    """Remove an isolated temporary HOME directory without masking verification outcomes."""
+    for _ in range(3):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            _restore_isolated_home_permissions(path)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _prepare_remote_group_home_root(env: Mapping[str, str]) -> Optional[str]:
