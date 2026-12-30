@@ -4407,6 +4407,8 @@ def _collect_codex_cloud(
         return refuse("invalid_collect_args")
     if execution.status != "submitted" or execution.submitted is not True or not (term and tid and br):
         return refuse("not_submitted")
+    eff_placement = CODEX_CLOUD_PLACEMENT
+    # Phase 1: briefly validate ledger state under exclusive lock; settle review immediately (no network I/O).
     with ledger.exclusive_lock():
         events = ledger.read_events()
         sub_ev, st_err = _submit_state(events, execution)
@@ -4414,9 +4416,8 @@ def _collect_codex_cloud(
             return refuse(st_err or "missing_submit")
         if sub_ev.get("agent") != "codex" or sub_ev.get("placement") != CODEX_CLOUD_PLACEMENT:
             return refuse("remote_backend_mismatch")
-        eff_placement = CODEX_CLOUD_PLACEMENT
-        rec_ts = ts if now is not None else time.time()
         if sub_ev.get("node_type") == "review":
+            rec_ts = ts if now is not None else time.time()
             reason = "codex_cloud_review_collect_unrecoverable"
             _append_terminal_rows(
                 ledger,
@@ -4427,14 +4428,26 @@ def _collect_codex_cloud(
                 ),
             )
             return CollectResult("failed", term, tid, br, 1, reason)
-        commit_sha, ref_err = _ls_remote_commit(
-            execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner,
-        )
+        sub_base_sha = sub_ev.get("sha")
+    # Phase 2: run git ls-remote OUTSIDE ledger.exclusive_lock() so network I/O never blocks other ledger writers.
+    commit_sha, ref_err = _ls_remote_commit(
+        execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner,
+    )
+    # Phase 3: re-acquire lock, re-validate submit state against concurrent settlement, then append terminal rows.
+    with ledger.exclusive_lock():
+        fresh_events = ledger.read_events()
+        fresh_sub, fresh_err = _submit_state(fresh_events, execution)
+        if fresh_err or not isinstance(fresh_sub, Mapping):
+            return refuse(fresh_err or "already_settled")
+        if fresh_sub.get("agent") != "codex" or fresh_sub.get("placement") != CODEX_CLOUD_PLACEMENT:
+            return refuse("remote_backend_mismatch")
+        eff_base = fresh_sub.get("sha") if fresh_sub.get("sha") is not None else sub_base_sha
+        rec_ts = ts if now is not None else time.time()
         if ref_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded"):
             reason = f"collect_{ref_err}"
             ledger.append(_unknown_submitted_row(execution, eff_placement, rec_ts, reason, sample_ref=term, branch=br))
             return CollectResult("failed", term, tid, br, None, reason)
-        if ref_err == "remote_commit_not_found" or not commit_sha or commit_sha == sub_ev.get("sha"):
+        if ref_err == "remote_commit_not_found" or not commit_sha or commit_sha == eff_base:
             reason = "codex_cloud_no_delivery" if ref_err == "remote_commit_not_found" or not commit_sha else "codex_cloud_no_new_commit"
             _append_terminal_rows(
                 ledger,
@@ -4635,7 +4648,7 @@ _NO_DISPATCH_TEXT_RE = re.compile(
 )
 
 
-_DEAD_REVIEW_STATES = frozenset({"errored", "dead", "stopped"})
+_DEAD_REVIEW_STATES = frozenset({"errored", "dead", "stopped", "failed", "cancelled", "canceled"})
 _DEAD_WRITER_STATES = _DEAD_REVIEW_STATES | {"exited"}
 _WRITER_DEAD_POLLS = 2  # A writer session that is just being restarted is not dead: one such answer does not count.
 

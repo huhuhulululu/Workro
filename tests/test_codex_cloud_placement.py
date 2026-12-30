@@ -1497,6 +1497,89 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         never_run.assert_not_called()
         self.assertEqual([ev for ev in ledger_race.read_events() if ev.get("node") == "rev-preflight-race" and ev.get("type") == "submit"], [])
 
+    def test_collect_codex_cloud_releases_ledger_lock_during_ls_remote_and_handles_concurrent_settlement(self) -> None:
+        # (a) A separate Ledger(state_dir) acquires exclusive_lock() immediately while
+        # _collect_codex_cloud's git_runner (_ls_remote_commit) is executing.
+        branch = f"workro/{remote_dispatch._cloud_task('task_test001', 1)}"
+        pushed_sha = self._push_commit_on_branch(branch, "print('collect lock free')\n")
+        state_dir = str(self.root / "state-collect-lock-free")
+        ledger_a = Ledger(state_dir)
+        sub_rec = self._record(task_id="task_test001", node_id="node_test001", branch=branch)
+        did = remote_dispatch._codex_cloud_dispatch_id(sub_rec, None)
+        ledger_a.append(remote_dispatch._event(
+            sub_rec, "codex_cloud", 1700000900.0, "submit",
+            state="submitted", status="submitted", sample_ref=did,
+            branch=branch, exit_code=0,
+            reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default",
+        ))
+        ex = exec_local._result_from_dispatch(
+            sub_rec, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=did,
+        )
+        probes: list[dict] = []
+
+        def probing_git_runner(argv, *, cwd=None, env=None, timeout=None):
+            if "ls-remote" in argv:
+                t0 = time.monotonic()
+                other_ledger = Ledger(state_dir)
+                with other_ledger.exclusive_lock():
+                    elapsed = time.monotonic() - t0
+                    ev_count = len(other_ledger.read_events())
+                probes.append({"elapsed": elapsed, "ev_count": ev_count})
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        col = remote_dispatch.collect_remote(
+            ex, ledger=ledger_a, placement="codex_cloud", config_dir=self.config_dir,
+            git_runner=probing_git_runner, now=1700000910.0,
+        )
+        self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha), col)
+        self.assertEqual(len(probes), 1)
+        self.assertLess(probes[0]["elapsed"], 1.0, probes[0])
+        self.assertEqual(probes[0]["ev_count"], 1)
+        events = ledger_a.read_events()
+        self.assertEqual(len([ev for ev in events if ev["type"] == "receipt"]), 1)
+        self.assertEqual(len([ev for ev in events if ev["type"] == "worker_release"]), 1)
+
+        # (b) Concurrent settlement during _ls_remote_commit prevents duplicate receipt/worker_release rows.
+        branch_race = f"workro/{remote_dispatch._cloud_task('task_test002', 1)}"
+        pushed_sha_race = self._push_commit_on_branch(branch_race, "print('collect race')\n")
+        state_dir_race = str(self.root / "state-collect-concurrent-settle")
+        ledger_race = Ledger(state_dir_race)
+        sub_rec_race = self._record(task_id="task_test002", node_id="node_test002", branch=branch_race)
+        did_race = remote_dispatch._codex_cloud_dispatch_id(sub_rec_race, None)
+        ledger_race.append(remote_dispatch._event(
+            sub_rec_race, "codex_cloud", 1700000920.0, "submit",
+            state="submitted", status="submitted", sample_ref=did_race,
+            branch=branch_race, exit_code=0,
+            reason=f"{remote_dispatch._CODEX_CLOUD_BINDING_PREFIX}:effort=cloud_default",
+        ))
+        ex_race = exec_local._result_from_dispatch(
+            sub_rec_race, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id=did_race,
+        )
+        settled_during_ls_remote = [False]
+
+        def concurrent_settle_git_runner(argv, *, cwd=None, env=None, timeout=None):
+            res_git = exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+            if "ls-remote" in argv and not settled_during_ls_remote[0]:
+                settled_during_ls_remote[0] = True
+                peer_ledger = Ledger(state_dir_race)
+                col_peer = remote_dispatch.collect_remote(
+                    ex_race, ledger=peer_ledger, placement="codex_cloud",
+                    config_dir=self.config_dir, now=1700000925.0,
+                )
+                self.assertEqual((col_peer.outcome, col_peer.exit_code, col_peer.commit), ("pushed", 0, pushed_sha_race))
+            return res_git
+
+        col_race = remote_dispatch.collect_remote(
+            ex_race, ledger=ledger_race, placement="codex_cloud", config_dir=self.config_dir,
+            git_runner=concurrent_settle_git_runner, now=1700000930.0,
+        )
+        self.assertTrue(settled_during_ls_remote[0])
+        self.assertEqual(col_race.outcome, "refused", col_race)
+        self.assertIn(col_race.reason, ("already_collected", "already_settled"), col_race)
+        race_events = ledger_race.read_events()
+        self.assertEqual(len([ev for ev in race_events if ev["type"] == "receipt"]), 1, race_events)
+        self.assertEqual(len([ev for ev in race_events if ev["type"] == "worker_release"]), 1, race_events)
+
 
 if __name__ == "__main__":
     unittest.main()

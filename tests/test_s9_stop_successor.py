@@ -360,7 +360,8 @@ class StopSuccessorTests(_StopSuccessorCase):
         orca.task_update_fails = True
         code, rows, _ = self._stop(orca)
         self._assert_unconfirmed(code, rows, "orca_task_update_failed")
-        self.assertFalse(any(_verb(argv) in ("task-list", "worker-list") for argv in orca.calls))
+        self.assertTrue(any(_verb(argv) == "task-list" for argv in orca.calls))
+        self.assertFalse(any(_verb(argv) == "worker-list" for argv in orca.calls))
 
     def test_x7_task_calls_run_on_origin_side_without_environment(self) -> None:
         os.environ["ORCA_SYNTH_CALLER_SESSION"] = "session-synth"

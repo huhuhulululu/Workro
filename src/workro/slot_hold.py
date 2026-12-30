@@ -726,7 +726,8 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
 
         with holds.collecting(nid, attempt, sub_ev if pending_sub else {}, rt_ev, len(evs), kind=seat_kind):
             reroute_review = review_leg.collect_local(orca_cmd, did, rf, a.poll_interval, env, collect=collect_local)
-            if not reroute_review:
+            dead_writer_reason = None if reroute_review else review_leg.dead_without_report_reason
+            if not reroute_review and dead_writer_reason is None:
                 if reworking:
                     task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
                 report_cmd = [*base, "report", nid, "--file", str(rf)]
@@ -736,6 +737,15 @@ def node_driver(a, history, cfg_dir, env, base, st_cmd, resume_cmd, run_dir, orc
                     run_json(report_cmd, env, cfg_dir, f"report {nid}", st_cmd, invoke=report)
         if reroute_review:
             return drive(nid, ho, spec_fn, on_routed, _run_deadline=review_leg.retry_deadline)
+        if dead_writer_reason is not None:
+            if reworking:
+                task.review_deadline = accept.resume_review_clock(review_state_path, review_state, review_budget_s)
+            if a.retry_failed:
+                return drive(nid, ho, spec_fn, on_routed, _run_deadline=_run_deadline)
+            fail(
+                f"{nid} stopped (exit_code=1): {dead_writer_reason}",
+                fmt_cmd([*resume_cmd, "--retry-failed"], cfg_dir),
+            )
         return placement
 
     return drive

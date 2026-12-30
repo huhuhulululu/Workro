@@ -803,7 +803,7 @@ def wait_remote_orca_review_leg(
         poll = orca_remote.parse_worker_show_response(proc.stdout, expected_dispatch_id=eff_did)
         state = poll.raw_state or poll.status or ""
         dead_unknown = poll.status == "unknown" and poll.reason == "waiting_on_human_unknown"
-        if poll.raw_state in ("errored", "dead", "stopped") and (poll.status == "running" or dead_unknown):
+        if poll.raw_state in remote_dispatch._DEAD_REVIEW_STATES and (poll.status == "running" or dead_unknown):
             return None, False
         if poll.raw_state == "exited" and (poll.status == "running" or dead_unknown):
             br = sub_ev.get("branch")
@@ -896,6 +896,7 @@ def collect_local_review_aware(
         return "review_leg_timeout"
 
     polls = dead_polls = 0
+    dead_released_state: Optional[str] = None
     while True:
         check_leg_before = polls > 0 or leg_deadline is None or (leg_left() or 0.0) > 0.0
         out = bounded_call(show_cmd, f"worker-show {did}", check_leg=check_leg_before)
@@ -904,16 +905,24 @@ def collect_local_review_aware(
         if out is None:
             return None
         polls += 1
-        res = parse_driver_response(out).get("result") or {}
+        show_doc = parse_driver_response(out)
+        raw_res = show_doc.get("result")
+        res = raw_res if isinstance(raw_res, dict) else {}
         state = str(res.get("state") or "")
         norm_state = state.strip().lower()
+        dead_released, dead_state = (
+            exec_local.is_dead_released_worker_show(res, expected_dispatch_id=did)
+            if show_doc.get("ok") is True and not show_doc.get("error")
+            else (False, None)
+        )
         terminal = (
             norm_state.startswith(("succeeded", "failed", "stopped", "cancel", "exited"))
             if verdict_ref is not None
             else state.startswith(("succeeded", "failed", "stopped", "cancel"))
         )
-        if terminal:
+        if terminal or dead_released:
             dead_polls = 0
+            dead_released_state = dead_state if dead_released else None
             break
         # After a restart Orca can keep the last state of a worker whose process is gone; only liveness tells.
         poll = orca_remote.parse_worker_show_response(out, expected_dispatch_id=did)
@@ -936,6 +945,11 @@ def collect_local_review_aware(
         if nap > 0.0:
             sleep(nap)
     stopped_or_exited = verdict_ref is not None and (dead_polls > 0 or norm_state.startswith(("stopped", "exited")))
+    dead_without_report_reason = (
+        ("worker_stopped_without_report" if dead_released_state == "stopped" else "worker_failed_without_report")
+        if dead_released_state is not None
+        else None
+    )
     limit = 50
     inbox = [orca_cmd, "orchestration", "inbox", "--environment", "local", *(("--run", res["runId"]) if res.get("runId") else ()), "--limit", str(limit), "--full", "--json"]
     out = bounded_call(inbox, f"inbox {did}", check_leg=False)
@@ -945,43 +959,47 @@ def collect_local_review_aware(
     try:
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
-        if stopped_or_exited and str(exc).startswith(f"worker_done for {did} not found"):
-            try:
-                vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
-            except exec_local.ExecLocalError:
-                vp = ""
-            if vp and (_has_symlink_component(vp) or os.path.islink(vp) or (os.path.lexists(vp) and not os.path.isfile(vp))):
-                fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
-                return None
-            if _has_valid_assigned_verdict(verdict_ref[0], vp):
-                state_dir, node, attempt = verdict_ref
-                events = Ledger(state_dir).read_events()
-                submit_idx = dispatch._rfind(
-                    events,
-                    lambda ev: dispatch._is_open_submit(ev)
-                    and ev.get("node") == node
-                    and ev.get("attempt") == attempt
-                    and ev.get("sample_ref") == did,
-                )
-                fence = events[submit_idx].get("fence") if submit_idx >= 0 else None
-                if _is_strict_int(fence) and fence >= 1 and any(
-                    ev.get("type") == "receipt"
-                    and ev.get("status") == "failed"
-                    and ev.get("reason") == "operator_stopped"
-                    and dispatch._bound_ids(ev, node, attempt, fence)
-                    and ev.get("sample_ref") == did
-                    for ev in events[submit_idx + 1:]
-                ):
-                    return "operator_stopped"
-                raw_tid = res.get("taskId")
-                task_id = (
-                    raw_tid.strip()
-                    if isinstance(raw_tid, str) and raw_tid.strip() and exec_local._is_canonical_str(raw_tid.strip())
-                    else verdict_ref[1]
-                )
-                payload = {"taskId": task_id, "dispatchId": did, "outcome": "succeeded", "reportPath": vp}
+        missing_done = str(exc).startswith(f"worker_done for {did} not found")
+        if missing_done and (stopped_or_exited or dead_without_report_reason is not None):
+            if verdict_ref is not None:
+                try:
+                    vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
+                except exec_local.ExecLocalError:
+                    vp = ""
+                if vp and (_has_symlink_component(vp) or os.path.islink(vp) or (os.path.lexists(vp) and not os.path.isfile(vp))):
+                    fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
+                    return None
+                if _has_valid_assigned_verdict(verdict_ref[0], vp):
+                    state_dir, node, attempt = verdict_ref
+                    events = Ledger(state_dir).read_events()
+                    submit_idx = dispatch._rfind(
+                        events,
+                        lambda ev: dispatch._is_open_submit(ev)
+                        and ev.get("node") == node
+                        and ev.get("attempt") == attempt
+                        and ev.get("sample_ref") == did,
+                    )
+                    fence = events[submit_idx].get("fence") if submit_idx >= 0 else None
+                    if _is_strict_int(fence) and fence >= 1 and any(
+                        ev.get("type") == "receipt"
+                        and ev.get("status") == "failed"
+                        and ev.get("reason") == "operator_stopped"
+                        and dispatch._bound_ids(ev, node, attempt, fence)
+                        and ev.get("sample_ref") == did
+                        for ev in events[submit_idx + 1:]
+                    ):
+                        return "operator_stopped"
+                    raw_tid = res.get("taskId")
+                    task_id = (
+                        raw_tid.strip()
+                        if isinstance(raw_tid, str) and raw_tid.strip() and exec_local._is_canonical_str(raw_tid.strip())
+                        else verdict_ref[1]
+                    )
+                    payload = {"taskId": task_id, "dispatchId": did, "outcome": "succeeded", "reportPath": vp}
+                else:
+                    return dead_without_report_reason or "orca_worker_stopped"
             else:
-                return "orca_worker_stopped"
+                return dead_without_report_reason
         else:
             fail(f"local_worker_dead: {exc}" if dead_polls else str(exc), shlex.join(inbox))
             return None
@@ -1029,16 +1047,11 @@ class ReviewLegCollection:
         self._history, self._nid, self._attempt = history, nid, attempt
         self._cfg_dir, self._placement, self._is_review = cfg_dir, placement, is_review
         self._did = did if isinstance(did, str) else None
+        self.dead_without_report_reason: Optional[str] = None
 
-    def _record_failure(self, reason: Optional[str], did: Optional[str], *, worker_released: bool = False) -> bool:
-        from . import dispatch, gateway_usage
+    def _record_seat_usage(self, receipt: Mapping[str, Any]) -> None:
+        from . import gateway_usage
 
-        if not self._is_review or not isinstance(reason, str) or reason not in dispatch._REVIEW_DEAD_REASONS:
-            return False
-        receipt = dispatch.record_review_leg_failure(
-            self._history, self._nid, reason=reason, attempt=self._attempt,
-            dispatch_id=did, worker_released=worker_released,
-        )
         gateway_usage.record_seat_usage(
             self._history,
             node_id=self._nid,
@@ -1052,6 +1065,32 @@ class ReviewLegCollection:
             receipt_ts=receipt.get("timestamp"),
             config_dir=self._cfg_dir,
         )
+
+    def _settle_local_dead_without_report(self, reason: str, did: Optional[str]) -> bool:
+        from . import dispatch
+
+        self.dead_without_report_reason = reason
+        receipt = dispatch.settle_dead_local_worker(
+            self._history,
+            self._nid,
+            reason=reason,
+            attempt=self._attempt,
+            dispatch_id=did,
+        )
+        if receipt is not None:
+            self._record_seat_usage(receipt)
+        return self._is_review
+
+    def _record_failure(self, reason: Optional[str], did: Optional[str], *, worker_released: bool = False) -> bool:
+        from . import dispatch
+
+        if not self._is_review or not isinstance(reason, str) or reason not in dispatch._REVIEW_DEAD_REASONS:
+            return False
+        receipt = dispatch.record_review_leg_failure(
+            self._history, self._nid, reason=reason, attempt=self._attempt,
+            dispatch_id=did, worker_released=worker_released,
+        )
+        self._record_seat_usage(receipt)
         return True
 
     def wait_remote(self, poll_s: float, env: dict[str, str], *, run_ok, sh, fail, review_time_left) -> bool:
@@ -1072,9 +1111,14 @@ class ReviewLegCollection:
 
     def collect_local(self, orca_cmd: str, did: str, rfile: Path, poll_s: float, env: dict[str, str], *, collect) -> bool:
         """Collect locally and return whether a failed review leg should be rerouted."""
+        from . import dispatch
+
+        self.dead_without_report_reason = None
         verdict_ref = (self._history.state_dir, self._nid, self._attempt) if self._is_review else None
         deadline_args = {"leg_deadline_s": self._leg_deadline_s} if self._leg_deadline_s is not None else {}
         reason = collect(orca_cmd, did, rfile, poll_s, self._collect_timeout_s, env, verdict_ref, **deadline_args)
+        if isinstance(reason, str) and reason in dispatch._LOCAL_DEAD_WITHOUT_REPORT_REASONS:
+            return self._settle_local_dead_without_report(reason, did)
         return self._record_failure(reason, did)
 
 
