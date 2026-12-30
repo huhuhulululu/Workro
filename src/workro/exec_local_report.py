@@ -251,6 +251,7 @@ _KNOWN_REMOTE_PLACEMENTS: FrozenSet[str] = frozenset({
     "agy_native_cloud",
     "cursor_cloud",
     "claude_cloud",
+    "codex_cloud",
 })
 
 
