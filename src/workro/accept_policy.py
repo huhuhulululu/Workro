@@ -927,8 +927,6 @@ def collect_local_review_aware(
         # After a restart Orca can keep the last state of a worker whose process is gone; only liveness tells.
         poll = orca_remote.parse_worker_show_response(out, expected_dispatch_id=did)
         raw_lv = res.get("liveness")
-        if raw_lv is None and isinstance(res.get("worker"), dict):
-            raw_lv = res["worker"].get("liveness")
         liveness_is_dead = isinstance(raw_lv, str) and raw_lv.lower() in exec_local._DEAD_WORKER_LIVENESS
         dead = poll.liveness_allows_death and (
             poll.raw_state in remote_dispatch._DEAD_WRITER_STATES or liveness_is_dead)

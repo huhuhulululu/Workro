@@ -1798,6 +1798,27 @@ def _repo_policy_snapshot(repo_key: Optional[str], *, config_dir=None) -> Tuple[
     return (not ambig and local_only is False), snapshot
 
 
+def _has_configured_repo_policy(config_dir: Any) -> bool:
+    """True when repo-policy.json exists (even broken/symlink) or config.json configures legacy_repo_policy_path (or is unreadable)."""
+    try:
+        local_dir = policy.resolve_config_dir(config_dir)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return True
+    try:
+        policy.read_config_object(local_dir / "repo-policy.json")
+        return True
+    except policy.ConfigFileError as exc:
+        if exc.kind != "missing":
+            return True
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return True
+    try:
+        settings = policy.read_optional_config_object(local_dir / "config.json")
+    except (policy.ConfigFileError, OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return True
+    return isinstance(settings, dict) and "legacy_repo_policy_path" in settings
+
+
 def _remote_placement_policy_error(
     dispatch: exec_local.DispatchRecord,
     placement: str,
@@ -1817,7 +1838,10 @@ def _remote_placement_policy_error(
                 if isinstance(raw_data, Mapping) and policy._is_phi_token(raw_data.get("repo_class")):
                     return phi_reason, None
     raw_policy = policy.load_repo_policy(config_dir=config_dir)
-    if phi_reason is not None and policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy):
+    if phi_reason is not None and (
+        policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy)
+        or policy.local_repo_policy_is_phi(dispatch.target_repo_key, config_dir=config_dir)
+    ):
         return phi_reason, None
     if placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
         return policy.PLACEMENT_DENIED_BY_POLICY_REASON, None
@@ -5309,10 +5333,16 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
         events, eff_base = ([] if block == "ledger_unreadable" else ledger.read_events()), ((node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None) or (cfg["base"] if cfg else None) or dispatch.base_sha)
         pol_err: Optional[str] = None
         if placement in (AGY_NATIVE_CLOUD_PLACEMENT, orca_remote.PLACEMENT):
-            pol_err, _ = _remote_placement_policy_error(dispatch, placement, handover, node, config_dir)
+            if _has_configured_repo_policy(config_dir):
+                pol_err, _ = _remote_placement_policy_error(dispatch, placement, handover, node, config_dir)
         elif dispatch.target_repo_key:
             raw_policy = policy.load_repo_policy(config_dir=config_dir)
-            if placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
+            if (
+                policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy)
+                or policy.local_repo_policy_is_phi(dispatch.target_repo_key, config_dir=config_dir)
+            ):
+                pol_err = "repo_policy_local_only"
+            elif placement in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
                 pol_err = policy.PLACEMENT_DENIED_BY_POLICY_REASON
         err = _gate_prefix(eff_timeout, placement, block, handover, node, events, dispatch.node_id) or ((cfg_err or "invalid_exec_config") if (cfg_err or not cfg) else None) or ("agy_native_cloud_requires_where_cloud" if (placement == AGY_NATIVE_CLOUD_PLACEMENT and cfg["where"] != AGY_CLOUD_PREAPPROVED_WHERE) else None) or _gate_files(dispatch, eff_base, eff_purpose, before_base=pol_err) or block or (pre_submit_check() if pre_submit_check else None) or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, dispatch.launch_model or dispatch.model, eff_base, eff_purpose, cfg["where"], cfg["worktree"]) + ((cfg["host"],) if cfg["host"] is not None else ())) else None)
         if err:
