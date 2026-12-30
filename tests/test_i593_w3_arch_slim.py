@@ -4,7 +4,7 @@ Covers:
 1. Zero-dependency ``workro.sys_io`` helpers (atomic write + fsync/dir_fsync, O_NOFOLLOW regular read, process-group reaping).
 2. ``workro.readings`` fsync cache write + ``ops_config.sensitive_string_reason`` parity + zero circular imports.
 3. ``workro.exec_local_report.record_worker_report`` native ``empty_diff`` guard + removal of ``_EmptyDiffLedger`` proxy + ``exec_local_support`` import cleanup.
-4. ``workro.verify_suggest`` extraction, ``tomllib`` preference + 3.9/3.10 fallback, dead helper removal, editable ``pytest`` exemption, ``local_only`` PATH check scoping, deduplicated ``emit_task_specs`` DAG check, and ``intake_split`` polyglot ``Verify: auto``.
+4. ``workro.verify_suggest`` extraction, pure Python 3.9 TOML parser, dead helper removal, editable ``pytest`` exemption, default-on local PATH check with explicit cloud-placement opt-out, deduplicated ``emit_task_specs`` DAG check, and ``intake_split`` polyglot ``Verify: auto``.
 """
 
 from __future__ import annotations
@@ -36,9 +36,9 @@ def _git_env(home: Path) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_AUTHOR_NAME": "Workro",
-        "GIT_AUTHOR_EMAIL": "workro@example.invalid",
+        "GIT_AUTHOR_EMAIL": "fixture.invalid",
         "GIT_COMMITTER_NAME": "Workro",
-        "GIT_COMMITTER_EMAIL": "workro@example.invalid",
+        "GIT_COMMITTER_EMAIL": "fixture.invalid",
     }
 
 
@@ -180,7 +180,7 @@ class ReadingsSlimTests(unittest.TestCase):
         bearer_tok = "Bearer " + "SyntheticTokenValue9988"
         api_kv = "api" + "_key=SyntheticVal9988"
         priv_host = "worker01." + "internal"
-        high_ent = "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC"
+        high_ent = "".join(("aB3dE6gH", "9jK2mN5p", "Q8rS1tU4", "vW7xY0zC"))
 
         for secret in (gho_tok, bearer_tok, api_kv, priv_host, high_ent):
             with self.subTest(handle=secret):
@@ -348,16 +348,23 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
             self.assertFalse(hasattr(plan_check, dead), dead)
             self.assertFalse(hasattr(verify_suggest, dead), dead)
 
-    def test_parse_toml_prefers_tomllib_and_falls_back_cleanly(self) -> None:
-        sample = '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n\n[tool.pytest.ini_options]\npythonpath = ["src"]\n'
-        parsed_native = verify_suggest._parse_toml(sample)
-        self.assertIsNotNone(parsed_native)
-        assert parsed_native is not None
-        self.assertEqual(parsed_native["tool"]["pytest"]["ini_options"]["pythonpath"], ["src"])
+    def test_parse_toml_uses_pure_py39_stdlib_without_tomllib(self) -> None:
+        tree = ast.parse((REPO_ROOT / "src" / "workro" / "verify_suggest.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name.split(".")[0], "tomllib")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotEqual(node.module.split(".")[0], "tomllib")
+        self.assertFalse(hasattr(verify_suggest, "_tomllib"))
 
-        with mock.patch.object(verify_suggest, "_tomllib", None):
-            parsed_fallback = verify_suggest._parse_toml(sample)
-        self.assertEqual(parsed_fallback, parsed_native)
+        sample = '\ufeff[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n\n[tool.pytest.ini_options]\npythonpath = ["src"]\n'
+        parsed = verify_suggest._parse_toml(sample)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["build-system"]["requires"], ["setuptools>=68"])
+        self.assertEqual(parsed["tool"]["pytest"]["ini_options"]["pythonpath"], ["src"])
+        self.assertIsNone(verify_suggest._parse_toml("[unterminated\n"))
 
     def test_check_verify_commands_exempts_editable_and_venv_pytest(self) -> None:
         # 1. PEP 517/518 [build-system] repo exempts pytest, while unittest still requires PYTHONPATH=src.
@@ -404,7 +411,7 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
         )
         self.assertIs(plan_check.check_verify_commands(pinned_venv, "git", str(repo_bare), sha_bare, env3), pinned_venv)
 
-    def test_emit_shutil_which_scoped_to_local_only_and_deduplicates_toposort(self) -> None:
+    def test_emit_shutil_which_default_on_with_cloud_opt_out_and_single_toposort(self) -> None:
         missing_prog = "workro_nonexistent_cloud_tool_xyz"
 
         def _plan(extra: dict[str, object], verify: list[str]) -> dict[str, object]:
@@ -424,21 +431,41 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
             }
 
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False):
-            # Non-local_only / normal repo allows cloud/venv tool not on host PATH.
-            paths = plan_check.emit_task_specs(_plan({"data_level": "normal"}, [f"{missing_prog} test"]), self.root / "out-normal")
-            self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["verify"], [f"{missing_prog} test"])
-
-            # Shell metacharacters are STILL rejected even for non-local_only repos.
-            with self.assertRaises(ValueError):
-                plan_check.emit_task_specs(_plan({"data_level": "normal"}, [f"{missing_prog} | cat"]), self.root / "out-shell")
-
-            # local_only task (via data_level, placement_constraint, or explicit kwarg) STILL rejects missing tool.
+            # Explicit known cloud-only/non-local placement (or explicit local_only=False) skips host PATH check.
             for label, extra, kw in (
-                ("data_level", {"data_level": "local_only"}, {}),
-                ("placement", {"placement_constraint": "host:local"}, {}),
-                ("kwarg", {}, {"local_only": True}),
+                ("cloud-host", {"data_level": "normal", "placement_constraint": "host:cursor_cloud"}, {}),
+                ("cloud-agent", {"placement_constraint": "claude@claude_cloud"}, {}),
+                ("explicit-non-local", {}, {"local_only": False}),
             ):
-                with self.subTest(case=label):
+                with self.subTest(skip_case=label):
+                    paths = plan_check.emit_task_specs(
+                        _plan(extra, [f"{missing_prog} test"]),
+                        self.root / f"out-skip-{label}",
+                        **kw,
+                    )
+                    self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["verify"], [f"{missing_prog} test"])
+
+            # Shell metacharacters are STILL rejected even for explicit cloud placements.
+            with self.assertRaises(ValueError):
+                plan_check.emit_task_specs(
+                    _plan({"data_level": "normal", "placement_constraint": "host:cursor_cloud"}, [f"{missing_prog} | cat"]),
+                    self.root / "out-shell",
+                )
+
+            # Default (unset / normal without non-local placement), local_only, unknown placement, and local_only=True
+            # ALL enforce local PATH check (fail-closed).
+            for label, extra, kw in (
+                ("default-unset", {}, {}),
+                ("normal-no-placement", {"data_level": "normal"}, {}),
+                ("data_level-local_only", {"data_level": "local_only"}, {}),
+                ("data_level-local_only-overrides-cloud", {"data_level": "local_only", "placement_constraint": "host:cursor_cloud"}, {}),
+                ("data_level-local_only-overrides-kwarg", {"data_level": "local_only"}, {"local_only": False}),
+                ("placement-local", {"placement_constraint": "host:local"}, {}),
+                ("placement-local-overrides-kwarg", {"placement_constraint": "host:local"}, {"local_only": False}),
+                ("placement-unknown", {"placement_constraint": "host:unknown_box"}, {}),
+                ("kwarg-local_only", {"placement_constraint": "host:cursor_cloud"}, {"local_only": True}),
+            ):
+                with self.subTest(enforce_case=label):
                     with self.assertRaises(ValueError) as ctx:
                         plan_check.emit_task_specs(_plan(extra, [f"{missing_prog} test"]), self.root / f"out-{label}", **kw)
                     self.assertEqual(getattr(ctx.exception, "code", None), f"verify_program_missing:{missing_prog}")
@@ -496,7 +523,7 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
         intake_split._check_plan(plan_py, str(co_py), auto_order=True)
         self.assertEqual(plan_py["tasks"][0]["verify"], ["python3 -m pytest tests/test_mod.py"])
 
-        # Node checkout
+        # Node checkout on explicit cloud placement
         co_node = self.root / "co-node"
         (co_node / "src").mkdir(parents=True)
         (co_node / "package.json").write_text(json.dumps({"name": "demo", "scripts": {"test": "vitest run"}}), encoding="utf-8")
@@ -509,6 +536,7 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
                 "task_prompt": "Update src/math.ts.",
                 "allowed_files": ["src/math.ts"],
                 "verify": "auto",
+                "placement_constraint": "host:cursor_cloud",
                 "risk": "small",
                 "depends_on": [],
             }]
@@ -516,7 +544,7 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
         intake_split._check_plan(plan_node, str(co_node), auto_order=True)
         self.assertTrue(any("vitest" in cmd for cmd in plan_node["tasks"][0]["verify"]))
 
-        # Swift checkout (even without swift installed on Linux host!)
+        # Swift checkout on explicit cloud placement (works even without swift installed on Linux host!)
         co_swift = self.root / "co-swift"
         (co_swift / "Sources" / "Kit").mkdir(parents=True)
         (co_swift / "Tests" / "KitTests").mkdir(parents=True)
@@ -530,6 +558,7 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
                 "task_prompt": "Update Engine.swift.",
                 "allowed_files": ["Sources/Kit/Engine.swift"],
                 "verify": "auto",
+                "placement_constraint": "host:cursor_cloud",
                 "risk": "small",
                 "depends_on": [],
             }]

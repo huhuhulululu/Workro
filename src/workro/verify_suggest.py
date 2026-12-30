@@ -18,11 +18,6 @@ import subprocess
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-try:
-    import tomllib as _tomllib
-except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback
-    _tomllib = None  # type: ignore[assignment]
-
 from workro import sys_io
 
 _GLOB_CHARS = frozenset({"*", "?", "["})
@@ -539,15 +534,7 @@ def _parse_toml_subset(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _parse_toml(text: str) -> Optional[Dict[str, Any]]:
-    """Parse TOML using stdlib ``tomllib`` on Python 3.11+ with fallback to ``_parse_toml_subset``."""
-    if _tomllib is not None:
-        if text.startswith("\ufeff"):
-            text = text[1:]
-        try:
-            parsed = _tomllib.loads(text)
-            return parsed if isinstance(parsed, dict) else None
-        except ValueError:
-            return None
+    """Parse a TOML document using the pure Python 3.9 stdlib subset parser."""
     return _parse_toml_subset(text)
 
 

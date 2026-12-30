@@ -1764,13 +1764,51 @@ def check_parallel(
 
 
 _VERIFY_PROG_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_KNOWN_NON_LOCAL_PLACEMENTS = frozenset({
+    "agy_cloud",
+    "agy_native_cloud",
+    "claude_cloud",
+    "codex_cloud",
+    "cursor_cloud",
+    "vm_free",
+    "vm_pro",
+})
+
+
+def _should_check_local_verify_path(
+    task: Mapping[str, Any],
+    *,
+    local_only: Optional[bool],
+    route_mod: Any,
+) -> bool:
+    """Return True when verify command programs must exist on local PATH (fail-closed default)."""
+    if local_only is True:
+        return True
+    if task.get("data_level") in ("local_only", "phi"):
+        return True
+    placement = task.get("placement_constraint")
+    parsed_placement: Optional[Tuple[str, Any]] = None
+    if isinstance(placement, str) and placement:
+        err, parsed = route_mod.parse_run_placement_constraint(placement)
+        if err is None and parsed is not None:
+            parsed_placement = parsed
+    if parsed_placement is not None and parsed_placement[0] == "placement" and parsed_placement[1] == "local":
+        return True
+    if local_only is False:
+        return False
+    if parsed_placement is not None:
+        kind, val = parsed_placement
+        target = val[1] if kind == "agent_placement" else val if kind in ("placement", "auto") else None
+        if target in _KNOWN_NON_LOCAL_PLACEMENTS:
+            return False
+    return True
 
 
 def _validate_task_verify_commands(
     task_id: str,
     verify: Sequence[str],
     *,
-    check_local_path: bool = False,
+    check_local_path: bool = True,
 ) -> None:
     """Apply the same trusted verify parser the drive uses at accept preflight."""
     from workro.accept_scope import _parse_command_sequence, _parse_policy_command
@@ -1909,13 +1947,10 @@ def emit_task_specs(
 
         # vm_accept has its own command form; the split adds no check for it.
         if task.get("type") != "vm_accept":
-            check_local_path = (
-                local_only
-                if local_only is not None
-                else (
-                    task.get("data_level") == "local_only"
-                    or task.get("placement_constraint") == "host:local"
-                )
+            check_local_path = _should_check_local_verify_path(
+                task,
+                local_only=local_only,
+                route_mod=route,
             )
             _validate_task_verify_commands(task_id, verify, check_local_path=check_local_path)
 
