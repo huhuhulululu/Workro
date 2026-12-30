@@ -20,8 +20,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tests.test_s9_vm_writer_shared import HANDLE, NOW, PATCH, VM, VMWriterSharedTestBase
-from workro import host_reservations, slots
+from tests.test_s9_vm_writer_shared import HANDLE, NOW, PATCH, VERIFY, VM, VMWriterSharedTestBase
+from workro import cli as workro_cli, dispatch as workro_dispatch, host_reservations, slots
 from workro.ledger import Ledger, validate_event
 
 
@@ -50,6 +50,17 @@ if lock_path:
     with open(lock_log, "a") as lfh:
         lfh.write(json.dumps({{"verb": verb, "ledger_lock_held": held}}) + "\\n")
 
+if verb == "acquire":
+    acq_marker = scen.get("acquire_started_marker")
+    if acq_marker:
+        with open(acq_marker, "w") as mfh:
+            mfh.write(str(time.time()))
+    acq_wait = scen.get("acquire_continue_marker")
+    if acq_wait:
+        deadline = time.monotonic() + 10.0
+        while not os.path.exists(acq_wait) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
 if verb == "run":
     started_marker = scen.get("run_started_marker")
     if started_marker:
@@ -75,23 +86,135 @@ sys.exit(resp.get("rc", 0))
 
 
 class TestVMFreeWriterLockDecouple(VMWriterSharedTestBase):
-    """D3-04: _execute_vm_free_writer must not hold ledger.exclusive_lock() during writer.execute()."""
+    """D3-04: _execute_vm_free_writer and dispatch_node must not hold ledger.exclusive_lock() during writer.execute()."""
 
-    def _install_slow_entry(self, ledger: Ledger, *, sleep_s: float = 1.2) -> Path:
+    def _install_slow_entry(self, ledger: Ledger, *, sleep_s: float = 1.2, scenario_overrides: dict | None = None) -> Path:
         self.entry.write_text(_SLOW_ENTRY.format(python=sys.executable), encoding="utf-8")
         self.entry.chmod(0o700)
         marker = self.entry_dir / "run_started.marker"
         marker.unlink(missing_ok=True)
         (self.entry_dir / "lock_probes.jsonl").unlink(missing_ok=True)
-        self.set_scenario({
+        scen = {
             "acquire": {"rc": 0, "out": {"status": "leased", "handle": HANDLE}},
             "run": {"rc": 0, "stage_patch": PATCH, "out": {"status": "exited", "exit_code": 0}},
             "release": {"rc": 0, "out": {"status": "released"}},
             "probe_lock_path": ledger.lock_path,
             "run_started_marker": str(marker),
             "run_sleep_s": sleep_s,
-        })
+        }
+        if scenario_overrides:
+            scen.update(scenario_overrides)
+        self.set_scenario(scen)
         return marker
+
+    def _seed_dispatch_node_vm_free(
+        self,
+        ledger: Ledger,
+        *,
+        node_id: str = "impl-1",
+        max_inflight: int | None = None,
+    ) -> Path:
+        lanes_path = self.config_dir / "lanes.json"
+        lanes_doc = json.loads(lanes_path.read_text(encoding="utf-8"))
+        if not any(row.get("id") == "instabox-vm" for row in lanes_doc["lanes"]):
+            lanes_doc["lanes"].append({
+                "id": "instabox-vm",
+                "agent": "codex",
+                "account_lane": "codex",
+                "placement": VM,
+                "priority": 1,
+                "key": "direct",
+                "status": "live",
+                "entry": str(self.entry),
+                "submit_point": "vm_writer_run_invoked",
+                "reject_codes": [17, "REJECTED_PREFLIGHT"],
+                "probe": "fixture probe",
+                "source": "plan §7",
+            })
+            lanes_path.write_text(json.dumps(lanes_doc), encoding="utf-8")
+        if max_inflight is not None:
+            limits_path = self.config_dir / "limits.json"
+            limits_doc = json.loads(limits_path.read_text(encoding="utf-8"))
+            limits_doc["max_inflight_dispatches"] = max_inflight
+            limits_path.write_text(json.dumps(limits_doc), encoding="utf-8")
+
+        spec_file = self.root / f"{node_id}-spec.md"
+        spec_file.write_text("Bounded synthetic spec: make answer() return 42.\n", encoding="utf-8")
+        handover = {
+            "item_ref": node_id,
+            "repo": self.REPO,
+            "acceptance": list(VERIFY),
+            "data_level": "normal",
+            "risk_tier": "normal",
+            "handed_at": "2026-12-29T00:00:00Z",
+            "kind": "implement",
+            "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
+            "base_sha": self.base_sha,
+            "owned_files": ["src/app.py"],
+        }
+        ho_file = self.root / f"{node_id}-handover.json"
+        ho_file.write_text(json.dumps(handover), encoding="utf-8")
+        prev_state = self.state
+        self.state = ledger.state_dir
+        try:
+            self.assertEqual(self.invoke("intake-handover", str(ho_file))[0], 0)
+            self.assertEqual(self.invoke("plan", node_id)[0], 0)
+            with patch.dict(os.environ, {"WORKRO_NEXT_NODE": node_id}):
+                code, rows, err = self.invoke("next")
+            self.assertEqual(code, 0, (rows, err))
+            claim = rows[0]
+        finally:
+            self.state = prev_state
+
+        route_ev = {
+            "type": "route",
+            "node": node_id,
+            "graph": claim.get("graph", node_id),
+            "feature": claim.get("feature", node_id),
+            "attempt": claim["attempt"],
+            "fence": claim["fence"],
+            "lane": "instabox-vm",
+            "placement": VM,
+            "agent": "codex",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "account": "acct-a1",
+            "family": "openai",
+            "timestamp": NOW,
+        }
+        self.assertEqual(validate_event(route_ev), route_ev)
+        ledger.append(route_ev)
+        return spec_file
+
+    def _run_dispatch_node(self, ledger: Ledger, node_id: str, spec_file: Path):
+        env = {
+            "WORKRO_CONFIG_DIR": str(self.config_dir),
+            "WORKRO_STATE_DIR": str(ledger.state_dir),
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+        }
+        with patch.dict(os.environ, env):
+            return workro_dispatch.dispatch_node(
+                ledger=ledger,
+                node_id=node_id,
+                spec_file=str(spec_file),
+                find_node_context=workro_cli._find_node_context,
+                handover_record_loader=workro_cli._handover_record,
+                now=NOW + 1.0,
+            )
+
+    def _run_child_ledger_script(self, code: str, *args: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        return subprocess.run(
+            [sys.executable, "-c", code, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
 
     def test_concurrent_process_acquires_ledger_lock_during_slow_vm_writer(self) -> None:
         ledger = self.new_ledger()
@@ -132,17 +255,7 @@ class TestVMFreeWriterLockDecouple(VMWriterSharedTestBase):
             "    ld.append({'type': 'supervisor_message', 'node': 'peer-2', 'reason': 'concurrent_probe', 'timestamp': 1700000001.0})",
             "print(json.dumps({'wait_s': wait_s, 'ev_count': ev_count}))",
         ])
-        env = dict(os.environ)
-        src_dir = str(Path(__file__).resolve().parents[1] / "src")
-        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        proc = subprocess.run(
-            [sys.executable, "-c", child_code, ledger.state_dir],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        proc = self._run_child_ledger_script(child_code, ledger.state_dir)
         thread.join(timeout=15)
 
         self.assertEqual(proc.returncode, 0, f"child failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
@@ -182,6 +295,200 @@ class TestVMFreeWriterLockDecouple(VMWriterSharedTestBase):
         self.assertIn("receipt", types)
         self.assertIn("worker_release", types)
         self.assertEqual(ledger._lock_depth, 0)
+
+    def test_dispatch_node_releases_ledger_lock_during_all_vm_verbs_and_allows_concurrent_process(self) -> None:
+        """End-to-end through dispatch_node(): outer ledger lock is released across acquire, run, and release."""
+        ledger = self.new_ledger()
+        spec_file = self._seed_dispatch_node_vm_free(ledger, node_id="impl-1")
+        marker = self._install_slow_entry(ledger, sleep_s=1.2)
+        outcome: dict = {}
+
+        def run_dispatch() -> None:
+            outcome["res"] = self._run_dispatch_node(ledger, "impl-1", spec_file)
+
+        thread = threading.Thread(target=run_dispatch, daemon=True)
+        thread.start()
+
+        wait_deadline = time.monotonic() + 10.0
+        while not marker.exists():
+            if not thread.is_alive():
+                self.fail(f"dispatch_node exited before run started: {outcome}")
+            if time.monotonic() > wait_deadline:
+                self.fail("timed out waiting for fake VM writer run phase through dispatch_node")
+            time.sleep(0.01)
+
+        child_code = "\n".join([
+            "import json, sys, time",
+            "from workro.ledger import Ledger",
+            "ld = Ledger(sys.argv[1])",
+            "t0 = time.monotonic()",
+            "with ld.exclusive_lock():",
+            "    wait_s = time.monotonic() - t0",
+            "    ev_count = len(ld.read_events())",
+            "    ld.append({'type': 'supervisor_message', 'node': 'peer-dispatch', 'reason': 'concurrent_dispatch_probe', 'timestamp': 1700000002.0})",
+            "print(json.dumps({'wait_s': wait_s, 'ev_count': ev_count}))",
+        ])
+        proc = self._run_child_ledger_script(child_code, ledger.state_dir)
+        thread.join(timeout=15)
+
+        self.assertEqual(proc.returncode, 0, f"child failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        probe = json.loads(proc.stdout.strip())
+        self.assertLess(
+            probe["wait_s"],
+            0.3,
+            f"concurrent ledger.exclusive_lock() blocked for {probe['wait_s']:.3f}s during dispatch_node()",
+        )
+        self.assertGreaterEqual(probe["ev_count"], 5)
+
+        self.assertIn("res", outcome)
+        code, doc = outcome["res"]
+        self.assertEqual((code, doc["dispatched"], doc["status"], doc["submitted"]), (0, True, "completed", True), doc)
+
+        # Independent subprocess fcntl.flock(LOCK_EX | LOCK_NB) probes during all three VM verbs.
+        probes = [
+            json.loads(line)
+            for line in (self.entry_dir / "lock_probes.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([p["verb"] for p in probes], ["acquire", "run", "release"])
+        for p in probes:
+            self.assertFalse(p["ledger_lock_held"], f"ledger lock was held through dispatch_node during VM verb {p['verb']!r}")
+
+        events = ledger.read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        self.assertTrue(any(ev.get("type") == "supervisor_message" and ev.get("node") == "peer-dispatch" for ev in events))
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 0)
+        self.assertEqual(ledger._lock_depth, 0)
+
+    def test_dispatch_node_vm_free_rechecks_inflight_cap_after_unlock_without_toctou_bypass(self) -> None:
+        """Concurrent submit while dispatch_node is unlocked during VM acquire must trip inflight cap at on_submit."""
+        ledger = self.new_ledger()
+        spec_file = self._seed_dispatch_node_vm_free(ledger, node_id="impl-1", max_inflight=1)
+        acq_started = self.entry_dir / "acq_started.marker"
+        acq_continue = self.entry_dir / "acq_continue.marker"
+        acq_started.unlink(missing_ok=True)
+        acq_continue.unlink(missing_ok=True)
+        self._install_slow_entry(
+            ledger,
+            sleep_s=0.0,
+            scenario_overrides={
+                "acquire_started_marker": str(acq_started),
+                "acquire_continue_marker": str(acq_continue),
+            },
+        )
+        outcome: dict = {}
+
+        def run_dispatch() -> None:
+            outcome["res"] = self._run_dispatch_node(ledger, "impl-1", spec_file)
+
+        thread = threading.Thread(target=run_dispatch, daemon=True)
+        thread.start()
+
+        wait_deadline = time.monotonic() + 10.0
+        while not acq_started.exists():
+            if not thread.is_alive():
+                self.fail(f"dispatch_node exited before acquire started: {outcome}")
+            if time.monotonic() > wait_deadline:
+                self.fail("timed out waiting for VM acquire phase")
+            time.sleep(0.01)
+
+        # While dispatch_node is unlocked inside VM acquire, another OS process saturates max_inflight_dispatches=1.
+        child_code = "\n".join([
+            "import sys",
+            "from workro.ledger import Ledger",
+            "ld = Ledger(sys.argv[1])",
+            "with ld.exclusive_lock():",
+            "    ld.append({",
+            "        'type': 'submit', 'state': 'submitted', 'status': 'submitted',",
+            "        'node': 'peer-cap-1', 'graph': 'peer-cap-1', 'node_type': 'implement',",
+            "        'placement': 'vm_free', 'lane': 'instabox-vm', 'agent': 'codex',",
+            "        'attempt': 1, 'fence': 1, 'sample_ref': 'ctx_peer_cap_1', 'timestamp': 1700000001.5,",
+            "    })",
+        ])
+        proc = self._run_child_ledger_script(child_code, ledger.state_dir)
+        acq_continue.write_text("go", encoding="utf-8")
+        thread.join(timeout=15)
+
+        self.assertEqual(proc.returncode, 0, f"child failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        code, doc = outcome["res"]
+        self.assertEqual((code, doc["dispatched"], doc["reason"]), (1, False, "workro_inflight_cap"), doc)
+
+        probes = [
+            json.loads(line)
+            for line in (self.entry_dir / "lock_probes.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([p["verb"] for p in probes], ["acquire", "release"])
+        for p in probes:
+            self.assertFalse(p["ledger_lock_held"], f"ledger lock was held during VM verb {p['verb']!r}")
+
+        events = ledger.read_events()
+        self.assertFalse(any(ev.get("type") == "submit" and ev.get("node") == "impl-1" for ev in events))
+        self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "impl-1"))
+        self.assertEqual(workro_dispatch.count_inflight_dispatches(events), 1)
+        self.assertEqual(ledger._lock_depth, 0)
+
+    def test_dispatch_node_vm_free_reacquires_lock_for_post_dispatch_diagnostics(self) -> None:
+        """Post-dispatch diagnostics (pre_submit_failure and submission_unknown) re-acquire ledger lock cleanly."""
+        with self.subTest(case="pre_submit_failure"):
+            ledger = self.new_ledger()
+            spec_file = self._seed_dispatch_node_vm_free(ledger, node_id="impl-1")
+            self._install_slow_entry(
+                ledger,
+                sleep_s=0.0,
+                scenario_overrides={"acquire": {"rc": 2, "out": {"status": "denied", "reason": "quota"}}},
+            )
+            code, doc = self._run_dispatch_node(ledger, "impl-1", spec_file)
+            self.assertEqual(
+                (code, doc["dispatched"], doc["status"], doc["failure_class"]),
+                (1, False, "before_submit_point", "pre_submit_failure"),
+                doc,
+            )
+            probes = [
+                json.loads(line)
+                for line in (self.entry_dir / "lock_probes.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(probes, [{"verb": "acquire", "ledger_lock_held": False}])
+            events = ledger.read_events()
+            for ev in events:
+                self.assertEqual(validate_event(ev), ev)
+            self.assertTrue(any(
+                ev.get("type") == "dispatch_failed" and ev.get("node") == "impl-1"
+                and ev.get("status") == "pre_submit_failure"
+                for ev in events
+            ))
+            self.assertFalse(workro_dispatch.unresolved_write_ahead(events, "impl-1"))
+            self.assertEqual(ledger._lock_depth, 0)
+
+        with self.subTest(case="submission_unknown"):
+            ledger = self.new_ledger()
+            spec_file = self._seed_dispatch_node_vm_free(ledger, node_id="impl-2")
+            self._install_slow_entry(
+                ledger,
+                sleep_s=0.0,
+                scenario_overrides={
+                    "acquire": {"rc": 5, "out": {"ambiguous": True, "reason": "create_unknown", "http_status": 503}},
+                },
+            )
+            code, doc = self._run_dispatch_node(ledger, "impl-2", spec_file)
+            self.assertEqual(
+                (code, doc["dispatched"], doc["status"], doc["failure_class"]),
+                (1, False, "unknown_submitted", "submission_unknown"),
+                doc,
+            )
+            probes = [
+                json.loads(line)
+                for line in (self.entry_dir / "lock_probes.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(probes, [{"verb": "acquire", "ledger_lock_held": False}])
+            events = ledger.read_events()
+            for ev in events:
+                self.assertEqual(validate_event(ev), ev)
+            self.assertTrue(any(
+                ev.get("type") == "dispatch_unknown" and ev.get("node") == "impl-2"
+                and ev.get("status") == "submission_unknown"
+                for ev in events
+            ))
+            self.assertEqual(ledger._lock_depth, 0)
 
     def test_lock_reacquire_error_in_on_submit_fails_closed_and_releases_vm(self) -> None:
         ledger = self.new_ledger()
