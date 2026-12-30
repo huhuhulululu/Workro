@@ -448,7 +448,8 @@ class TestPerMemberAndPerGroupDegradation(unittest.TestCase):
                 else:
                     self.assertEqual(by_acct[("acct-b1", "model-y")], (None, "unknown"))
 
-        # Unidentifiable degraded member (e.g. malformed @ctx or garbage token) fails closed for the whole catalog.
+        # Unidentifiable degraded member (e.g. malformed @ctx or garbage token) fails closed
+        # only for that single group; sibling healthy groups remain served and allowed.
         for bad_member in (
             "gw/codex/model-x@ (not served: Provider is off)",
             "??? (not served: Provider is off)",
@@ -458,10 +459,16 @@ class TestPerMemberAndPerGroupDegradation(unittest.TestCase):
                     "  Group A   group/a   smart   gw/codex/model-x\n"
                     f"  Group B   group/b   smart   {bad_member}\n"
                 )
-                self.assertIsNone(keyallow.parse_groups_output(stdout))
+                catalog = keyallow.parse_groups_output(stdout)
+                self.assertIsNotNone(catalog)
+                assert catalog is not None
+                self.assertEqual([g.group_id for g in catalog.groups], ["group/a"])
+                self.assertEqual(catalog.degraded_groups, ("group/b",))
+                self.assertGreaterEqual(catalog.degraded_member_count, 1)
+                self.assertEqual(catalog.status_map(), {("gw", "codex", "model-x", None): True})
                 rows = keyallow.evaluate_key_allow(
                     [{"lane": "codex", "account": "acct-a1"}],
-                    catalog=keyallow.parse_groups_output(stdout),
+                    catalog=catalog,
                     lane_to_provider={"codex": "codex"},
                     lane_keys=lane_keys,
                     rated_models={"codex": ["model-x"]},
@@ -469,8 +476,85 @@ class TestPerMemberAndPerGroupDegradation(unittest.TestCase):
                 )
                 self.assertEqual(
                     rows,
-                    [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None, "why": "unknown"}],
+                    [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": True, "why": "served"}],
                 )
+                # When the bad group is the only group in stdout, no healthy routes remain => None.
+                only_bad = f"  Group B   group/b   smart   {bad_member}\n"
+                self.assertIsNone(keyallow.parse_groups_output(only_bad))
+
+    def test_unidentifiable_member_degrades_only_single_group_not_60_siblings(self) -> None:
+        healthy_lines = [
+            f"  Healthy {i:02d}   group/h-{i:02d}   smart   gw/codex/model-{i:02d}"
+            for i in range(60)
+        ]
+        # Positive: one bad group with an unidentifiable member + an identifiable route
+        # does not nuke the 60 healthy sibling groups, while failing closed on group/bad
+        # and on any route identified on group/bad's row (even if also listed in healthy group).
+        stdout = "\n".join(
+            healthy_lines
+            + [
+                "  Bad Pool     group/bad    smart   gw/codex/model-00 · gw/grok/model-y · ??? (not served: off)",
+            ]
+        ) + "\n"
+        catalog = keyallow.parse_groups_output(stdout)
+        self.assertIsNotNone(catalog)
+        assert catalog is not None
+        self.assertEqual(len(catalog.groups), 60)
+        self.assertNotIn("group/bad", [g.group_id for g in catalog.groups])
+        self.assertEqual(catalog.degraded_groups, ("group/bad",))
+        self.assertEqual(catalog.degraded_member_count, 1)
+        self.assertIn(("gw", "codex", "model-00", None), catalog.degraded_routes)
+        self.assertIn(("gw", "grok", "model-y", None), catalog.degraded_routes)
+        status_map = catalog.status_map()
+        self.assertNotIn(("gw", "codex", "model-00", None), status_map)
+        self.assertNotIn(("gw", "grok", "model-y", None), status_map)
+        for i in range(1, 60):
+            self.assertIs(status_map[("gw", "codex", f"model-{i:02d}", None)], True)
+
+        lane_keys = keyallow.extract_lane_keys(SAMPLE_LANES_CFG)
+        rows = keyallow.evaluate_key_allow(
+            [
+                {"lane": "codex", "account": "acct-a1"},
+                {"lane": "grok", "account": "acct-b1"},
+            ],
+            catalog=catalog,
+            lane_to_provider={"codex": "codex", "grok": "grok"},
+            lane_keys=lane_keys,
+            rated_models={"codex": ["model-00", "model-01", "model-59"], "grok": ["model-y"]},
+            gateway_prefix="gw",
+        )
+        by_model = {(r["account"], r["model"]): (r["allowed"], r["why"]) for r in rows}
+        self.assertEqual(by_model[("acct-a1", "model-00")], (None, "unknown"))
+        self.assertEqual(by_model[("acct-b1", "model-y")], (None, "unknown"))
+        self.assertEqual(by_model[("acct-a1", "model-01")], (True, "served"))
+        self.assertEqual(by_model[("acct-a1", "model-59")], (True, "served"))
+
+        # Also covers unknown mode + unidentifiable member and unbalanced parens + unidentifiable member.
+        for label, bad_line in (
+            ("unknown_mode_unidentifiable", "  Bad Mode     group/bad-mode   unknown_mode 99x   gw/grok/model-y · ???"),
+            ("unbalanced_parens_unidentifiable", "  Bad Parens   group/bad-par    smart              gw/grok/model-y · ??? (unbalanced"),
+        ):
+            with self.subTest(case=label):
+                cat = keyallow.parse_groups_output("\n".join(healthy_lines + [bad_line]) + "\n")
+                self.assertIsNotNone(cat)
+                assert cat is not None
+                self.assertEqual(len(cat.groups), 60)
+                self.assertEqual(len(cat.degraded_groups), 1)
+                self.assertGreaterEqual(cat.degraded_member_count, 1)
+                self.assertIn(("gw", "grok", "model-y", None), cat.degraded_routes)
+
+        # Negative: structural corruption still fails closed for the entire 60-group catalog (None).
+        structural_bad_lines = (
+            ("bad_indent", "    Bad Indent   group/bad   smart   gw/grok/model-y"),
+            ("extra_col", "  Bad Cols     group/bad   smart   gw/grok/model-y   extra-col"),
+            ("bad_group_id", "  Bad Id       group//bad  smart   gw/grok/model-y"),
+            ("dup_group_id", "  Dup Group    group/h-01  smart   gw/grok/model-y"),
+            ("contradiction", "  Conflict     group/bad   smart   gw/codex/model-01 (not served: off)"),
+            ("garbage_line", "  totally unrecognized garbage line"),
+        )
+        for label, bad_line in structural_bad_lines:
+            with self.subTest(structural=label):
+                self.assertIsNone(keyallow.parse_groups_output("\n".join(healthy_lines + [bad_line]) + "\n"))
 
     def test_contradiction_still_fails_closed_for_entire_catalog(self) -> None:
         stdout = (

@@ -376,29 +376,33 @@ def _extract_member_route_key_best_effort(raw_member: str) -> Optional[RouteKey]
     if match is None: return None
     return parsed[0], parsed[1], match.group("model"), match.group("ctx")
 
-def _extract_route_keys_best_effort_checked(members_raw: str):
+def _extract_route_keys_best_effort_counts(members_raw: str):
     out = []
-    if type(members_raw) is not str or not members_raw: return out, True
+    if type(members_raw) is not str or not members_raw: return out, 0
     chunks = _split_members(members_raw)
     if chunks is None:
         chunks = _MEMBER_SEP_RE.split(members_raw)
-    all_identified = True
+    unidentified = 0
     for chunk in chunks:
         stripped = chunk.strip()
         if not stripped:
-            all_identified = False
+            unidentified += 1
             continue
         if _is_pattern_hit(stripped):
             continue
         rk = _extract_member_route_key_best_effort(stripped)
         if rk is None:
-            all_identified = False
+            unidentified += 1
             continue
         if rk not in out: out.append(rk)
-    return out, all_identified
+    return out, unidentified
+
+def _extract_route_keys_best_effort_checked(members_raw: str):
+    out, unidentified = _extract_route_keys_best_effort_counts(members_raw)
+    return out, unidentified == 0
 
 def _extract_route_keys_best_effort(members_raw: str):
-    return _extract_route_keys_best_effort_checked(members_raw)[0]
+    return _extract_route_keys_best_effort_counts(members_raw)[0]
 
 def _parse_member(raw_member: str):
     """Parse one member token; None on malformed, padded, or ambiguous syntax."""
@@ -425,9 +429,10 @@ def _parse_member(raw_member: str):
 def _parse_group_line_detailed(raw_line: str):
     """Parse one `<gw> groups` line.
 
-    Returns None on structural corruption (wrong indent, column count, bad group_id, or
-    unidentifiable degraded member), or `(group_id, group_or_None, degraded_routes,
-    degraded_member_count, group_degraded)`.
+    Returns None on structural corruption (wrong indent, column count, or bad
+    display_name/group_id), or `(group_id, group_or_None, degraded_routes,
+    degraded_member_count, group_degraded)`. An unidentifiable degraded member
+    fails closed for that single group without voiding healthy sibling groups.
     """
     if (type(raw_line) is not str or not raw_line or not raw_line.startswith(_LINE_INDENT)
             or raw_line.startswith("   ") or raw_line != raw_line.rstrip() or "\t" in raw_line
@@ -445,21 +450,18 @@ def _parse_group_line_detailed(raw_line: str):
     if not _is_strict_display_name(display_name) or not _is_strict_group_id(group_id):
         return None
     if not _is_strict_mode(mode):
-        rks, all_ok = _extract_route_keys_best_effort_checked(members_raw)
-        if not all_ok: return None
-        return group_id, None, rks, 0, True
+        rks, unidentified = _extract_route_keys_best_effort_counts(members_raw)
+        return group_id, None, rks, unidentified, True
     if members_raw == "":
         return group_id, GatewayGroup(display_name, group_id, mode, ()), [], 0, False
     if not _plain_str(members_raw):
-        rks, all_ok = _extract_route_keys_best_effort_checked(members_raw)
-        if not all_ok: return None
-        return group_id, None, rks, 0, True
+        rks, unidentified = _extract_route_keys_best_effort_counts(members_raw)
+        return group_id, None, rks, unidentified, True
     parts = _split_members(members_raw)
     if parts is None:
-        rks, all_ok = _extract_route_keys_best_effort_checked(members_raw)
-        if not all_ok: return None
-        return group_id, None, rks, 0, True
-    members, degraded_routes, degraded_count, saw_pattern = [], [], 0, False
+        rks, unidentified = _extract_route_keys_best_effort_counts(members_raw)
+        return group_id, None, rks, unidentified, True
+    members, degraded_routes, degraded_count, saw_pattern, has_unidentifiable = [], [], 0, False, False
     for part in parts:
         if _is_pattern_hit(part):
             saw_pattern = True
@@ -468,10 +470,18 @@ def _parse_group_line_detailed(raw_line: str):
         if member is None:
             degraded_count += 1
             rk = _extract_member_route_key_best_effort(part)
-            if rk is None: return None
-            if rk not in degraded_routes: degraded_routes.append(rk)
+            if rk is None:
+                has_unidentifiable = True
+            elif rk not in degraded_routes:
+                degraded_routes.append(rk)
             continue
         members.append(member)
+    if has_unidentifiable:
+        for member in members:
+            rk = (member.prefix, member.provider, member.model, member.ctx)
+            if rk not in degraded_routes:
+                degraded_routes.append(rk)
+        return group_id, None, degraded_routes, degraded_count, True
     if not members and not saw_pattern:
         return group_id, None, degraded_routes, degraded_count, True
     return group_id, GatewayGroup(display_name, group_id, mode, tuple(members)), degraded_routes, degraded_count, False

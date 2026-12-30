@@ -506,6 +506,62 @@ def _check_gateway_catalog(
     return findings
 
 
+def _check_gateway_catalog_parse(
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    gateway_runner: Optional[readings.RunCmdFn] = None,
+    gateway_timeout: float = keyallow.DEFAULT_GATEWAY_TIMEOUT_S,
+) -> List[Dict[str, str]]:
+    """Surface gateway catalog parse/degradation errors during default `doctor` runs.
+
+    Runs only when `gateway_cmd` is configured in `config.json` and either an explicit
+    `gateway_runner` was supplied or `gateway_cmd` is an executable file on disk.
+    Missing config, command execution failures, and missing rated-model mappings stay
+    silent (those remain `--gateway` checks).
+    """
+    gateway_cmd = keyallow.load_gateway_cmd(config_dir=config_dir, env=env)
+    if gateway_cmd is None:
+        return []
+    if gateway_runner is None and not (os.path.isfile(gateway_cmd) and os.access(gateway_cmd, os.X_OK)):
+        return []
+
+    cmd_env = dict(env) if env is not None else None
+    try:
+        catalog, fetch_err = keyallow.fetch_gateway_catalog_result(
+            gateway_cmd,
+            runner=gateway_runner,
+            timeout=gateway_timeout,
+            env=cmd_env,
+        )
+    except Exception:
+        return []
+
+    if fetch_err == "parse_failed":
+        return [
+            _finding(
+                "catalog_parse_failed",
+                "error",
+                "gateway catalog parse failed: gateway groups output is empty or unparsable",
+            )
+        ]
+
+    if catalog is None:
+        return []
+
+    if catalog.degraded_groups or catalog.degraded_routes or catalog.degraded_member_count:
+        return [
+            _finding(
+                "catalog_parse_failed",
+                "error",
+                f"gateway catalog parse failed: {len(catalog.degraded_groups)} group(s) "
+                f"and {catalog.degraded_member_count} member(s) degraded to unknown",
+            )
+        ]
+
+    return []
+
+
 def _check_lane_probes(
     *,
     config_dir: Optional[Union[str, Path]] = None,
@@ -896,7 +952,9 @@ def _check_local_exec_json(
 
     try:
         exec_local_config._parse_local_exec_config_doc(doc)
-    except UnicodeError:
+    except UnicodeEncodeError:
+        # Unpaired UTF-16 surrogates inside valid JSON strings (invalid UTF-8 bytes
+        # on disk are already caught as ConfigFileError by read_config_object above).
         return []
     except exec_local_config.ExecLocalError:
         if cap_already_invalid:
@@ -958,6 +1016,15 @@ def run_doctor(
             _check_gateway_catalog(
                 routing,
                 lanes_cfg,
+                config_dir=config_dir,
+                env=env,
+                gateway_runner=gateway_runner,
+                gateway_timeout=gateway_timeout,
+            )
+        )
+    else:
+        findings.extend(
+            _check_gateway_catalog_parse(
                 config_dir=config_dir,
                 env=env,
                 gateway_runner=gateway_runner,
