@@ -775,6 +775,95 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
         self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha))
         self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_rec), 0)
 
+    def test_stderr_grpc_error_classification_avoids_benign_false_positives(self) -> None:
+        ok_stdout = _jsonl(
+            {"type": "thread.started", "thread_id": "thr_synth_benign_01"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": "Done"}},
+            {"type": "turn.completed"},
+        )
+
+        # 1. Parser ignores benign stderr codes (0, HTTP 200, out-of-range, non-gRPC exit/http codes)
+        benign_stderr = "info: http status code=200\nexit code=0\n"
+        parsed_benign = remote_dispatch.parse_codex_cloud_jsonl(ok_stdout, benign_stderr)
+        self.assertTrue(parsed_benign.turn_completed)
+        self.assertFalse(parsed_benign.turn_failed)
+        self.assertIsNone(parsed_benign.error_message)
+        self.assertIsNone(parsed_benign.grpc_error_code)
+
+        for extra_benign in (
+            "gRPC code 0\n",
+            "gRPC code 200\n",
+            "info: http status code=7\n",
+            "error: command failed with exit code=1\n",
+            "error: http status code=200\n",
+        ):
+            with self.subTest(benign_stderr=extra_benign):
+                self.assertIsNone(remote_dispatch.parse_codex_cloud_jsonl(ok_stdout, extra_benign).grpc_error_code)
+
+        # End-to-end writer run with benign stderr + rc=0 + turn.completed succeeds (no false fail-closed)
+        benign_branch = f"workro/{remote_dispatch._cloud_task('t-benign', 1)}"
+
+        def fake_benign_ok(argv, *, cwd=None, env=None, timeout=None):
+            self._push_commit_on_branch(benign_branch, "print('benign stderr ok')\n")
+            return exec_local.CommandResult(0, ok_stdout, benign_stderr)
+
+        ledger_ok = Ledger(str(self.root / "state-benign-stderr"))
+        res_ok = remote_dispatch.execute_remote(
+            self._record(task_id="t-benign", node_id="n-benign"),
+            placement="codex_cloud",
+            ledger=ledger_ok,
+            handover={"node": "n-benign", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_benign_ok,
+            now=1700000400.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.exit_code, res_ok.reason), ("completed", True, 0, None), res_ok)
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
+
+        # 2. Real gRPC errors still fail closed with codex_cloud_grpc_permission_denied / codex_cloud_grpc_error_<N>
+        partial_stdout = _jsonl({"type": "thread.started", "thread_id": "thr_synth_grpc_fail"})
+        cases = (
+            ("grpc7_rc0", 0, ok_stdout, "Error: gRPC code 7\n", 7, "codex_cloud_grpc_permission_denied"),
+            ("perm_rc0", 0, ok_stdout, "request rejected: PERMISSION_DENIED\n", 7, "codex_cloud_grpc_permission_denied"),
+            ("status_code7_rc1", 1, partial_stdout, "status: code=7\n", 7, "codex_cloud_grpc_permission_denied"),
+            ("grpc14_rc0", 0, ok_stdout, "transport failure: gRPC code 14\n", 14, "codex_cloud_grpc_error_14"),
+            ("grpc14_rc1", 1, partial_stdout, "gRPC code 14\n", 14, "codex_cloud_grpc_error_14"),
+            (
+                "json_error_code14",
+                0,
+                _jsonl(
+                    {"type": "thread.started", "thread_id": "thr_synth_json_err"},
+                    {"type": "error", "message": "upstream unavailable code=14"},
+                ),
+                "",
+                14,
+                "codex_cloud_grpc_error_14",
+            ),
+        )
+        for idx, (label, rc, stdout_txt, stderr_txt, want_code, want_reason) in enumerate(cases):
+            with self.subTest(case=label):
+                parsed = remote_dispatch.parse_codex_cloud_jsonl(stdout_txt, stderr_txt)
+                self.assertEqual(parsed.grpc_error_code, want_code)
+
+                def _make_runner(rc_val: int, out_val: str, err_val: str):
+                    def _run(argv, *, cwd=None, env=None, timeout=None):
+                        return exec_local.CommandResult(rc_val, out_val, err_val)
+                    return _run
+
+                ledger_err = Ledger(str(self.root / f"state-grpc-{label}"))
+                res_err = remote_dispatch.execute_remote(
+                    self._record(task_id=f"t-grpc-{idx}", node_id=f"n-grpc-{idx}"),
+                    placement="codex_cloud",
+                    ledger=ledger_err,
+                    handover={"node": f"n-grpc-{idx}", "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    runner=_make_runner(rc, stdout_txt, stderr_txt),
+                    now=1700000410.0 + idx,
+                )
+                self.assertEqual((res_err.status, res_err.submitted, res_err.reason), ("failed", True, want_reason), res_err)
+                self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_err), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

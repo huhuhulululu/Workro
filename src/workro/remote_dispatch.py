@@ -2763,7 +2763,13 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
 
 
 _CODEX_CLOUD_BINDING_PREFIX = f"codex_cloud:{CODEX_CLOUD_PLACEMENT}"
-_CODEX_GRPC_CODE_RE = re.compile(r"(?:gRPC\s+code\s*[:=]?\s*(\d+)|\bcode\s*=\s*(\d+))", re.IGNORECASE)
+_CODEX_GRPC_MIN_ERROR_CODE = 1
+_CODEX_GRPC_MAX_ERROR_CODE = 16
+_CODEX_GRPC_CODE_RE = re.compile(r"\bgRPC\s+code\s*[:=]?\s*([1-9]\d*)\b", re.IGNORECASE)
+_CODEX_GENERIC_CODE_RE = re.compile(r"\bcode\s*=\s*([1-9]\d*)\b", re.IGNORECASE)
+_CODEX_BENIGN_CODE_PREFIX_RE = re.compile(r"(?:\bexit|\bhttp(?:\s+status)?)\s+$", re.IGNORECASE)
+_CODEX_GRPC_EXPLICIT_LINE_RE = re.compile(r"\b(?:grpc|tonic)\b", re.IGNORECASE)
+_CODEX_GRPC_CONTEXT_RE = re.compile(r"(?:\b(?:grpc|tonic|rpc|permission_denied|error)\b|\bstatus\s*:)", re.IGNORECASE)
 _CODEX_GRPC_PERM_RE = re.compile(r"\bPERMISSION_DENIED\b", re.IGNORECASE)
 _CODEX_GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^/@\s]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
 _CODEX_GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
@@ -2920,6 +2926,64 @@ class CodexCloudJsonlResult:
     error_message: Optional[str]
     grpc_error_code: Optional[int]
     usage: Optional[Mapping[str, Any]] = None
+    grpc_error_explicit: bool = False
+
+
+def _first_valid_grpc_code(
+    pattern: re.Pattern,
+    text: str,
+    *,
+    skip_benign_prefix: bool = False,
+) -> Optional[int]:
+    for match in pattern.finditer(text):
+        if skip_benign_prefix and _CODEX_BENIGN_CODE_PREFIX_RE.search(text[:match.start()]):
+            continue
+        code_str = match.group(1)
+        if code_str and code_str.isdecimal():
+            code = int(code_str)
+            if _CODEX_GRPC_MIN_ERROR_CODE <= code <= _CODEX_GRPC_MAX_ERROR_CODE:
+                return code
+    return None
+
+
+def _extract_codex_grpc_error(
+    error_parts: Sequence[str],
+    stderr: str,
+    non_json_lines: Sequence[str],
+) -> Tuple[Optional[int], bool]:
+    """Return `(grpc_code, is_explicit)` for valid non-OK gRPC error codes (1..16)."""
+    error_lines = [line for part in error_parts for line in part.splitlines() if line]
+    aux_lines = [*(stderr or "").splitlines(), *non_json_lines]
+    all_lines = [*error_lines, *aux_lines]
+
+    for line in all_lines:
+        code = _first_valid_grpc_code(_CODEX_GRPC_CODE_RE, line)
+        if code is not None:
+            return code, True
+
+    for line in all_lines:
+        if _CODEX_GRPC_EXPLICIT_LINE_RE.search(line) or _CODEX_GRPC_PERM_RE.search(line):
+            code = _first_valid_grpc_code(_CODEX_GENERIC_CODE_RE, line, skip_benign_prefix=True)
+            if code is not None:
+                return code, True
+
+    for line in all_lines:
+        if _CODEX_GRPC_PERM_RE.search(line):
+            return 7, True
+
+    for line in error_lines:
+        code = _first_valid_grpc_code(_CODEX_GENERIC_CODE_RE, line, skip_benign_prefix=True)
+        if code is not None:
+            return code, True
+
+    for line in aux_lines:
+        if not _CODEX_GRPC_CONTEXT_RE.search(line):
+            continue
+        code = _first_valid_grpc_code(_CODEX_GENERIC_CODE_RE, line, skip_benign_prefix=True)
+        if code is not None:
+            return code, False
+
+    return None, False
 
 
 def parse_codex_cloud_jsonl(stdout: str, stderr: str = "") -> CodexCloudJsonlResult:
@@ -2975,15 +3039,7 @@ def parse_codex_cloud_jsonl(stdout: str, stderr: str = "") -> CodexCloudJsonlRes
             elif isinstance(obj.get("message"), str):
                 error_parts.append(obj["message"])
 
-    combined_err = "\n".join(part for part in (*error_parts, stderr or "", *non_json_lines) if part)
-    grpc_code: Optional[int] = None
-    m = _CODEX_GRPC_CODE_RE.search(combined_err)
-    if m:
-        code_str = m.group(1) or m.group(2)
-        if code_str and code_str.isdecimal():
-            grpc_code = int(code_str)
-    if grpc_code is None and _CODEX_GRPC_PERM_RE.search(combined_err):
-        grpc_code = 7
+    grpc_code, grpc_explicit = _extract_codex_grpc_error(error_parts, stderr, non_json_lines)
 
     final_message = final_answer if final_answer is not None else last_agent_message
     error_message = "; ".join(error_parts) if error_parts else None
@@ -2996,6 +3052,7 @@ def parse_codex_cloud_jsonl(stdout: str, stderr: str = "") -> CodexCloudJsonlRes
         error_message=error_message,
         grpc_error_code=grpc_code,
         usage=usage,
+        grpc_error_explicit=grpc_explicit,
     )
 
 
@@ -3354,11 +3411,27 @@ def _execute_codex_cloud(
         )
         ledger.append(submit_ev)
 
+        clean_turn_ok = (
+            cmd_res.returncode == 0
+            and parsed.turn_completed
+            and not parsed.turn_failed
+            and not parsed.error_message
+        )
+        grpc_err = (
+            parsed.grpc_error_code
+            if (
+                isinstance(parsed.grpc_error_code, int)
+                and not isinstance(parsed.grpc_error_code, bool)
+                and _CODEX_GRPC_MIN_ERROR_CODE <= parsed.grpc_error_code <= _CODEX_GRPC_MAX_ERROR_CODE
+                and (not clean_turn_ok or parsed.grpc_error_explicit)
+            )
+            else None
+        )
         fail_reason: Optional[str] = None
-        if parsed.grpc_error_code == 7:
+        if grpc_err == 7:
             fail_reason = "codex_cloud_grpc_permission_denied"
-        elif parsed.grpc_error_code is not None:
-            fail_reason = f"codex_cloud_grpc_error_{parsed.grpc_error_code}"
+        elif grpc_err is not None:
+            fail_reason = f"codex_cloud_grpc_error_{grpc_err}"
         elif cmd_res.returncode != 0:
             fail_reason = f"codex_cloud_exit_{cmd_res.returncode}"
         elif parsed.turn_failed:
