@@ -858,6 +858,154 @@ class CloudVmPlanesCollectorTest(_BoardBase):
             self.assertEqual((row["status"], row["cap"], row["uncapped"], row["full"]), ("idle", None, True, False), pid)
         self.assertFalse(any(err.get("source") == "limits" for err in snap["sources"]["errors"]))
 
+    def test_mismatched_receipt_placement_or_lane_retains_active_cloud_submission(self) -> None:
+        # Active claude_cloud submission followed by a completed receipt with matching
+        # node/attempt/fence/sample_ref but mismatched placement/lane (cursor_cloud/cursor-cloud).
+        mismatched_events = [
+            {"type": "route", "node": "n-claude-mismatch", "placement": "claude_cloud", "lane": "claude-cloud",
+             "fence": 1, "timestamp": _FROZEN_NOW - 90},
+            {"type": "submit", "node": "n-claude-mismatch", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "claude_cloud", "lane": "claude-cloud", "node_type": "implement",
+             "sample_ref": "ctx-mm-1", "timestamp": _FROZEN_NOW - 60},
+            {"type": "receipt", "node": "n-claude-mismatch", "attempt": 1, "fence": 1,
+             "placement": "cursor_cloud", "lane": "cursor-cloud", "sample_ref": "ctx-mm-1",
+             "status": "completed", "exit_code": 0, "timestamp": _FROZEN_NOW - 10},
+        ]
+        # Verify the exact divergence: dispatch retains the submission via _matches_sub_lane_agent,
+        # while host_reservations._extract_unsettled_ledger_attempts settles it without lane/placement checks.
+        inflight, unknown_nodes = dispatch._resolve_inflight_entries(mismatched_events)
+        self.assertEqual(len(inflight), 1)
+        self.assertEqual(unknown_nodes, {})
+        self.assertEqual(host_reservations._extract_unsettled_ledger_attempts(mismatched_events, host_seats=True), [])
+
+        self.add_run("run-claude-mismatch", events=mismatched_events)
+
+        # Also verify a legacy unknown_submitted followed only by a mismatched receipt (no worker_release)
+        # is NOT falsely cleared.
+        unknown_mismatch_events = [
+            {"type": "route", "node": "n-unk-mismatch", "placement": "cursor_cloud", "lane": "cursor-cloud",
+             "fence": 1, "timestamp": _FROZEN_NOW - 80},
+            {"type": "unknown_submitted", "node": "n-unk-mismatch", "attempt": 1, "fence": 1,
+             "placement": "cursor_cloud", "lane": "cursor-cloud", "timestamp": _FROZEN_NOW - 50},
+            {"type": "receipt", "node": "n-unk-mismatch", "attempt": 1, "fence": 1,
+             "placement": "claude_cloud", "lane": "claude-cloud",
+             "status": "completed", "exit_code": 0, "timestamp": _FROZEN_NOW - 15},
+        ]
+        self.add_run("run-unk-mismatch", events=unknown_mismatch_events)
+
+        by_id = self._planes_by_id()
+        claude = by_id["claude_cloud"]
+        self.assertEqual(
+            (claude["inflight"], claude["cap"], claude["uncapped"], claude["status"]),
+            (1, None, True, "busy"),
+        )
+        self.assertEqual(
+            claude["seats"],
+            [{"node": "n-claude-mismatch", "placement": "claude_cloud", "kind": "heavy", "age_s": 60}],
+        )
+
+        cursor = by_id["cursor_cloud"]
+        self.assertEqual((cursor["inflight"], cursor["status"]), (1, "busy"))
+        self.assertEqual(
+            cursor["seats"],
+            [{"node": "n-unk-mismatch", "placement": "cursor_cloud", "kind": "heavy", "age_s": 50}],
+        )
+
+    def test_host_mapped_plane_with_stopped_lanes_reports_disabled_when_empty_and_busy_when_draining(self) -> None:
+        lanes = copy.deepcopy(_workstation_lanes())
+        for row in lanes["lanes"]:
+            if row["id"] == "agy-cloud":
+                row["status"] = "stopped"
+        _write_private(self.cfg_dir / "lanes.json", lanes)
+
+        # 1. Host-mapped agy_cloud with 0 live lanes and 0 active seats -> "disabled" (not "idle").
+        by_id = self._planes_by_id()
+        agy = by_id["agy_cloud"]
+        self.assertEqual(
+            (agy["mode"], agy["live_lanes"], agy["inflight"], agy["cap"], agy["status"], agy["seats"]),
+            ("host", 0, 0, 2, "disabled", []),
+        )
+        # Sibling live placement on the same shared host stays "idle".
+        self.assertEqual((by_id["remote-a"]["mode"], by_id["remote-a"]["live_lanes"], by_id["remote-a"]["status"]),
+                         ("host", 1, "idle"))
+
+        # 2. Even if sibling remote-a saturates host-remote (full=True), empty stopped agy_cloud stays "disabled".
+        self.put(
+            "occupancy.json",
+            {
+                "ok": True,
+                "now": int(_FROZEN_NOW),
+                "hosts": {
+                    "host-local": self.host_row(),
+                    "host-remote": {
+                        "placements": ["remote-a", "agy_cloud"],
+                        "max_total": 2,
+                        "max_heavy": 1,
+                        "full": True,
+                        "heavy_full": True,
+                        "engine_seats": [
+                            {"node": "n-rem-1", "placement": "remote-a", "kind": "heavy", "age_s": 25},
+                            {"node": "n-rem-2", "placement": "remote-a", "kind": "light", "age_s": 10},
+                        ],
+                    },
+                },
+            },
+        )
+        by_id = self._planes_by_id()
+        self.assertEqual((by_id["agy_cloud"]["inflight"], by_id["agy_cloud"]["status"]), (0, "disabled"))
+        self.assertEqual((by_id["remote-a"]["inflight"], by_id["remote-a"]["status"]), (2, "full"))
+
+        # 3. Draining active seat on stopped agy_cloud -> "busy" (never hidden), or "full" if host is full.
+        draining_seat = {"node": "n-agy-drain", "placement": "agy_cloud", "kind": "heavy", "age_s": 40}
+        self.put(
+            "occupancy.json",
+            {
+                "ok": True,
+                "now": int(_FROZEN_NOW),
+                "hosts": {
+                    "host-local": self.host_row(),
+                    "host-remote": {
+                        "placements": ["remote-a", "agy_cloud"],
+                        "max_total": 2,
+                        "max_heavy": 1,
+                        "full": False,
+                        "heavy_full": True,
+                        "engine_seats": [draining_seat],
+                    },
+                },
+            },
+        )
+        by_id = self._planes_by_id()
+        agy = by_id["agy_cloud"]
+        self.assertEqual(
+            (agy["mode"], agy["live_lanes"], agy["inflight"], agy["status"], agy["seats"]),
+            ("host", 0, 1, "busy", [draining_seat]),
+        )
+
+        # 4. If lanes.json is absent, host-mapped plane with 0 seats preserves existing "idle" behavior.
+        (self.cfg_dir / "lanes.json").unlink()
+        self.put(
+            "occupancy.json",
+            {
+                "ok": True,
+                "now": int(_FROZEN_NOW),
+                "hosts": {
+                    "host-local": self.host_row(),
+                    "host-remote": {
+                        "placements": ["remote-a", "agy_cloud"],
+                        "max_total": 2,
+                        "max_heavy": 1,
+                        "full": False,
+                        "heavy_full": False,
+                        "engine_seats": [],
+                    },
+                },
+            },
+        )
+        by_id = self._planes_by_id()
+        self.assertEqual((by_id["agy_cloud"]["mode"], by_id["agy_cloud"]["live_lanes"], by_id["agy_cloud"]["status"]),
+                         ("host", 0, "idle"))
+
 
 class CloudVmPlanesUiRenderTest(unittest.TestCase):
     """Node DOM-harness test verifying cloud/VM plane card rendering, metric wrapping CSS, and status labels."""

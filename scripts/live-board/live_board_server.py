@@ -320,6 +320,36 @@ def _read_ledger_events(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
+def _has_manual_worker_release_after(
+    events: Sequence[Mapping[str, Any]],
+    start_idx: int,
+    node: str,
+    *,
+    attempt: Any = None,
+    fence: Any = None,
+    placement: Optional[str] = None,
+    lane: Optional[str] = None,
+) -> bool:
+    """Return True if a compatible manual worker_release follows an unknown_submitted event."""
+    for ev in events[start_idx + 1:]:
+        if ev.get("type") != "worker_release" or ev.get("node") != node:
+            continue
+        if ev.get("status") not in ("operator_override", "stopped_and_released"):
+            continue
+        if attempt is not None and ev.get("attempt") is not None and ev.get("attempt") != attempt:
+            continue
+        if fence is not None and ev.get("fence") is not None and ev.get("fence") != fence:
+            continue
+        ev_pl = dispatch._normalize_event_placement(ev.get("placement"))
+        if ev_pl is not None and placement is not None and ev_pl != placement:
+            continue
+        ev_lane = dispatch._strip_token(ev.get("lane"))
+        if ev_lane is not None and lane is not None and ev_lane != lane:
+            continue
+        return True
+    return False
+
+
 def _extract_inflight_seat_records(
     events: Sequence[Mapping[str, Any]],
 ) -> Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]:
@@ -332,6 +362,7 @@ def _extract_inflight_seat_records(
     unknown_ts: Dict[str, Optional[float]] = {}
     unknown_kind: Dict[str, str] = {}
     unknown_ev: Dict[str, Mapping[str, Any]] = {}
+    unknown_idx: Dict[str, int] = {}
     for ev in events:
         if type(ev) is not dict or type(ev.get("type")) is not str:
             continue
@@ -346,53 +377,26 @@ def _extract_inflight_seat_records(
         if dispatch._is_open_submit(ev, kind):
             submit_ts[(node, ev.get("fence"), ev.get("attempt"))] = stamp
             submit_node_ts[node] = stamp
-        elif kind == "unknown_submitted":
-            unknown_ts[node] = stamp
+    try:
+        for idx, ev in host_reservations.replay_activity(normalized):
+            if ev.get("type") != "unknown_submitted":
+                continue
+            node = ev.get("node")
+            if type(node) is not str or not node:
+                continue
+            unknown_ts[node] = _epoch(ev.get("timestamp"))
             unknown_kind[node] = "light" if ev.get("node_type") == "review" else "heavy"
             unknown_ev[node] = ev
-    try:
+            unknown_idx[node] = idx
         inflight, unknown_nodes = dispatch._resolve_inflight_entries(normalized)
-        unsettled = host_reservations._extract_unsettled_ledger_attempts(normalized, host_seats=True)
     except Exception:
         return ()
-    unsettled_events = [
-        item["event"] for item in unsettled
-        if isinstance(item, Mapping) and isinstance(item.get("event"), Mapping)
-    ]
-    used_unsettled: List[bool] = [False] * len(unsettled_events)
-
-    def _consume_unsettled(
-        node: str,
-        *,
-        attempt: Any = None,
-        fence: Any = None,
-        sample_ref: Any = None,
-    ) -> bool:
-        for idx, uev in enumerate(unsettled_events):
-            if used_unsettled[idx] or uev.get("node") != node:
-                continue
-            if attempt is not None and uev.get("attempt") is not None and uev.get("attempt") != attempt:
-                continue
-            if fence is not None and uev.get("fence") is not None and uev.get("fence") != fence:
-                continue
-            if sample_ref is not None and uev.get("sample_ref") is not None and uev.get("sample_ref") != sample_ref:
-                continue
-            used_unsettled[idx] = True
-            return True
-        return False
 
     records: List[Tuple[str, str, str, Optional[float], Optional[str]]] = []
     for sub in inflight:
         placement = sub.get("resolved_placement")
         node = sub.get("node")
         if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
-            continue
-        if not _consume_unsettled(
-            node,
-            attempt=sub.get("attempt"),
-            fence=sub.get("fence"),
-            sample_ref=sub.get("sample_ref"),
-        ):
             continue
         ts = submit_ts.get((node, sub.get("fence"), sub.get("attempt")))
         if ts is None:
@@ -406,25 +410,76 @@ def _extract_inflight_seat_records(
             ts,
             lane,
         ))
-    for node, (placement, raw_lane) in unknown_nodes.items():
-        if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
-            continue
-        uev = unknown_ev.get(node) or {}
-        if not _consume_unsettled(
-            node,
-            attempt=uev.get("attempt"),
-            fence=uev.get("fence"),
-            sample_ref=uev.get("sample_ref"),
-        ):
-            continue
-        lane = raw_lane.strip() if type(raw_lane) is str and raw_lane.strip() else None
-        records.append((
-            placement,
-            sanitize_text(node, 96),
-            unknown_kind.get(node, "heavy"),
-            unknown_ts.get(node),
-            lane,
-        ))
+
+    if unknown_nodes:
+        try:
+            unsettled = host_reservations._extract_unsettled_ledger_attempts(normalized, host_seats=True)
+        except Exception:
+            return ()
+        unsettled_unknown = [
+            item["event"] for item in unsettled
+            if isinstance(item, Mapping)
+            and item.get("state") == "unknown"
+            and isinstance(item.get("event"), Mapping)
+        ]
+        used_unsettled: List[bool] = [False] * len(unsettled_unknown)
+
+        def _consume_unsettled_unknown(
+            node: str,
+            *,
+            attempt: Any = None,
+            fence: Any = None,
+            sample_ref: Any = None,
+        ) -> bool:
+            for idx, uev in enumerate(unsettled_unknown):
+                if used_unsettled[idx] or uev.get("node") != node:
+                    continue
+                if attempt is not None and uev.get("attempt") is not None and uev.get("attempt") != attempt:
+                    continue
+                if fence is not None and uev.get("fence") is not None and uev.get("fence") != fence:
+                    continue
+                if sample_ref is not None and uev.get("sample_ref") is not None and uev.get("sample_ref") != sample_ref:
+                    continue
+                used_unsettled[idx] = True
+                return True
+            return False
+
+        for node, (placement, raw_lane) in unknown_nodes.items():
+            if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
+                continue
+            lane = raw_lane.strip() if type(raw_lane) is str and raw_lane.strip() else None
+            uev = unknown_ev.get(node) or {}
+            is_legacy_unknown = (
+                uev.get("type") == "unknown_submitted"
+                and not uev.get("dispatch_id")
+                and not uev.get("sample_ref")
+            )
+            if (
+                is_legacy_unknown
+                and _has_manual_worker_release_after(
+                    normalized,
+                    unknown_idx.get(node, -1),
+                    node,
+                    attempt=uev.get("attempt"),
+                    fence=uev.get("fence"),
+                    placement=placement,
+                    lane=lane,
+                )
+                and not _consume_unsettled_unknown(
+                    node,
+                    attempt=uev.get("attempt"),
+                    fence=uev.get("fence"),
+                    sample_ref=uev.get("sample_ref"),
+                )
+            ):
+                continue
+            records.append((
+                placement,
+                sanitize_text(node, 96),
+                unknown_kind.get(node, "heavy"),
+                unknown_ts.get(node),
+                lane,
+            ))
     return tuple(records)
 
 
@@ -1105,7 +1160,12 @@ class Collector:
 
                 full = any(host.get("full") is True for host in mine)
                 heavy_full = any(host.get("heavy_full") is True for host in mine)
-                status = "full" if full else "busy" if seats else "idle"
+                if seats:
+                    status = "full" if full else "busy"
+                elif lanes_rows is not None and live_lanes == 0:
+                    status = "disabled"
+                else:
+                    status = "full" if full else "idle"
                 placements = [p for p in ops_config.CANONICAL_PLANE_IDS
                               if any(p in host["placements"] for host in mine)] or [plane]
                 planes.append({
