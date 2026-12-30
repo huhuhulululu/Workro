@@ -192,6 +192,75 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
         self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events, host_seats=True)), 0)
         self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events)), 0)
 
+    def test_finished_cursor_writer_unreadable_or_previously_seen_branch_not_marked_no_branch(self) -> None:
+        # 1. Previously seen branch heads followed by a failed read and absence must time out,
+        #    not return cursor_finished_without_branch.
+        seq = [
+            exec_local.CommandResult(0, f"{tsd._SHA_A}\trefs/heads/workro/seen-then-gone\n", ""),
+            exec_local.CommandResult(128, "", "synthetic failure"),
+            exec_local.CommandResult(0, f"{tsd._SHA_B}\trefs/heads/workro/seen-then-gone\n", ""),
+        ]
+        clock = {"now": 0.0}
+
+        def mono() -> float:
+            return clock["now"]
+
+        def slp(dt: float) -> None:
+            clock["now"] += dt
+
+        def runner(argv: Any, **kw: Any) -> exec_local.CommandResult:
+            return seq.pop(0) if seq else exec_local.CommandResult(0, "", "")
+
+        verdict, sha, reason = cursor_cloud._poll_cursor_branch(
+            "git",
+            "https://example.invalid/repo.git",
+            "workro/seen-then-gone",
+            "0" * 40,
+            "seen-then-gone",
+            (),
+            (),
+            str(self.root / "state_seen_gone"),
+            (),
+            runner,
+            100.0,
+            10.0,
+            mono,
+            slp,
+            push_credential=None,
+            status_fn=lambda: "FINISHED",
+        )
+        self.assertEqual((verdict, sha, reason), ("timeout", None, None))
+
+        # 2. Five consecutive unreadable ls-remote reads after FINISHED stay refused with no receipt.
+        agent_id = "ag_fin_unread"
+        port, _ = self._start_status_standin(
+            lambda path, auth, idx: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"id": agent_id, "status": "FINISHED"}).encode("utf-8"),
+            )
+        )
+        ledger, ex, _ = self._configure_status_dispatch(
+            "fin-unread",
+            api_base=f"http://127.0.0.1:{port}",
+            agent_id=agent_id,
+            wait_timeout_s=1800.0,
+            poll_s=10.0,
+        )
+        ls_calls = {"n": 0}
+
+        def ls_then_fail(*a: Any, **kw: Any) -> exec_local.CommandResult:
+            ls_calls["n"] += 1
+            if ls_calls["n"] <= 2:
+                return exec_local.CommandResult(0, "", "")
+            return exec_local.CommandResult(128, "", "synthetic failure")
+
+        fake_git = self._make_fake_git(ls_then_fail, commits={})
+        cres, receipts, _ = self._collect(ledger, ex, fake_git)
+        self.assertEqual((cres.outcome, cres.reason, cres.commit), ("refused", "ls_remote_failed", None))
+        self.assertEqual(receipts, [])
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 1)
+
     def test_dispatch_cursor_releases_ledger_lock_during_git_and_script_execution(self) -> None:
         self._configure_cursor_env(include_repos=False)
         ledger = Ledger(str(self.root / "state_lock_decouple"))

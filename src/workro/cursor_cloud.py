@@ -1401,6 +1401,7 @@ def _poll_cursor_branch(
     def timed_out() -> Tuple[str, Optional[str], Optional[str]]:
         return "timeout", None, (_CURSOR_FINISHED_WITHOUT_MARKER_REASON if finished_deadline is not None else None)
     seen_absent = False
+    saw_branch = False
     while True:
         cur_deadline = active_deadline()
         sha, poll_err = read_head(cur_deadline)
@@ -1421,11 +1422,15 @@ def _poll_cursor_branch(
                         return "failed", None, _cursor_terminal_failure_reason(agent_status)
                     sha = fresh_sha
                 elif agent_status == "FINISHED":
-                    absent_finished_grace_end = mono() + _CURSOR_FINISHED_GRACE_S
-                    absent_finished_deadline = min(orig_deadline, absent_finished_grace_end)
+                    grace_end = mono() + _CURSOR_FINISHED_GRACE_S
+                    if not saw_branch:
+                        absent_finished_grace_end = grace_end
+                    absent_finished_deadline = min(orig_deadline, grace_end)
             seen_absent = sha is None
         else:
             seen_absent = False
+        if sha is not None:
+            saw_branch = True
         # During the grace period the final poll can be the first to see the
         # delivery. The inspection itself verifies the fetched tip against sha.
         if sha is not None and (sha == prev_sha or finished_deadline is not None or absent_finished_deadline is not None):
@@ -1490,6 +1495,7 @@ def _poll_cursor_branch(
         if (rem := cur_deadline - mono()) <= 0:
             if (
                 sha is None
+                and not saw_branch
                 and finished_deadline is None
                 and absent_finished_grace_end is not None
                 and mono() >= absent_finished_grace_end - 1e-9
