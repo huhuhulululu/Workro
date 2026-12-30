@@ -335,8 +335,8 @@ def _check_order_verify(tasks: Sequence[Dict[str, Any]], paths: Sequence[Path]) 
     for task in tasks:
         if task["verify"] == "auto":
             spec = json.loads(specs[task["id"]].read_bytes())
-            if not any("-m unittest " in command for command in spec["verify"]):
-                raise SplitRefused("auto_verify_unavailable", f"plan_check: {task['id']}: auto derived no unittest command")
+            if not any(command.strip() != "python3 scripts/leak_scan.py" for command in spec["verify"]):
+                raise SplitRefused("auto_verify_unavailable", f"plan_check: {task['id']}: auto derived no test command")
             task["verify"] = spec["verify"]
             continue
         for command in task["verify"]:
@@ -779,7 +779,7 @@ def publish_order(
 ) -> Optional[List[Path]]:
     """Check a ``parse_order`` plan like a model plan and publish it, with the marker last.
 
-    Return None, with nothing written, when a check fails or when plan_check derives no unittest
+    Return None, with nothing written, when a check fails or when plan_check derives no test
     command for ``Verify: auto``. A policy that cannot be derived
     raises SplitRefused, as it does before a model is asked. So does a list of high-risk paths
     that cannot be trusted, and a scope check without an answer: a resume can check the same order again."""
