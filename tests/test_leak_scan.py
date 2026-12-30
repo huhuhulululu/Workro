@@ -519,6 +519,20 @@ class LeakScanTests(unittest.TestCase):
                 self.assertNotIn(marker, result.stderr)
                 self.assertNotIn(line, result.stderr)
 
+    def test_denylist_regex_with_optional_secret_named_group_keeps_full_match(self):
+        words = self.scratch / "words.txt"
+        words.write_text("re:(?P<secret>prefix)?needle\n", encoding="utf-8")
+        self.env["WORKRO_LEAK_WORDS_FILE"] = str(words)
+        self.write("probe.txt", "needle\nprefixneedle\n")
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(
+            ["probe.txt:1:denylist:n***e", "probe.txt:2:denylist:p***e"],
+            result.stdout.splitlines(),
+        )
+        self.assertNotIn("needle", result.stdout + result.stderr)
+        self.assertNotIn("prefix", result.stdout + result.stderr)
+
     def test_url_and_slash_base64(self):
         token = base64.urlsafe_b64encode(bytes(range(24))).decode()
         self.write("probe", "https://hooks.example/services/T00000000/B00000000/" + token + "\n" + token[:16] + "/" + token[16:])

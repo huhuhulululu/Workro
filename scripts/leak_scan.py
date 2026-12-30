@@ -204,9 +204,8 @@ def scan(root, paths, allowed, words, *, read_blob=None):
                 for kind, pattern in file_patterns:
                     if kind == "secret-hex-pat" and not _HEX40_QUICK.search(line):
                         continue
-                    use_secret_group = "secret" in pattern.groupindex
                     values = [
-                        match.group("secret") if use_secret_group else match.group()
+                        match.group("secret") if kind == "secret-hex-pat" else match.group()
                         for match in pattern.finditer(line)
                     ]
                     if kind == "tailnet-suffix":
