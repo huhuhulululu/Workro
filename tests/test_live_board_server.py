@@ -215,7 +215,8 @@ class FailClosedStartTest(_BoardBase):
         self.assertEqual((by_plane["local"]["label"], by_plane["agy_native_cloud"]["label"], by_plane["remote-a"]["label"]),
                          ("本机", "AGY 原生云端", "远端节点"))
         self.assertEqual(set(snap["planes"][0]), {"id", "label", "placements", "inflight", "cap", "heavy_inflight",
-                                                  "heavy_cap", "full", "heavy_full", "status", "seats"})
+                                                  "heavy_cap", "full", "heavy_full", "status", "seats",
+                                                  "mode", "live_lanes", "uncapped"})
         self.assertEqual((snap["planes"][0]["inflight"], snap["planes"][0]["heavy_inflight"],
                           snap["planes"][0]["cap"], snap["planes"][0]["status"]), (1, 1, 3, "busy"))
         self.assertEqual(snap["sources"], {"workro_ok": True, "occupancy_ok": True, "orca_items_ok": True, "errors": []})
@@ -388,7 +389,7 @@ class SnapshotTest(_BoardBase):
             "nodes", "rework_rounds", "placements", "agents", "models", "pr_number", "pr_url", "last_event",
             "last_event_at"})
         self.assertEqual((churn["rework_rounds"], churn["nodes"], churn["last_event"]), (3, 1, "reject"))
-        self.assertEqual((snap["planes"][0]["status"], snap["planes"][1]["status"]), ("full", "unmapped"))
+        self.assertEqual((snap["planes"][0]["status"], snap["planes"][1]["status"]), ("full", "idle"))
         self.put("occupancy.json", "{}")
         self.assertEqual(self.app().collector.snapshot()["planes"][0]["status"], "unknown")
 

@@ -686,7 +686,7 @@ a:hover { text-decoration: underline; }
     source_degraded: '采集源降级'
   };
 
-  const PLANE_STATUS_LABELS = { idle: '空闲', busy: '忙碌', full: '满载', unmapped: '未映射', unknown: '未知' };
+  const PLANE_STATUS_LABELS = { idle: '空闲', busy: '忙碌', full: '满载', disabled: '未启用', unmapped: '未映射', unknown: '未知' };
 
   const LANE_BLOCK_REASONS = {
     lane_forbidden_locked: '禁止态已锁定，不可切换',
@@ -1002,28 +1002,50 @@ a:hover { text-decoration: underline; }
     const container = byId('planes-grid');
     clearNode(container);
     const list = (Array.isArray(planes) ? planes : []).filter(isPlainObj);
-    const toneMap = { idle: 'ok', busy: 'info', full: 'err', unknown: 'warn', unmapped: 'muted' };
+    const toneMap = { idle: 'ok', busy: 'info', full: 'err', disabled: 'muted', unknown: 'warn', unmapped: 'muted' };
     let totalInflight = 0;
     let totalCap = 0;
+    let hasUncapped = false;
 
     for (const plane of list) {
       const inflight = typeof plane.inflight === 'number' && Number.isFinite(plane.inflight) ? plane.inflight : 0;
-      const cap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) ? plane.cap : 0;
+      const hasCap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) && plane.cap >= 0;
+      const cap = hasCap ? plane.cap : 0;
       const heavyInflight = typeof plane.heavy_inflight === 'number' && Number.isFinite(plane.heavy_inflight) ? plane.heavy_inflight : 0;
       const heavyCap = typeof plane.heavy_cap === 'number' && Number.isFinite(plane.heavy_cap) ? plane.heavy_cap : 0;
-      totalInflight += inflight;
-      totalCap += cap;
-
       const status = typeof plane.status === 'string' && plane.status ? plane.status : 'unknown';
-      const pct = cap > 0 ? Math.min(100, Math.max(0, Math.round((inflight / cap) * 100))) : 0;
+      const isCloud = plane.mode === 'cloud';
+      const isDisabled = status === 'disabled';
+      const isUncapped = !isDisabled && status !== 'unmapped' && status !== 'unknown'
+        && (plane.uncapped === true || (isCloud && plane.uncapped !== false && (!hasCap || cap === 0)));
+      const liveLanes = typeof plane.live_lanes === 'number' && Number.isFinite(plane.live_lanes) && plane.live_lanes >= 0 ? plane.live_lanes : 0;
+
+      totalInflight += inflight;
+      if (isUncapped) hasUncapped = true;
+      else totalCap += cap;
+
+      const pct = isUncapped ? (inflight > 0 ? 35 : 0) : (cap > 0 ? Math.min(100, Math.max(0, Math.round((inflight / cap) * 100))) : 0);
       const fillClass = plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill');
       const meterFill = el('div', { className: fillClass });
       meterFill.style.width = `${pct}%`;
 
+      let primaryMetric;
+      let secondaryMetric;
+      if (isUncapped) {
+        primaryMetric = `总席位 ${inflight} / 不限`;
+        secondaryMetric = `${liveLanes} 条活跃车道`;
+      } else if (isDisabled || (isCloud && status !== 'unmapped' && status !== 'unknown')) {
+        primaryMetric = `总席位 ${inflight} / ${cap}`;
+        secondaryMetric = `${liveLanes} 条活跃车道`;
+      } else {
+        primaryMetric = `总席位 ${inflight}/${cap}`;
+        secondaryMetric = `重型 ${heavyInflight}/${heavyCap}`;
+      }
+
       const seats = (Array.isArray(plane.seats) ? plane.seats : []).filter(isPlainObj);
       const seatsWrap = el('div', { className: 'seat-list' });
       if (seats.length === 0) {
-        seatsWrap.appendChild(el('span', { className: 'section-meta', text: '无占座' }));
+        seatsWrap.appendChild(el('span', { className: 'section-meta', text: isDisabled ? '未启用' : '无占座' }));
       } else {
         for (const seat of seats) {
           seatsWrap.appendChild(el('span', { className: 'seat-chip', text: `${seat.node || 'seat'} · ${seat.kind || '-'} · ${Core.formatAge(seat.age_s)}` }));
@@ -1037,13 +1059,13 @@ a:hover { text-decoration: underline; }
         ),
         el('div', { className: 'plane-meter', attrs: { 'aria-hidden': 'true' } }, meterFill),
         el('div', { className: 'plane-numbers' },
-          el('span', { text: `总席位 ${inflight}/${cap}` }),
-          el('span', { text: `重型 ${heavyInflight}/${heavyCap}` })
+          el('span', { text: primaryMetric }),
+          el('span', { text: secondaryMetric })
         ),
         seatsWrap
       ));
     }
-    byId('planes-meta').textContent = `${list.length} 个平面 · 占用 ${totalInflight}/${totalCap}`;
+    byId('planes-meta').textContent = `${list.length} 个平面 · 占用 ${totalInflight}/${hasUncapped ? `${totalCap}+` : totalCap}`;
   }
 
   function renderAnomalies(anomalies) {
