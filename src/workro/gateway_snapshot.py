@@ -545,19 +545,25 @@ def _snapshot_body(
         "read_at": read_at, "origin": origin, "window": window, "status": status,
         "quota": quota, "models": models, "usage": usage, "sources": sources,
     }
-def _all_unknown_snapshot(read_at: Optional[str], origin: str, window: str, error: str) -> Dict[str, Any]:
+def _all_unknown_snapshot(
+    read_at: Optional[str], origin: str, window: str, error: str, *, quota_only: bool = False,
+) -> Dict[str, Any]:
     clean = _redact(error)
+    source_names = ("quota",) if quota_only else _SOURCE_NAMES
     return _snapshot_body(
         read_at, origin, window, "unknown",
         [unknown_row(origin, "*", clean, read_at=read_at)], None, None,
-        {name: _status("unknown", clean) for name in _SOURCE_NAMES},
+        {name: _status("unknown", clean) for name in source_names},
     )
-def _reject_snapshot(read_at: Optional[str], origin: Any, window: Any, error: str) -> Dict[str, Any]:
+def _reject_snapshot(
+    read_at: Optional[str], origin: Any, window: Any, error: str, *, quota_only: bool = False,
+) -> Dict[str, Any]:
     return _all_unknown_snapshot(
         read_at,
         origin if _is_valid_label(origin) else DEFAULT_ORIGIN,
         window if _is_valid_window(window) else DEFAULT_USAGE_WINDOW,
         error,
+        quota_only=quota_only,
     )
 def _fail_section(reason: str, fail: Optional[Callable[[str], Any]]) -> Tuple[Any, Dict[str, Any]]:
     clean = _redact(reason)
@@ -619,20 +625,26 @@ def fetch_snapshot(
     not_providers: Optional[Iterable[str]] = None, timeout_s: Optional[float] = None,
     max_output_bytes: Optional[int] = None, config_dir: Optional[Union[str, Path]] = None,
     env: Optional[Mapping[str, str]] = None, runner: Optional[RunnerFn] = None,
-    now: Optional[datetime] = None,
+    now: Optional[datetime] = None, quota_only: bool = False,
 ) -> Dict[str, Any]:
     ref_now = now if now is not None else now_utc()
     read_at = iso(ref_now)
+    if type(quota_only) is not bool:
+        return _reject_snapshot(read_at, origin, window, "invalid_quota_only")
     cfg: Dict[str, Any] = {}
     if gateway_cmd is None:
         loaded, cfg_err = load_gateway_snapshot_config(config_dir=config_dir, env=env)
         if cfg_err or loaded is None:
-            return _reject_snapshot(read_at, origin, window, cfg_err or "invalid_gateway_config")
+            return _reject_snapshot(
+                read_at, origin, window, cfg_err or "invalid_gateway_config", quota_only=quota_only,
+            )
         cfg, argv = loaded, loaded["gateway_argv"]
     else:
         argv, argv_err = validate_gateway_argv(gateway_cmd)
         if argv_err or argv is None:
-            return _reject_snapshot(read_at, origin, window, argv_err or "invalid_gateway_cmd")
+            return _reject_snapshot(
+                read_at, origin, window, argv_err or "invalid_gateway_cmd", quota_only=quota_only,
+            )
     eff_window = _override(window, cfg, "window", DEFAULT_USAGE_WINDOW)
     eff_origin = _override(origin, cfg, "origin", DEFAULT_ORIGIN)
     eff_timeout = _override(timeout_s, cfg, "timeout_s", DEFAULT_TIMEOUT_S)
@@ -645,7 +657,7 @@ def fetch_snapshot(
     )
     for ok, bad_origin, bad_window, err in checks:
         if not ok:
-            return _reject_snapshot(read_at, bad_origin, bad_window, err)
+            return _reject_snapshot(read_at, bad_origin, bad_window, err, quota_only=quota_only)
     eff_channel_of = channel_of if channel_of is not None else cfg.get("channel_of", {})
     eff_gateways = tuple(gateways) if gateways is not None else tuple(cfg.get("gateways", ()))
     eff_not_providers = (
@@ -658,17 +670,20 @@ def fetch_snapshot(
     def quota_fail(clean: str) -> List[Dict[str, Any]]:
         return [unknown_row(eff_origin, "*", clean, read_at=read_at)]
 
-    jobs = (
-        ("quota", [*argv, "quota", "--json"],
-         lambda text: norm_quota(load_json(text), eff_origin, channel_of=eff_channel_of, now=ref_now),
-         "quota_fetch_failed", "quota_parse_error", quota_fail),
+    quota_job = (
+        "quota", [*argv, "quota", "--json"],
+        lambda text: norm_quota(load_json(text), eff_origin, channel_of=eff_channel_of, now=ref_now),
+        "quota_fetch_failed", "quota_parse_error", quota_fail,
+    )
+    jobs: Tuple[Any, ...] = (quota_job,) if quota_only else (
+        quota_job,
         ("models", [*argv, "models"],
          lambda text: parse_models(text, gateways=eff_gateways, not_providers=eff_not_providers),
          "models_fetch_failed", "models_parse_error", None),
         ("usage", [*argv, "usage", "--csv", "--last", eff_window],
          parse_usage, "usage_fetch_failed", "usage_parse_error", None),
     )
-    loaded_parts: Dict[str, Any] = {}
+    loaded_parts: Dict[str, Any] = {"models": None, "usage": None}
     for name, cmd, parse, fetch_err, parse_err, fail in jobs:
         loaded_parts[name], sources[name] = _load_section(
             exec_fn, cmd, eff_timeout, eff_max_bytes, env, parse, fetch_err, parse_err, fail,
