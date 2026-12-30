@@ -278,7 +278,7 @@ a:hover { text-decoration: underline; }
 .section-title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: 0.01em; }
 .section-meta { font-size: 12px; color: var(--text-muted); }
 
-.planes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
+.planes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--space-3); }
 .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: var(--space-3); }
 .needs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
 .groups-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: var(--space-3); }
@@ -297,6 +297,8 @@ a:hover { text-decoration: underline; }
   gap: var(--space-2);
   min-width: 0;
 }
+
+.plane-card.is-disabled { opacity: 0.62; border-style: dashed; }
 
 .plane-name { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plane-meter { height: 7px; border-radius: var(--radius-pill); background: var(--bg-inset); overflow: hidden; border: 1px solid var(--border); }
@@ -347,7 +349,7 @@ a:hover { text-decoration: underline; }
 .kpi-card.is-accent .kpi-value { color: var(--accent); }
 
 .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.input, .select { padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-primary); font-size: 13px; min-width: 0; }
+.input, .select { padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-primary); font-size: 13px; min-width: 0; max-width: 100%; }
 .input-search { flex: 1 1 180px; max-width: 320px; }
 .segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .seg-btn { padding: 5px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -426,7 +428,6 @@ a:hover { text-decoration: underline; }
       </div>
       <span id="host-badge" class="pill pill-host">HOST --</span>
       <span id="demo-badge" class="pill pill-info" hidden>DEMO</span>
-      <span id="readonly-badge" class="pill pill-muted">只读快照</span>
     </div>
     <div class="topbar-meta">
       <span id="live-pill" class="pill pill-ok" role="status" aria-live="polite">
@@ -542,7 +543,7 @@ a:hover { text-decoration: underline; }
         <button id="btn-plug-feedback-reload" type="button" class="btn btn-sm" aria-label="保留草稿并重新加载最新服务端配置" hidden>重新加载配置</button>
       </div>
 
-      <div id="plug-workspace" hidden>
+      <div id="plug-workspace" class="tabpanel" hidden>
         <div class="section-card">
           <div class="plug-toolbar">
             <div class="target-meta-row" id="plug-target-meta"></div>
@@ -618,15 +619,15 @@ a:hover { text-decoration: underline; }
   "host": "host-local",
   "summary": {"needs_you_total": 1, "in_progress_items": 2, "waiting_items": 1, "planned_items": 2, "workro_active_runs": 1, "workro_24h_runs": 3, "anomalies_count": 1},
   "planes": [
-    {"id": "local", "label": "本机", "placements": ["local"], "inflight": 1, "cap": 3, "heavy_inflight": 1, "heavy_cap": 1, "full": false, "heavy_full": true, "status": "busy", "seats": [{"node": "node-smoke-1", "placement": "local", "kind": "heavy", "age_s": 145}]},
-    {"id": "claude_cloud", "label": "Claude 云端", "placements": ["claude_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
-    {"id": "codex_cloud", "label": "GPT 云端", "placements": ["codex_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
-    {"id": "cursor_cloud", "label": "Cursor 云端", "placements": ["cursor_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
-    {"id": "agy_cloud", "label": "AGY 云端", "placements": ["agy_cloud"], "inflight": 1, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "busy", "seats": [{"node": "node-smoke-2", "placement": "agy_cloud", "kind": "light", "age_s": 42}]},
-    {"id": "agy_native_cloud", "label": "AGY 原生云端", "placements": ["agy_native_cloud"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
-    {"id": "remote-a", "label": "远端节点", "placements": ["remote-a"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []},
-    {"id": "vm_free", "label": "免费虚拟机", "placements": ["vm_free"], "inflight": 0, "cap": 1, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "unmapped", "seats": []},
-    {"id": "vm_pro", "label": "专业虚拟机", "placements": ["vm_pro"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": []}
+    {"id": "local", "label": "本机", "placements": ["local"], "inflight": 1, "cap": 3, "heavy_inflight": 1, "heavy_cap": 1, "full": false, "heavy_full": true, "status": "busy", "seats": [{"node": "node-smoke-1", "placement": "local", "kind": "heavy", "age_s": 145}], "mode": "host", "live_lanes": 1, "uncapped": false},
+    {"id": "claude_cloud", "label": "Claude 云端", "placements": ["claude_cloud"], "inflight": 0, "cap": null, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "cloud", "live_lanes": 1, "uncapped": true},
+    {"id": "codex_cloud", "label": "GPT 云端", "placements": ["codex_cloud"], "inflight": 0, "cap": null, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "cloud", "live_lanes": 1, "uncapped": true},
+    {"id": "cursor_cloud", "label": "Cursor 云端", "placements": ["cursor_cloud"], "inflight": 0, "cap": null, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "cloud", "live_lanes": 1, "uncapped": true},
+    {"id": "agy_cloud", "label": "AGY 云端", "placements": ["agy_cloud"], "inflight": 1, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "busy", "seats": [{"node": "node-smoke-2", "placement": "agy_cloud", "kind": "light", "age_s": 42}], "mode": "host", "live_lanes": 1, "uncapped": false},
+    {"id": "agy_native_cloud", "label": "AGY 原生云端", "placements": ["agy_native_cloud"], "inflight": 0, "cap": null, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "cloud", "live_lanes": 1, "uncapped": true},
+    {"id": "remote-a", "label": "远端节点", "placements": ["remote-a"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 1, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "host", "live_lanes": 1, "uncapped": false},
+    {"id": "vm_free", "label": "免费虚拟机", "placements": ["vm_free"], "inflight": 0, "cap": 2, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "idle", "seats": [], "mode": "cloud", "live_lanes": 1, "uncapped": false},
+    {"id": "vm_pro", "label": "专业虚拟机", "placements": ["vm_pro"], "inflight": 0, "cap": 0, "heavy_inflight": 0, "heavy_cap": 0, "full": false, "heavy_full": false, "status": "disabled", "seats": [], "mode": "cloud", "live_lanes": 0, "uncapped": false}
   ],
   "anomalies": [
     {"kind": "needs_you_overdue", "severity": "error", "subject": "102", "detail": "演示样例：事项等待人工确认已超过 4 小时", "age_s": 16200}
@@ -766,9 +767,14 @@ a:hover { text-decoration: underline; }
   }
 
   function fillSelect(selectEl, options, selectedValue) {
-    clearNode(selectEl);
-    for (const [value, text] of options) selectEl.appendChild(el('option', { value, text }));
-    selectEl.value = selectedValue;
+    const cur = selectEl.children || [];
+    const same = cur.length === options.length && options.every(([v, t], i) => cur[i] && cur[i].value === String(v) && cur[i].textContent === String(t));
+    if (!same) {
+      clearNode(selectEl);
+      for (const [value, text] of options) selectEl.appendChild(el('option', { value, text }));
+    }
+    const nextVal = String(selectedValue);
+    if (selectEl.value !== nextVal) selectEl.value = nextVal;
   }
 
   function formatAge(ageSeconds) {
@@ -861,6 +867,7 @@ a:hover { text-decoration: underline; }
     timerId: null,
     snapshot: null,
     lastGoodSnapshot: null,
+    renderedSnap: { mainline: null, routing: null },
     offlineError: null,
     mainlineFilter: { bot: 'all', bucket: 'all', query: '' },
     routingFilter: { plane: 'all', repo: 'all', scope: 'all', query: '' }
@@ -874,8 +881,6 @@ a:hover { text-decoration: underline; }
     targets: { routing: null, lanes: null },
     taskTypes: [],
     efforts: Core.EFFORT_OPTIONS.slice(),
-    workKindsEnum: [],
-    groups: {},
     coreDisabledModels: [],
     agentPlacementBans: [],
     backups: { routing: [], lanes: [] },
@@ -920,6 +925,10 @@ a:hover { text-decoration: underline; }
       }
     }
     if (nextTab === 'plug' && !plugState.initialized) initPlugSubsystem();
+    else if (nextTab === 'mainline' || nextTab === 'routing') {
+      const snap = isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null);
+      renderActiveSnapshotTab(snap);
+    }
   }
 
   function bindTabs() {
@@ -946,7 +955,6 @@ a:hover { text-decoration: underline; }
     const hostName = snap ? Core.sanitizeHostLabel(snap.host) : '';
     byId('host-badge').textContent = hostName ? `HOST ${hostName}` : 'HOST --';
     byId('demo-badge').hidden = !snapState.demo;
-    byId('readonly-badge').textContent = snap && snap.read_only === false ? '可写视图' : '只读快照';
 
     const livePill = byId('live-pill');
     const liveDot = byId('live-dot');
@@ -1024,7 +1032,7 @@ a:hover { text-decoration: underline; }
 
       totalInflight += inflight;
       if (isUncapped) hasUncapped = true;
-      else totalCap += cap;
+      else if (!isDisabled && status !== 'unmapped' && status !== 'unknown') totalCap += cap;
 
       const pct = isUncapped ? (inflight > 0 ? 35 : 0) : (cap > 0 ? Math.min(100, Math.max(0, Math.round((inflight / cap) * 100))) : 0);
       const fillClass = plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill');
@@ -1057,7 +1065,7 @@ a:hover { text-decoration: underline; }
         }
       }
 
-      container.appendChild(el('article', { className: 'plane-card' },
+      container.appendChild(el('article', { className: isDisabled ? 'plane-card is-disabled' : 'plane-card' },
         el('div', { className: 'plane-head' },
           el('span', { className: 'plane-name', text: plane.label || plane.id || '--' }),
           createPill(Core.PLANE_STATUS_LABELS[status] || status, toneMap[status] || 'muted')
@@ -1145,18 +1153,25 @@ a:hover { text-decoration: underline; }
     if (!botOpts.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
     fillSelect(byId('filter-mainline-bot'), botOpts, snapState.mainlineFilter.bot);
 
+    const bucketDefs = [['all', '全部状态'], ['in_progress', '进行中'], ['waiting', '等待中'], ['planned', '计划中']];
     const bucketWrap = byId('filter-mainline-bucket');
-    clearNode(bucketWrap);
-    for (const [id, label] of [['all', '全部状态'], ['in_progress', '进行中'], ['waiting', '等待中'], ['planned', '计划中']]) {
-      const btn = el('button', { type: 'button', className: 'seg-btn', text: label, attrs: { 'aria-pressed': snapState.mainlineFilter.bucket === id ? 'true' : 'false' } });
-      btn.addEventListener('click', () => {
-        snapState.mainlineFilter.bucket = id;
-        if (snapState.snapshot) {
-          renderMainlineFilters(snapState.snapshot.mainline);
-          renderMainlineGroups(snapState.snapshot.mainline);
-        }
-      });
-      bucketWrap.appendChild(btn);
+    if (!bucketWrap.children || bucketWrap.children.length !== bucketDefs.length) {
+      clearNode(bucketWrap);
+      for (const [id, label] of bucketDefs) {
+        const btn = el('button', { type: 'button', className: 'seg-btn', text: label, attrs: { 'aria-pressed': snapState.mainlineFilter.bucket === id ? 'true' : 'false' } });
+        btn.addEventListener('click', () => {
+          snapState.mainlineFilter.bucket = id;
+          if (snapState.snapshot) {
+            renderMainlineFilters(snapState.snapshot.mainline);
+            renderMainlineGroups(snapState.snapshot.mainline);
+          }
+        });
+        bucketWrap.appendChild(btn);
+      }
+    } else {
+      for (let i = 0; i < bucketDefs.length; i += 1) {
+        bucketWrap.children[i].setAttribute('aria-pressed', snapState.mainlineFilter.bucket === bucketDefs[i][0] ? 'true' : 'false');
+      }
     }
   }
 
@@ -1294,6 +1309,23 @@ a:hover { text-decoration: underline; }
     else for (const run of filteredRecent) recentGrid.appendChild(createRunCard(run, true));
   }
 
+  function renderActiveSnapshotTab(snap) {
+    if (!snap) return;
+    if (snapState.activeTab === 'mainline' && snapState.renderedSnap.mainline !== snap) {
+      renderPlanes(snap.planes);
+      renderAnomalies(snap.anomalies);
+      renderKpis(isPlainObj(snap.summary) ? snap.summary : {});
+      renderNeedsYou(snap.mainline);
+      renderMainlineFilters(snap.mainline);
+      renderMainlineGroups(snap.mainline);
+      snapState.renderedSnap.mainline = snap;
+    } else if (snapState.activeTab === 'routing' && snapState.renderedSnap.routing !== snap) {
+      renderRoutingFilters(snap.routing, snap.planes);
+      renderRoutingTab(snap.routing);
+      snapState.renderedSnap.routing = snap;
+    }
+  }
+
   function renderSnapshotViews() {
     const snap = isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null);
     try {
@@ -1303,14 +1335,7 @@ a:hover { text-decoration: underline; }
       const summary = isPlainObj(snap.summary) ? snap.summary : {};
       byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
       byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
-      renderPlanes(snap.planes);
-      renderAnomalies(snap.anomalies);
-      renderKpis(summary);
-      renderNeedsYou(snap.mainline);
-      renderMainlineFilters(snap.mainline);
-      renderMainlineGroups(snap.mainline);
-      renderRoutingFilters(snap.routing, snap.planes);
-      renderRoutingTab(snap.routing);
+      renderActiveSnapshotTab(snap);
     } catch (err) {
       snapState.offlineError = `渲染快照失败：${err && err.message ? err.message : '数据格式异常'}`;
       try {
@@ -1361,9 +1386,9 @@ a:hover { text-decoration: underline; }
 
   function startPolling() {
     stopPolling();
-    if (snapState.demo || snapState.paused) return;
+    if (snapState.demo || snapState.paused || document.hidden) return;
     snapState.timerId = window.setInterval(() => {
-      if (!snapState.paused) Promise.resolve().then(() => fetchSnapshot(false)).catch(() => {});
+      if (!snapState.paused && !document.hidden) Promise.resolve().then(() => fetchSnapshot(false)).catch(() => {});
     }, Core.POLL_INTERVAL_MS);
   }
 
@@ -1435,6 +1460,7 @@ a:hover { text-decoration: underline; }
   }
 
   async function loadPlugConfig(opts = {}) {
+    if (plugState.loading) return;
     plugState.loading = true;
     try {
       const res = await fetch('/api/routing-config', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
@@ -1479,8 +1505,6 @@ a:hover { text-decoration: underline; }
       }
       plugState.taskTypes = Array.isArray(view.task_types) ? view.task_types.slice() : ['implement', 'review', 'diagnose'];
       plugState.efforts = Array.isArray(view.efforts) && view.efforts.length > 0 ? view.efforts.slice() : Core.EFFORT_OPTIONS.slice();
-      plugState.workKindsEnum = Array.isArray(view.work_kinds_enum) ? view.work_kinds_enum.slice() : [];
-      plugState.groups = view.groups && typeof view.groups === 'object' ? Core.deepClone(view.groups) : {};
       plugState.coreDisabledModels = freshCoreDisabled;
       plugState.agentPlacementBans = Array.isArray(view.agent_placement_bans) ? Core.deepClone(view.agent_placement_bans) : [];
       plugState.backups = {
@@ -1991,7 +2015,9 @@ a:hover { text-decoration: underline; }
 
   async function handleWriteResult(target, actionLabel, status, doc) {
     if (status === 200 && doc && doc.ok) {
-      setPlugFeedback('ok', `${actionLabel} ${target} 成功（revision ${doc.revision}）`, `新版本已生效，备份文件：${doc.backup || '--'}`, false);
+      const warns = Array.isArray(doc.warnings) ? doc.warnings.map((w) => (w && typeof w.check === 'string' ? w.check : (typeof w === 'string' ? w : ''))).filter(Boolean) : [];
+      const detail = `新版本已生效，备份文件：${doc.backup || '--'}${warns.length > 0 ? ` · doctor 告警：${warns.join(', ')}` : ''}`;
+      setPlugFeedback(warns.length > 0 ? 'warn' : 'ok', `${actionLabel} ${target} 成功（revision ${doc.revision}）`, detail, false);
       await loadPlugConfig({ resetRouting: target === 'routing', resetLanes: target === 'lanes' });
       fetchSnapshot(true);
       return;
@@ -2145,6 +2171,12 @@ a:hover { text-decoration: underline; }
     byId('select-backup-lanes').addEventListener('change', (ev) => { plugState.selectedBackup.lanes = ev.target.value; });
     byId('btn-rollback-routing').addEventListener('click', () => submitRollback('routing'));
     byId('btn-rollback-lanes').addEventListener('click', () => submitRollback('lanes'));
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopPolling();
+        else if (!snapState.demo && !snapState.paused) { fetchSnapshot(false); startPolling(); }
+      });
+    }
   }
 
   function bootstrap() {
