@@ -1,5 +1,6 @@
 import base64
 from contextlib import contextmanager, nullcontext
+import errno
 import fcntl
 import json
 import math
@@ -2259,6 +2260,172 @@ class VMWriterPatchB64Tests(unittest.TestCase):
             for bad in ("AP9=", "AP8", " AP8=", "AP8=\n", b"AP8=", None, 1):
                 with self.subTest(bad=bad):
                     self.assertIsNone(vm_adapter.decode_patch_b64(bad))
+
+
+class VMPlaneBreakerLockTimeoutTests(unittest.TestCase):
+    def test_check_and_record_provider_rc_timeout_and_fail_closed_when_lock_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_base = os.path.realpath(tmp)
+            breaker = vm_adapter.VMPlaneBreaker(state_base=state_base, timeout=0.1)
+            # Seed a state file so record_provider_rc(0) also takes the locked path.
+            breaker.state_file.write_text("0\n\n", encoding="utf-8")
+            breaker._lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            holder_fd = os.open(str(breaker._lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                t0 = time.monotonic()
+                st_check = breaker.check(vm_adapter.VM_PLANE, now=1000)
+                dt_check = time.monotonic() - t0
+                self.assertTrue(st_check.open)
+                self.assertFalse(st_check.allow_routing)
+                self.assertFalse(st_check.global_abort)
+                self.assertEqual(st_check.reason, "vm_plane_breaker_error")
+                self.assertGreaterEqual(dt_check, 0.08)
+                self.assertLess(dt_check, 0.5)
+
+                t1 = time.monotonic()
+                st_fail = breaker.record_provider_rc(5, now=1001)
+                dt_fail = time.monotonic() - t1
+                self.assertTrue(st_fail.open)
+                self.assertFalse(st_fail.allow_routing)
+                self.assertFalse(st_fail.global_abort)
+                self.assertEqual(st_fail.reason, "vm_plane_breaker_error")
+                self.assertEqual(st_fail.classification, "env_fail")
+                self.assertEqual(st_fail.tripped_by_rc, 5)
+                self.assertGreaterEqual(dt_fail, 0.08)
+                self.assertLess(dt_fail, 0.5)
+
+                t2 = time.monotonic()
+                st_ok = breaker.record_provider_rc(0, now=1002)
+                dt_ok = time.monotonic() - t2
+                self.assertTrue(st_ok.open)
+                self.assertFalse(st_ok.allow_routing)
+                self.assertFalse(st_ok.global_abort)
+                self.assertEqual(st_ok.reason, "vm_plane_breaker_error")
+                self.assertEqual(st_ok.classification, "ok")
+                self.assertIsNone(st_ok.tripped_by_rc)
+                self.assertGreaterEqual(dt_ok, 0.08)
+                self.assertLess(dt_ok, 0.5)
+            finally:
+                try:
+                    fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(holder_fd)
+
+            # Once the external holder releases the lock, normal breaker operations succeed.
+            recovered = breaker.check(vm_adapter.VM_PLANE, now=1003)
+            self.assertFalse(recovered.open)
+            self.assertTrue(recovered.allow_routing)
+            self.assertEqual(recovered.reason, "ok")
+            tripped = breaker.record_provider_rc(5, now=1004)
+            self.assertTrue(tripped.open)
+            self.assertEqual(tripped.reason, "vm_plane_breaker_open")
+
+    def test_locked_retries_until_lock_released_before_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_base = os.path.realpath(tmp)
+            breaker = vm_adapter.VMPlaneBreaker(state_base=state_base, timeout=0.5)
+            breaker._lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            holder_fd = os.open(str(breaker._lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            released = threading.Event()
+
+            def _release_soon():
+                time.sleep(0.04)
+                try:
+                    fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(holder_fd)
+                    released.set()
+
+            worker = threading.Thread(target=_release_soon)
+            worker.start()
+            try:
+                t0 = time.monotonic()
+                st = breaker.check(vm_adapter.VM_PLANE, now=2000)
+                dt = time.monotonic() - t0
+            finally:
+                worker.join(timeout=2.0)
+                if not released.is_set():
+                    os.close(holder_fd)
+            self.assertFalse(st.open)
+            self.assertTrue(st.allow_routing)
+            self.assertEqual(st.reason, "ok")
+            self.assertLess(dt, 0.5)
+
+    def test_locked_closes_and_unlocks_fd_on_success_timeout_and_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_base = os.path.realpath(tmp)
+            breaker = vm_adapter.VMPlaneBreaker(state_base=state_base, timeout=0.05)
+            opened: list[int] = []
+            closed: list[int] = []
+            flock_ops: list[tuple[int, int]] = []
+            real_open = os.open
+            real_close = os.close
+            real_flock = fcntl.flock
+
+            def spy_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path) == str(breaker._lock_file):
+                    opened.append(fd)
+                return fd
+
+            def spy_close(fd):
+                if fd in opened:
+                    closed.append(fd)
+                return real_close(fd)
+
+            def spy_flock(fd, op):
+                if fd in opened:
+                    flock_ops.append((fd, op))
+                return real_flock(fd, op)
+
+            # 1. Success path: acquires LOCK_EX | LOCK_NB, unlocks LOCK_UN, closes fd.
+            with patch.object(vm_adapter.os, "open", side_effect=spy_open), \
+                    patch.object(vm_adapter.os, "close", side_effect=spy_close), \
+                    patch.object(vm_adapter.fcntl, "flock", side_effect=spy_flock):
+                with breaker._locked():
+                    pass
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(closed, opened)
+            self.assertEqual(flock_ops, [(opened[0], fcntl.LOCK_EX | fcntl.LOCK_NB), (opened[0], fcntl.LOCK_UN)])
+
+            # 2. Exception inside body: still unlocks and closes fd.
+            opened.clear()
+            closed.clear()
+            flock_ops.clear()
+            with patch.object(vm_adapter.os, "open", side_effect=spy_open), \
+                    patch.object(vm_adapter.os, "close", side_effect=spy_close), \
+                    patch.object(vm_adapter.fcntl, "flock", side_effect=spy_flock):
+                with self.assertRaises(RuntimeError):
+                    with breaker._locked():
+                        raise RuntimeError("boom")
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(closed, opened)
+            self.assertEqual(flock_ops, [(opened[0], fcntl.LOCK_EX | fcntl.LOCK_NB), (opened[0], fcntl.LOCK_UN)])
+
+            # 3. Timeout via OSError(EACCES): closes fd cleanly without unlocking an unacquired lock.
+            opened.clear()
+            closed.clear()
+            flock_ops.clear()
+
+            def eacces_flock(fd, op):
+                if fd in opened:
+                    flock_ops.append((fd, op))
+                    raise OSError(errno.EACCES, "busy")
+                return real_flock(fd, op)
+
+            with patch.object(vm_adapter.os, "open", side_effect=spy_open), \
+                    patch.object(vm_adapter.os, "close", side_effect=spy_close), \
+                    patch.object(vm_adapter.fcntl, "flock", side_effect=eacces_flock):
+                st = breaker.check(vm_adapter.VM_PLANE, now=3000)
+            self.assertEqual(st.reason, "vm_plane_breaker_error")
+            self.assertFalse(st.allow_routing)
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(closed, opened)
+            self.assertTrue(flock_ops)
+            self.assertTrue(all(op == (fcntl.LOCK_EX | fcntl.LOCK_NB) for _, op in flock_ops))
 
 
 if __name__ == "__main__":

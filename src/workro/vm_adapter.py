@@ -12,6 +12,7 @@ import binascii
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -1257,6 +1258,8 @@ def check_vm_suitability(
 _BREAKER_NUM_RE = re.compile(r"^[0-9]{1,18}$")
 _BREAKER_TS_RE = re.compile(r"^[0-9]{1,18}(?: [0-9]{1,18})*$")
 _BREAKER_RC_MAP = {0: "ok", 2: "abort", 3: "skip_account", 4: "skip_account"}
+_BREAKER_LOCK_POLL_S = 0.01
+_BREAKER_LOCK_BUSY_ERRNOS = frozenset({errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK})
 
 
 class VMPlaneBreaker:
@@ -1301,6 +1304,7 @@ class VMPlaneBreaker:
     @contextmanager
     def _locked(self):
         fd: Optional[int] = None
+        locked = False
         try:
             if os.path.islink(self._lock_dir):
                 raise OSError("breaker lock dir is symlink")
@@ -1309,15 +1313,36 @@ class VMPlaneBreaker:
             fd = os.open(str(self._lock_file), flags, 0o600)
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise OSError("breaker lock is not a regular file")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except (BlockingIOError, InterruptedError) as exc:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise TimeoutError("breaker lock acquisition timed out") from exc
+                    time.sleep(min(_BREAKER_LOCK_POLL_S, deadline - now))
+                except OSError as exc:
+                    if exc.errno in _BREAKER_LOCK_BUSY_ERRNOS:
+                        now = time.monotonic()
+                        if now >= deadline:
+                            raise TimeoutError("breaker lock acquisition timed out") from exc
+                        time.sleep(min(_BREAKER_LOCK_POLL_S, deadline - now))
+                        continue
+                    raise
             yield
         finally:
             if fd is not None:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(fd)
+                    if locked:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                finally:
+                    os.close(fd)
 
     def _read_state(self) -> Optional[Tuple[int, List[int]]]:
         try:
@@ -1431,7 +1456,10 @@ class VMPlaneBreaker:
                         if parsed is not None and parsed[1]:
                             self._write_state(parsed[0], ())
                 except OSError:
-                    pass
+                    return PlaneBreakerStatus(
+                        plane=VM_PLANE, open=True, allow_routing=False,
+                        global_abort=False, reason="vm_plane_breaker_error", classification="ok", tripped_by_rc=None,
+                    )
             st = self.check(VM_PLANE, now=ts, dry_run=True)
             return PlaneBreakerStatus(
                 plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
