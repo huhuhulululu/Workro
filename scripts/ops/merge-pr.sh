@@ -244,6 +244,11 @@ class _DenylistMatcher:
         return bool(self.patterns)
 
 
+_UNSAFE_ML_PREFILTER_RE = re.compile(
+    r"\(\?(?!:)|\\[sSWDAZz0-9nrvfxuUN]|\[\^|[+*?}]\+"
+)
+
+
 def _compile_denylist_entry(entry: str, *, entry_no: int) -> tuple:
     if entry.startswith("re:"):
         raw = entry[3:]
@@ -252,7 +257,7 @@ def _compile_denylist_entry(entry: str, *, entry_no: int) -> tuple:
         except re.error as exc:
             raise ValueError(f"local denylist entry #{entry_no} has invalid regex") from exc
         ml_pat = None
-        if r"\A" not in raw and r"\Z" not in raw and "(?-" not in raw:
+        if _UNSAFE_ML_PREFILTER_RE.search(raw) is None:
             try:
                 ml_pat = re.compile(raw, re.MULTILINE)
             except re.error:

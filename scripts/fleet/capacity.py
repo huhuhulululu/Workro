@@ -571,8 +571,12 @@ def fetch_route(
 
     lock_fd = _acquire_lock_until(lock_path, deadline)
     if lock_fd is None:
+        now_dt = datetime.now(timezone.utc)
         return fail_result("timeout")
     try:
+        # Refresh clock after acquiring route lock so entries stamped while waiting
+        # on the lock are not treated as negative-age misses.
+        now_dt = datetime.now(timezone.utc)
         # In-lock cache recheck.
         cached = _read_cache_json(cache_path)
         age = _cache_age_seconds(cached, now_dt)
@@ -607,6 +611,7 @@ def fetch_route(
             argv, remaining, int(cfg["max_output_bytes"]), env=env
         )
         done_dt = datetime.now(timezone.utc)
+        now_dt = done_dt
         if run_err is not None:
             clean = scrub_text(str(run_err), _build_cfg_redact_re(cfg))
             _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})

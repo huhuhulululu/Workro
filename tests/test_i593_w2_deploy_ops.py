@@ -375,7 +375,7 @@ if ep == f"repos/{{repo}}/pulls/42":
     print(json.dumps({{
         "number": 42, "state": "closed" if merged else "open", "merged": merged,
         "merge_commit_sha": "c" * 40 if merged else None,
-        "title": "synthetic pr", "body": "synthetic body",
+        "title": "synthetic pr", "body": os.environ.get("FAKE_PR_BODY", "synthetic body"),
         "base": {{"ref": "main", "repo": {{"full_name": repo}}}},
         "head": {{"sha": head}},
     }}))
@@ -587,42 +587,149 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         self.assertEqual(res_hit.returncode, 9, res_hit.stdout + res_hit.stderr)
         self.assertIn("denylist_hit", res_hit.stdout)
 
+    def test_denylist_lookaround_regex_preserves_line_local_semantics_in_both_scanners(self) -> None:
+        calls_log = self.root / "gh-lookaround.jsonl"
+        calls_log.write_text("", encoding="utf-8")
+        self._install_fake_gh(calls_log)
+        (self.cfg / "denylist.txt").write_text(
+            "re:synth_eol_tok(?!\\s)\nre:(?<!\\s)synth_bol_tok\n",
+            encoding="utf-8",
+        )
+
+        # 1. Clean lines where same-line whitespace satisfies the negative lookarounds must NOT trigger.
+        _git(self.seed, "checkout", "-q", "feat", home=self.home)
+        (self.seed / "feat.txt").write_text(
+            "synth_eol_tok trailing\nleading synth_bol_tok\n",
+            encoding="utf-8",
+        )
+        _git(self.seed, "add", "feat.txt", home=self.home)
+        _git(self.seed, "commit", "-q", "-m", "clean lookaround context", home=self.home)
+        clean_head = _git(self.seed, "rev-parse", "HEAD", home=self.home)
+        _git(self.seed, "push", "-q", "origin", "feat", home=self.home)
+        _git(self.engine, "fetch", "-q", "origin", clean_head, home=self.home)
+        clean_tree = _git(
+            self.engine, "merge-tree", "--write-tree", "origin/main", clean_head, home=self.home
+        ).splitlines()[0]
+        clean_gate = self.root / "gate-clean.txt"
+        clean_gate.write_text(self._gate_body(clean_tree), encoding="utf-8")
+
+        res_clean = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", clean_head, "--pre-check-only", self.base_sha],
+            env=self._base_env(
+                calls_log,
+                FAKE_HEAD=clean_head,
+                FAKE_TREE=clean_tree,
+                FAKE_PR_BODY="synth_eol_tok trailing\nleading synth_bol_tok\n",
+            ),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+
+        # 2. _denylist_text_hits (PR body): adjacent \n must NOT hide end-of-line (?!\s) or start-of-line (?<!\s).
+        res_body = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", clean_head, str(clean_gate)],
+            env=self._base_env(
+                calls_log,
+                FAKE_HEAD=clean_head,
+                FAKE_TREE=clean_tree,
+                FAKE_PR_BODY="intro\nsynth_eol_tok\nsynth_bol_tok\noutro\n",
+            ),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_body.returncode, 9, res_body.stdout + res_body.stderr)
+        self.assertIn(
+            "merge-pr: denylist refused: pr_title=0 pr_body=2 commits=0 tree_files=0",
+            res_body.stdout,
+        )
+
+        # 3. _denylist_text_any_hit (tree blob): end-of-line (?!\s) followed by \n must still hit.
+        (self.seed / "feat.txt").write_text("header\nsynth_eol_tok\ntrailer\n", encoding="utf-8")
+        _git(self.seed, "add", "feat.txt", home=self.home)
+        _git(self.seed, "commit", "-q", "-m", "eol lookaround hit", home=self.home)
+        eol_head = _git(self.seed, "rev-parse", "HEAD", home=self.home)
+        _git(self.seed, "push", "-q", "origin", "feat", home=self.home)
+        _git(self.engine, "fetch", "-q", "origin", eol_head, home=self.home)
+        eol_tree = _git(
+            self.engine, "merge-tree", "--write-tree", "origin/main", eol_head, home=self.home
+        ).splitlines()[0]
+        eol_gate = self.root / "gate-eol.txt"
+        eol_gate.write_text(self._gate_body(eol_tree), encoding="utf-8")
+
+        res_eol = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", eol_head, str(eol_gate)],
+            env=self._base_env(calls_log, FAKE_HEAD=eol_head, FAKE_TREE=eol_tree),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_eol.returncode, 9, res_eol.stdout + res_eol.stderr)
+        self.assertIn(
+            "merge-pr: denylist refused: pr_title=0 pr_body=0 commits=0 tree_files=1",
+            res_eol.stdout,
+        )
+
+        # 4. _denylist_text_any_hit (tree blob): start-of-line (?<!\s) preceded by \n must still hit.
+        (self.seed / "feat.txt").write_text("header\nsynth_bol_tok\ntrailer\n", encoding="utf-8")
+        _git(self.seed, "add", "feat.txt", home=self.home)
+        _git(self.seed, "commit", "-q", "-m", "bol lookaround hit", home=self.home)
+        bol_head = _git(self.seed, "rev-parse", "HEAD", home=self.home)
+        _git(self.seed, "push", "-q", "origin", "feat", home=self.home)
+        _git(self.engine, "fetch", "-q", "origin", bol_head, home=self.home)
+        bol_tree = _git(
+            self.engine, "merge-tree", "--write-tree", "origin/main", bol_head, home=self.home
+        ).splitlines()[0]
+        bol_gate = self.root / "gate-bol.txt"
+        bol_gate.write_text(self._gate_body(bol_tree), encoding="utf-8")
+
+        res_bol = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", bol_head, str(bol_gate)],
+            env=self._base_env(calls_log, FAKE_HEAD=bol_head, FAKE_TREE=bol_tree),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res_bol.returncode, 9, res_bol.stdout + res_bol.stderr)
+        self.assertIn(
+            "merge-pr: denylist refused: pr_title=0 pr_body=0 commits=0 tree_files=1",
+            res_bol.stdout,
+        )
+
 
 class CapacityErrorCacheDoneDtTests(unittest.TestCase):
-    def test_error_cache_stamps_done_dt_for_15s_backoff(self) -> None:
+    def _load_capacity_fixture(self, td: str):
         spec = importlib.util.spec_from_file_location("w2_capacity_mod", CAPACITY_PY)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         from workro import ops_config
 
+        root = Path(os.path.realpath(td))
+        cache_dir = root / "cache"
+        stub = root / "stub.sh"
+        _write_exec(stub, "#!/bin/sh\nexit 1\n")
+        cfg = ops_config.validate_capacity_config({
+            "version": 1,
+            "remote": {
+                "ssh_bin": str(stub),
+                "host": "synth-gw-host",
+                "runtime": "/usr/bin/docker",
+                "container": "synth-gw-box",
+                "cli": "/opt/workro-example/bin/gateway-cli",
+            },
+            "local_argv": [str(stub)],
+            "agy_argv": [str(stub)],
+            "claude_argv": [str(stub)],
+            "cache_dir": str(cache_dir),
+            "timeout_s": 20,
+            "max_output_bytes": 65536,
+            "gateways": ["gw-primary"],
+            "not_providers": ["group"],
+            "channel_of": {"google": "gemini"},
+            "provider_of": {"gemini": "google"},
+            "subscription_providers": ["codex"],
+            "denied_model_fragments": ["glm"],
+        })
+        cache_root = mod._prepare_cache_root(cfg)
+        return mod, cfg, cache_root
+
+    def test_error_cache_stamps_done_dt_for_15s_backoff(self) -> None:
         with tempfile.TemporaryDirectory(prefix="w2-cap-err-") as td:
-            root = Path(os.path.realpath(td))
-            cache_dir = root / "cache"
-            stub = root / "stub.sh"
-            _write_exec(stub, "#!/bin/sh\nexit 1\n")
-            cfg = ops_config.validate_capacity_config({
-                "version": 1,
-                "remote": {
-                    "ssh_bin": str(stub),
-                    "host": "synth-gw-host",
-                    "runtime": "/usr/bin/docker",
-                    "container": "synth-gw-box",
-                    "cli": "/opt/workro-example/bin/gateway-cli",
-                },
-                "local_argv": [str(stub)],
-                "agy_argv": [str(stub)],
-                "claude_argv": [str(stub)],
-                "cache_dir": str(cache_dir),
-                "timeout_s": 20,
-                "max_output_bytes": 65536,
-                "gateways": ["gw-primary"],
-                "not_providers": ["group"],
-                "channel_of": {"google": "gemini"},
-                "provider_of": {"gemini": "google"},
-                "subscription_providers": ["codex"],
-                "denied_model_fragments": ["glm"],
-            })
-            cache_root = mod._prepare_cache_root(cfg)
+            mod, cfg, cache_root = self._load_capacity_fixture(td)
             start_dt = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
             finish_dt = start_dt + timedelta(seconds=18)
 
@@ -649,6 +756,74 @@ class CapacityErrorCacheDoneDtTests(unittest.TestCase):
                 self.assertFalse(r2["ok"])
                 self.assertEqual(r2["error"], "timeout")
                 self.assertEqual(call_count[0], 1)
+
+    def test_waiting_collector_refreshes_clock_post_lock_for_cache_hit_and_error_backoff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w2-cap-lock-clock-") as td:
+            mod, cfg, cache_root = self._load_capacity_fixture(td)
+            pre_lock_dt = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+            peer_done_dt = pre_lock_dt + timedelta(seconds=5)
+            post_lock_dt = peer_done_dt + timedelta(milliseconds=100)
+
+            # Case 1: peer writes fresh cache stamped at peer_done_dt (> pre_lock_dt) while we wait on lock.
+            expected_rows = [{
+                "route": "remote",
+                "channel": "codex",
+                "account": "acct-a",
+                "window": "5h",
+                "remaining": 0.8,
+                "source": "measured",
+                "read_at": mod.gateway_snapshot.iso(peer_done_dt),
+            }]
+            call_count = [0]
+
+            def fake_run_bounded(*_args, **_kwargs):
+                call_count[0] += 1
+                return 0, "{}", None
+
+            real_acquire = mod._acquire_lock_until
+
+            with patch.object(mod.gateway_snapshot, "_run_bounded", side_effect=fake_run_bounded), \
+                    patch.object(mod, "datetime", wraps=datetime) as mock_dt:
+                mock_dt.now.return_value = pre_lock_dt
+
+                def acquire_after_peer_caches(lock_path: Path, dl: float):
+                    mod._atomic_write_json(
+                        cache_root / "remote.json",
+                        {"fetched_at": mod.gateway_snapshot.iso(peer_done_dt), "rows": expected_rows},
+                    )
+                    mock_dt.now.return_value = post_lock_dt
+                    return real_acquire(lock_path, dl)
+
+                with patch.object(mod, "_acquire_lock_until", side_effect=acquire_after_peer_caches):
+                    r_hit = mod.fetch_route(
+                        "remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=pre_lock_dt
+                    )
+                self.assertTrue(r_hit["ok"], r_hit)
+                self.assertEqual(r_hit["rows"], expected_rows)
+                self.assertEqual(call_count[0], 0)
+
+            # Case 2: peer writes error backoff stamped at peer_done_dt (> pre_lock_dt) while we wait on lock.
+            (cache_root / "remote.json").unlink()
+            with patch.object(mod.gateway_snapshot, "_run_bounded", side_effect=fake_run_bounded), \
+                    patch.object(mod, "datetime", wraps=datetime) as mock_dt:
+                mock_dt.now.return_value = pre_lock_dt
+
+                def acquire_after_peer_errors(lock_path: Path, dl: float):
+                    mod._atomic_write_json(
+                        cache_root / "remote.err.json",
+                        {"fetched_at": mod.gateway_snapshot.iso(peer_done_dt), "error": "timeout"},
+                    )
+                    mock_dt.now.return_value = post_lock_dt
+                    return real_acquire(lock_path, dl)
+
+                with patch.object(mod, "_acquire_lock_until", side_effect=acquire_after_peer_errors):
+                    r_err = mod.fetch_route(
+                        "remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=pre_lock_dt
+                    )
+                self.assertFalse(r_err["ok"])
+                self.assertEqual(r_err["error"], "timeout")
+                self.assertEqual(call_count[0], 0)
+                self.assertEqual(r_err["rows"][0]["read_at"], mod.gateway_snapshot.iso(post_lock_dt))
 
 
 class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
