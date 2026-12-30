@@ -22,7 +22,7 @@ from workro import dispatch
 _FROZEN_NOW = 1_700_000_000.0
 
 
-def _m424_lanes() -> dict:
+def _workstation_lanes() -> dict:
     return {
         "stages": [
             {"name": "build", "placement_constraint": "any"},
@@ -43,7 +43,7 @@ def _m424_lanes() -> dict:
     }
 
 
-def _m424_limits() -> dict:
+def _workstation_limits() -> dict:
     return {
         "hosts": {
             "host-local": {"placements": ["local"], "max_total": 3, "max_heavy": 1},
@@ -69,8 +69,8 @@ class CloudVmPlanesCollectorTest(_BoardBase):
 
     def setUp(self) -> None:
         super().setUp()
-        _write_private(self.cfg_dir / "lanes.json", _m424_lanes())
-        _write_private(self.cfg_dir / "limits.json", _m424_limits())
+        _write_private(self.cfg_dir / "lanes.json", _workstation_lanes())
+        _write_private(self.cfg_dir / "limits.json", _workstation_limits())
         self.put(
             "occupancy.json",
             {
@@ -94,7 +94,7 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         snap = self.app(clock=lambda: _FROZEN_NOW).collector.snapshot()
         return {plane["id"]: plane for plane in snap["planes"]}
 
-    def test_m424_fixture_distinguishes_host_live_cloud_capped_and_disabled_planes(self) -> None:
+    def test_workstation_fixture_distinguishes_host_live_cloud_capped_and_disabled_planes(self) -> None:
         by_id = self._planes_by_id()
 
         # Host-backed planes preserve exact host-seat behavior and report mode == "host".
@@ -241,7 +241,7 @@ class CloudVmPlanesCollectorTest(_BoardBase):
         self.assertEqual(by_id["claude_cloud"]["inflight"], 1)
 
     def test_cap_combination_min_of_placement_and_lane_sum_and_partial_lane_caps(self) -> None:
-        lanes = copy.deepcopy(_m424_lanes())
+        lanes = copy.deepcopy(_workstation_lanes())
         lanes["lanes"].append({"id": "agy-native-2", "agent": "agy", "placement": "agy_native_cloud", "status": "live"})
         lanes["lanes"].append({"id": "deepseek-vm-2", "agent": "vm", "placement": "vm_free", "status": "live"})
         _write_private(self.cfg_dir / "lanes.json", lanes)
@@ -283,7 +283,7 @@ class CloudVmPlanesCollectorTest(_BoardBase):
 
         # Symlinked lanes.json -> refused by _read_regular, falls back cleanly to "unmapped"
         real_lanes = self.root / "external-lanes.json"
-        _write_private(real_lanes, _m424_lanes())
+        _write_private(real_lanes, _workstation_lanes())
         (self.cfg_dir / "lanes.json").unlink()
         (self.cfg_dir / "lanes.json").symlink_to(real_lanes)
         by_id = self._planes_by_id()
@@ -442,7 +442,7 @@ class CloudVmPlanesCollectorTest(_BoardBase):
             self.assertEqual((row["cap"], row["uncapped"], row["full"], row["status"]), (None, True, False, "busy"))
 
     def test_timed_paused_until_excludes_future_or_invalid_and_allows_expired_lanes(self) -> None:
-        lanes = copy.deepcopy(_m424_lanes())
+        lanes = copy.deepcopy(_workstation_lanes())
         future_ts = lbs._iso(_FROZEN_NOW + 3600)
         past_ts = lbs._iso(_FROZEN_NOW - 60)
         for row in lanes["lanes"]:
@@ -459,7 +459,7 @@ class CloudVmPlanesCollectorTest(_BoardBase):
             "status": "live", "paused_until": future_ts,
         })
         _write_private(self.cfg_dir / "lanes.json", lanes)
-        limits = copy.deepcopy(_m424_limits())
+        limits = copy.deepcopy(_workstation_limits())
         limits["max_inflight_dispatches_by_lane"]["value"]["agy-native-paused"] = 2
         _write_private(self.cfg_dir / "limits.json", limits)
 
@@ -490,13 +490,13 @@ class CloudVmPlanesCollectorTest(_BoardBase):
 
     def test_lane_saturation_evaluates_live_lanes_separately_from_paused_or_stopped_lanes(self) -> None:
         future_ts = lbs._iso(_FROZEN_NOW + 3600)
-        lanes = copy.deepcopy(_m424_lanes())
+        lanes = copy.deepcopy(_workstation_lanes())
         lanes["lanes"].append({
             "id": "agy-native-paused", "agent": "agy", "placement": "agy_native_cloud",
             "status": "live", "paused_until": future_ts,
         })
         _write_private(self.cfg_dir / "lanes.json", lanes)
-        limits = copy.deepcopy(_m424_limits())
+        limits = copy.deepcopy(_workstation_limits())
         limits["max_inflight_dispatches_by_lane"]["value"] = {"agy-native": 1, "agy-native-paused": 1}
         _write_private(self.cfg_dir / "limits.json", limits)
 
