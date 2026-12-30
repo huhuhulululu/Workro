@@ -1175,48 +1175,6 @@ def _stop_agy_review(host, terminal, timeout, runner):
     return isinstance(close, dict) and close.get("handle") == terminal
 
 
-_AGY_LIVE_WAIT_STATUSES = frozenset({"running", "working", "pending", "starting", "live", "active", "unknown", "in_progress", "queued"})
-_AGY_HEADLESS_EXIT_RE = re.compile(
-    r"^headless status=(ERROR|DENIED|FAILED|EXITED|STOPPED|CANCELLED|CANCELED|WAITING) exit=(-?\d+)(?:\s+denied_actions=\S+)?$"
-)
-
-
-def _agy_cloud_exit_confirmed(stdout: str, stderr: str, *, terminal: str, rc: Optional[int]) -> bool:
-    """Confirm cloud worker exit from agy-dispatch.sh wait output (outside ask frames) without running local orca."""
-    if type(rc) is not int or rc <= 0 or rc in (24, 124) or not terminal:
-        return False
-    outside, _, _, _ = _parse_wait_frames(stdout or "")
-    status_matched = False
-    for raw in outside:
-        line = raw.strip()
-        if not line:
-            continue
-        kv: Dict[str, str] = {}
-        for tok in line.split():
-            k, sep, v = tok.partition("=")
-            if sep and k in ("status", "terminal") and v:
-                kv[k] = v
-        if "terminal" in kv and kv["terminal"] != terminal:
-            return False
-        if kv.get("terminal") == terminal and (st := kv.get("status", "").strip()):
-            if st.lower() not in _AGY_LIVE_WAIT_STATUSES:
-                status_matched = True
-    if status_matched:
-        return True
-    return any(_AGY_HEADLESS_EXIT_RE.fullmatch(ln.strip()) for ln in (stderr or "").splitlines() if ln.strip())
-
-
-def _confirm_agy_stop(host, terminal, timeout, runner, *, eff_placement: str, rc: Optional[int] = None, stdout: str = "", stderr: str = "") -> bool:
-    """Confirm Agy worker stop; for agy_native_cloud with host=None never invoke local orca."""
-    if eff_placement == AGY_NATIVE_CLOUD_PLACEMENT and host is None:
-        if rc is None:
-            return False
-        return rc == 0 or _agy_cloud_exit_confirmed(stdout, stderr, terminal=terminal, rc=rc)
-    if rc == 0:
-        return True
-    return _stop_agy_review(host, terminal, min(30.0, timeout), runner)
-
-
 def _remote_worktree_record_path(state_dir: str, task_id: str, node_id: str, attempt_id: int) -> str:
     leaf = f"{exec_local._safe_segment(task_id)}_{exec_local._safe_segment(node_id)}_a{attempt_id}.json"
     return exec_local._require_under_state(
@@ -5483,7 +5441,7 @@ def _record_remote_stall(execution, ledger, host, term, tid, br, *, eff_placemen
     Caller holds the ledger lock. When the close is confirmed, the worker and attempt are released
     so the slot frees; otherwise the failed receipt keeps the slot until an operator confirms.
     """
-    stopped = _confirm_agy_stop(host, term, timeout, runner, eff_placement=eff_placement)
+    stopped = _stop_agy_review(host, term, min(30.0, timeout), runner)
     reason = REMOTE_STALL_REASON if stopped else f"{REMOTE_STALL_REASON}:stop_unconfirmed"
     receipt = _event(execution, eff_placement, rec_ts, "receipt", state="failed", status="failed", reason=reason,
                      exit_code=1, rules_digest=rules_digest, local_load_delta=load_delta)
@@ -5653,9 +5611,8 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             return refuse(re_err)
         if agy_review and run_err is None and (rc in _AGY_REVIEW_STOP_EXIT_CODES or (rc == 0 and commit_err == "remote_commit_not_found")):
             # The cloud wait success path already confirms termination. Early
-            # exit codes keep the terminal open and need a positive Orca reply
-            # (or cloud exit proof when host is None on agy_native_cloud).
-            stop_confirmed = _confirm_agy_stop(cfg["host"], term, float(eff_t), runner, eff_placement=eff_placement, rc=rc, stdout=stdout, stderr=stderr)
+            # exit codes keep the terminal open and need a positive Orca reply.
+            stop_confirmed = rc == 0 or _stop_agy_review(cfg["host"], term, float(eff_t), runner)
             if not stop_confirmed:
                 if pending_stop is None:
                     ledger.append(_event(execution, eff_placement, rec_ts, "receipt", state="retryable_failed",
@@ -5694,19 +5651,11 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                 if (rc == 20 and not agy_review)
                 else (_scrub_ask_lines(raw_ask) if rc == 20 else None)
             )
-            exit_confirmed = False
-            if not retry_wait and rc != 0:
-                if rc == 20:
-                    exit_confirmed = (
-                        eff_placement == AGY_NATIVE_CLOUD_PLACEMENT
-                        and cfg["host"] is None
-                        and _agy_cloud_exit_confirmed(stdout, stderr, terminal=term, rc=rc)
-                    )
-                else:
-                    exit_confirmed = _confirm_agy_stop(
-                        cfg["host"], term, float(eff_t), runner,
-                        eff_placement=eff_placement, rc=rc, stdout=stdout, stderr=stderr,
-                    )
+            exit_confirmed = (
+                not retry_wait
+                and rc not in (0, 20)
+                and _stop_agy_review(cfg["host"], term, min(30.0, float(eff_t)), runner)
+            )
             receipt_ev = _event(
                 execution, eff_placement, rec_ts, "receipt",
                 state="retryable_failed" if retry_wait else (st if (not rc or exit_confirmed) else "writer_unconfirmed"),
@@ -5715,14 +5664,12 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
                 rules_digest=eff_rules_digest, local_load_delta=load_delta, report_path=report_path,
             )
             if exit_confirmed:
-                rows = [
+                ledger.append_many([
                     receipt_ev,
                     _event(execution, eff_placement, rec_ts, "worker_release", state="released",
                            status="stopped_and_released", reason=reason),
-                ]
-                if rc != 20:
-                    rows.append(_event(execution, eff_placement, rec_ts, "release", status="attempt_failed", reason=reason))
-                ledger.append_many(rows)
+                    _event(execution, eff_placement, rec_ts, "release", status="attempt_failed", reason=reason),
+                ])
             else:
                 ledger.append(receipt_ev)
             result = CollectResult(outcome, term, tid, br, rc, reason, commit_sha)

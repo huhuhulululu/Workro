@@ -160,34 +160,82 @@ class AgyFailedWriterSeatAndHostNoneTests(CliFlowMixin, unittest.TestCase):
                     self.assertEqual(len(unsettled), 1)
                     self.assertTrue(scheduler.is_unconfirmed_writer_receipt(receipt, submit, following_events=after))
 
-    def test_agy_native_cloud_host_none_never_invokes_local_orca_and_settles_with_cloud_exit_proof(self) -> None:
+    def test_agy_native_cloud_host_none_requires_local_orca_close_and_keeps_exit_20_seat(self) -> None:
+        self.assertFalse(hasattr(remote_dispatch, "_agy_cloud_exit_confirmed"))
         self._write_local_exec(host=None, lane="agy-native", where="cloud")
         cases = (
-            ("status_line_proof", 22, "status=致命报错 terminal=term-nat-status branch=workro/t-nat-status commit=-\n", "", True),
-            ("headless_stderr_proof", 22, "", "headless status=ERROR exit=1\n", True),
-            ("no_proof_rc_1", 1, "", "", False),
-            ("watchdog_timeout_124", 124, "status=timeout terminal=term-nat-124 branch=workro/t-nat-124 commit=-\n", "", False),
-            ("forged_inside_ask_frame", 22, "ask-begin file=CLOUD_ASK.md lines=1 truncated=0\nask| status=failed terminal=term-nat-ask\nask-end\n", "", False),
-            ("wrong_terminal", 22, "status=failed terminal=term-other branch=workro/t-nat-wrong commit=-\n", "", False),
+            (
+                "fatal_22_confirmed_close",
+                22,
+                "status=failed terminal={term} branch={branch} commit=-\n",
+                "",
+                exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"close": {"handle": "{term}", "ptyKilled": True}}}), ""),
+                True,
+                True,
+                "failed",
+            ),
+            (
+                "fatal_21_confirmed_stale_handle",
+                21,
+                "status=leave_for_human terminal={term} branch={branch} commit=-\n",
+                "",
+                exec_local.CommandResult(1, json.dumps({"ok": False, "error": {"code": "terminal_handle_stale"}}), ""),
+                True,
+                True,
+                "failed",
+            ),
+            (
+                "fatal_22_unconfirmed_despite_status_and_headless_stderr",
+                22,
+                "status=failed terminal={term} branch={branch} commit=-\n",
+                "headless status=ERROR exit=1\n",
+                exec_local.CommandResult(1, json.dumps({"ok": False, "error": {"code": "close_failed"}}), ""),
+                True,
+                False,
+                "failed",
+            ),
+            (
+                "fatal_1_unconfirmed_wrong_handle",
+                1,
+                "",
+                "",
+                exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"close": {"handle": "term-other", "ptyKilled": True}}}), ""),
+                True,
+                False,
+                "failed",
+            ),
+            (
+                "exit_20_leave_for_human_never_closes_or_releases",
+                20,
+                "status=leave_for_human terminal={term} branch={branch} commit=-\n",
+                "",
+                None,
+                False,
+                False,
+                "needs_human",
+            ),
+            (
+                "exit_24_retryable_never_closes_or_releases",
+                24,
+                "status=backpressure terminal={term} branch={branch} commit=-\n",
+                "",
+                None,
+                False,
+                False,
+                "failed",
+            ),
         )
-        for label, rc, out, err, expect_settled in cases:
+        for label, rc, out_tpl, err, orca_reply, expect_orca_close, expect_settled, expect_outcome in cases:
             with self.subTest(case=label):
                 ledger = Ledger(str(self.root / f"state-nat-{label}"))
                 log_file = self.root / f"nat-{label}.log"
-                close_log = self.root / f"close-nat-{label}.log"
-                term = f"term-nat-{label.split('_')[0]}" if label != "watchdog_timeout_124" else "term-nat-124"
-                if label == "forged_inside_ask_frame":
-                    term = "term-nat-ask"
-                elif label == "status_line_proof":
-                    term = "term-nat-status"
-                elif label == "wrong_terminal":
-                    term = "term-nat-wrong"
+                term = f"term-nat-{label[:16].replace('_', '-')}"
                 task_id = f"t-nat-{label.replace('_', '-')}"
+                branch = f"workro/{task_id}"
                 env = {
                     "FAKE_LOG": str(log_file),
-                    "FAKE_BRANCH": f"workro/{task_id}",
+                    "FAKE_BRANCH": branch,
                     "FAKE_TERMINAL": term,
-                    "FAKE_ORCA_CLOSE_LOG": str(close_log),
                 }
                 with patch.dict(os.environ, env, clear=False):
                     ex = remote_dispatch.execute_remote(
@@ -200,17 +248,37 @@ class AgyFailedWriterSeatAndHostNoneTests(CliFlowMixin, unittest.TestCase):
                     )
                 self.assertEqual((ex.status, ex.submitted), ("submitted", True), ex)
 
+                seen_argv: list[list[str]] = []
+
                 def wait_runner(argv, **kwargs):
+                    seen_argv.append(list(argv))
                     if argv and argv[0] == "orca":
-                        raise AssertionError(f"host=None agy_native_cloud must never invoke local orca: {argv}")
-                    return exec_local.CommandResult(rc, out, err)
+                        if orca_reply is None:
+                            raise AssertionError(f"orca close must not run for {label}: {argv}")
+                        return exec_local.CommandResult(
+                            orca_reply.returncode,
+                            orca_reply.stdout.replace("{term}", term),
+                            orca_reply.stderr,
+                        )
+                    return exec_local.CommandResult(
+                        rc,
+                        out_tpl.format(term=term, branch=branch),
+                        err,
+                    )
 
                 cres = remote_dispatch.collect_remote(
                     ex, ledger=ledger, placement="agy_native_cloud", config_dir=self.config_dir,
                     runner=wait_runner, timeout_s=5.0, now=1700000030.0,
                 )
-                self.assertEqual((cres.outcome, cres.exit_code), ("failed", rc))
-                self.assertFalse(close_log.exists(), "local orca terminal close must not run for agy_native_cloud host=None")
+                self.assertEqual((cres.outcome, cres.exit_code), (expect_outcome, rc))
+                orca_calls = [cmd for cmd in seen_argv if cmd and cmd[0] == "orca"]
+                if expect_orca_close:
+                    self.assertEqual(
+                        orca_calls,
+                        [["orca", "terminal", "close", "--terminal", term, "--tab", "--json"]],
+                    )
+                else:
+                    self.assertEqual(orca_calls, [])
                 events = ledger.read_events()
                 for ev in events:
                     self.assertEqual(validate_event(ev), ev)
@@ -223,31 +291,71 @@ class AgyFailedWriterSeatAndHostNoneTests(CliFlowMixin, unittest.TestCase):
                     self.assertTrue(any(ev["type"] == "worker_release" and ev["status"] == "stopped_and_released" for ev in after))
                     self.assertTrue(any(ev["type"] == "release" and ev["status"] == "attempt_failed" for ev in after))
                     self.assertEqual(unsettled, [])
-                else:
-                    self.assertEqual((receipt["state"], receipt["status"]), ("writer_unconfirmed", "failed"))
-                    self.assertFalse(any(ev["type"] == "worker_release" for ev in after))
+                    self.assertFalse(scheduler.is_unconfirmed_writer_receipt(receipt, submit, following_events=after))
+                elif rc == 24:
+                    self.assertEqual((receipt["state"], receipt["status"]), ("retryable_failed", "backpressure"))
+                    self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in after))
                     self.assertEqual(len(unsettled), 1)
+                else:
+                    self.assertEqual((receipt["state"], receipt["status"]), ("writer_unconfirmed", expect_outcome))
+                    self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in after))
+                    self.assertEqual(len(unsettled), 1)
+                    self.assertTrue(scheduler.is_unconfirmed_writer_receipt(receipt, submit, following_events=after))
 
-    def test_agy_native_cloud_host_none_stall_never_runs_local_orca(self) -> None:
+    def test_agy_native_cloud_host_none_stall_closes_local_orca_and_releases_only_when_confirmed(self) -> None:
         self._write_local_exec(host=None, lane="agy-native", where="cloud")
-        ledger = Ledger(str(self.root / "state-nat-stall"))
-        ex = exec_local.ExecutionResult(
-            status="submitted", submitted=True, retryable=False, slot_kept=True,
-            dispatch_id="term-nat-stall", lane="agy-native", node_id="n-stall", task_id="t-stall",
-            attempt_id=1, node_type="implement", agent="agy", model="gemini-2.5-pro", effort="high",
-            account_handle="acct-a1", family="google", target_repo_key=self.REPO,
-            base_sha=self.base_sha, branch="workro/t-stall", fence=1,
-        )
-        forbid_runner = Mock(side_effect=AssertionError("local orca close must not run for agy_native_cloud host=None"))
-        with ledger.exclusive_lock():
-            cres = remote_dispatch._record_remote_stall(
-                ex, ledger, None, "term-nat-stall", "t-stall", "workro/t-stall",
-                eff_placement="agy_native_cloud", rec_ts=1700000100.0, timeout=5.0,
-                runner=forbid_runner, rules_digest=None, load_delta=None,
-            )
-        forbid_runner.assert_not_called()
-        self.assertEqual((cres.outcome, cres.reason), ("failed", "remote_stall_no_progress:stop_unconfirmed"))
-        self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in ledger.read_events()))
+        for label, confirmed in (("confirmed", True), ("unconfirmed", False)):
+            with self.subTest(case=label):
+                ledger = Ledger(str(self.root / f"state-nat-stall-{label}"))
+                term = f"term-nat-stall-{label}"
+                branch = f"workro/t-stall-{label}"
+                ex = exec_local.ExecutionResult(
+                    status="submitted", submitted=True, retryable=False, slot_kept=True,
+                    dispatch_id=term, lane="agy-native", node_id=f"n-stall-{label}", task_id=f"t-stall-{label}",
+                    attempt_id=1, node_type="implement", agent="agy", model="gemini-2.5-pro", effort="high",
+                    account_handle="acct-a1", family="google", target_repo_key=self.REPO,
+                    base_sha=self.base_sha, branch=branch, fence=1,
+                )
+                ledger.append(remote_dispatch._event(
+                    ex, "agy_native_cloud", 1700000000.0, "submit",
+                    state="submitted", status="submitted", sample_ref=term, branch=branch,
+                    reason=remote_dispatch.HOST_BINDING_NONE,
+                ))
+                seen_argv: list[list[str]] = []
+
+                def orca_runner(argv, **kwargs):
+                    seen_argv.append(list(argv))
+                    if confirmed:
+                        return exec_local.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"close": {"handle": term, "ptyKilled": True}}}), "",
+                        )
+                    return exec_local.CommandResult(
+                        1, json.dumps({"ok": False, "error": {"code": "close_failed"}}), "",
+                    )
+
+                with ledger.exclusive_lock():
+                    cres = remote_dispatch._record_remote_stall(
+                        ex, ledger, None, term, ex.task_id, branch,
+                        eff_placement="agy_native_cloud", rec_ts=1700000100.0, timeout=5.0,
+                        runner=orca_runner, rules_digest=None, load_delta=None,
+                    )
+                self.assertEqual(
+                    seen_argv,
+                    [["orca", "terminal", "close", "--terminal", term, "--tab", "--json"]],
+                )
+                events = ledger.read_events()
+                for ev in events:
+                    self.assertEqual(validate_event(ev), ev)
+                unsettled = host_reservations._extract_unsettled_ledger_attempts(events)
+                if confirmed:
+                    self.assertEqual((cres.outcome, cres.reason), ("failed", remote_dispatch.REMOTE_STALL_REASON))
+                    self.assertTrue(any(ev["type"] == "worker_release" and ev["status"] == "stopped_and_released" for ev in events))
+                    self.assertTrue(any(ev["type"] == "release" and ev["status"] == "attempt_failed" for ev in events))
+                    self.assertEqual(unsettled, [])
+                else:
+                    self.assertEqual((cres.outcome, cres.reason), ("failed", f"{remote_dispatch.REMOTE_STALL_REASON}:stop_unconfirmed"))
+                    self.assertFalse(any(ev["type"] in ("worker_release", "release") for ev in events))
+                    self.assertEqual(len(unsettled), 1)
 
 
 class RemoteADeadReleasedUnverifiableAndSshHardeningTests(CliFlowMixin, unittest.TestCase):
