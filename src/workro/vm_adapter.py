@@ -811,6 +811,9 @@ _VERIFY_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
 _VERIFY_SINGLE_UNITTEST_RE = re.compile(
     r"^(PYTHONPATH=src )?(?:nice -n (?:[0-9]|1[0-9]) )?python3( -B)? -m unittest tests\.test_[A-Za-z0-9_]+$"
 )
+DEFAULT_VM_VERIFY_PATTERNS: Tuple[re.Pattern, ...] = (_VERIFY_SINGLE_UNITTEST_RE,)
+_VM_VERIFY_REPO_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_MAX_VM_VERIFY_CMD_LEN = 1024
 
 _TASK_TEXT_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("shell_heavy_text", re.compile(
@@ -1062,11 +1065,116 @@ def _extract_task_texts(task: Optional[Mapping[str, Any]], explicit: Any) -> Tup
     return texts, True
 
 
+def _is_valid_vm_verify_cmd(raw: Any) -> bool:
+    if type(raw) is not str or not raw or raw != raw.strip() or len(raw) > _MAX_VM_VERIFY_CMD_LEN:
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+
+
+def _parse_vm_verify_commands_map(raw: Any) -> Optional[Dict[str, Tuple[str, ...]]]:
+    """Strictly validate `local-exec.json` `vm_verify_commands` mapping `{repo: [cmd, ...]}`."""
+    if type(raw) is not dict:
+        return None
+    out: Dict[str, Tuple[str, ...]] = {}
+    for repo_key, cmds in raw.items():
+        if (
+            type(repo_key) is not str
+            or not repo_key
+            or repo_key != repo_key.strip()
+            or ".." in repo_key
+            or _VM_VERIFY_REPO_KEY_RE.fullmatch(repo_key) is None
+        ):
+            return None
+        if type(cmds) is not list or not cmds:
+            return None
+        if not all(_is_valid_vm_verify_cmd(item) for item in cmds):
+            return None
+        out[repo_key] = tuple(cmds)
+    return out
+
+
+def load_repo_vm_verify_commands(
+    repo: str,
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, ...]:
+    """Load operator-configured VM-suitable verify commands for `repo` from `local-exec.json` (fail closed)."""
+    if (
+        type(repo) is not str
+        or not repo
+        or repo != repo.strip()
+        or ".." in repo
+        or _VM_VERIFY_REPO_KEY_RE.fullmatch(repo) is None
+    ):
+        return ()
+    src_env = os.environ if env is None else env
+    if config_dir is None and not (isinstance(src_env.get("WORKRO_CONFIG_DIR"), str) and src_env.get("WORKRO_CONFIG_DIR", "").strip()):
+        return ()
+    cfg_path = resolve_config_dir(config_dir=config_dir, env=env) / "local-exec.json"
+    try:
+        doc = read_config_object(cfg_path)
+    except Exception:
+        return ()
+    if "vm_verify_commands" not in doc:
+        return ()
+    parsed = _parse_vm_verify_commands_map(doc["vm_verify_commands"])
+    if parsed is None:
+        return ()
+    return parsed.get(repo, ())
+
+
+def _resolve_allowed_verify_patterns(allowed_verify_patterns: Any) -> Tuple[Optional[Tuple[re.Pattern, ...]], bool]:
+    if allowed_verify_patterns is None:
+        return DEFAULT_VM_VERIFY_PATTERNS, True
+    if not isinstance(allowed_verify_patterns, (list, tuple)):
+        return None, False
+    compiled: List[re.Pattern] = []
+    for item in allowed_verify_patterns:
+        if isinstance(item, re.Pattern):
+            compiled.append(item)
+        elif _is_valid_vm_verify_cmd(item):
+            try:
+                compiled.append(re.compile(item))
+            except re.error:
+                return None, False
+        else:
+            return None, False
+    return tuple(compiled), True
+
+
+def _resolve_allowed_verify_commands(
+    allowed_verify_commands: Any,
+    task: Optional[Mapping[str, Any]],
+    *,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[Tuple[str, ...]], bool]:
+    if allowed_verify_commands is not None:
+        if not isinstance(allowed_verify_commands, (list, tuple, set, frozenset)):
+            return None, False
+        out: List[str] = []
+        for item in allowed_verify_commands:
+            if not _is_valid_vm_verify_cmd(item):
+                return None, False
+            out.append(item)
+        return tuple(out), True
+    if isinstance(task, Mapping):
+        repo = task.get("repo")
+        if type(repo) is str and repo.strip():
+            return load_repo_vm_verify_commands(repo, config_dir=config_dir, env=env), True
+    return (), True
+
+
 def check_vm_suitability(
     task: Optional[Mapping[str, Any]],
     *,
     verify_commands: Any = None,
     task_text: Any = None,
+    allowed_verify_commands: Optional[Sequence[str]] = None,
+    allowed_verify_patterns: Optional[Sequence[Union[str, re.Pattern]]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> VMSuitabilityResult:
     """Keep shell/test-heavy or restricted tasks off the free-VM writer lane (router falls through)."""
     if task is None:
@@ -1097,13 +1205,23 @@ def check_vm_suitability(
     cmds, cmds_ok = _extract_verify_commands(task, verify_commands)
     if not cmds_ok or cmds is None:
         return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_verify_commands",))
-    relaxed_unittest = [
-        _VERIFY_SINGLE_UNITTEST_RE.fullmatch(cmd) is not None for cmd in cmds
+    patterns, patterns_ok = _resolve_allowed_verify_patterns(allowed_verify_patterns)
+    if not patterns_ok or patterns is None:
+        return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_allowed_verify_patterns",))
+    exact_cmds, exact_ok = _resolve_allowed_verify_commands(
+        allowed_verify_commands, task, config_dir=config_dir, env=env,
+    )
+    if not exact_ok or exact_cmds is None:
+        return VMSuitabilityResult(False, "invalid_task_spec", True, ("invalid_allowed_verify_commands",))
+    exact_cmd_set = frozenset(exact_cmds)
+    relaxed_runner = [
+        (any(pat.fullmatch(cmd) is not None for pat in patterns) or cmd in exact_cmd_set)
+        for cmd in cmds
     ]
-    allow_single_unittest = sum(relaxed_unittest) == 1
+    allow_single_runner = sum(relaxed_runner) == 1
     verify_hits: List[str] = []
-    for cmd, is_single_unittest in zip(cmds, relaxed_unittest):
-        relax_test_runner = allow_single_unittest and is_single_unittest
+    for cmd, is_relaxed_runner in zip(cmds, relaxed_runner):
+        relax_test_runner = allow_single_runner and is_relaxed_runner
         for label, pat in _VERIFY_HEAVY_PATTERNS:
             if label == "test_runner" and relax_test_runner:
                 continue
@@ -2089,7 +2207,7 @@ class VMWriterAdapter:
         if now_start >= attempt.deadline:
             return _make_res("timeout", "deadline_exceeded", fallthrough=True)
 
-        suitability = check_vm_suitability(task)
+        suitability = check_vm_suitability(task, config_dir=getattr(self.lease_adapter, "config_dir", None))
         if not suitability.suitable:
             return _make_res("refused", suitability.reason or "vm_unsuitable", fallthrough=True, suitability=suitability)
 

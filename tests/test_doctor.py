@@ -155,10 +155,16 @@ class DoctorTestBase(unittest.TestCase):
         self._old_path = os.environ.get("PATH")
         self._old_orca = os.environ.pop("ORCA_CLI_COMMAND", None)
         self._cmd_bin = self.cap_dir / "agent-bins"
+        self._default_bin = self.cap_dir / "default-agent-bins"
+        self._default_bin.mkdir(parents=True, exist_ok=True)
+        _write_commands(self._default_bin, "codex", "claude", "grok", "cursor-agent", "agy", "orca")
         self.unused_state_dir = self.cfg_dir / "state-must-not-exist"
         os.environ["WORKRO_CONFIG_DIR"] = str(self.cfg_dir)
         os.environ["WORKRO_STATE_DIR"] = str(self.unused_state_dir)
         os.environ["WORKRO_CAPACITY_SCRIPT"] = str(self.capacity_script)
+        os.environ["PATH"] = os.pathsep.join(
+            [str(self._default_bin)] + ([self._old_path] if self._old_path else [os.defpath])
+        )
 
     def tearDown(self) -> None:
         if self._old_cfg is None:

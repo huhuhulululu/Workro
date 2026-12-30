@@ -8,15 +8,17 @@ import re
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import engine_pin
 from . import exec_local_config
 from . import keyallow
 from . import lane_probe
 from . import orca_remote
+from . import policy
 from . import readings
 from . import route
+from . import schema
 from .policy import (
     ConfigFileError, default_example_dir, load_json_config, load_repo_policy, read_config_object, resolve_config_dir,
 )
@@ -521,9 +523,8 @@ def _check_lane_probes(
         key_paths=probe_key_paths,
     )
     findings: List[Dict[str, str]] = []
-    for row in report.get("results", ()):
-        if row.get("skipped"):
-            continue
+    probed_rows = [row for row in report.get("results", ()) if not row.get("skipped")]
+    for row in probed_rows:
         lane_id = row.get("lane_id", "")
         agent = row.get("agent", "")
         placement = row.get("placement", "")
@@ -549,6 +550,14 @@ def _check_lane_probes(
                     f"from stopped to live (probed_at={probed_at})",
                 )
             )
+    if probed_rows and all(not row.get("ok") for row in probed_rows):
+        findings.append(
+            _finding(
+                "all_lane_probes_failed",
+                "error",
+                f"all {len(probed_rows)} probed lane(s) failed; no healthy lane verified",
+            )
+        )
     return findings, report
 
 
@@ -651,7 +660,9 @@ def _check_agent_commands(
     if not agents:
         return []
 
+    explicit_env = env is not None
     env = os.environ if env is None else env
+    local_exec_present = True
     try:
         doc = read_config_object(config_dir / "local-exec.json")
         config = exec_local_config._parse_local_exec_config_doc(doc)
@@ -661,13 +672,25 @@ def _check_agent_commands(
             orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
         # JSON accepts unpaired surrogates that cannot be written to the CLI report.
         orca_cmd.encode("utf-8")
-    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            return []
+        local_exec_present = False
+        if explicit_env and "PATH" not in env and "ORCA_CLI_COMMAND" not in env:
+            return []
+        orca_cmd = (env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+        try:
+            orca_cmd.encode("utf-8")
+        except UnicodeError:
+            return []
+    except (exec_local_config.ExecLocalError, UnicodeError):
         return []
 
+    severity = "error" if local_exec_present else "warn"
     targets = [(f"agent {agent}", command) for agent, command in _AGENT_SEAT_COMMANDS.items() if agent in agents]
     targets.append(("orca", orca_cmd))
     return [
-        _finding("agent_command_missing", "error", f"{subject} missing {Path(command).name or '(no name)'}")
+        _finding("agent_command_missing", severity, f"{subject} missing {Path(command).name or '(no name)'}")
         for subject, command in targets
         if not _command_is_runnable(command, env)
     ]
@@ -686,8 +709,8 @@ def _check_cloud_table(
     from . import cursor_cloud
 
     try:
-        policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
-        if policy is None:
+        parsed_policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
+        if parsed_policy is None:
             return []
         cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
     except (OverflowError, UnicodeError):
@@ -702,14 +725,14 @@ def _check_cloud_table(
         text = ""  # The gate treats an unreadable table as listing nothing.
     # Same rule as repo_slug_listed in policy.sh: awk lines end at "\n" only.
     listed = {line.split("|")[1].strip(" \t").lower() for line in text.split("\n") if "|" in line}
-    denied = dict(policy.denied_placements)
+    denied = dict(parsed_policy.denied_placements)
     return [
         _finding(
             "cloud_table_repo_missing", "warn",
             f"repo {repo} may run on cursor_cloud but has no row in the table that local-exec.json "
             "cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
         )
-        for repo, local_only in policy.repos
+        for repo, local_only in parsed_policy.repos
         if not local_only and "cursor_cloud" not in denied.get(repo, ()) and repo.lower() not in listed
     ]
 
@@ -730,6 +753,177 @@ def _check_native_cloud_local_ban(routing: Mapping[str, Any]) -> List[Dict[str, 
     if ban_err is None:
         return []
     return [_finding("native_cloud_local_ban_invalid", "error", f"routing.json native_cloud_local_ban is invalid ({ban_err})")]
+
+
+_DOCTOR_ROUTING_SCHEMA = {
+    **route._EXTENDED_ROUTING,
+    "optional": {
+        **route._EXTENDED_ROUTING.get("optional", {}),
+        "agent_placement_bans": {
+            "type": "list",
+            "item": {
+                "type": "dict",
+                "keys": {"agent": schema.TEXT, "placement": schema.TEXT},
+                "optional": {"source": schema.TEXT},
+            },
+            "unique": True,
+        },
+    },
+}
+
+
+def _has_unpaired_surrogate(value: Any) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(value, Mapping):
+        return any(_has_unpaired_surrogate(k) or _has_unpaired_surrogate(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_unpaired_surrogate(item) for item in value)
+    return False
+
+
+def _check_routing_config(routing: Mapping[str, Any]) -> List[Dict[str, str]]:
+    """Validate routing.json against the extended routing schema (deferred fields checked separately)."""
+    if not isinstance(routing, Mapping):
+        return [_finding("routing_config_invalid", "error", "routing.json must be a JSON object")]
+    candidate = {
+        key: value
+        for key, value in routing.items()
+        if key not in ("paid_accounts", "native_cloud_local_ban")
+    }
+    if not schema.validate(candidate, _DOCTOR_ROUTING_SCHEMA):
+        return [_finding("routing_config_invalid", "error", "routing.json failed schema validation")]
+    return []
+
+
+def _check_repo_policy(config_dir: Path) -> List[Dict[str, str]]:
+    """Fail closed when repo-policy.json is present and corrupt, unsealed, or has a broken legacy merge."""
+    path = config_dir / "repo-policy.json"
+    try:
+        doc = read_config_object(path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return []
+        return [_finding("repo_policy_invalid", "error", f"repo-policy.json is unreadable or invalid ({exc.kind})")]
+    if policy.REPO_PROVENANCE_KEY in doc:
+        return [_finding("repo_policy_invalid", "error", "repo-policy.json contains forbidden reserved provenance key")]
+    err_reason, _err_msg = policy._validate_workro_policy_checked(doc)
+    if err_reason == policy.POLICY_DIGEST_INVALID_REASON:
+        return [_finding("repo_policy_digest_invalid", "error", "repo-policy.json is unsealed or has a sha256 digest mismatch")]
+    if err_reason is not None:
+        return [_finding("repo_policy_invalid", "error", "repo-policy.json failed schema validation")]
+
+    has_legacy_ref = "legacy_policy_path" in doc
+    if not has_legacy_ref:
+        try:
+            cfg_doc = read_config_object(config_dir / "config.json")
+        except ConfigFileError:
+            cfg_doc = None
+        has_legacy_ref = isinstance(cfg_doc, Mapping) and "legacy_repo_policy_path" in cfg_doc
+    if has_legacy_ref:
+        merged, merge_reason, _ = policy.load_repo_policy_checked(config_dir=config_dir)
+        if merged is None:
+            return [
+                _finding(
+                    "repo_policy_invalid",
+                    "error",
+                    f"repo-policy.json legacy policy merge failed ({merge_reason or 'invalid'})",
+                )
+            ]
+    return []
+
+
+def _check_config_json(config_dir: Path) -> List[Dict[str, str]]:
+    """Fail closed when config.json is present and unreadable, malformed, or has invalid known fields."""
+    path = config_dir / "config.json"
+    try:
+        doc = read_config_object(path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return []
+        return [_finding("config_json_invalid", "error", f"config.json is unreadable or invalid ({exc.kind})")]
+    if _has_unpaired_surrogate(doc):
+        return [_finding("config_json_invalid", "error", "config.json contains invalid UTF-8 surrogate data")]
+
+    findings: List[Dict[str, str]] = []
+    if "gateway_cmd" in doc and not keyallow._is_strict_command(doc["gateway_cmd"]):
+        findings.append(_finding("config_json_invalid", "error", "config.json gateway_cmd is invalid"))
+    if "gateway_prefix" in doc and not keyallow._is_strict_token(doc["gateway_prefix"]):
+        findings.append(_finding("config_json_invalid", "error", "config.json gateway_prefix is invalid"))
+    if "legacy_repo_policy_path" in doc:
+        raw_lp = doc["legacy_repo_policy_path"]
+        if (
+            type(raw_lp) is not str
+            or not raw_lp.strip()
+            or raw_lp != raw_lp.strip()
+            or raw_lp == "."
+            or any(tok in raw_lp for tok in ("..", "/", "\\", "\x00"))
+        ):
+            findings.append(_finding("config_json_invalid", "error", "config.json legacy_repo_policy_path is invalid"))
+    if "vm_provider_cmd" in doc:
+        raw_vp = doc["vm_provider_cmd"]
+        if type(raw_vp) is not str or not raw_vp.strip():
+            findings.append(_finding("config_json_invalid", "error", "config.json vm_provider_cmd must be a non-empty string"))
+    for map_field in ("key_paths", "lane_key_paths"):
+        if map_field in doc:
+            raw_map = doc[map_field]
+            if (
+                type(raw_map) is not dict
+                or any(
+                    type(k) is not str or not k.strip() or type(v) is not str or not v.strip()
+                    for k, v in raw_map.items()
+                )
+            ):
+                findings.append(_finding("config_json_invalid", "error", f"config.json {map_field} must map non-empty strings"))
+    return findings
+
+
+def _check_local_exec_json(
+    config_dir: Path,
+    *,
+    capacity_findings: Sequence[Mapping[str, str]] = (),
+) -> List[Dict[str, str]]:
+    """Fail closed when local-exec.json is present and corrupt or violates schema."""
+    cap_already_invalid = any(
+        item.get("check") == "capacity_source_invalid" and item.get("severity") == "error"
+        for item in capacity_findings
+    )
+    path = config_dir / "local-exec.json"
+    try:
+        doc = read_config_object(path)
+    except ConfigFileError as exc:
+        if exc.kind == "missing":
+            return []
+        if cap_already_invalid:
+            return []
+        return [_finding("local_exec_invalid", "error", f"local-exec.json is unreadable or invalid ({exc.kind})")]
+
+    try:
+        exec_local_config._parse_local_exec_config_doc(doc)
+    except UnicodeError:
+        return []
+    except exec_local_config.ExecLocalError:
+        if cap_already_invalid:
+            return []
+        return [_finding("local_exec_invalid", "error", "local-exec.json failed schema validation")]
+
+    findings: List[Dict[str, str]] = []
+    if "remote_suite" in doc:
+        from . import remote_suite
+
+        _rs_cfg, rs_err = remote_suite._load_suite_config(config_dir)
+        if rs_err is not None:
+            findings.append(_finding("local_exec_invalid", "error", f"local-exec.json remote_suite is invalid ({rs_err})"))
+    if "vm_verify_commands" in doc:
+        from . import vm_adapter
+
+        if vm_adapter._parse_vm_verify_commands_map(doc["vm_verify_commands"]) is None:
+            findings.append(_finding("local_exec_invalid", "error", "local-exec.json vm_verify_commands is invalid"))
+    return findings
 
 
 def run_doctor(
@@ -753,11 +947,16 @@ def run_doctor(
     orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
+    findings.extend(_check_routing_config(routing))
+    findings.extend(_check_repo_policy(local_dir))
+    findings.extend(_check_config_json(local_dir))
     findings.extend(_check_native_cloud_local_ban(routing))
     findings.extend(_check_placements_without_legal_agent(routing, lanes_cfg, orca_config=orca_config))
     findings.extend(_check_plane_caps(limits))
     findings.extend(_check_live_lanes_banned(routing, lanes_cfg, orca_config=orca_config))
-    findings.extend(_check_capacity_source(env=env, config_dir=local_dir))
+    cap_findings = _check_capacity_source(env=env, config_dir=local_dir)
+    findings.extend(cap_findings)
+    findings.extend(_check_local_exec_json(local_dir, capacity_findings=cap_findings))
     findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
     findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
