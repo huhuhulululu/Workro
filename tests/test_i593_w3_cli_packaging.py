@@ -104,7 +104,7 @@ class PackagingAndVersionTests(unittest.TestCase):
         import shutil
 
         with tempfile.TemporaryDirectory(prefix="workro-w3-wheel-sim-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             site_pkg = root / "site-packages"
             pkg_dir = site_pkg / "workro"
             shutil.copytree(REPO_ROOT / "src" / "workro", pkg_dir)
@@ -206,7 +206,7 @@ class CliHelpAndCleanupTests(unittest.TestCase):
 class DoctorAndProbeConfigDirTests(unittest.TestCase):
     def test_doctor_accepts_config_dir_subcommand_and_top_level(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w3-doc-") as tmp:
-            cfg_dir = Path(tmp) / "cfg"
+            cfg_dir = Path(tmp).resolve() / "cfg"
             code_init, out_init, err_init = _invoke_cli(["init", "--config-dir", str(cfg_dir)])
             self.assertIn(code_init, (0, 1), err_init)
             self.assertTrue(out_init.strip())
@@ -247,7 +247,7 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
 
     def test_doctor_real_run_with_config_dir_does_not_exit_2(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w3-doc-real-") as tmp:
-            cfg_dir = Path(tmp) / "cfg"
+            cfg_dir = Path(tmp).resolve() / "cfg"
             doctor.install_config_templates(cfg_dir)
             code, out, err = _invoke_cli(
                 ["doctor", "--config-dir", str(cfg_dir)],
@@ -299,7 +299,7 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
 
     def test_doctor_e2e_no_gateway_exec_and_secondary_role_skips_gateway_runner(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w3-doc-e2e-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             cfg = root / "cfg"
             bin_dir = root / "bin"
             cfg.mkdir()
@@ -396,6 +396,227 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
                 self.assertEqual(seen["config_dir"], "/tmp/probe-cfg")
 
 
+class TopLevelConfigDirFailClosedTests(unittest.TestCase):
+    def test_top_level_config_dir_fails_closed_for_status_without_touching_default_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-w3-cfg-status-") as tmp:
+            root = Path(tmp).resolve()
+            default_cfg = root / "default-cfg"
+            custom_cfg = root / "custom-cfg"
+            clean_env = {
+                k: v for k, v in os.environ.items() if k not in ("WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")
+            }
+            clean_env["WORKRO_CONFIG_DIR"] = str(default_cfg)
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch.object(cli, "resolve_config_dir", side_effect=AssertionError("must not read default config")),
+            ):
+                code, out, err = _invoke_cli(["--config-dir", str(custom_cfg), "status"])
+            self.assertEqual(code, 2)
+            payload = json.loads(out)
+            self.assertEqual(payload["reason"], "invalid_arguments")
+            self.assertIn("--config-dir", payload["error"])
+            self.assertIn("not supported", payload["error"])
+            self.assertIn("status", payload["error"])
+            self.assertIn("--config-dir", err)
+            self.assertFalse(default_cfg.exists())
+            self.assertFalse(custom_cfg.exists())
+
+    def test_top_level_config_dir_fails_closed_for_go_without_touching_default_config(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-w3-cfg-go-") as tmp:
+            root = Path(tmp).resolve()
+            default_cfg = root / "default-cfg"
+            custom_cfg = root / "custom-cfg"
+            clean_env = {
+                k: v for k, v in os.environ.items() if k not in ("WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")
+            }
+            clean_env["WORKRO_CONFIG_DIR"] = str(default_cfg)
+            for argv in (
+                ["--config-dir", str(custom_cfg), "go", "Add regression test", "--repo", "example/repo"],
+                ["--config-dir", str(custom_cfg), "go", "--resume", "run-123"],
+                ["--config-dir", str(custom_cfg), "go", "--sweep", "--check"],
+            ):
+                with self.subTest(argv=argv):
+                    with (
+                        patch.dict(os.environ, clean_env, clear=True),
+                        patch.object(cli, "_run_go", side_effect=AssertionError("must not enter _run_go")),
+                        patch.object(cli, "resolve_config_dir", side_effect=AssertionError("must not read default config")),
+                    ):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 2)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["reason"], "invalid_arguments")
+                    self.assertIn("--config-dir", payload["error"])
+                    self.assertIn("not supported", payload["error"])
+                    self.assertIn("go", payload["error"])
+                    self.assertIn("--config-dir", err)
+                    self.assertFalse(default_cfg.exists())
+                    self.assertFalse(custom_cfg.exists())
+
+    def test_top_level_config_dir_fails_closed_for_every_unsupported_subcommand(self) -> None:
+        parser = cli._build_parser()
+        subparsers_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        all_commands = set(subparsers_action.choices)
+        self.assertEqual(cli._CONFIG_DIR_COMMANDS, frozenset({"init", "doctor", "probe", "stop", "occupancy"}))
+
+        sample_args: Dict[str, List[str]] = {
+            "intake-handover": ["intake-handover", "/tmp/handover.json"],
+            "split": ["split", "/tmp/goal.md", "--repo", "example/repo", "--base-sha", "a" * 40, "--out", "/tmp/out"],
+            "go": ["go", "Do work", "--repo", "example/repo"],
+            "plan": ["plan", "handover-1"],
+            "next": ["next"],
+            "release": ["release", "node-1", "--reason", "done"],
+            "route": ["route", "node-1"],
+            "dispatch": ["dispatch", "node-1", "--spec-file", "/tmp/spec.json"],
+            "report": ["report", "node-1", "--file", "/tmp/report.json"],
+            "collect": ["collect", "node-1"],
+            "accept": ["accept", "node-1"],
+            "open-pr": ["open-pr", "node-1"],
+            "status": ["status"],
+            "reconcile": ["reconcile"],
+        }
+        self.assertEqual(set(sample_args), all_commands - cli._CONFIG_DIR_COMMANDS)
+
+        with tempfile.TemporaryDirectory(prefix="workro-w3-cfg-all-") as tmp:
+            custom_cfg = str(Path(tmp).resolve() / "custom-cfg")
+            for cmd, cmd_argv in sorted(sample_args.items()):
+                with self.subTest(command=cmd):
+                    with patch.object(cli, "resolve_config_dir", side_effect=AssertionError("must not read default config")):
+                        code, out, err = _invoke_cli(["--config-dir", custom_cfg, *cmd_argv])
+                    self.assertEqual(code, 2, err)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["reason"], "invalid_arguments")
+                    self.assertIn("--config-dir", payload["error"])
+                    self.assertIn(cmd, payload["error"])
+
+    def test_supported_subcommands_honor_config_dir_before_and_after_subcommand(self) -> None:
+        from workro import slots as workro_slots
+
+        with tempfile.TemporaryDirectory(prefix="workro-w3-cfg-supported-") as tmp:
+            root = Path(tmp).resolve()
+            custom_cfg = root / "custom-cfg"
+
+            # 1. init
+            for argv in (
+                ["--config-dir", str(custom_cfg), "init"],
+                ["init", "--config-dir", str(custom_cfg)],
+            ):
+                with self.subTest(argv=argv):
+                    seen_init: Dict[str, Any] = {}
+
+                    def fake_install(config_dir: Optional[str] = None) -> Path:
+                        seen_init["install"] = config_dir
+                        return Path(config_dir or custom_cfg)
+
+                    def fake_doctor(*, config_dir: Any = None, **kwargs: Any) -> Dict[str, Any]:
+                        seen_init["doctor"] = str(config_dir)
+                        return {"ok": True, "findings": []}
+
+                    with (
+                        patch.object(doctor, "install_config_templates", fake_install),
+                        patch.object(doctor, "run_doctor", fake_doctor),
+                    ):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), {"ok": True, "findings": []})
+                    self.assertEqual(seen_init["install"], str(custom_cfg))
+                    self.assertEqual(seen_init["doctor"], str(custom_cfg))
+
+            # 2. doctor
+            for argv in (
+                ["--config-dir", str(custom_cfg), "doctor"],
+                ["doctor", "--config-dir", str(custom_cfg)],
+            ):
+                with self.subTest(argv=argv):
+                    seen_doc: Dict[str, Any] = {}
+
+                    def fake_doc(*, config_dir: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                        seen_doc["config_dir"] = config_dir
+                        return {"ok": True, "findings": []}
+
+                    with patch.object(doctor, "run_doctor", fake_doc):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), {"ok": True, "findings": []})
+                    self.assertEqual(seen_doc["config_dir"], str(custom_cfg))
+
+            # 3. probe
+            for argv in (
+                ["--config-dir", str(custom_cfg), "probe", "--json"],
+                ["probe", "--config-dir", str(custom_cfg), "--json"],
+            ):
+                with self.subTest(argv=argv):
+                    seen_probe: Dict[str, Any] = {}
+
+                    def fake_probe(*, config_dir: Optional[str] = None, apply: bool = False, runner: Any = None) -> Dict[str, Any]:
+                        seen_probe["config_dir"] = config_dir
+                        return {"ok": True, "applied": apply, "lanes": []}
+
+                    with patch.object(lane_probe, "probe_lanes", fake_probe):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), {"ok": True, "applied": False, "lanes": []})
+                    self.assertEqual(seen_probe["config_dir"], str(custom_cfg))
+
+            # 4. stop
+            state_dir = root / "state"
+            for argv in (
+                ["--config-dir", str(custom_cfg), "--state-dir", str(state_dir), "stop", "node-1", "--reason", "operator_check"],
+                ["stop", "node-1", "--reason", "operator_check", "--state-dir", str(state_dir), "--config-dir", str(custom_cfg)],
+            ):
+                with self.subTest(argv=argv):
+                    seen_stop: Dict[str, Any] = {}
+
+                    def fake_stop(ledger: Any, node_id: str, reason: str, *, runner: Any = None, config_dir: Optional[str] = None) -> tuple:
+                        seen_stop.update(node_id=node_id, reason=reason, config_dir=config_dir, state_dir=ledger.state_dir)
+                        return 0, {"stopped": True, "node": node_id}
+
+                    with patch.object(cli, "_stop_node", fake_stop):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), {"stopped": True, "node": "node-1"})
+                    self.assertEqual(seen_stop["config_dir"], str(custom_cfg))
+                    self.assertEqual(seen_stop["state_dir"], str(state_dir))
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}
+            with self.subTest(argv=["--config-dir", str(custom_cfg), "stop", "node-1", "--reason", "operator_check"]):
+                seen_stop_default_state: Dict[str, Any] = {}
+
+                def fake_stop_default_state(
+                    ledger: Any, node_id: str, reason: str, *, runner: Any = None, config_dir: Optional[str] = None
+                ) -> tuple:
+                    seen_stop_default_state.update(config_dir=config_dir, state_dir=ledger.state_dir)
+                    return 0, {"stopped": True, "node": node_id}
+
+                with (
+                    patch.dict(os.environ, clean_env, clear=True),
+                    patch.object(cli, "_stop_node", fake_stop_default_state),
+                ):
+                    code, out, err = _invoke_cli(["--config-dir", str(custom_cfg), "stop", "node-1", "--reason", "operator_check"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out), {"stopped": True, "node": "node-1"})
+                self.assertEqual(seen_stop_default_state["config_dir"], str(custom_cfg))
+                self.assertEqual(seen_stop_default_state["state_dir"], str(custom_cfg / "state"))
+
+            # 5. occupancy (before subcommand, between occupancy and action, and after action)
+            for argv in (
+                ["--config-dir", str(custom_cfg), "occupancy", "show"],
+                ["occupancy", "--config-dir", str(custom_cfg), "show"],
+                ["occupancy", "show", "--config-dir", str(custom_cfg)],
+            ):
+                with self.subTest(argv=argv):
+                    seen_occ: Dict[str, Any] = {}
+
+                    def fake_occ(*, config_dir: Optional[str] = None) -> Dict[str, Any]:
+                        seen_occ["config_dir"] = config_dir
+                        return {"hosts": {}}
+
+                    with patch.object(workro_slots, "occupancy", fake_occ):
+                        code, out, err = _invoke_cli(argv)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(out), {"ok": True, "hosts": {}})
+                    self.assertEqual(seen_occ["config_dir"], str(custom_cfg))
+
+
 class BinWorkroHardeningTests(unittest.TestCase):
     def test_bin_workro_has_cdpath_and_double_dash_guards(self) -> None:
         text = BIN_WORKRO.read_text(encoding="utf-8")
@@ -406,7 +627,7 @@ class BinWorkroHardeningTests(unittest.TestCase):
 
     def test_bin_workro_and_aro_resist_cdpath_and_dash_prefixed_symlink_dir(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w3-bin-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             # Create a decoy directory in CDPATH so an unguarded `cd` would jump there.
             cdpath_root = root / "cdpath-decoy"
             (cdpath_root / "bin").mkdir(parents=True)

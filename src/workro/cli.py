@@ -428,8 +428,8 @@ def _route_excluded(reason, excluded=None):
     return 1
 
 
-def _state_dir():
-    return os.environ.get("WORKRO_STATE_DIR") or str(resolve_config_dir() / "state")
+def _state_dir(config_dir=None):
+    return os.environ.get("WORKRO_STATE_DIR") or str(resolve_config_dir(config_dir) / "state")
 
 
 def _load_json(path):
@@ -1199,6 +1199,9 @@ def _add_args(command, specs=()):
     return command
 
 
+_CONFIG_DIR_COMMANDS = frozenset({"init", "doctor", "probe", "stop", "occupancy"})
+
+
 def _build_parser():
     parser = _JsonArgumentParser(
         prog="workro",
@@ -1211,7 +1214,11 @@ def _build_parser():
         help="Show the Workro version and exit.",
     )
     parser.add_argument("--state-dir", default=None, help="Directory holding the Workro ledger and run state.")
-    parser.add_argument("--config-dir", default=None, help="Directory containing Workro configuration files.")
+    parser.add_argument(
+        "--config-dir",
+        default=None,
+        help="Directory containing Workro configuration files (supported by doctor, init, occupancy, probe, stop).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     node = argparse.ArgumentParser(add_help=False)
     node.add_argument("node_id", help="Task node identifier.")
@@ -1323,7 +1330,7 @@ def _build_parser():
         (("--apply",), {"action": "store_true", "default": False, "help": "Write probe status updates back to lanes.json after backing it up."}),
         (("--json",), {"action": "store_true", "default": False, "help": "Emit the probe report as JSON instead of formatted text."}),
     ))
-    occupancy_cmd = sub.add_parser("occupancy", help="Show per-host occupancy, or hold and release a manual entry.")
+    occupancy_cmd = sub.add_parser("occupancy", parents=[config_dir_again], help="Show per-host occupancy, or hold and release a manual entry.")
     occupancy_sub = occupancy_cmd.add_subparsers(dest="occupancy_action", required=True)
     occupancy_sub.add_parser("show", parents=[config_dir_again], help="Show current per-host slot occupancy and active holds.")
     _add_args(occupancy_sub.add_parser("hold", parents=[config_dir_again], help="Create a temporary manual occupancy hold on a host."), (
@@ -2976,6 +2983,12 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
+        if args.config_dir is not None and args.command not in _CONFIG_DIR_COMMANDS:
+            supported = ", ".join(sorted(_CONFIG_DIR_COMMANDS))
+            parser.error(
+                f"--config-dir is not supported for subcommand '{args.command}' "
+                f"(supported subcommands: {supported})"
+            )
         if args.command == "plan" and args.check_parallel is not None:
             if args.handover_id is not None or len(args.check_parallel) != 1: parser.error("--check-parallel requires one or more PLAN_FILE values and no other arguments")
             paths = args.check_parallel[0]
@@ -3055,7 +3068,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return _run_split(args, split_reply_source, split_route_fn, runner, gateway_runner)
         if args.command == "go":
             return _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner)
-        ledger = Ledger(args.state_dir or _state_dir())
+        ledger = Ledger(args.state_dir or _state_dir(args.config_dir))
         if args.command in ("accept", "open-pr"):
             from .accept_core import _LedgerReadError, _LocalDecisionLedger
             ledger = _LocalDecisionLedger(ledger)
