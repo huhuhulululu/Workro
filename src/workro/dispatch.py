@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -2299,6 +2299,23 @@ def dispatch_node(
             return "workro_inflight_cap"
         return None
 
+    def _recheck_vm_under_lock() -> Optional[str]:
+        if check_err := _recheck_under_lock():
+            return check_err
+        fresh_events = ledger.read_events()
+        if block_reason := plane_status.dispatch_block(
+            fresh_events, route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir,
+        ):
+            return block_reason
+        if exec_lane in failed_lanes(fresh_events, node_id, initial_attempt, fence=initial_fence):
+            return "lane_already_failed"
+        if any(
+            ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("attempt") == initial_attempt
+            for ev in fresh_events
+        ):
+            return "prior_attempt_pending_submit"
+        return None
+
     if target_placement != "local":
         cloud_placement = target_placement in cursor_cloud._CLOUD_ROWS
         cloud_review = cloud_placement and node_type == "review"
@@ -2327,8 +2344,9 @@ def dispatch_node(
     if target_placement != "local":
         if pre_dl_err := _check_dispatch_data_level(ctx):
             return _refuse_dispatch(pre_dl_err)
-    with ExitStack() as locks:
-        locks.enter_context(ledger.exclusive_lock())
+    vm_free_writer = False
+    with ExitStack() as seats, ExitStack() as ledger_lock:
+        ledger_lock.enter_context(ledger.exclusive_lock())
         if check_err := _recheck_under_lock(): return _refuse_dispatch(check_err)
         locked_events = ledger.read_events()
         reason = plane_status.dispatch_block(locked_events, route_ev, datetime.now(timezone.utc).timestamp(), ledger.state_dir)
@@ -2345,7 +2363,7 @@ def dispatch_node(
             return _refuse_dispatch("driver_slot_route_mismatch")
 
         def launch_slot():
-            if _dispatch_seat(locks, ledger, key, placement=target_placement, lane=exec_lane,
+            if _dispatch_seat(seats, ledger, key, placement=target_placement, lane=exec_lane,
                               kind=kind, driver_slot=driver_slot):
                 extra["slot_holder"] = "dispatch"
             if check_err := _recheck_under_lock():
@@ -2399,27 +2417,39 @@ def dispatch_node(
         elif target_placement != "local":
             if is_rework:
                 _drop_unlaunched_files(ledger, validated)
-            result = exec_fn(validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node, runner=cmd_runner, now=now, timeout_s=timeout_s, pre_submit_check=_recheck_under_lock, **({"_cursor_config": cursor_config} if cursor_config is not None else {}))
+            vm_free_writer = (not cloud_placement) and remote_dispatch._uses_vm_free_writer(validated, target_placement)
+            if vm_free_writer:
+                # Release the outer ledger lock before invoking the VM writer so its inner
+                # critical sections release the flock across VM acquire, execution, and release.
+                # The capacity seat stays held in `seats`.
+                ledger_lock.close()
+            result = exec_fn(
+                validated, placement=target_placement, ledger=ledger, handover=handover, node=remote_node,
+                runner=cmd_runner, now=now, timeout_s=timeout_s,
+                pre_submit_check=_recheck_vm_under_lock if vm_free_writer else _recheck_under_lock,
+                **({"_cursor_config": cursor_config} if cursor_config is not None else {}),
+            )
         # A Cursor review that surely did not start leaves the lane, whatever status the refusal has.
         not_started = result.status == "before_submit_point" or (
             cloud_review and target_placement == cursor_cloud.PLACEMENT and result.submitted is False
             and not result.slot_kept and result.reason not in _NOT_LANE_FAILURE_REASONS)
         if not_started or result.status == "unknown_submitted":
-            diagnostic: Dict[str, Any] = {
-                "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,
-                "reason": _safe_optional_ledger_str("reason", result.reason) or result.status,
-            }
-            if result.exit_code is not None: diagnostic["exit_code"] = result.exit_code
-            has_submit = any(ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("attempt") == initial_attempt for ev in ledger.read_events())
-            pre_submit = not_started and result.submitted is False and not result.dispatch_id and not has_submit
-            if pre_submit:
-                ledger.append({**diagnostic, "type": "dispatch_failed", "status": "pre_submit_failure"})
-                extra["failure_class"] = "pre_submit_failure"
-            elif result.status != "rejected":
-                for key, val in (("sample_ref", result.dispatch_id), ("branch", result.branch)):
-                    if safe := _safe_optional_ledger_str(key, val): diagnostic[key] = safe
-                ledger.append({**diagnostic, "type": "dispatch_unknown", "status": "submission_unknown"})
-                extra.update(failure_class="submission_unknown", terminal_reason="submission_unknown")
+            with (ledger.exclusive_lock() if vm_free_writer else nullcontext()):
+                diagnostic: Dict[str, Any] = {
+                    "node": node_id, "lane": exec_lane, "attempt": initial_attempt, "fence": initial_fence,
+                    "reason": _safe_optional_ledger_str("reason", result.reason) or result.status,
+                }
+                if result.exit_code is not None: diagnostic["exit_code"] = result.exit_code
+                has_submit = any(ev.get("type") == "submit" and ev.get("node") == node_id and ev.get("attempt") == initial_attempt for ev in ledger.read_events())
+                pre_submit = not_started and result.submitted is False and not result.dispatch_id and not has_submit
+                if pre_submit:
+                    ledger.append({**diagnostic, "type": "dispatch_failed", "status": "pre_submit_failure"})
+                    extra["failure_class"] = "pre_submit_failure"
+                elif result.status != "rejected":
+                    for key, val in (("sample_ref", result.dispatch_id), ("branch", result.branch)):
+                        if safe := _safe_optional_ledger_str(key, val): diagnostic[key] = safe
+                    ledger.append({**diagnostic, "type": "dispatch_unknown", "status": "submission_unknown"})
+                    extra.update(failure_class="submission_unknown", terminal_reason="submission_unknown")
     accepted = result.submitted is True and result.status in ("submitted", "completed")
     return (0 if accepted else 1), {"dispatched": accepted, "dispatch_outcome": _dispatch_outcome(result), "route": consumed, **asdict(result), **extra}
 
