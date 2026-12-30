@@ -1885,6 +1885,48 @@ class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase)
                     ("print('bad-co2')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
                 ],
             ),
+            (
+                "personal-name-neutral-email-coauthor",
+                [
+                    (
+                        "print('bad-co3')\n",
+                        f"First commit\n\nCo-authored-by: Personal Name <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co4')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "neutral-coauthor",
+                [
+                    (
+                        "print('bad-co5')\n",
+                        f"First commit\n\nCo-authored-by: {neutral_name} <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co6')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
+            (
+                "indented-lowercase-coauthor",
+                [
+                    (
+                        "print('bad-co7')\n",
+                        f"First commit\n\n  co-authored-by : {neutral_name} <{neutral_email}>\n",
+                        neutral_name,
+                        neutral_email,
+                        neutral_name,
+                        neutral_email,
+                    ),
+                    ("print('bad-co8')\n", "Second neutral tip", neutral_name, neutral_email, neutral_name, neutral_email),
+                ],
+            ),
         )
         for idx, (label, commits) in enumerate(bad_cases):
             with self.subTest(case=label):

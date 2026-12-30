@@ -3749,8 +3749,7 @@ def _codex_cloud_review_instructions(
     ))
 
 
-_CO_AUTHORED_BY_LINE_RE = re.compile(r"(?i)^co-authored-by\s*:(.*)$")
-_CO_AUTHORED_BY_EMAIL_RE = re.compile(r"^(?:[^<>]*<([^<>\s]+)>|([^\s<>]+))$")
+_CO_AUTHORED_BY_LINE_RE = re.compile(r"^\s*co-authored-by\s*:", re.IGNORECASE)
 
 
 def _codex_cloud_implement_instructions(
@@ -3976,15 +3975,7 @@ def _verify_codex_cloud_commit_identity(
         ):
             return "codex_cloud_non_neutral_commit_identity"
         for body_line in body.splitlines():
-            m_co = _CO_AUTHORED_BY_LINE_RE.match(body_line.strip())
-            if m_co is None:
-                continue
-            rest = m_co.group(1).strip()
-            m_em = _CO_AUTHORED_BY_EMAIL_RE.fullmatch(rest)
-            if m_em is None:
-                return "codex_cloud_non_neutral_commit_identity"
-            co_email = (m_em.group(1) or m_em.group(2) or "").strip().lower()
-            if co_email != expected_email_lower:
+            if _CO_AUTHORED_BY_LINE_RE.match(body_line):
                 return "codex_cloud_non_neutral_commit_identity"
     if norm_tip not in seen_hashes:
         return "codex_cloud_identity_check_failed"
