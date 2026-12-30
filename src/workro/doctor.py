@@ -405,14 +405,23 @@ def _check_gateway_catalog(
 
     cmd_env = dict(env) if env is not None else None
     try:
-        catalog = keyallow.fetch_gateway_catalog(
+        catalog, fetch_err = keyallow.fetch_gateway_catalog_result(
             gateway_cmd,
             runner=gateway_runner,
             timeout=gateway_timeout,
             env=cmd_env,
         )
     except Exception:
-        catalog = None
+        catalog, fetch_err = None, "command_failed"
+
+    if fetch_err == "parse_failed":
+        return [
+            _finding(
+                "catalog_parse_failed",
+                "error",
+                "gateway catalog parse failed: gateway groups output is empty or unparsable",
+            )
+        ]
 
     if catalog is None:
         return [
@@ -423,28 +432,41 @@ def _check_gateway_catalog(
             )
         ]
 
+    findings: List[Dict[str, str]] = []
+    if catalog.degraded_groups or catalog.degraded_routes or catalog.degraded_member_count:
+        findings.append(
+            _finding(
+                "catalog_parse_failed",
+                "error",
+                f"gateway catalog parse failed: {len(catalog.degraded_groups)} group(s) "
+                f"and {catalog.degraded_member_count} member(s) degraded to unknown",
+            )
+        )
+
     keyallow_map = keyallow.load_keyallow_map(config_dir=config_dir, env=env)
     if keyallow_map is None:
-        return [
+        findings.append(
             _finding(
                 "gateway_catalog_unavailable",
                 "warn",
                 "gateway catalog unavailable: keyallow-map.json unreadable or invalid",
             )
-        ]
+        )
+        return findings
 
     rated_models = keyallow.rated_models_from_config(dict(routing), dict(lanes_cfg))
     if rated_models is None:
-        return [
+        findings.append(
             _finding(
                 "gateway_catalog_unavailable",
                 "warn",
                 "gateway catalog unavailable: rated models could not be parsed from config",
             )
-        ]
+        )
+        return findings
 
     status_map = catalog.status_map()
-    findings: List[Dict[str, str]] = []
+    degraded_routes = frozenset(catalog.degraded_routes)
     for lane in sorted(rated_models):
         provider = keyallow_map.get(lane)
         for model_id in sorted(rated_models[lane]):
@@ -469,6 +491,8 @@ def _check_gateway_catalog(
                 continue
             base_model, req_ctx = parsed
             lookup_key = (gateway_prefix, provider, base_model, req_ctx)
+            if lookup_key in degraded_routes:
+                continue
             if lookup_key not in status_map:
                 findings.append(
                     _finding(

@@ -34,7 +34,9 @@ DEFAULT_GATEWAY_TIMEOUT_S = 60.0
 _VALID_LANE_STATUSES = frozenset({"live", "stopped", "forbidden", "entry_present_unprobed"})
 _STRICT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _STRICT_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:/-]*[A-Za-z0-9])?$")
-_STRICT_MODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*(?:(?: · | )[A-Za-z][A-Za-z0-9_-]*)*$")
+_STRICT_MODE_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_-]*(?:(?: · | )[A-Za-z][A-Za-z0-9_-]*| · [1-9][0-9]* rules?)*$"
+)
 _MODEL_SPEC_RE = re.compile(
     r"^(?P<model>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@(?P<ctx>[A-Za-z0-9][A-Za-z0-9._-]*))?"
     r"(?::(?P<effort>[A-Za-z0-9][A-Za-z0-9._-]*))?$"
@@ -44,7 +46,14 @@ _RATED_MODEL_RE = re.compile(
 )
 _MEMBER_SEP_RE = re.compile(r" (?:→|·) ")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
+_PATTERN_HIT_RE = re.compile(r"^(?P<pat>\S+) \((?:[1-9][0-9]*|matches nothing)\)$")
+_NOTE_SUBLINE_RE = re.compile(r"^  note:\s*\S|^ {3,}note(?::| +\S)", re.IGNORECASE)
+_FOOTER_LINE_RE = re.compile(
+    r"^(?:  )?(?:removed: \S|found groups are (?:on|off)(?:$| · )|magpie group \S|[1-9][0-9]* groups?(?:$| · ))"
+)
 _LINE_INDENT = "  "
+_PICKED_PREFIX = "● "
+_USES_PREFIX = "← "
 _FORBIDDEN_OUTPUT_CHARS_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u3000\ufeff\ufffd]"
 )
@@ -70,7 +79,11 @@ class GatewayGroup:
 
 @dataclass(frozen=True)
 class GatewayCatalog:
-    groups: Tuple[GatewayGroup, ...]; status_by_route: Tuple[Tuple[RouteKey, bool], ...]
+    groups: Tuple[GatewayGroup, ...]
+    status_by_route: Tuple[Tuple[RouteKey, bool], ...]
+    degraded_routes: Tuple[RouteKey, ...] = ()
+    degraded_groups: Tuple[str, ...] = ()
+    degraded_member_count: int = 0
 
     def status_map(self):
         return dict(self.status_by_route)
@@ -302,10 +315,80 @@ def _member_spec(spec_part: str):
         return None, segments[0], segments[1]
     return None
 
+def _is_valid_uses_col(value: Any) -> bool:
+    if not (_plain_str(value) and value.startswith(_USES_PREFIX)
+            and not _has_control_chars(value) and "  " not in value):
+        return False
+    agents_str = value[len(_USES_PREFIX):]
+    if not _plain_str(agents_str): return False
+    return all(_plain_str(part) for part in agents_str.split(", "))
+
+def _is_note_subline(raw_line: str) -> bool:
+    if (not raw_line or raw_line != raw_line.rstrip() or "\t" in raw_line
+            or "\r" in raw_line or _FORBIDDEN_OUTPUT_CHARS_RE.search(raw_line)):
+        return False
+    if not raw_line.strip(): return False
+    return raw_line.startswith("    ") or _NOTE_SUBLINE_RE.match(raw_line) is not None
+
+def _is_footer_line(raw_line: str) -> bool:
+    if (not raw_line or raw_line != raw_line.rstrip() or "\t" in raw_line
+            or "\r" in raw_line or _FORBIDDEN_OUTPUT_CHARS_RE.search(raw_line)):
+        return False
+    return _FOOTER_LINE_RE.match(raw_line) is not None
+
+def _split_members(members_raw: str):
+    """Split members on top-level ' · ' or ' → ' without splitting inside balanced parens."""
+    parts, depth, start, idx, length = [], 0, 0, 0, len(members_raw)
+    while idx < length:
+        ch = members_raw[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0: return None
+        elif depth == 0 and idx + 3 <= length and members_raw[idx:idx + 3] in (" · ", " → "):
+            parts.append(members_raw[start:idx])
+            idx += 3
+            start = idx
+            continue
+        idx += 1
+    if depth != 0: return None
+    parts.append(members_raw[start:])
+    return parts
+
+def _is_pattern_hit(raw_member: str) -> bool:
+    if (not _plain_str(raw_member) or "\t" in raw_member or "  " in raw_member
+            or _has_control_chars(raw_member)):
+        return False
+    match = _PATTERN_HIT_RE.fullmatch(raw_member)
+    return match is not None and _balanced_parens(match.group("pat"))
+
+def _extract_member_route_key_best_effort(raw_member: str) -> Optional[RouteKey]:
+    if type(raw_member) is not str: return None
+    text = raw_member.strip()
+    if text.startswith(_PICKED_PREFIX): text = text[len(_PICKED_PREFIX):].strip()
+    if not text: return None
+    head = text.split(" ", 1)[0].split("(", 1)[0]
+    parsed = _member_spec(head)
+    match = _MODEL_SPEC_RE.fullmatch(parsed[2]) if parsed is not None else None
+    if match is None: return None
+    return parsed[0], parsed[1], match.group("model"), match.group("ctx")
+
+def _extract_route_keys_best_effort(members_raw: str):
+    out = []
+    if type(members_raw) is not str or not members_raw: return out
+    for chunk in _MEMBER_SEP_RE.split(members_raw):
+        rk = _extract_member_route_key_best_effort(chunk)
+        if rk is not None and rk not in out: out.append(rk)
+    return out
+
 def _parse_member(raw_member: str):
     """Parse one member token; None on malformed, padded, or ambiguous syntax."""
     if not _plain_str(raw_member) or "\t" in raw_member or "  " in raw_member or _has_control_chars(raw_member):
         return None
+    if raw_member.startswith(_PICKED_PREFIX):
+        raw_member = raw_member[len(_PICKED_PREFIX):]
+        if not _plain_str(raw_member): return None
     spec_part, reason, served = raw_member, None, True
     if " " in raw_member:
         spec_part, suffix_part = raw_member.split(" ", 1)
@@ -321,50 +404,117 @@ def _parse_member(raw_member: str):
         effort=match.group("effort"), served=served, not_served_reason=reason,
     )
 
-def _parse_group_line(raw_line: str):
-    """Parse one `<gw> groups` line: exactly two spaces of indent and four columns."""
+def _parse_group_line_detailed(raw_line: str):
+    """Parse one `<gw> groups` line.
+
+    Returns None on structural corruption (wrong indent, column count, or bad group_id),
+    or `(group_id, group_or_None, degraded_routes, degraded_member_count, group_degraded)`.
+    """
     if (type(raw_line) is not str or not raw_line or not raw_line.startswith(_LINE_INDENT)
             or raw_line.startswith("   ") or raw_line != raw_line.rstrip() or "\t" in raw_line
             or "\r" in raw_line or _FORBIDDEN_OUTPUT_CHARS_RE.search(raw_line)):
         return None
     cols = _MULTI_SPACE_RE.split(raw_line[len(_LINE_INDENT):])
-    if len(cols) != 4: return None
-    display_name, group_id, mode, members_raw = cols
-    if (not _is_strict_display_name(display_name) or not _is_strict_group_id(group_id)
-            or not _is_strict_mode(mode) or not _plain_str(members_raw)):
+    if len(cols) == 5:
+        if not _is_valid_uses_col(cols[4]): return None
+        display_name, group_id, mode, members_raw = cols[:4]
+    elif len(cols) == 4:
+        display_name, group_id, mode, members_raw = cols
+        if _is_valid_uses_col(members_raw): members_raw = ""
+    else:
         return None
-    members = []
-    for part in _MEMBER_SEP_RE.split(members_raw):
+    if not _is_strict_display_name(display_name) or not _is_strict_group_id(group_id):
+        return None
+    if not _is_strict_mode(mode):
+        return group_id, None, _extract_route_keys_best_effort(members_raw), 0, True
+    if members_raw == "":
+        return group_id, GatewayGroup(display_name, group_id, mode, ()), [], 0, False
+    if not _plain_str(members_raw):
+        return group_id, None, _extract_route_keys_best_effort(members_raw), 0, True
+    parts = _split_members(members_raw)
+    if parts is None:
+        return group_id, None, _extract_route_keys_best_effort(members_raw), 0, True
+    members, degraded_routes, degraded_count, saw_pattern = [], [], 0, False
+    for part in parts:
+        if _is_pattern_hit(part):
+            saw_pattern = True
+            continue
         member = _parse_member(part)
-        if member is None: return None
+        if member is None:
+            degraded_count += 1
+            rk = _extract_member_route_key_best_effort(part)
+            if rk is not None and rk not in degraded_routes: degraded_routes.append(rk)
+            continue
         members.append(member)
-    if not members: return None
-    return GatewayGroup(display_name, group_id, mode, tuple(members))
+    if not members and not saw_pattern:
+        return group_id, None, degraded_routes, degraded_count, True
+    return group_id, GatewayGroup(display_name, group_id, mode, tuple(members)), degraded_routes, degraded_count, False
 
-def _route_sort_key(item):
-    prefix, provider, model, ctx = item[0]
+def _parse_group_line(raw_line: str):
+    """Parse one clean `<gw> groups` line without degradation; None otherwise."""
+    res = _parse_group_line_detailed(raw_line)
+    if res is None: return None
+    _group_id, group, degraded_routes, degraded_count, group_degraded = res
+    if group is None or degraded_routes or degraded_count or group_degraded: return None
+    return group
+
+def _route_key_sort_key(route_key):
+    prefix, provider, model, ctx = route_key
     return (prefix is not None, prefix or "", provider, model, ctx is not None, ctx or "")
 
+def _route_sort_key(item):
+    return _route_key_sort_key(item[0])
+
 def parse_groups_output(stdout: str):
-    """Parse `<gw> groups` stdout. None on empty, malformed, duplicate, or contradictory rows."""
+    """Parse `<gw> groups` stdout. None on empty, structural corruption, duplicate group, or contradiction."""
     if type(stdout) is not str or not stdout or _FORBIDDEN_OUTPUT_CHARS_RE.search(stdout): return None
     normalized = stdout.replace("\r\n", "\n")
     if "\r" in normalized: return None
     if normalized.endswith("\n"): normalized = normalized[:-1]
     if not normalized: return None
     groups, seen_group_ids, route_status = [], set(), {}
+    degraded_routes, degraded_groups, degraded_member_count = set(), [], 0
+    seen_any_group, in_footer = False, False
     for raw_line in normalized.split("\n"):
-        group = _parse_group_line(raw_line)
-        if group is None or group.group_id in seen_group_ids: return None
-        seen_group_ids.add(group.group_id)
-        groups.append(group)
-        for member in group.members:
-            route_key = (member.prefix, member.provider, member.model, member.ctx)
-            prev = route_status.get(route_key)
-            if prev is not None and prev != member.served: return None
-            route_status[route_key] = member.served
+        if raw_line == "":
+            if not seen_any_group: return None
+            in_footer = True
+            continue
+        if in_footer:
+            if _is_footer_line(raw_line) or _is_note_subline(raw_line): continue
+            return None
+        if seen_any_group and _is_note_subline(raw_line): continue
+        if seen_any_group and _is_footer_line(raw_line):
+            in_footer = True
+            continue
+        parsed = _parse_group_line_detailed(raw_line)
+        if parsed is None: return None
+        group_id, group, line_degraded_routes, line_degraded_count, group_degraded = parsed
+        if group_id in seen_group_ids: return None
+        seen_group_ids.add(group_id)
+        seen_any_group = True
+        degraded_routes.update(line_degraded_routes)
+        degraded_member_count += line_degraded_count
+        if group_degraded: degraded_groups.append(group_id)
+        if group is not None:
+            groups.append(group)
+            for member in group.members:
+                route_key = (member.prefix, member.provider, member.model, member.ctx)
+                prev = route_status.get(route_key)
+                if prev is not None and prev != member.served: return None
+                route_status[route_key] = member.served
+    for rk in degraded_routes:
+        route_status.pop(rk, None)
+    if not route_status: return None
     ordered = tuple(sorted(route_status.items(), key=_route_sort_key))
-    return GatewayCatalog(tuple(groups), ordered)
+    ordered_degraded = tuple(sorted(degraded_routes, key=_route_key_sort_key))
+    return GatewayCatalog(
+        tuple(groups),
+        ordered,
+        degraded_routes=ordered_degraded,
+        degraded_groups=tuple(degraded_groups),
+        degraded_member_count=degraded_member_count,
+    )
 
 def _default_run_cmd(argv, timeout=None, env=None):
     proc = subprocess.run(
@@ -373,36 +523,58 @@ def _default_run_cmd(argv, timeout=None, env=None):
     )
     return proc.returncode, proc.stdout.decode("utf-8", errors="strict")
 
-def fetch_gateway_catalog(gateway_cmd, *, runner=None, timeout=DEFAULT_GATEWAY_TIMEOUT_S, env=None):
-    """Invoke `<gateway_cmd> groups` through the injectable runner and parse strictly."""
-    if not _is_strict_command(gateway_cmd) or not _is_valid_timeout(timeout): return None
+def fetch_gateway_catalog_result(gateway_cmd, *, runner=None, timeout=DEFAULT_GATEWAY_TIMEOUT_S, env=None):
+    """Invoke `<gateway_cmd> groups` and return `(catalog, error_kind)`.
+
+    `error_kind` is None on success, `"command_failed"` on runner/config/exit failure,
+    or `"parse_failed"` when the command exited 0 but stdout failed to parse.
+    """
+    if not _is_strict_command(gateway_cmd) or not _is_valid_timeout(timeout):
+        return None, "command_failed"
     try:
         result = (runner if runner is not None else _default_run_cmd)([gateway_cmd, "groups"], timeout, env)
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError, ValueError, TypeError):
-        return None
+        return None, "command_failed"
     if (not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int
             or result[0] != 0 or type(result[1]) is not str):
-        return None
-    return parse_groups_output(result[1])
+        return None, "command_failed"
+    catalog = parse_groups_output(result[1])
+    if catalog is None:
+        return None, "parse_failed"
+    return catalog, None
+
+def fetch_gateway_catalog(gateway_cmd, *, runner=None, timeout=DEFAULT_GATEWAY_TIMEOUT_S, env=None):
+    """Invoke `<gateway_cmd> groups` through the injectable runner and parse strictly."""
+    return fetch_gateway_catalog_result(gateway_cmd, runner=runner, timeout=timeout, env=env)[0]
 
 def _optional_token(value: Any) -> bool:
     return value is None or _is_strict_token(value)
+
+def _is_valid_route_key(route_key: Any) -> bool:
+    if type(route_key) is not tuple or len(route_key) != 4: return False
+    prefix, provider, model, ctx = route_key
+    return (_optional_token(prefix) and _is_strict_token(provider)
+            and _is_strict_token(model) and _optional_token(ctx))
 
 def _validate_catalog(catalog: Any):
     """Reject a hand-built catalog that skips the parser's token checks."""
     routes = catalog.status_by_route if type(catalog) is GatewayCatalog else None
     if type(routes) is not tuple or not routes: return None
+    raw_degraded = catalog.degraded_routes
+    if type(raw_degraded) is not tuple: return None
     out: Dict[RouteKey, bool] = {}
     for entry in routes:
         if type(entry) is not tuple or len(entry) != 2: return None
         route_key, served = entry
-        if type(route_key) is not tuple or len(route_key) != 4 or type(served) is not bool: return None
-        prefix, provider, model, ctx = route_key
-        if (not _optional_token(prefix) or not _is_strict_token(provider) or not _is_strict_token(model)
-                or not _optional_token(ctx) or route_key in out):
+        if not _is_valid_route_key(route_key) or type(served) is not bool or route_key in out:
             return None
         out[route_key] = served
-    return out
+    degraded = set()
+    for route_key in raw_degraded:
+        if not _is_valid_route_key(route_key) or route_key in degraded or route_key in out:
+            return None
+        degraded.add(route_key)
+    return out, frozenset(degraded)
 
 def _models_for_account(acct, raw_lane, lane_valid, lane_rated):
     """Return `(target models, unknown label)`. A label means stamp unknown and skip."""
@@ -415,12 +587,13 @@ def _models_for_account(acct, raw_lane, lane_valid, lane_rated):
     if _RATED_MODEL_RE.fullmatch(raw_model) is None: return None, "*"
     return (raw_model,), None
 
-def _verdict(model_val, *, base_ok, lane_rated, provider, prefix, status_map):
+def _verdict(model_val, *, base_ok, lane_rated, provider, prefix, status_map, degraded_routes=frozenset()):
     if not base_ok: return None, "unknown"
     if model_val not in lane_rated: return False, "unknown"
     parsed = _parse_rated_model_id(model_val)
     if parsed is None: return None, "unknown"
     lookup = (prefix, provider, parsed[0], parsed[1])
+    if lookup in degraded_routes: return None, "unknown"
     if lookup not in status_map: return False, "not_in_catalog"
     return (True, "served") if status_map[lookup] is True else (False, "not_served")
 
@@ -439,7 +612,10 @@ def _stamp(entries, keys, acct_out, models, decide) -> None:
         for model_val in models:
             _remember(entries, key_val, acct_out, model_val, *decide(model_val))
 
-def _fill_account(entries, acct, *, global_ok, valid_map, valid_keys, valid_rated, valid_prefix, status_map) -> None:
+def _fill_account(
+    entries, acct, *, global_ok, valid_map, valid_keys, valid_rated, valid_prefix,
+    status_map, degraded_routes=frozenset(),
+) -> None:
     raw_lane, raw_account = acct.get("lane"), acct.get("account")
     lane_valid, acct_token = _is_strict_token(raw_lane), _is_strict_token(raw_account)
     acct_out = raw_account if acct_token else _safe_invalid_handle(raw_account)
@@ -454,7 +630,7 @@ def _fill_account(entries, acct, *, global_ok, valid_map, valid_keys, valid_rate
     provider = valid_map[raw_lane] if base_ok else None
     _stamp(entries, keys, acct_out, target_models, lambda model_val: _verdict(
         model_val, base_ok=base_ok, lane_rated=lane_rated, provider=provider,
-        prefix=valid_prefix, status_map=status_map,
+        prefix=valid_prefix, status_map=status_map, degraded_routes=degraded_routes,
     ))
 
 def _allow_row(key, account, model, allowed, why):
@@ -468,7 +644,9 @@ def evaluate_key_allow(accounts, catalog, lane_to_provider, lane_keys, rated_mod
         lane_keys, lambda key: _is_strict_token(key) and key != "none", dict_only=True,
     )
     valid_rated, valid_prefix = validate_rated_models(rated_models), _keep(gateway_prefix, _is_strict_token)
-    status_map = _validate_catalog(catalog)
+    validated_catalog = _validate_catalog(catalog)
+    status_map = validated_catalog[0] if validated_catalog is not None else None
+    degraded_routes = validated_catalog[1] if validated_catalog is not None else frozenset()
     global_ok = all(type(item) is dict for item in accounts) and None not in (
         status_map, valid_map, valid_keys, valid_rated, valid_prefix,
     )
@@ -478,6 +656,7 @@ def evaluate_key_allow(accounts, catalog, lane_to_provider, lane_keys, rated_mod
             _fill_account(
                 entries, acct, global_ok=global_ok, valid_map=valid_map, valid_keys=valid_keys,
                 valid_rated=valid_rated, valid_prefix=valid_prefix, status_map=status_map,
+                degraded_routes=degraded_routes,
             )
     return [_allow_row(*triple, *verdict) for triple, verdict in entries.items()]
 
