@@ -619,8 +619,8 @@ class TestLocalImplementLane(unittest.TestCase):
             lanes_doc = {
                 "stages": [{"name": "build", "placement_constraint": "any"}],
                 "lanes": [
-                    orca_lane("synth-agy-local", reject_codes=[17, "REJECTED_PREFLIGHT"], agent="agy", orca_agent="antigravity", timeout_s=240),
-                    orca_lane("synth-agy-unmapped", agent="agy"),
+                    orca_lane("synth-agy-local", reject_codes=[17, "REJECTED_PREFLIGHT"], agent="agy", orca_agent="antigravity", timeout_s=240, probe="fixture probe"),
+                    orca_lane("synth-agy-unmapped", agent="agy", probe="fixture probe"),
                 ],
             }
             # Verify schema.LANES accepts optional timeout_s and orca_agent.
