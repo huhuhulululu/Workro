@@ -9,11 +9,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 from tests.test_live_board_server import _BoardBase, lbs
 from tests.test_live_board_store import _write_private
 from tests.test_live_board_ui import INDEX_HTML, extract_non_json_scripts
+from workro import dispatch
 
 _FROZEN_NOW = 1_700_000_000.0
 
@@ -182,7 +186,8 @@ class CloudVmPlanesCollectorTest(_BoardBase):
             "run-native-2",
             events=[
                 {"type": "submit", "node": f"n-native-{i}", "attempt": 1, "fence": 1, "status": "submitted",
-                 "placement": "agy_native_cloud", "sample_ref": f"ctx-{i}", "timestamp": _FROZEN_NOW - 60}
+                 "placement": "agy_native_cloud", "lane": "agy-native", "sample_ref": f"ctx-{i}",
+                 "timestamp": _FROZEN_NOW - 60}
                 for i in (2, 3, 4)
             ],
         )
@@ -482,6 +487,145 @@ class CloudVmPlanesCollectorTest(_BoardBase):
              by_id["agy_native_cloud"]["status"]),
             (1, 4, "idle"),
         )
+
+    def test_lane_saturation_evaluates_live_lanes_separately_from_paused_or_stopped_lanes(self) -> None:
+        future_ts = lbs._iso(_FROZEN_NOW + 3600)
+        lanes = copy.deepcopy(_m424_lanes())
+        lanes["lanes"].append({
+            "id": "agy-native-paused", "agent": "agy", "placement": "agy_native_cloud",
+            "status": "live", "paused_until": future_ts,
+        })
+        _write_private(self.cfg_dir / "lanes.json", lanes)
+        limits = copy.deepcopy(_m424_limits())
+        limits["max_inflight_dispatches_by_lane"]["value"] = {"agy-native": 1, "agy-native-paused": 1}
+        _write_private(self.cfg_dir / "limits.json", limits)
+
+        paused_events = [
+            {"type": "route", "node": "n-paused-1", "placement": "agy_native_cloud", "lane": "agy-native-paused",
+             "fence": 1, "timestamp": _FROZEN_NOW - 100},
+            {"type": "submit", "node": "n-paused-1", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "agy_native_cloud", "lane": "agy-native-paused", "node_type": "implement",
+             "sample_ref": "ctx-p1", "timestamp": _FROZEN_NOW - 80},
+        ]
+        self.add_run("run-paused-lane", events=paused_events)
+
+        # Matches dispatch._inflight_cap_exceeded: empty live lane agy-native can still accept work.
+        self.assertFalse(
+            dispatch._inflight_cap_exceeded(
+                paused_events, "agy_native_cloud", 99, {}, lane="agy-native",
+                lane_caps={"agy-native": 1, "agy-native-paused": 1}, plane_caps={},
+            )
+        )
+        native = self._planes_by_id()["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["full"], native["status"]), (1, 1, False, "busy"))
+        self.assertEqual(
+            native["seats"],
+            [{"node": "n-paused-1", "placement": "agy_native_cloud", "kind": "heavy", "age_s": 80}],
+        )
+
+        # Same behavior when the non-live lane is stopped instead of timed-paused.
+        lanes_stopped = copy.deepcopy(lanes)
+        for row in lanes_stopped["lanes"]:
+            if row["id"] == "agy-native-paused":
+                row["status"] = "stopped"
+                row.pop("paused_until", None)
+        _write_private(self.cfg_dir / "lanes.json", lanes_stopped)
+        native = self._planes_by_id()["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["full"], native["status"]), (1, 1, False, "busy"))
+
+        # Restore paused lane and verify a placement cap still saturates from total plane occupancy.
+        _write_private(self.cfg_dir / "lanes.json", lanes)
+        limits_with_placement = copy.deepcopy(limits)
+        limits_with_placement["max_inflight_dispatches_by_placement"]["value"]["agy_native_cloud"] = 1
+        _write_private(self.cfg_dir / "limits.json", limits_with_placement)
+        native = self._planes_by_id()["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["full"], native["status"]), (1, 1, True, "full"))
+        _write_private(self.cfg_dir / "limits.json", limits)
+
+        # Submitting on the live lane itself fills its cap (1/1) -> full.
+        live_events = [
+            {"type": "route", "node": "n-live-1", "placement": "agy_native_cloud", "lane": "agy-native",
+             "fence": 1, "timestamp": _FROZEN_NOW - 50},
+            {"type": "submit", "node": "n-live-1", "attempt": 1, "fence": 1, "status": "submitted",
+             "placement": "agy_native_cloud", "lane": "agy-native", "node_type": "implement",
+             "sample_ref": "ctx-l1", "timestamp": _FROZEN_NOW - 40},
+        ]
+        self.add_run("run-live-lane", events=live_events)
+        self.assertTrue(
+            dispatch._inflight_cap_exceeded(
+                paused_events + live_events, "agy_native_cloud", 99, {}, lane="agy-native",
+                lane_caps={"agy-native": 1, "agy-native-paused": 1}, plane_caps={},
+            )
+        )
+        native = self._planes_by_id()["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["full"], native["status"]), (2, 1, True, "full"))
+
+        # Adding a second empty live lane (cap=1) re-opens capacity even though total inflight == cap (2 == 2).
+        lanes_two = copy.deepcopy(lanes)
+        lanes_two["lanes"].append({
+            "id": "agy-native-b", "agent": "agy", "placement": "agy_native_cloud", "status": "live",
+        })
+        _write_private(self.cfg_dir / "lanes.json", lanes_two)
+        limits_two = copy.deepcopy(limits)
+        limits_two["max_inflight_dispatches_by_lane"]["value"]["agy-native-b"] = 1
+        _write_private(self.cfg_dir / "limits.json", limits_two)
+        native = self._planes_by_id()["agy_native_cloud"]
+        self.assertEqual((native["inflight"], native["cap"], native["full"], native["status"]), (2, 2, False, "busy"))
+
+    def test_slow_reservation_ledger_replay_stays_within_collection_budget_and_reports_degradation(self) -> None:
+        standalone = self.root / "standalone-slow"
+        standalone.mkdir()
+        standalone_ledger = standalone / "ledger.jsonl"
+        standalone_ledger.write_text(
+            json.dumps({
+                "type": "submit", "node": "n-vm-slow", "attempt": 1, "fence": 1,
+                "status": "submitted", "placement": "vm_free", "lane": "deepseek-vm",
+                "timestamp": _FROZEN_NOW - 20,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        _write_private(
+            self.cfg_dir / "host-reservations.json",
+            {"state_dirs": [str(standalone)], "entries": {}},
+        )
+        self.add_run(
+            "run-entry-fast",
+            events=[
+                {"type": "submit", "node": "n-entry-native", "attempt": 1, "fence": 1, "status": "submitted",
+                 "placement": "agy_native_cloud", "lane": "agy-native", "timestamp": _FROZEN_NOW - 30},
+            ],
+        )
+
+        orig_read = lbs._read_ledger_inflight_seats
+        target_real = os.path.realpath(str(standalone_ledger))
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def delayed_read(path: Path, *, now=None):
+            if os.path.realpath(str(path)) == target_real:
+                release.wait(1.5)
+            return orig_read(path, now=now)
+
+        cfg = self.load(collection_budget_s=0.5)
+        collector = self.app(cfg=cfg, clock=lambda: _FROZEN_NOW).collector
+        with mock.patch.object(lbs, "_read_ledger_inflight_seats", side_effect=delayed_read):
+            started = time.monotonic()
+            snap = collector.snapshot()
+            elapsed = time.monotonic() - started
+
+        # Snapshot assembly must return promptly at the 0.5s budget, well under the 1.5s ledger read delay.
+        self.assertLess(elapsed, 1.1)
+        self.assertIn({"source": "host_reservations", "reason": "timeout"}, snap["sources"]["errors"])
+        self.assertTrue(snap["sources"]["workro_ok"])
+        self.assertTrue(snap["sources"]["occupancy_ok"])
+        degraded = [
+            row for row in snap["anomalies"]
+            if row["kind"] == "source_degraded" and row["subject"] == "host_reservations"
+        ]
+        self.assertEqual(len(degraded), 1)
+        self.assertEqual((degraded[0]["severity"], degraded[0]["detail"]), ("error", "timeout"))
+        by_id = {plane["id"]: plane for plane in snap["planes"]}
+        self.assertEqual((by_id["agy_native_cloud"]["inflight"], by_id["agy_native_cloud"]["status"]), (1, "busy"))
 
 
 class CloudVmPlanesUiRenderTest(unittest.TestCase):

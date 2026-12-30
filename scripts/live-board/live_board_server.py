@@ -27,7 +27,7 @@ import stat
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -290,7 +290,7 @@ _HOST_RESERVATIONS_FILE = "host-reservations.json"
 _INFLIGHT_EVENT_TYPES = frozenset({"route", "submit", "receipt", "worker_release", "unknown_submitted", "release"})
 _MAX_LEDGER_SEAT_CACHE = 256
 _LEDGER_SEAT_CACHE_LOCK = threading.Lock()
-_LEDGER_SEAT_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Tuple[Tuple[str, str, str, Optional[float]], ...]]]" = OrderedDict()
+_LEDGER_SEAT_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]]]" = OrderedDict()
 
 
 def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
@@ -319,8 +319,8 @@ def _read_ledger_events(path: Path) -> List[Dict[str, Any]]:
 
 def _extract_inflight_seat_records(
     events: Sequence[Mapping[str, Any]],
-) -> Tuple[Tuple[str, str, str, Optional[float]], ...]:
-    """Resolve open dispatches from parsed ledger events into immutable (plane, node, kind, ts) records."""
+) -> Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]:
+    """Resolve open dispatches from parsed ledger events into immutable (plane, node, kind, ts, lane) records."""
     if not events:
         return ()
     normalized: List[Mapping[str, Any]] = []
@@ -349,7 +349,7 @@ def _extract_inflight_seat_records(
         inflight, unknown_nodes = dispatch._resolve_inflight_entries(normalized)
     except Exception:
         return ()
-    records: List[Tuple[str, str, str, Optional[float]]] = []
+    records: List[Tuple[str, str, str, Optional[float], Optional[str]]] = []
     for sub in inflight:
         placement = sub.get("resolved_placement")
         node = sub.get("node")
@@ -358,37 +358,45 @@ def _extract_inflight_seat_records(
         ts = submit_ts.get((node, sub.get("fence"), sub.get("attempt")))
         if ts is None:
             ts = submit_node_ts.get(node)
+        raw_lane = sub.get("resolved_lane")
+        lane = raw_lane.strip() if type(raw_lane) is str and raw_lane.strip() else None
         records.append((
             placement,
             sanitize_text(node, 96),
             "light" if sub.get("node_type") == "review" else "heavy",
             ts,
+            lane,
         ))
-    for node, (placement, _lane) in unknown_nodes.items():
+    for node, (placement, raw_lane) in unknown_nodes.items():
         if placement not in _CANONICAL_PLANES or type(node) is not str or not node:
             continue
+        lane = raw_lane.strip() if type(raw_lane) is str and raw_lane.strip() else None
         records.append((
             placement,
             sanitize_text(node, 96),
             unknown_kind.get(node, "heavy"),
             unknown_ts.get(node),
+            lane,
         ))
     return tuple(records)
 
 
 def _materialize_inflight_seats(
-    records: Sequence[Tuple[str, str, str, Optional[float]]],
+    records: Sequence[Tuple[str, str, str, Optional[float], Optional[str]]],
     *,
     now: Optional[float] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     by_plane: Dict[str, List[Dict[str, Any]]] = {}
-    for placement, node, kind, ts in records:
-        by_plane.setdefault(placement, []).append({
+    for placement, node, kind, ts, lane in records:
+        seat: Dict[str, Any] = {
             "node": node,
             "placement": placement,
             "kind": kind,
             "age_s": _age(now, ts) if now is not None else None,
-        })
+        }
+        if lane:
+            seat["lane"] = lane
+        by_plane.setdefault(placement, []).append(seat)
     return by_plane
 
 
@@ -661,9 +669,11 @@ class Collector:
         return doc if type(doc) is dict else None
 
     def _reservation_inflight_seats(
-        self, *, now: float, scanned_dirs: set,
+        self, *, now: float, scanned_dirs: Optional[set] = None, deadline: Optional[float] = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Collect open dispatches from ledgers registered in host-reservations.json (read-only, fail-safe)."""
+        """Collect open dispatches from ledgers registered in host-reservations.json under the collection budget."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CollectError("timeout")
         doc = self._read_config_object(_HOST_RESERVATIONS_FILE)
         if doc is None:
             return {}
@@ -676,19 +686,26 @@ class Collector:
             for entry in raw_entries.values():
                 if type(entry) is dict and type(entry.get("state_dir")) is str:
                     candidates.append(entry["state_dir"])
+        seen_dirs = set(scanned_dirs) if scanned_dirs is not None else set()
         by_plane: Dict[str, List[Dict[str, Any]]] = {}
         for sd in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise CollectError("timeout")
             if not sd or not os.path.isabs(sd):
                 continue
             try:
                 resolved = os.path.realpath(sd)
             except OSError:
                 continue
-            if resolved in scanned_dirs:
+            if resolved in seen_dirs:
                 continue
-            scanned_dirs.add(resolved)
+            seen_dirs.add(resolved)
             for plane, rows in _read_ledger_inflight_seats(Path(sd) / "ledger.jsonl", now=now).items():
-                by_plane.setdefault(plane, []).extend(rows)
+                by_plane.setdefault(plane, []).extend(
+                    {**row, "_state_dir": resolved} for row in rows if isinstance(row, Mapping)
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise CollectError("timeout")
         return by_plane
 
     def _collect_runs(
@@ -815,7 +832,8 @@ class Collector:
         hosts: Optional[Mapping[str, Any]],
         *,
         cloud_seats: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
-        scanned_dirs: Optional[Sequence[str]] = None,
+        reservation_seats: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+        scanned_dirs: Optional[Iterable[str]] = None,
         now: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         labels = self.cfg["plane_labels"]
@@ -833,13 +851,26 @@ class Collector:
         limit_host_planes = _limit_host_planes(limits_doc)
 
         merged_cloud_seats: Dict[str, List[Dict[str, Any]]] = {}
-        if isinstance(cloud_seats, Mapping):
-            for pl, rows in cloud_seats.items():
+        lane_inflight: Dict[str, int] = {}
+        scanned_set = set(scanned_dirs or ())
+
+        def _add_cloud_seats(
+            source: Optional[Mapping[str, Sequence[Mapping[str, Any]]]],
+            *,
+            dedup_scanned: bool = False,
+        ) -> None:
+            if not isinstance(source, Mapping):
+                return
+            for pl, rows in source.items():
                 if pl not in _CANONICAL_PLANES or not isinstance(rows, Sequence):
                     continue
                 for seat in rows:
                     if not isinstance(seat, Mapping):
                         continue
+                    if dedup_scanned:
+                        state_dir = seat.get("_state_dir")
+                        if type(state_dir) is str and state_dir in scanned_set:
+                            continue
                     age = seat.get("age_s")
                     merged_cloud_seats.setdefault(pl, []).append({
                         "node": sanitize_text(seat.get("node"), 96),
@@ -847,11 +878,14 @@ class Collector:
                         "kind": sanitize_text(seat.get("kind"), 16) or "heavy",
                         "age_s": age if type(age) is int else None,
                     })
+                    raw_lane = seat.get("lane")
+                    lane_name = raw_lane.strip() if type(raw_lane) is str else ""
+                    if lane_name:
+                        lane_inflight[lane_name] = lane_inflight.get(lane_name, 0) + 1
+
+        _add_cloud_seats(cloud_seats)
         if hosts is not None:
-            for pl, rows in self._reservation_inflight_seats(
-                now=eff_now, scanned_dirs=set(scanned_dirs or ()),
-            ).items():
-                merged_cloud_seats.setdefault(pl, []).extend(rows)
+            _add_cloud_seats(reservation_seats, dedup_scanned=True)
 
         host_rows_by_plane: Dict[str, List[Mapping[str, Any]]] = {}
         host_seats_by_plane: Dict[str, List[Dict[str, Any]]] = {}
@@ -940,7 +974,8 @@ class Collector:
             else:
                 placement_cap = placement_caps.get(plane)
                 live_lane_ids = [lane["id"] for lane in live_lane_rows if type(lane.get("id")) is str and lane["id"]]
-                if len(live_lane_ids) == live_lanes and all(lid in lane_caps for lid in live_lane_ids):
+                all_live_lanes_capped = len(live_lane_ids) == live_lanes and all(lid in lane_caps for lid in live_lane_ids)
+                if all_live_lanes_capped:
                     lane_cap_sum: Optional[int] = sum(lane_caps[lid] for lid in live_lane_ids)
                 else:
                     lane_cap_sum = None
@@ -955,8 +990,12 @@ class Collector:
                 else:
                     cap = None
                     uncapped = True
+                placement_full = placement_cap is not None and inflight >= placement_cap
                 bucket_full = bucket_cap is not None and bucket_inflight.get(bucket, 0) >= bucket_cap
-                full = ((not uncapped) and (cap is not None) and (inflight >= cap)) or bucket_full
+                all_live_lanes_full = all_live_lanes_capped and all(
+                    lane_inflight.get(lid, 0) >= lane_caps[lid] for lid in live_lane_ids
+                )
+                full = placement_full or bucket_full or all_live_lanes_full
                 status = "full" if full else ("busy" if inflight > 0 else "idle")
             planes.append({
                 "id": plane, "label": labels.get(plane) or DEFAULT_PLANE_LABELS[plane], "placements": [plane],
@@ -974,9 +1013,13 @@ class Collector:
         deadline = time.monotonic() + float(self.cfg["collection_budget_s"])
         bots = [(bot, None) for bot in self.cfg["local_bots"]]
         bots += [(row["bot"], row["environment"]) for row in self.cfg["remote_bots"]]
-        pool = ThreadPoolExecutor(max_workers=2 + len(bots), thread_name_prefix="live-board")
+        pool = ThreadPoolExecutor(max_workers=3 + len(bots), thread_name_prefix="live-board")
         try:
-            jobs = {"workro": pool.submit(self._collect_runs, now, deadline), "occupancy": pool.submit(self._occupancy, deadline)}
+            jobs = {
+                "workro": pool.submit(self._collect_runs, now, deadline),
+                "occupancy": pool.submit(self._occupancy, deadline),
+                "host_reservations": pool.submit(self._reservation_inflight_seats, now=now, deadline=deadline),
+            }
             for bot, environment in bots:
                 jobs["orca_items:" + bot] = pool.submit(self._bot_items, bot, environment, deadline)
             results: Dict[str, Any] = {}
@@ -994,7 +1037,13 @@ class Collector:
             pool.shutdown(wait=False)
 
         active, recent, total_24h, entry_seats, scanned_dirs = results.get("workro", ([], [], 0, {}, set()))
-        planes = self._planes(results.get("occupancy"), cloud_seats=entry_seats, scanned_dirs=scanned_dirs, now=now)
+        planes = self._planes(
+            results.get("occupancy"),
+            cloud_seats=entry_seats,
+            reservation_seats=results.get("host_reservations"),
+            scanned_dirs=scanned_dirs,
+            now=now,
+        )
 
         needs_you: List[Dict[str, Any]] = []
         groups = []
