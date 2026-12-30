@@ -354,13 +354,26 @@ def barrier_ready(barrier_dir: str, ledger_path: str, task_id: str, mode: str) -
     return True
 
 
-def wait_barrier(barrier_dir: str, ledger_path: str, task_id: str, mode: str) -> None:
-    """Block until barrier_ready() is True (with a fail-safe timeout)."""
-    deadline = time.monotonic() + BARRIER_TIMEOUT_S
-    while time.monotonic() < deadline:
+def wait_barrier(
+    barrier_dir: str,
+    ledger_path: str,
+    task_id: str,
+    mode: str,
+    *,
+    timeout: float | None = None,
+) -> None:
+    """Block until barrier_ready() is True; fail closed with TimeoutError on timeout."""
+    effective_timeout = BARRIER_TIMEOUT_S if timeout is None else timeout
+    deadline = time.monotonic() + effective_timeout
+    while True:
         if barrier_ready(barrier_dir, ledger_path, task_id, mode):
             return
-        time.sleep(BARRIER_POLL_S)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"wave barrier timed out after {effective_timeout:.2f}s for task={task_id} mode={mode}"
+            )
+        time.sleep(min(BARRIER_POLL_S, remaining))
 
 
 def serve_barrier() -> int:
@@ -368,7 +381,11 @@ def serve_barrier() -> int:
     if len(sys.argv) != 5:
         print(f"unexpected barrier args: {sys.argv[1:]}", file=sys.stderr)
         return 2
-    wait_barrier(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+    try:
+        wait_barrier(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+    except TimeoutError as exc:
+        print(f"barrier timeout: {exc}", file=sys.stderr)
+        return 124
     return 0
 
 
@@ -834,6 +851,26 @@ class W4RealEntrypointTests(unittest.TestCase):
                      if item["reason"] == "capacity_exhausted"}
         self.assertIn("claude-cloud", exhausted)
         self.assertNotIn(submit["lane"], exhausted)
+
+
+class W4BarrierFailClosedTests(unittest.TestCase):
+    def test_barrier_timeout_fails_closed(self) -> None:
+        from contextlib import redirect_stderr
+        import io
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="w4-barrier-timeout-") as td:
+            bdir = Path(td) / "barriers"
+            ledger = Path(td) / "ledger.jsonl"
+            with self.assertRaises(TimeoutError):
+                wait_barrier(str(bdir), str(ledger), "t01", "wave1", timeout=0.03)
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["barrier-wait.py", str(bdir), str(ledger), "t01", "wave1"]), \
+                    patch(f"{__name__}.BARRIER_TIMEOUT_S", 0.03), \
+                    redirect_stderr(err):
+                rc = serve_barrier()
+            self.assertEqual(rc, 124)
+            self.assertIn("timed out", err.getvalue())
 
 
 def _tail(path: Path, limit: int = 2000) -> str:
