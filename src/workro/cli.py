@@ -771,17 +771,20 @@ def resolve_node_effective_data_level(
     if merged_policy is None and policy_err is None:
         merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=config_dir)
     policy_levels = []
+    repos_to_check = [repo]
+    for wrepo in _writer_repos_for_review(node, handover_record, binding, events, state_dir):
+        if wrepo not in repos_to_check:
+            repos_to_check.append(wrepo)
     if merged_policy is None:
         if policy_err == workro_policy.POLICY_MISSING_REASON:
+            for check_repo in repos_to_check:
+                if workro_policy.local_repo_policy_is_phi(check_repo, config_dir=config_dir):
+                    return workro_policy.NO_MODEL_LEVEL, workro_policy.DATA_LEVEL_NO_MODEL_REASON, None
             if is_driver_node:
                 return None, policy_err, None
         else:
             return None, policy_err or workro_policy.POLICY_UNREADABLE_REASON, None
     else:
-        repos_to_check = [repo]
-        for wrepo in _writer_repos_for_review(node, handover_record, binding, events, state_dir):
-            if wrepo not in repos_to_check:
-                repos_to_check.append(wrepo)
         missing_err = None
         for check_repo in repos_to_check:
             pdec = workro_policy.classify_repo_policy(check_repo, merged_policy)
@@ -874,7 +877,8 @@ def _derive_node_data(repo, data_level, config):
     if data_level != "normal" or not validate(repo, TEXT) or not isinstance(config, dict): return _restricted_node_data(data_level)
     effective_policy = parse_repo_policy(config.get("repo_policy"))
     if effective_policy is None: return _restricted_node_data(data_level)
-    if dict(effective_policy.repos).get(repo) is False: return {"repo_class": "normal", "task_local_only": False, "no_model_read": []}
+    _, is_local_only, ambig = workro_policy._lookup_repo_entry(dict(effective_policy.repos), repo)
+    if not ambig and is_local_only is False: return {"repo_class": "normal", "task_local_only": False, "no_model_read": []}
     return _restricted_node_data(data_level)
 
 

@@ -35,7 +35,7 @@ from tests._helpers_route import (
     verified_writer,
 )
 from tests import test_route_scenarios as _route_scenarios
-from workro import cli, dispatch, intake_split, ledger as _ledger, plan_check, remote_dispatch, route, schema, shadow_route, slots
+from workro import cli, dispatch, intake_split, ledger as _ledger, plan_check, policy as _policy, remote_dispatch, route, schema, shadow_route, slots
 
 NOW_ACTIVE = "2026-12-27T12:00:00Z"
 NOW_LAST_SECOND = "2027-01-31T23:59:59Z"
@@ -1814,7 +1814,14 @@ class Round1BlindReviewRegressionTests(_IsolatedEnvMixin, unittest.TestCase):
             shadow_routing={"enabled": True, "until": shadow_route.DEFAULT_SHADOW_UNTIL, "timeout_ms": 50},
         )
         cfg_dir, state_dir = self._setup_isolated_dirs(config_on["limits"])
-        (cfg_dir / "repo-policy.json").write_text(json.dumps(config_on["repo_policy"]), encoding="utf-8")
+        (cfg_dir / "legacy-policy.json").write_text(json.dumps(config_on["legacy_repo_policy"]), encoding="utf-8")
+        disk_repo_policy = {
+            "version": 1,
+            "repos": copy.deepcopy(config_on["repo_policy"]["repos"]),
+            "legacy_policy_path": "legacy-policy.json",
+        }
+        disk_repo_policy["sha256"] = _policy.policy_digest(disk_repo_policy)
+        (cfg_dir / "repo-policy.json").write_text(json.dumps(disk_repo_policy), encoding="utf-8")
 
         phi_sentinel_text = "PHI_PATIENT_RECORD_SENTINEL_NEVER_LEAK"
         phi_approval_sentinel = "PHI_APPROVAL_PROVENANCE_SENTINEL"

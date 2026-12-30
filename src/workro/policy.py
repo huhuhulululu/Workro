@@ -56,15 +56,65 @@ def _entry_is_phi(entry):
     return isinstance(entry, dict) and (_is_phi_token(entry.get("repo_class")) or _is_phi_token(entry.get("source")))
 
 
+def _has_case_colliding_keys(mapping):
+    """Return True if a dict has distinct string keys that collide when lowercased."""
+    if not isinstance(mapping, dict):
+        return False
+    seen = {}
+    for key in mapping:
+        if type(key) is not str:
+            continue
+        folded = key.lower()
+        prev = seen.get(folded)
+        if prev is not None and prev != key:
+            return True
+        seen[folded] = key
+    return False
+
+
+def _lookup_repo_entry(mapping, repo):
+    """Exact match first, then unique lowercase match; return (matched_key, entry, ambiguous)."""
+    if type(repo) is not str or not repo.strip() or repo != repo.strip() or not isinstance(mapping, dict):
+        return None, None, False
+    folded = repo.lower()
+    matches = [(k, v) for k, v in mapping.items() if type(k) is str and k.lower() == folded]
+    if len(matches) > 1:
+        return None, None, True
+    if repo in mapping:
+        return repo, mapping[repo], False
+    if len(matches) == 1:
+        return matches[0][0], matches[0][1], False
+    return None, None, False
+
+
 def policy_repo_is_phi(repo, repo_policy, legacy_policy=None):
     if type(repo) is not str or not repo.strip() or not isinstance(repo_policy, dict):
         return False
+    folded = repo.lower()
     repos = repo_policy.get("repos")
-    if isinstance(repos, dict) and _entry_is_phi(repos.get(repo)):
-        return True
+    if isinstance(repos, dict):
+        for key, entry in repos.items():
+            if type(key) is str and key.lower() == folded and _entry_is_phi(entry):
+                return True
     legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
     legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
-    return isinstance(legacy_repos, dict) and _entry_is_phi(legacy_repos.get(repo))
+    if isinstance(legacy_repos, dict):
+        for key, entry in legacy_repos.items():
+            if type(key) is str and key.lower() == folded and _entry_is_phi(entry):
+                return True
+    return False
+
+
+def local_repo_policy_is_phi(repo, config_dir=None, env=None):
+    """Return True if local repo-policy.json marks repo as PHI (case-insensitive)."""
+    if type(repo) is not str or not repo.strip():
+        return False
+    try:
+        local_dir = resolve_config_dir(config_dir, env)
+        local_policy = read_config_object(local_dir / "repo-policy.json")
+    except (ConfigFileError, OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+        return False
+    return policy_repo_is_phi(repo, local_policy)
 
 
 def resolve_config_dir(config_dir=None, env=None):
@@ -294,13 +344,19 @@ def policy_denied_placements(repo, repo_policy, legacy_policy=None):
     denied = set()
     repos = repo_policy.get("repos")
     if isinstance(repos, dict):
-        items, ok = _entry_denied_placements(repos.get(repo))
+        _, entry, ambig = _lookup_repo_entry(repos, repo)
+        if ambig:
+            return DENIABLE_PLACEMENTS
+        items, ok = _entry_denied_placements(entry)
         if ok:
             denied.update(items)
     legacy = legacy_policy if isinstance(legacy_policy, dict) else repo_policy.get("legacy_policy")
     legacy_repos = legacy.get("repos") if isinstance(legacy, dict) else None
     if isinstance(legacy_repos, dict):
-        items, ok = _entry_denied_placements(legacy_repos.get(repo))
+        _, entry, ambig = _lookup_repo_entry(legacy_repos, repo)
+        if ambig:
+            return DENIABLE_PLACEMENTS
+        items, ok = _entry_denied_placements(entry)
         if ok:
             denied.update(items)
     return frozenset(denied)
@@ -347,7 +403,13 @@ def _valid_workro_policy(policies):
             return False
     except (TypeError, ValueError, KeyError):
         return False
-    return isinstance(policies.get("repos"), dict)
+    repos = policies.get("repos")
+    if not isinstance(repos, dict) or _has_case_colliding_keys(repos):
+        return False
+    embedded_legacy = policies.get("legacy_policy")
+    if isinstance(embedded_legacy, dict) and _has_case_colliding_keys(embedded_legacy.get("repos")):
+        return False
+    return True
 
 
 def _entry_explicitly_allows_egress(entry):
@@ -440,7 +502,7 @@ def _extract_legacy_restrictions(legacy_policy):
     restricted = set()
     if has_repos:
         repos = legacy_policy["repos"]
-        if not isinstance(repos, dict):
+        if not isinstance(repos, dict) or _has_case_colliding_keys(repos):
             return None
         for name, entry in repos.items():
             if not isinstance(name, str) or not name.strip() or name != name.strip():
@@ -467,24 +529,39 @@ def merge_repo_policies(workro_policy, legacy_policy):
     if "legacy_policy" in workro_policy and workro_policy["legacy_policy"] != legacy_policy:
         return None
     prior_provenance = workro_policy.get(REPO_PROVENANCE_KEY)
-    if prior_provenance is not None and not isinstance(prior_provenance, dict):
+    if prior_provenance is not None and (not isinstance(prior_provenance, dict) or _has_case_colliding_keys(prior_provenance)):
         return None
-    restrictions = _extract_legacy_restrictions(legacy_policy)
-    if restrictions is None:
+    raw_restrictions = _extract_legacy_restrictions(legacy_policy)
+    if raw_restrictions is None:
         return None
     merged_repos = {}
     merged_provenance = {}
     legacy_repos = legacy_policy.get("repos")
+    legacy_repos_by_lower = (
+        {k.lower(): (k, v) for k, v in legacy_repos.items()}
+        if isinstance(legacy_repos, dict)
+        else {}
+    )
     legacy_list = legacy_policy.get("local_only") if isinstance(legacy_policy.get("local_only"), list) else []
-    legacy_list_set = set(legacy_list)
+    legacy_list_lower = {item.lower() for item in legacy_list}
+    canonical_by_lower = {}
+    for name in workro_policy["repos"]:
+        canonical_by_lower[name.lower()] = name
+    for folded, (leg_name, _) in legacy_repos_by_lower.items():
+        canonical_by_lower.setdefault(folded, leg_name)
+    for name in sorted(raw_restrictions):
+        canonical_by_lower.setdefault(name.lower(), name)
+    restrictions = {canonical_by_lower[name.lower()] for name in raw_restrictions}
     for name, entry in workro_policy["repos"].items():
         if not isinstance(entry, dict):
             return None
         merged_entry = dict(entry)
-        legacy_entry = legacy_repos.get(name) if isinstance(legacy_repos, dict) else None
-        in_legacy_list = name in legacy_list_set
-        prior_tag = prior_provenance.get(name) if isinstance(prior_provenance, dict) else None
-        if prior_tag is not None and prior_tag not in VALID_PROVENANCE_TAGS:
+        folded = name.lower()
+        leg_pair = legacy_repos_by_lower.get(folded)
+        legacy_entry = leg_pair[1] if leg_pair is not None else None
+        in_legacy_list = folded in legacy_list_lower
+        _, prior_tag, prior_ambig = _lookup_repo_entry(prior_provenance, name) if isinstance(prior_provenance, dict) else (None, None, False)
+        if prior_ambig or (prior_tag is not None and prior_tag not in VALID_PROVENANCE_TAGS):
             return None
         merged_provenance[name] = _compute_repo_provenance(
             entry, legacy_entry, in_legacy_list, prior_tag=prior_tag, trust_workro_without_legacy=True,
@@ -494,23 +571,25 @@ def merge_repo_policies(workro_policy, legacy_policy):
         if w_ok and l_ok:
             combined_denied = w_denied | l_denied
             if len(combined_denied) > MAX_DENIED_PLACEMENTS:
-                restrictions = restrictions | {name}
+                restrictions.add(name)
             elif combined_denied:
                 merged_entry["denied_placements"] = sorted(combined_denied)
         else:
-            restrictions = restrictions | {name}
+            restrictions.add(name)
         merged_repos[name] = merged_entry
         if (not _entry_explicitly_allows_egress(entry)
                 or not isinstance(legacy_repos, dict)
                 or not _entry_explicitly_allows_egress(legacy_entry)):
-            restrictions = restrictions | {name}
-    extra_names = set(restrictions) | (set(legacy_repos) if isinstance(legacy_repos, dict) else set())
+            restrictions.add(name)
+    extra_names = set(restrictions) | set(canonical_by_lower.values())
     for name in extra_names:
         if name not in merged_provenance:
-            legacy_entry = legacy_repos.get(name) if isinstance(legacy_repos, dict) else None
-            in_legacy_list = name in legacy_list_set
-            prior_tag = prior_provenance.get(name) if isinstance(prior_provenance, dict) else None
-            if prior_tag is not None and prior_tag not in VALID_PROVENANCE_TAGS:
+            folded = name.lower()
+            leg_pair = legacy_repos_by_lower.get(folded)
+            legacy_entry = leg_pair[1] if leg_pair is not None else None
+            in_legacy_list = folded in legacy_list_lower
+            _, prior_tag, prior_ambig = _lookup_repo_entry(prior_provenance, name) if isinstance(prior_provenance, dict) else (None, None, False)
+            if prior_ambig or (prior_tag is not None and prior_tag not in VALID_PROVENANCE_TAGS):
                 return None
             merged_provenance[name] = _compute_repo_provenance(
                 None, legacy_entry, in_legacy_list, prior_tag=prior_tag, trust_workro_without_legacy=True,
@@ -671,20 +750,21 @@ def load_repo_policy_checked(config_dir=None, env=None, *, settings=None):
             return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy_repo_policy_path"
         paths.append(raw.strip())
     if not paths:
-        return None, POLICY_MISSING_REASON, "legacy repo policy file missing: legacy policy path not configured"
-    if len(set(paths)) != 1:
-        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: conflicting legacy policy paths"
-    name = paths[0]
-    if name == "." or any(token in name for token in ("..", "/", "\\", "\0")):
-        return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy filename"
-    try:
-        legacy_policy = read_config_object(local_dir / name)
-    except ConfigFileError as exc:
-        if exc.kind == "missing":
-            return None, POLICY_MISSING_REASON, f"legacy repo policy file missing: {name}"
-        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {exc}"
-    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
-        return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {name}"
+        legacy_policy = {"repos": {}}
+    else:
+        if len(set(paths)) != 1:
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: conflicting legacy policy paths"
+        name = paths[0]
+        if name == "." or any(token in name for token in ("..", "/", "\\", "\0")):
+            return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy filename"
+        try:
+            legacy_policy = read_config_object(local_dir / name)
+        except ConfigFileError as exc:
+            if exc.kind == "missing":
+                return None, POLICY_MISSING_REASON, f"legacy repo policy file missing: {name}"
+            return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {exc}"
+        except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError):
+            return None, POLICY_UNREADABLE_REASON, f"legacy repo policy unreadable: {name}"
     merged = merge_repo_policies(local_policy, legacy_policy)
     if merged is None:
         return None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy or merge failed"
@@ -703,15 +783,19 @@ def classify_repo_policy(repo, merged_policy):
         return DataLevelDecision(False, None, POLICY_UNREADABLE_REASON, "repo policy unreadable: invalid legacy policy")
     if type(repo) is not str or not repo.strip() or repo != repo.strip():
         return DataLevelDecision(False, None, POLICY_REPO_MISSING_REASON, f"repo {repo!r} has no entry in repo policy; a policy entry is needed")
-    workro_entry = merged_policy["repos"].get(repo)
+    _, workro_entry, w_ambig = _lookup_repo_entry(merged_policy["repos"], repo)
     legacy_repos = legacy.get("repos") if isinstance(legacy.get("repos"), dict) else {}
     legacy_list = legacy.get("local_only") if isinstance(legacy.get("local_only"), list) else []
-    legacy_entry = legacy_repos.get(repo)
-    in_legacy_list = repo in legacy_list
+    _, legacy_entry, l_ambig = _lookup_repo_entry(legacy_repos, repo)
+    if w_ambig or l_ambig:
+        return DataLevelDecision(False, None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: duplicate case-colliding entries for {repo!r}")
+    in_legacy_list = any(type(item) is str and item.lower() == repo.lower() for item in legacy_list)
     if workro_entry is None and legacy_entry is None and not in_legacy_list:
         return DataLevelDecision(False, None, POLICY_REPO_MISSING_REASON, f"repo {repo!r} has no entry in repo policy; a policy entry is needed")
     prov_map = merged_policy.get(REPO_PROVENANCE_KEY)
-    raw_prov = prov_map.get(repo) if isinstance(prov_map, dict) else None
+    _, raw_prov, p_ambig = _lookup_repo_entry(prov_map, repo) if isinstance(prov_map, dict) else (None, None, False)
+    if p_ambig:
+        return DataLevelDecision(False, None, POLICY_UNREADABLE_REASON, f"repo policy unreadable: duplicate case-colliding provenance for {repo!r}")
     if _entry_is_phi(workro_entry) or _entry_is_phi(legacy_entry) or raw_prov == "phi":
         return DataLevelDecision(
             False, NO_MODEL_LEVEL, DATA_LEVEL_NO_MODEL_REASON,
@@ -740,6 +824,18 @@ def local_only(node, policies, legacy_policies=None, lanes_cfg=None):
     """Compatibility entry point through the complete egress decision."""
     from .route import may_egress, parse_node_egress, parse_repo_policy, parse_stage_register
 
-    return not may_egress(parse_node_egress(node, lanes_cfg),
-                          parse_repo_policy(policies, legacy_policies),
-                          parse_stage_register(lanes_cfg))
+    parsed_node = parse_node_egress(node, lanes_cfg)
+    parsed_policy = parse_repo_policy(policies, legacy_policies)
+    parsed_stages = parse_stage_register(lanes_cfg)
+    if parsed_node is not None and parsed_policy is not None:
+        policy_map = dict(parsed_policy.repos)
+        matched_key, matched_val, ambig = _lookup_repo_entry(policy_map, parsed_node.repo)
+        if ambig:
+            return True
+        if matched_key is not None and matched_key != parsed_node.repo and parsed_node.repo not in policy_map:
+            parsed_policy = type(parsed_policy)(
+                tuple(sorted({**policy_map, parsed_node.repo: matched_val}.items())),
+                parsed_policy.denied_placements,
+                parsed_policy.repo_provenance,
+            )
+    return not may_egress(parsed_node, parsed_policy, parsed_stages)
