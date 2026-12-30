@@ -18,7 +18,7 @@
 | 远端 `collect` 退出码 `20` / `24` | `20` 为 `needs_human`（提问 `CLOUD_ASK.md`、卡住或越界）；`24` 为 `ref_scope_or_snapshot`（派前引用快照缺失或远端引用范围核查失败）；均记可重收 `backpressure` 且保留原终端绑定 | stderr 脱敏 `reason`、`CLOUD_ASK.md`、远端终端与引用列表 | **只重收，切勿重新 `dispatch`**；人工处理后运行 `workro collect <node>` 或以原 `--run-id`/`--state-dir` 重跑 `bin/workro-run` |
 | `remote_a_requires_agy` / `agy_native_cloud_requires_agy` | `remote-a` 仅允许 `agy` 及已启用 `orca` 的 `codex`/`grok`；`agy_native_cloud` 仅允许 `agy` | `workro route` 的 `excluded`、`workro dispatch` 的 `reason` | 改路由至合法落点，或为 `remote-a` 的 `codex`/`grok` 配置合法 `orca` 块（见第 6.5 节） |
 | `remote_a_orca_unconfigured` / `orca_submit_unknown` | `remote-a` 的 `codex`/`grok` 需在 `local-exec.json` 合法配置顶层 `orca` 块且显式 `"enabled": true`；`worker-start` 超时/不确定时记终态失败 `orca_submit_unknown:env=<env>` 并释放槽位 | `local-exec.json` 的 `orca` 块、`workro doctor` findings、远端 `orca orchestration worker-list` | 启用时补齐第 6.5 节 `orca` 块；遇 `orca_submit_unknown` 先查远端残留 worker 并按需停止/释放后再 `--retry-failed` |
-| `remote_oauth_account_unmapped` / `remote_oauth_pending_unconfirmed` / `remote_oauth_account_select_failed` | `remote-a` Codex OAuth 通道缺少账号映射、前一次待确认 OAuth 绑定尚未核实，或远端账号切换失败 | `local-exec.json` 的 `orca.oauth_remote_accounts`/`oauth_select_ssh_host`、`<state_dir>/.remote-orca-oauth-pending-<env>.json` | 补齐账号映射、先核查并清理未确认的远端 worker，再重试派发（见第 6.5 节） |
+| `remote_oauth_account_unmapped` / `remote_oauth_pending_unconfirmed` / `remote_oauth_account_select_failed` | `remote-a` Codex OAuth 通道缺少账号映射、前一次待确认 OAuth 绑定尚未核实，或远端账号切换失败 | `local-exec.json` 的 `orca.oauth_remote_accounts`/`oauth_select_ssh_host`、`WORKRO_CONFIG_DIR/.remote-orca-oauth-pending-<env>.json`（默认 `~/.config/workro`） | 补齐账号映射、先核查并清理未确认的远端 worker，再重试派发（见第 6.5 节） |
 | `codex_cloud_non_neutral_commit_identity` / `codex_cloud_identity_check_failed` | `codex_cloud` 推送后逐提交身份复核发现非中性作者/提交者，或无法拉取/核验提交身份（失败关闭） | `<state_dir>/ledger.jsonl`、`local-exec.json` 的 `remote_dispatch_by_lane["codex-cloud"].worker_identity` | 检查 `worker_identity` 配置与远端分支 `base..tip` 提交身份，修正后重新派发（见第 8 节） |
 | `remote_dispatch_quota_low` | 派发脚本派前退出码 `3`（额度低于阈值）且远端无分支；通道挂起至重置时间 | `WORKRO_CONFIG_DIR/quota-holds.json`、`workro route` 的 `excluded` | 等待重置自动恢复，或改用其他通道；提前解除可删除 `quota-holds.json` |
 | `remote_host_changed` | `collect_remote` 发现当前 `local-exec.json` 解析出的主机绑定与账本 `submit` 不一致（含无 `host` ↔ 有 `host` 互改），零写入拒收 | `local-exec.json` 的 `remote_dispatch`/`remote_dispatch_by_lane` 与账本 `submit.reason` | 恢复派发时的原 `host`（或无 `host`）配置后再运行 `workro collect <node>`（见第 6.2 节） |
@@ -164,7 +164,7 @@
 | `agents` | 必填 | 非空去重列表，仅限 `["codex", "grok"]` 子集 |
 | `worker_identity` | 必填 | 中性提交身份 `{"name": "...", "email": "..."}`（写入 spec，不入命令行或账本） |
 | `oauth_remote_accounts` | 可选 | `remote-a` Codex OAuth 账号映射 `{"acct-<6hex>": "<remote-account-id>"}`；网关通道（带 `launch_model`）完全不受影响 |
-| `oauth_select_ssh_host` | 可选 | 执行远端账号切换的 SSH 主机别名（未设时回退到 `remote_dispatch.host`） |
+| `oauth_select_ssh_host` | 可选 | 执行远端账号切换的 SSH 主机别名（未设时回退到 `orca.environment`；当 SSH 主机别名与 `orca.environment` 不同时必须显式设置） |
 | `poll_interval_s` / `timeouts` / `base` | 可选 | 轮询间隔（默认 `15`）、超时对象（`submit_s`/`poll_s`/`collect_s`/`release_s`）与默认基线 |
 
 ```json
@@ -184,7 +184,7 @@
 }
 ```
 
-- **`remote-a` Codex OAuth 串行选号与待确认绑定守卫**：当 `lanes.json` 中 `codex` 通道配为 `placement: "remote-a"`、`key: "oauth"` 时，派发先校验账号句柄已在 `orca.oauth_remote_accounts` 映射（未映射报 `remote_oauth_account_unmapped`），获取每环境文件锁（超时/失败报 `remote_oauth_select_lock_failed`），检查并核实待确认守卫 `<state_dir>/.remote-orca-oauth-pending-<env>.json`（`0600`、`O_NOFOLLOW` 原子替换；损坏、缺 `dispatch_id` 或旧 worker 仍在启动/未确认时失败关闭报 `remote_oauth_pending_unconfirmed`），经 SSH 切换远端账号（失败报 `remote_oauth_account_select_failed`），启动 `worker-start` 后在锁内轮询 `worker-show` 确认绑定后才清除守卫并释放锁（绑定未确认或 `unknown_submitted` 时保留守卫阻塞后续 OAuth 派发）。
+- **`remote-a` Codex OAuth 串行选号与待确认绑定守卫**：当 `lanes.json` 中 `codex` 通道配为 `placement: "remote-a"`、`key: "oauth"` 时，派发先校验账号句柄已在 `orca.oauth_remote_accounts` 映射（未映射报 `remote_oauth_account_unmapped`），获取每环境文件锁（超时/失败报 `remote_oauth_select_lock_failed`），检查并核实待确认守卫 `WORKRO_CONFIG_DIR/.remote-orca-oauth-pending-<env>.json`（位于解析后的配置目录 `WORKRO_CONFIG_DIR`，默认 `~/.config/workro`；`0600`、`O_NOFOLLOW` 原子替换；损坏、缺 `dispatch_id` 或旧 worker 仍在启动/未确认时失败关闭报 `remote_oauth_pending_unconfirmed`），经 SSH 切换远端账号（失败报 `remote_oauth_account_select_failed`），启动 `worker-start` 后在锁内轮询 `worker-show` 确认绑定后才清除守卫并释放锁（绑定未确认或 `unknown_submitted` 时保留守卫阻塞后续 OAuth 派发）。
 - **策略门控与回收规则**：变更 `repo-policy.json`（尤其切回 `local_only`）前须先设置云端暂停文件；回收只信任 `git ls-remote` 读出的分支 SHA（`workro report` 对远端执行报 `remote_collect_required`），完成后释放 worker；遇 `orca_submit_unknown` 先用 `orca orchestration worker-list --on <environment> --json` 核查并清理残留 worker 后再 `--retry-failed`。
 
 ## 7. Cursor 云端落点（`cursor_cloud`）
