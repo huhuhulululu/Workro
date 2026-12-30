@@ -30,6 +30,8 @@ AGY_CLOUD_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT})
 CODEX_CLOUD_PLACEMENT = "codex_cloud"
 CODEX_CLOUD_LANE = exec_local_config.CODEX_CLOUD_DEFAULT_LANE
 CODEX_CLOUD_SUBMIT_POINT = "codex_cloud_invoked"
+CODEX_CLOUD_DEFAULT_IDENTITY_NAME = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_NAME
+CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL = exec_local_config.CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL
 CLOUD_BRANCH_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT, CODEX_CLOUD_PLACEMENT})
 CLOUD_ASK_FILE = "CLOUD_ASK.md"
 _RESPONSE_MAX_LINES = 20
@@ -3747,15 +3749,246 @@ def _codex_cloud_review_instructions(
     ))
 
 
-def _codex_cloud_implement_instructions(expected_branch: str, base: str) -> str:
+_CO_AUTHORED_BY_LINE_RE = re.compile(r"(?i)^co-authored-by\s*:(.*)$")
+_CO_AUTHORED_BY_EMAIL_RE = re.compile(r"^(?:[^<>]*<([^<>\s]+)>|([^\s<>]+))$")
+
+
+def _codex_cloud_implement_instructions(
+    expected_branch: str,
+    base: str,
+    *,
+    identity_name: str = CODEX_CLOUD_DEFAULT_IDENTITY_NAME,
+    identity_email: str = CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL,
+) -> str:
+    clean_name, clean_email = exec_local_config._validate_codex_worker_identity(
+        {"name": identity_name, "email": identity_email}
+    )
     return "\n".join((
         "",
         "Codex Cloud delivery instructions:",
         f"- Start from commit `{base}` and commit changes only within the allowed files.",
+        f"- MANDATORY neutral git identity (author and committer): `{clean_name} <{clean_email}>`.",
+        "- Configure git identity BEFORE creating any commit:",
+        f'  `git config user.name "{clean_name}" && git config user.email "{clean_email}"`',
+        "- Commit using explicit neutral author and committer identity:",
+        f'  `GIT_AUTHOR_NAME="{clean_name}" GIT_AUTHOR_EMAIL="{clean_email}" GIT_COMMITTER_NAME="{clean_name}" GIT_COMMITTER_EMAIL="{clean_email}" git commit -m "<message>"`',
+        "- NEVER add `Co-authored-by:` trailers or any personal name/email to commits or files.",
+        f"- Verify BEFORE pushing: `git log --format='%an <%ae> | %cn <%ce>' {base}..HEAD` must show ONLY `{clean_name} <{clean_email}>` on every new commit; if any commit has another identity, amend/rewrite locally BEFORE `git push`.",
         f"- Push ONLY branch `{expected_branch}` to `origin` (`git push origin HEAD:refs/heads/{expected_branch}`).",
         "- Never push any other branch or tag.",
         "",
     ))
+
+
+def _resolve_codex_cloud_expected_identity(
+    config_dir: Any = None,
+    *,
+    lane: Optional[str] = None,
+    repo: Optional[str] = None,
+) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
+    """Resolve expected neutral commit identity for codex_cloud verification (fail-closed on invalid config)."""
+    cfg, cfg_err = exec_local_config.load_codex_cloud_config(
+        config_dir=config_dir,
+        lane=lane,
+        repo=repo,
+        check_exec=False,
+        check_dirs=False,
+        require_worktree=False,
+    )
+    if cfg is not None and cfg_err is None:
+        return (cfg.identity_name, cfg.identity_email), None
+    if cfg_err == "missing_codex_cloud_config":
+        try:
+            base = exec_local_config.resolve_config_dir(config_dir)
+            doc = exec_local_config._read_regular_json(
+                base / "local-exec.json",
+                missing_code="missing_exec_config",
+                invalid_code="invalid_exec_config",
+            )
+        except exec_local.ExecLocalError:
+            return None, "codex_cloud_identity_check_failed"
+        raw_orca = doc.get("orca")
+        orca_identity = raw_orca.get("worker_identity") if type(raw_orca) is dict else None
+        if orca_identity is not None:
+            try:
+                return exec_local_config._validate_codex_worker_identity(orca_identity), None
+            except exec_local.ExecLocalError:
+                pass
+        return (CODEX_CLOUD_DEFAULT_IDENTITY_NAME, CODEX_CLOUD_DEFAULT_IDENTITY_EMAIL), None
+    return None, "codex_cloud_identity_check_failed"
+
+
+def _verify_codex_cloud_commit_identity(
+    repo_key: Optional[str],
+    branch: str,
+    base_sha: Optional[str],
+    commit_sha: str,
+    *,
+    expected_name: str,
+    expected_email: str,
+    config_dir: Any = None,
+    git_runner: Any = None,
+    timeout_s: float = 60.0,
+) -> Optional[str]:
+    """Fetch pushed branch into an isolated ephemeral temp repo and verify every commit in base..tip has neutral identity."""
+    from . import cursor_cloud
+
+    norm_base = accept._normalize_git_sha(base_sha)
+    norm_tip = accept._normalize_git_sha(commit_sha)
+    if (
+        not repo_key
+        or not accept._is_valid_branch_name(branch)
+        or norm_base is None
+        or norm_tip is None
+        or norm_base == norm_tip
+    ):
+        return "codex_cloud_identity_check_failed"
+    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return "codex_cloud_identity_check_failed"
+    try:
+        clean_name, clean_email = exec_local_config._validate_codex_worker_identity(
+            {"name": expected_name, "email": expected_email}
+        )
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    except exec_local.ExecLocalError:
+        return "codex_cloud_identity_check_failed"
+    url = lcfg.repo_push_urls.get(repo_key)
+    if not accept._is_valid_push_url(url):
+        return "codex_cloud_identity_check_failed"
+    repo_roots = tuple(lcfg.repos.values())
+    wrapped_runner = (
+        None
+        if git_runner is None
+        else (
+            lambda argv, **kw: (r.returncode, r.stdout, r.stderr)
+            if isinstance((r := git_runner(argv, **kw)), exec_local.CommandResult)
+            else r
+        )
+    )
+    deadline = time.monotonic() + float(timeout_s)
+    expected_email_lower = clean_email.lower()
+    try:
+        with tempfile.TemporaryDirectory(prefix="workro-idchk-") as tmp:
+            scratch = os.path.realpath(tmp)
+            if cursor_cloud._in_repo(scratch, repo_roots) or scratch == os.path.realpath(os.getcwd()):
+                return "codex_cloud_identity_check_failed"
+            home = os.path.join(scratch, "home")
+            bare = os.path.join(scratch, "repo.git")
+            os.mkdir(home, 0o700)
+            os.mkdir(bare, 0o700)
+            clean_env = {**accept._clean_git_env(home), "TMPDIR": home, "GIT_CEILING_DIRECTORIES": scratch}
+            cred_args: Tuple[str, ...] = ()
+            fetch_env = clean_env
+            url_https_host = accept._https_push_url_host(url)
+            raw_cred_host = (
+                lcfg.push_credential.get("host")
+                if isinstance(lcfg.push_credential, Mapping)
+                else getattr(lcfg.push_credential, "host", None)
+            )
+            if (
+                lcfg.push_credential is not None
+                and url_https_host is not None
+                and isinstance(raw_cred_host, str)
+                and raw_cred_host.strip().lower() == url_https_host
+            ):
+                cred, cred_err = accept.parse_push_credential(
+                    lcfg.push_credential,
+                    forbidden_roots=(*repo_roots, scratch),
+                )
+                if cred_err or cred is None:
+                    return "codex_cloud_identity_check_failed"
+                push_env, env_err = accept._push_git_env(home, cred)
+                if env_err or push_env is None:
+                    return "codex_cloud_identity_check_failed"
+                cred_args = (
+                    "-c", f"credential.https://{cred.host}.helper=",
+                    "-c", f"credential.https://{cred.host}.helper={cred.helper}",
+                )
+                fetch_env = {**push_env, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": scratch}
+
+            def _run_git(args: Sequence[str], *, env: Mapping[str, str] = clean_env) -> Optional[Any]:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                res, err = accept._invoke_runner(
+                    wrapped_runner,
+                    [lcfg.git_cmd, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never", *args],
+                    cwd=home,
+                    env=dict(env),
+                    timeout=rem,
+                )
+                if err or res is None or res.returncode != 0:
+                    return None
+                return res
+
+            if _run_git(["init", "--bare", "-q", bare]) is None:
+                return "codex_cloud_identity_check_failed"
+            if _run_git(
+                [
+                    "-C", bare,
+                    "-c", "transfer.fsckObjects=true",
+                    *cred_args,
+                    "fetch", "--no-tags", "--", url, f"+refs/heads/{branch}:refs/heads/fetched",
+                ],
+                env=fetch_env,
+            ) is None:
+                return "codex_cloud_identity_check_failed"
+            rev_res = _run_git(["-C", bare, "rev-parse", "--verify", "refs/heads/fetched^{commit}"])
+            if rev_res is None or accept._normalize_git_sha(rev_res.stdout.strip()) != norm_tip:
+                return "codex_cloud_identity_check_failed"
+            if _run_git(["-C", bare, "merge-base", "--is-ancestor", norm_base, norm_tip]) is None:
+                return "codex_cloud_identity_check_failed"
+            log_res = _run_git(
+                ["-C", bare, "log", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", f"{norm_base}..{norm_tip}"]
+            )
+            if log_res is None:
+                return "codex_cloud_identity_check_failed"
+            raw_log = log_res.stdout
+    except (OSError, subprocess.SubprocessError, ValueError, exec_local.ExecLocalError):
+        return "codex_cloud_identity_check_failed"
+
+    if not raw_log or not raw_log.strip():
+        return "codex_cloud_identity_check_failed"
+    parts = raw_log.split("\x1e")
+    if parts[-1].strip():
+        return "codex_cloud_identity_check_failed"
+    records = parts[:-1]
+    if not records:
+        return "codex_cloud_identity_check_failed"
+    seen_hashes = set()
+    for raw_rec in records:
+        rec = raw_rec.lstrip("\r\n")
+        if not rec:
+            return "codex_cloud_identity_check_failed"
+        fields = rec.split("\x1f", 5)
+        if len(fields) != 6:
+            return "codex_cloud_identity_check_failed"
+        c_hash, author_name, author_email, committer_name, committer_email, body = fields
+        norm_hash = accept._normalize_git_sha(c_hash.strip())
+        if norm_hash is None:
+            return "codex_cloud_identity_check_failed"
+        seen_hashes.add(norm_hash)
+        if (
+            author_name.strip() != clean_name
+            or author_email.strip().lower() != expected_email_lower
+            or committer_name.strip() != clean_name
+            or committer_email.strip().lower() != expected_email_lower
+        ):
+            return "codex_cloud_non_neutral_commit_identity"
+        for body_line in body.splitlines():
+            m_co = _CO_AUTHORED_BY_LINE_RE.match(body_line.strip())
+            if m_co is None:
+                continue
+            rest = m_co.group(1).strip()
+            m_em = _CO_AUTHORED_BY_EMAIL_RE.fullmatch(rest)
+            if m_em is None:
+                return "codex_cloud_non_neutral_commit_identity"
+            co_email = (m_em.group(1) or m_em.group(2) or "").strip().lower()
+            if co_email != expected_email_lower:
+                return "codex_cloud_non_neutral_commit_identity"
+    if norm_tip not in seen_hashes:
+        return "codex_cloud_identity_check_failed"
+    return None
 
 
 def _codex_cloud_settled_outcome(
@@ -4037,7 +4270,12 @@ def _execute_codex_cloud(
                     dispatch.target_repo_key, review_writer_branch, review_tip, eff_base, review_diff_sha256,
                 )
             else:
-                prompt = base_prompt + _codex_cloud_implement_instructions(expected_branch, eff_base)
+                prompt = base_prompt + _codex_cloud_implement_instructions(
+                    expected_branch,
+                    eff_base,
+                    identity_name=cfg.identity_name,
+                    identity_email=cfg.identity_email,
+                )
             spec_file = exec_local._write_spec_file(
                 _ledger.resolve_state_dir(ledger.state_dir),
                 dataclasses.replace(dispatch, spec_text=prompt),
@@ -4056,6 +4294,8 @@ def _execute_codex_cloud(
             eff_purpose,
             bare_model or "",
             cfg.env_id or "",
+            cfg.identity_name,
+            cfg.identity_email,
         )
         if any("\x00" in a or exec_local._contains_secret_shape(a) for a in argv_check if a):
             return _done(dispatch, "rejected", "secret_in_argv", spec_file=spec_file)
@@ -4240,7 +4480,7 @@ def _execute_codex_cloud(
                         phase2_verdict_raw = verdict_raw
                         phase2_exit_code = 0
             else:
-                # Implement writer: verify pushed branch SHA via git ls-remote.
+                # Implement writer: verify pushed branch SHA via git ls-remote and neutral commit identity.
                 commit_sha, ref_err = _ls_remote_commit(
                     dispatch.target_repo_key,
                     expected_branch,
@@ -4254,9 +4494,24 @@ def _execute_codex_cloud(
                 elif commit_sha == eff_base:
                     phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_no_new_commit", 1
                 else:
-                    phase2_outcome = "completed"
-                    phase2_commit = commit_sha
-                    phase2_exit_code = 0
+                    id_err = _verify_codex_cloud_commit_identity(
+                        dispatch.target_repo_key,
+                        expected_branch,
+                        eff_base,
+                        commit_sha,
+                        expected_name=cfg.identity_name,
+                        expected_email=cfg.identity_email,
+                        config_dir=config_dir,
+                        git_runner=git_runner,
+                    )
+                    if id_err == "codex_cloud_non_neutral_commit_identity":
+                        phase2_outcome, phase2_reason, phase2_exit_code = "failed", id_err, 1
+                    elif id_err is not None:
+                        phase2_outcome, phase2_reason, phase2_exit_code = "unknown_submitted", id_err, None
+                    else:
+                        phase2_outcome = "completed"
+                        phase2_commit = commit_sha
+                        phase2_exit_code = 0
     except Exception:
         phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_exec_failed", 1
 
@@ -4429,10 +4684,37 @@ def _collect_codex_cloud(
             )
             return CollectResult("failed", term, tid, br, 1, reason)
         sub_base_sha = sub_ev.get("sha")
-    # Phase 2: run git ls-remote OUTSIDE ledger.exclusive_lock() so network I/O never blocks other ledger writers.
+        sub_lane = sub_ev.get("lane") if isinstance(sub_ev.get("lane"), str) else execution.lane
+    # Phase 2: run git ls-remote and commit identity verification OUTSIDE ledger.exclusive_lock()
+    # so network I/O never blocks other ledger writers.
     commit_sha, ref_err = _ls_remote_commit(
         execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner,
     )
+    id_err: Optional[str] = None
+    if ref_err is None and commit_sha and commit_sha != sub_base_sha:
+        expected_id, id_cfg_err = _resolve_codex_cloud_expected_identity(
+            config_dir=config_dir,
+            lane=sub_lane,
+            repo=execution.target_repo_key,
+        )
+        if id_cfg_err or expected_id is None:
+            id_err = id_cfg_err or "codex_cloud_identity_check_failed"
+        else:
+            exp_name, exp_email = expected_id
+            verify_kw: Dict[str, Any] = {}
+            if timeout_s is not None and _valid_wait_timeout(timeout_s):
+                verify_kw["timeout_s"] = float(timeout_s)
+            id_err = _verify_codex_cloud_commit_identity(
+                execution.target_repo_key,
+                br,
+                sub_base_sha,
+                commit_sha,
+                expected_name=exp_name,
+                expected_email=exp_email,
+                config_dir=config_dir,
+                git_runner=git_runner,
+                **verify_kw,
+            )
     # Phase 3: re-acquire lock, re-validate submit state against concurrent settlement, then append terminal rows.
     with ledger.exclusive_lock():
         fresh_events = ledger.read_events()
@@ -4458,6 +4740,21 @@ def _collect_codex_cloud(
                 ),
             )
             return CollectResult("failed", term, tid, br, 1, reason)
+        if eff_base != sub_base_sha:
+            id_err = "codex_cloud_identity_check_failed"
+        if id_err == "codex_cloud_non_neutral_commit_identity":
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    execution, eff_placement, rec_ts, id_err,
+                    sample_ref=term, branch=br, exit_code=1,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return CollectResult("failed", term, tid, br, 1, id_err)
+        if id_err is not None:
+            ledger.append(_unknown_submitted_row(execution, eff_placement, rec_ts, id_err, sample_ref=term, branch=br))
+            return CollectResult("failed", term, tid, br, None, id_err)
         _append_terminal_rows(
             ledger,
             [
