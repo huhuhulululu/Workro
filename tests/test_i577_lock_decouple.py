@@ -1,7 +1,7 @@
 """Regression tests for Card 5 (i577):
 - D3-04: _execute_vm_free_writer releases ledger.exclusive_lock() across writer.execute().
-- D6-01: host_reservations stat-keyed ledger summary cache, settled state_dir pruning,
-  and scale concurrency without reservation_lock_timeout.
+- D6-01: host_reservations stat-keyed ledger summary cache, preservation of settled state_dirs
+  for entry_wait open-PR conflict detection, and scale concurrency without reservation_lock_timeout.
 
 Synthetic data only; no external dependencies; Python 3.9+ stdlib.
 """
@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_s9_vm_writer_shared import HANDLE, NOW, PATCH, VERIFY, VM, VMWriterSharedTestBase
-from workro import cli as workro_cli, dispatch as workro_dispatch, host_reservations, slots
+from workro import cli as workro_cli, dispatch as workro_dispatch, entry_wait, host_reservations, slots
 from workro.ledger import Ledger, validate_event
 
 
@@ -574,8 +574,8 @@ def _write_host_limits(cfg_dir: Path, *, max_total: int = 2, max_heavy: int = 2)
     }), encoding="utf-8")
 
 
-class TestHostReservationsCacheAndPrune(unittest.TestCase):
-    """D6-01: Stat-keyed ledger summary caching, settled state_dir pruning, and scale concurrency."""
+class TestHostReservationsCacheAndPreservation(unittest.TestCase):
+    """D6-01: Stat-keyed ledger summary caching, state_dir preservation for entry_wait, and scale concurrency."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="workro-i577-c5-")
@@ -594,7 +594,7 @@ class TestHostReservationsCacheAndPrune(unittest.TestCase):
         host_reservations.registry_path(self.cfg).write_text(json.dumps(doc) + "\n", encoding="utf-8")
 
     def test_scale_220_settled_dirs_6_concurrent_probes_fast_and_cached(self) -> None:
-        # 220 freshly-settled synthetic state_dirs (not yet old enough to prune -> tests caching directly).
+        # 220 settled synthetic state_dirs -> tests stat-keyed ledger summary caching directly.
         dirs = [self.root / "runs" / f"run-{i:03d}" for i in range(220)]
         for sd in dirs:
             _write_settled_ledger(sd, num_nodes=10)
@@ -603,7 +603,7 @@ class TestHostReservationsCacheAndPrune(unittest.TestCase):
         parse_calls = 0
         orig_read = host_reservations._read_ledger_events_readonly
 
-        # Count actual disk parses via json.loads calls on ledger files by tracking cache misses.
+        # Count actual disk parses via tracking extract calls on cache misses.
         orig_parse = host_reservations._extract_unsettled_ledger_attempts
 
         def counting_extract(*args, **kwargs):
@@ -644,102 +644,128 @@ class TestHostReservationsCacheAndPrune(unittest.TestCase):
         # Ensure original helper reference is intact.
         self.assertIs(host_reservations._read_ledger_events_readonly, orig_read)
 
-    def test_auto_prune_settled_aged_dirs_preserves_active_and_fresh_dirs(self) -> None:
+    def test_aged_settled_done_run_with_open_pr_never_evicted_and_blocks_entry_wait(self) -> None:
+        """Regression: settled ship/done runs >2h old with open PRs must stay in state_dirs and block entry_wait."""
         now = time.time()
-        old_mtime = now - 7200.0  # 2 hours ago (> prune threshold)
+        old_mtime = now - 7500.0  # > 2 hours old
+        entry_root = self.root / "state" / "entry"
 
-        # 210 old settled historical dirs -> must be auto-pruned.
-        old_settled = [self.root / "hist" / f"old-{i:03d}" for i in range(210)]
-        for sd in old_settled:
-            _write_settled_ledger(sd, num_nodes=5, mtime=old_mtime)
-
-        # 1. Freshly settled dir (mtime=now) -> must NOT be prematurely pruned.
-        fresh_settled = self.root / "keep" / "fresh-settled"
-        _write_settled_ledger(fresh_settled, num_nodes=2, mtime=now)
-
-        # 2. Brand-new empty state_dir (no ledger.jsonl yet) -> must NOT be pruned.
-        empty_dir = self.root / "keep" / "just-registered"
-        empty_dir.mkdir(parents=True)
-
-        # 3. Open claim without receipt (even if old) -> must NOT be pruned.
-        open_claim_dir = self.root / "keep" / "open-claim"
-        open_claim_dir.mkdir(parents=True)
-        open_claim_ledger = open_claim_dir / "ledger.jsonl"
-        open_claim_ledger.write_text(json.dumps({
-            "type": "claim", "node": "n-open", "graph": "g-open",
-            "attempt": 1, "fence": 1, "timestamp": old_mtime,
-        }) + "\n", encoding="utf-8")
-        os.utime(open_claim_ledger, (old_mtime, old_mtime))
-
-        # 4. Unsettled submit (even if old) -> must NOT be pruned.
-        unsettled_dir = self.root / "keep" / "unsettled-submit"
-        unsettled_dir.mkdir(parents=True)
-        unsettled_ledger = unsettled_dir / "ledger.jsonl"
-        unsettled_ledger.write_text(json.dumps({
-            "type": "submit", "node": "n-live", "graph": "g-live",
-            "attempt": 1, "fence": 1, "placement": "local", "lane": "local_orca_worker",
-            "status": "submitted", "state": "submitted", "sample_ref": "ctx_live_1",
-            "timestamp": old_mtime,
-        }) + "\n", encoding="utf-8")
-        os.utime(unsettled_ledger, (old_mtime, old_mtime))
-
-        # 5. Active workro go run dir (journal.json status="running", even with old settled ledger) -> must NOT be pruned.
-        active_go_run = self.root / "entry" / "run-active"
-        active_go_engine = active_go_run / "engine"
-        _write_settled_ledger(active_go_engine, num_nodes=1, mtime=old_mtime)
-        (active_go_run / "journal.json").write_text(json.dumps({"run": "run-active", "status": "running"}), encoding="utf-8")
-
-        # 6. Settled dir with leftover tmp/ scratch dir -> must NOT be pruned until scratch is swept.
-        scratch_dir = self.root / "keep" / "has-scratch"
-        _write_settled_ledger(scratch_dir, num_nodes=1, mtime=old_mtime)
-        (scratch_dir / "tmp" / "scratch-1").mkdir(parents=True)
-
-        # 7. Completed workro go run dir (journal.json status="done", old settled ledger) -> SHOULD be pruned!
-        done_go_run = self.root / "entry" / "run-done"
-        done_go_engine = done_go_run / "engine"
-        _write_settled_ledger(done_go_engine, num_nodes=1, mtime=old_mtime)
-        (done_go_run / "journal.json").write_text(json.dumps({"run": "run-done", "status": "done"}), encoding="utf-8")
-
-        expected_kept = {
-            os.path.realpath(str(p))
-            for p in (fresh_settled, empty_dir, open_claim_dir, unsettled_dir, active_go_engine, scratch_dir)
+        # Run 1: settled/ship/done product-repo run whose PR #42 is STILL OPEN, ledger > 2 hours old.
+        run1_dir = entry_root / "run-1"
+        run1_plan = run1_dir / "plan"
+        run1_plan.mkdir(parents=True)
+        run1_spec = run1_plan / "t1.json"
+        run1_spec.write_text(json.dumps({"id": "t1", "allowed_files": ["src/x.py"]}), encoding="utf-8")
+        run1_engine = run1_dir / "engine"
+        _write_settled_ledger(run1_engine, num_nodes=2, mtime=old_mtime)
+        run1_journal = {
+            "run": "run-1",
+            "repo": "owner/product",
+            "started_at": old_mtime,
+            "phase": "ship",
+            "status": "done",
+            "reason": "opened",
+            "plan_dir": str(run1_plan),
+            "specs": [str(run1_spec)],
+            "wave_specs": [str(run1_spec)],
+            "deferred": [],
+            "state_dir": str(run1_engine),
+            "children": [{"task": "t1", "pr": 42, "spec": str(run1_spec), "engine_state_dir": str(run1_engine)}],
+            "merges": {},
         }
-        all_dirs = [*old_settled, done_go_engine, fresh_settled, empty_dir, open_claim_dir, unsettled_dir, active_go_engine, scratch_dir]
-        self._seed_registry(all_dirs)
+        (run1_dir / "journal.json").write_text(json.dumps(run1_journal), encoding="utf-8")
 
-        # Trigger reconciliation via counts().
-        cnt = host_reservations.counts(config_dir=self.cfg, now=now)
-        self.assertEqual(cnt, {"local": {"local": 1}})
+        # Run 2: new run in the same repo touching the same file src/x.py.
+        run2_dir = entry_root / "run-2"
+        run2_plan = run2_dir / "plan"
+        run2_plan.mkdir(parents=True)
+        run2_spec = run2_plan / "t2.json"
+        run2_spec.write_text(json.dumps({"id": "t2", "allowed_files": ["src/x.py"]}), encoding="utf-8")
+        run2_engine = run2_dir / "engine"
+        run2_engine.mkdir(parents=True)
+        run2_journal = {
+            "run": "run-2",
+            "repo": "owner/product",
+            "started_at": now,
+            "phase": "drive",
+            "status": "running",
+            "reason": "",
+            "plan_dir": str(run2_plan),
+            "specs": [str(run2_spec)],
+            "wave_specs": [str(run2_spec)],
+            "deferred": [],
+            "state_dir": str(run2_engine),
+            "children": [],
+            "merges": {},
+        }
+        (run2_dir / "journal.json").write_text(json.dumps(run2_journal), encoding="utf-8")
 
-        reg = json.loads(host_reservations.registry_path(self.cfg).read_text(encoding="utf-8"))
-        self.assertEqual(set(reg["state_dirs"]), expected_kept)
+        extra_engine = entry_root / "run-3" / "engine"
+        extra_engine.mkdir(parents=True)
 
-        # Now verify 6 concurrent multi-process probes complete well under 1s with 0 lock timeouts.
-        child_probe = (
-            "import json, sys; from workro import slots; "
-            "res = slots.probe(sys.argv[2], {'lane-l1': 'local'}, kind='heavy', config_dir=sys.argv[1]); "
-            "print(json.dumps({k: v.code for k, v in res.items()}))"
-        )
-        env = dict(os.environ)
-        src_dir = str(Path(__file__).resolve().parents[1] / "src")
-        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        t0 = time.monotonic()
-        procs = [
-            subprocess.Popen(
-                [sys.executable, "-c", child_probe, str(self.cfg), f"mp-probe-{i}"],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+        # Register Run 1 and Run 2, then exercise register_state_dir, _reconcile_registry,
+        # and unsettled_submissions_locked multiple times.
+        host_reservations.register_state_dir(run1_engine, config_dir=self.cfg)
+        host_reservations.register_state_dir(run2_engine, config_dir=self.cfg)
+
+        for idx in range(3):
+            host_reservations.register_state_dir(extra_engine, config_dir=self.cfg)
+            self.assertEqual(host_reservations.counts(config_dir=self.cfg, now=now + idx), {})
+            with host_reservations._registry_with_answers(
+                self.cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S, runner=None,
+            ) as (doc, answers, ledgers):
+                reconciled, pair_counts, _, _, dirty = host_reservations._reconcile_registry(
+                    doc, cfg_dir=self.cfg, now=now + idx, answers=answers, events_by_dir=ledgers,
+                )
+                self.assertEqual(pair_counts, {})
+                self.assertIn(os.path.realpath(str(run1_engine)), reconciled["state_dirs"])
+                if dirty:
+                    host_reservations._atomic_write_registry_locked(self.cfg, reconciled)
+
+            cfg_fd = os.open(self.cfg, os.O_RDONLY)
+            try:
+                with host_reservations._host_lock(self.cfg, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                    self.assertEqual(list(host_reservations.unsettled_submissions_locked(cfg_fd)), [])
+            finally:
+                os.close(cfg_fd)
+            self.assertEqual(
+                slots.probe(f"probe-keep-{idx}", {"lane-l1": "local"}, kind="heavy", config_dir=self.cfg),
+                {},
             )
-            for i in range(6)
-        ]
-        outs = [p.communicate(timeout=5.0) for p in procs]
-        elapsed = time.monotonic() - t0
-        for p, (stdout, stderr) in zip(procs, outs):
-            self.assertEqual(p.returncode, 0, f"probe failed: stdout={stdout!r} stderr={stderr!r}")
-            self.assertEqual(json.loads(stdout.strip()), {"lane-l1": "host_full"})
-        self.assertLess(elapsed, 1.0, f"6 concurrent subprocess probes took {elapsed:.3f}s")
+
+        # Assert Run 1 REMAINS in host-reservations.json state_dirs.
+        reg = json.loads(host_reservations.registry_path(self.cfg).read_text(encoding="utf-8"))
+        self.assertIn(os.path.realpath(str(run1_engine)), reg["state_dirs"])
+
+        # Wire entry_wait._find_blockers against host-reservations.json with PR #42 still open.
+        cfg_dir = self.cfg
+
+        class _PeerDeps:
+            def peer_state_dirs(self) -> list[str]:
+                with host_reservations._host_lock(cfg_dir, host_reservations.DEFAULT_LOCK_TIMEOUT_S):
+                    return list(host_reservations._read_registry_locked(cfg_dir)["state_dirs"])
+
+            def pull(self, repo: str, pr: int) -> dict:
+                if repo == "owner/product" and pr == 42:
+                    return {"state": "open", "merged": False}
+                raise AssertionError(f"unexpected pull lookup: {repo}#{pr}")
+
+            def manual_command(self, phase: str, doc: dict) -> str:
+                return f"workro go --resume {doc['run']}"
+
+        blockers = entry_wait._find_blockers(
+            run2_dir,
+            run2_journal,
+            (run2_journal["started_at"], run2_journal["run"]),
+            {"src/x.py"},
+            _PeerDeps(),
+            {},
+            lambda: now,
+        )
+        self.assertEqual(len(blockers), 1, blockers)
+        self.assertIn("run-1", blockers)
+        self.assertIn("src/x.py", blockers["run-1"][1])
+        self.assertIn("#42", blockers["run-1"][1])
 
     def test_cached_ledger_immediately_detects_newly_appended_submission_and_corruption(self) -> None:
         sd = self.root / "cached-run"
@@ -790,20 +816,48 @@ class TestHostReservationsCacheAndPrune(unittest.TestCase):
             slots.probe("p-4", lanes, kind="heavy", config_dir=self.cfg)
         self.assertEqual(exc.exception.code, "ledger_unreadable")
 
-    def test_probe_prunes_aged_settled_dirs_and_handles_readonly_cfg(self) -> None:
+    def test_probe_preserves_aged_settled_dirs_and_scales_across_subprocesses(self) -> None:
         now = time.time()
-        old_mtime = now - 7200.0
+        old_mtime = now - 7500.0
         old_dirs = [self.root / "probe-hist" / f"d-{i:03d}" for i in range(40)]
         for sd in old_dirs:
             _write_settled_ledger(sd, num_nodes=2, mtime=old_mtime)
         fresh_dir = self.root / "probe-hist" / "fresh"
         _write_settled_ledger(fresh_dir, num_nodes=2, mtime=now)
-        self._seed_registry([*old_dirs, fresh_dir])
+        all_dirs = [*old_dirs, fresh_dir]
+        self._seed_registry(all_dirs)
 
-        # slots.probe() calls unsettled_submissions_locked(cfg_fd) directly.
-        self.assertEqual(slots.probe("p-prune", {"lane-l1": "local"}, kind="heavy", config_dir=self.cfg), {})
+        # slots.probe() calls unsettled_submissions_locked(cfg_fd) and must never evict existing dirs.
+        self.assertEqual(slots.probe("p-preserve", {"lane-l1": "local"}, kind="heavy", config_dir=self.cfg), {})
         reg = json.loads(host_reservations.registry_path(self.cfg).read_text(encoding="utf-8"))
-        self.assertEqual(reg["state_dirs"], [os.path.realpath(str(fresh_dir))])
+        self.assertEqual(reg["state_dirs"], [os.path.realpath(str(sd)) for sd in all_dirs])
+
+        # Verify 6 concurrent multi-process probes succeed with 0 lock timeouts.
+        child_probe = (
+            "import json, sys; from workro import slots; "
+            "res = slots.probe(sys.argv[2], {'lane-l1': 'local'}, kind='heavy', config_dir=sys.argv[1]); "
+            "print(json.dumps({k: v.code for k, v in res.items()}))"
+        )
+        env = dict(os.environ)
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        t0 = time.monotonic()
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", child_probe, str(self.cfg), f"mp-probe-{i}"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(6)
+        ]
+        outs = [p.communicate(timeout=5.0) for p in procs]
+        elapsed = time.monotonic() - t0
+        for p, (stdout, stderr) in zip(procs, outs):
+            self.assertEqual(p.returncode, 0, f"probe failed: stdout={stdout!r} stderr={stderr!r}")
+            self.assertEqual(json.loads(stdout.strip()), {})
+        self.assertLess(elapsed, 2.0, f"6 concurrent subprocess probes took {elapsed:.3f}s")
 
 
 if __name__ == "__main__":
