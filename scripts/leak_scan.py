@@ -17,27 +17,91 @@ _TAILNET_DOMAIN_SUFFIX = re.compile(
     re.escape("." + _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL),
     re.IGNORECASE,
 )
+_PRIVATE_HOST_SUFFIXES = (
+    _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
+    "local",
+    "internal",
+    "lan",
+)
+_PRIVATE_HOST_DOT_SUFFIXES = tuple("." + suffix for suffix in _PRIVATE_HOST_SUFFIXES)
+_PRIVATE_HOST_TLD_RE = r"(?:" + "|".join(re.escape(suffix) for suffix in _PRIVATE_HOST_SUFFIXES) + r")"
+_PRIVATE_HOST_QUICK = re.compile(
+    r"\." + _PRIVATE_HOST_TLD_RE + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_HOST_TOKEN_LINEAR = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"
+)
 _PLAIN_STRING_LITERAL = re.compile(
     r"""(?<![A-Za-z0-9_])(?:"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)')"""
 )
 _CONCAT_GAP = re.compile(r"(?:[\s()]*\+[\s()]*|\s*)")
 _IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_PRIVATE_IPV4 = re.compile(
+_PRIVATE_IPV4_BODY = (
     r"(?<![A-Za-z0-9.])(?:"
     r"10(?:\." + _IPV4_OCTET + r"){3}"
     r"|172\.(?:1[6-9]|2\d|3[01])(?:\." + _IPV4_OCTET + r"){2}"
     r"|192\.168(?:\." + _IPV4_OCTET + r"){2}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\." + _IPV4_OCTET + r"){2}"
     r")(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9.])"
+)
+_IPV6_ULA_BODY = (
+    r"(?i:(?<![A-Za-z0-9:])fd[0-9a-f]{2}:(?::[0-9a-f]{0,4}|[0-9a-f]{1,4}:)[0-9a-f:]*(?![A-Za-z0-9:]))"
+)
+_PRIVATE_IPV4 = re.compile(r"(?:" + _PRIVATE_IPV4_BODY + r"|" + _IPV6_ULA_BODY + r")")
+_LEGACY_SYNTHETIC_IPV6_ALLOW = {
+    "tests/test_cloud_review_delivery.py": frozenset({
+        ":".join(("fd12", "3456", "789a", "", "1")),
+        ":".join(("fd00", "ab", "cd", "", "2")),
+    }),
+    "tests/test_live_board_server.py": frozenset({
+        ":".join(("fd12", "3456", "", "1")),
+    }),
+}
+
+_PERSONAL_EMAIL_DOMAINS = (
+    "gm" + "ail.com",
+    "ic" + "loud.com",
+    "privaterelay." + "appleid.com",
+    "out" + "look.com",
+    "hot" + "mail.com",
+    "ya" + "hoo.com",
+    "proton" + "mail.com",
+    "pro" + "ton.me",
+    "q" + "q.com",
+    "16" + "3.com",
+    "m" + "e.com",
+    "li" + "ve.com",
+)
+_PERSONAL_EMAIL_SUFFIX = re.compile(
+    r"@(?:" + "|".join(re.escape(domain) for domain in _PERSONAL_EMAIL_DOMAINS) + r")(?![A-Za-z0-9-])",
+    re.IGNORECASE,
 )
 
 _SK_PREFIX = "sk" + "-"
 _GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
 _GHPAT_PREFIX = "github_" + "pat_"
 _AKIA_PREFIX = "AK" + "IA"
+_ASIA_PREFIX = "AS" + "IA"
+_XOX_PREFIX = "xo" + "x"
+_IBK_PREFIX = "ib" + "k_"
+_SSH_KEY_NAMES = "|".join(("id_" + "ed25519", "id_" + "rsa", "id_" + "ecdsa", "id_" + "dsa"))
+_CODEX_AUTH_REL = ".co" + "dex/" + "au" + "th.json"
+_PRIVATE_AUTH_PATH = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\}|/(?:Users|home)/[^/\s\x00\"'<>]+)/(?:"
+    r"\.ssh/(?:" + _SSH_KEY_NAMES + r")[A-Za-z0-9_-]*(?!\.pub(?![A-Za-z0-9_-]))"
+    r"|" + re.escape(_CODEX_AUTH_REL) + r"(?![A-Za-z0-9_.-])"
+    r")"
+)
 _PEM_BEGIN = "-" * 5 + "BE" + "GIN "
 _PRIVATE_KEY_WORDS = "PRI" + "VATE " + "KE" + "Y"
 _PEM_END = "-" * 5
 _HEX40_QUICK = re.compile(r"[0-9a-fA-F]{40}")
+_HEX_ONLY_RE = re.compile(r"[0-9a-fA-F]+")
+_CAMEL_IDENT_RE = re.compile(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}")
+_LOWER_RE = re.compile(r"[a-z]")
+_UPPER_RE = re.compile(r"[A-Z]")
+_DIGIT_RE = re.compile(r"[0-9]")
 _HEX_PAT_KEY = (
     r"(?:(?<![A-Za-z0-9])(?i:"
     r"api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|"
@@ -64,24 +128,34 @@ SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset({
 
 PATTERNS = {
     "email": re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"),
+    "personal-email": _PERSONAL_EMAIL_SUFFIX,
     "tailnet-suffix": _TAILNET_DOMAIN_SUFFIX,
-    "private-host": re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"),
+    "private-host": re.compile(
+        r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*\."
+        + _PRIVATE_HOST_TLD_RE
+        + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
     "home-path": re.compile(r"/(?:Users|home)/[^/\s\x00\"'<>]+/?"),
+    "private-auth-path": _PRIVATE_AUTH_PATH,
     "private-ip": _PRIVATE_IPV4,
     "secret-sk": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{12,}"),
     "secret-akia": re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    "secret-asia": re.compile(r"(?<![A-Za-z0-9])" + _ASIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
     "secret-github": re.compile(
         r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{16,}"
         r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{16,}"
     ),
+    "secret-slack": re.compile(r"(?<![A-Za-z0-9_-])" + _XOX_PREFIX + r"[baprs]-[A-Za-z0-9_-]{8,}"),
+    "secret-instabox": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_IBK_PREFIX) + r"[A-Za-z0-9_-]{8,}"),
     "secret-private-key": re.compile(
         _PEM_BEGIN + r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)* ){0,6}" + _PRIVATE_KEY_WORDS + r"(?: [A-Z0-9]+){0,3}" + _PEM_END
     ),
     "secret-hex-pat": re.compile(
         _HEX_PAT_PREFIX + r"(?<![A-Za-z0-9])(?P<secret>[0-9a-fA-F]{40})(?![A-Za-z0-9])"
     ),
-    "slash-token": re.compile(r"[A-Za-z0-9_+/-]+={0,2}"),
-    "entropy-token": re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]+={0,2}"),
+    "slash-token": re.compile(r"[A-Za-z0-9_+/-]{30,}={0,2}"),
+    "entropy-token": re.compile(r"[A-Za-z0-9_+-]{30,}={0,2}"),
 }
 ENTROPY_THRESHOLD = 4.0
 
@@ -95,23 +169,31 @@ _ALLOWLIST_BREADTH_PROBES = (
     "probe\nmultiline",
     "generic-probe-" + "a1b2c3d4" * 15,
     "leakscan-probe-7x9q" + "@" + "probe-domain-7x9q.invalid",
+    "@".join(("leakscan-probe-7x9q", "".join(("gm", "ail.com")))),
     "/" + "Us" + "ers/" + "leakscan-probe-7x9q",
     "/" + "Us" + "ers/" + "leakscan-probe-7x9q/",
     "/" + "ho" + "me/" + "leakscan-probe-7x9q",
     "/" + "ho" + "me/" + "leakscan-probe-7x9q/",
+    "/".join(("~", ".ssh", "id_" + "ed25519")),
+    "/".join(("~", ".co" + "dex", "au" + "th.json")),
     ".".join(("10", "254", "253", "252")),
     ".".join(("172", "16", "254", "253")),
     ".".join(("192", "168", "254", "253")) + ":65432",
+    ".".join(("100", "92", "41", "18")),
+    ":".join(("fd7a", "115c", "a1e0", "", "1")),
     "leakscan-probe-7x9q." + "lo" + "cal",
     "leakscan-probe-7x9q." + _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
     _SK_PREFIX + "9f8e7d6c" * 4,
     _SK_PREFIX + "proj-" + "Zx9Qp4Lm" * 4,
     _AKIA_PREFIX + "Z9X8C7V6" + "B5N4M3K2",
+    _ASIA_PREFIX + "Z9X8C7V6" + "B5N4M3K2",
     "gh" + "p_" + "9z8y7x6w" * 4 + "5v4u",
     "gh" + "o_" + "8y7x6w5v" * 4 + "4u3t",
     "gh" + "s_" + "7x6w5v4u" * 4 + "3t2s",
     "gh" + "u_" + "6w5v4u3t" * 4 + "2s1r",
     _GHPAT_PREFIX + "11a2b3c4d5e6" + "_" + "k2l3m4n5o6p7q8r9",
+    _XOX_PREFIX + "b-" + "9z8y7x6w5v4u",
+    _IBK_PREFIX + "9z8y7x6w5v4u",
     _PEM_BEGIN + "RSA " + _PRIVATE_KEY_WORDS + _PEM_END,
     "9f8e7d6c5b4a39281706" + "a1b2c3d4e5f60718293a",
     "Z9x8C7v6B5n4M3k2" + "/" + "J1h0G9f8D7s6A5p4==",
@@ -119,15 +201,16 @@ _ALLOWLIST_BREADTH_PROBES = (
 
 
 def high_entropy(value):
-    if len(value) < 32 or re.fullmatch(r"[0-9a-fA-F]+", value):
+    if len(value) < 32 or _HEX_ONLY_RE.fullmatch(value):
         return False
-    if re.fullmatch(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}", value):
+    if _CAMEL_IDENT_RE.fullmatch(value):
         return False
-    classes = sum(bool(re.search(pattern, value)) for pattern in
-                  (r"[a-z]", r"[A-Z]", r"[0-9]"))
-    entropy = -sum((count / len(value)) * math.log2(count / len(value))
+    if not (_LOWER_RE.search(value) and _UPPER_RE.search(value) and _DIGIT_RE.search(value)):
+        return False
+    n = len(value)
+    entropy = -sum((count / n) * math.log2(count / n)
                    for count in Counter(value).values())
-    return classes == 3 and entropy >= ENTROPY_THRESHOLD
+    return entropy >= ENTROPY_THRESHOLD
 
 
 def load_allowlist(root, *, read_blob=None):
@@ -156,8 +239,8 @@ def load_allowlist(root, *, read_blob=None):
     return rules
 
 
-def _concatenated_tailnet_suffixes(line):
-    if '"' not in line and "'" not in line:
+def _concatenated_pattern_matches(line, target_pattern):
+    if (line.count('"') + line.count("'")) < 4:
         return
     parts = []
     prev_end = None
@@ -180,59 +263,160 @@ def _concatenated_tailnet_suffixes(line):
         for segment in chain[:-1]:
             pos += len(segment)
             bounds.append(pos)
-        for match in _TAILNET_DOMAIN_SUFFIX.finditer(joined):
+        for match in target_pattern.finditer(joined):
             if any(match.start() < bound < match.end() for bound in bounds):
                 yield match.group()
 
 
+def _concatenated_tailnet_suffixes(line):
+    if line.count(".") < 2:
+        return
+    yield from _concatenated_pattern_matches(line, _TAILNET_DOMAIN_SUFFIX)
+
+
+def _concatenated_personal_emails(line):
+    if "@" not in line or "." not in line:
+        return
+    yield from _concatenated_pattern_matches(line, _PERSONAL_EMAIL_SUFFIX)
+
+
+_GH_LITERAL_PREFIXES = tuple(p + "_" for p in ("gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r")) + (_GHPAT_PREFIX,)
+_HOME_LITERAL_PREFIXES = ("/" + "Us" + "ers/", "/" + "ho" + "me/")
+_AUTH_LITERAL_MARKERS = (".ssh/", _CODEX_AUTH_REL)
+_EMAIL_QUICK = re.compile(r"@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}")
+_PRIVATE_IP_QUICK = re.compile(
+    r"(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)\d+\.\d+"
+    r"|(?i:fd[0-9a-f]{2}:(?::|[0-9a-f]{1,4}:))"
+)
+
+
+def _select_active_patterns(text, file_patterns):
+    has_quotes = '"' in text or "'" in text
+    has_at = "@" in text
+    has_dot = "." in text
+    has_slash = "/" in text
+    active = []
+    for kind, pattern in file_patterns:
+        if kind == "denylist":
+            active.append((kind, pattern, True))
+        elif kind == "tailnet-suffix":
+            literal = bool(has_dot and pattern.search(text))
+            if literal or (has_dot and has_quotes):
+                active.append((kind, pattern, literal))
+        elif kind == "personal-email":
+            if has_at and has_dot:
+                literal = bool(pattern.search(text))
+                if literal or has_quotes:
+                    active.append((kind, pattern, literal))
+        elif kind == "email":
+            if has_at and has_dot and _EMAIL_QUICK.search(text) and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "private-host":
+            if has_dot and _PRIVATE_HOST_QUICK.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "home-path":
+            if has_slash and any(prefix in text for prefix in _HOME_LITERAL_PREFIXES) and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "private-auth-path":
+            if has_slash and any(marker in text for marker in _AUTH_LITERAL_MARKERS) and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "private-ip":
+            if (has_dot or ":" in text) and _PRIVATE_IP_QUICK.search(text) and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-sk":
+            if _SK_PREFIX in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-akia":
+            if _AKIA_PREFIX in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-asia":
+            if _ASIA_PREFIX in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-github":
+            if any(prefix in text for prefix in _GH_LITERAL_PREFIXES) and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-slack":
+            if _XOX_PREFIX in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-instabox":
+            if _IBK_PREFIX in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-private-key":
+            if _PEM_BEGIN in text and pattern.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "secret-hex-pat":
+            if _HEX40_QUICK.search(text):
+                active.append((kind, pattern, True))
+        elif kind == "slash-token":
+            if has_slash and pattern.search(text):
+                active.append((kind, pattern, True))
+        else:
+            if pattern.search(text):
+                active.append((kind, pattern, True))
+    return active
+
+
 def scan(root, paths, allowed, words, *, read_blob=None):
     found = False
+    resolved_root = root.resolve()
+    base_patterns = list(PATTERNS.items()) + list(words)
+    exempt_patterns = [
+        (kind, pattern)
+        for kind, pattern in base_patterns
+        if kind not in SYNTHETIC_SHAPES_EXEMPT_KINDS
+    ]
     for name in paths:
         path = root / name
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved_root):
             raise ValueError("tracked files must be readable regular files")
         data = path.read_bytes() if read_blob is None else read_blob(name)
         encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
-        file_patterns = [
-            (kind, pattern)
-            for kind, pattern in list(PATTERNS.items()) + words
-            if not (name == SYNTHETIC_SHAPES_PATH and kind in SYNTHETIC_SHAPES_EXEMPT_KINDS)
-        ]
+        file_patterns = exempt_patterns if name == SYNTHETIC_SHAPES_PATH else base_patterns
+        file_allowed = allowed.get(name, ())
+        legacy_ipv6_allowed = _LEGACY_SYNTHETIC_IPV6_ALLOW.get(name, ())
+        safe_name = name.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
         for encoding in encodings:
             text = data.decode(encoding, errors="replace")
+            active_patterns = _select_active_patterns(text, file_patterns)
+            if not active_patterns:
+                continue
             for number, line in enumerate(text.splitlines(), 1):
-                for kind, pattern in file_patterns:
+                for kind, pattern, check_literal in active_patterns:
                     if kind == "secret-hex-pat" and not _HEX40_QUICK.search(line):
                         continue
-                    values = [
-                        match.group("secret") if kind == "secret-hex-pat" else match.group()
-                        for match in pattern.finditer(line)
-                    ]
+                    if kind == "slash-token" and "/" not in line:
+                        continue
+                    if kind == "private-host":
+                        if not _PRIVATE_HOST_QUICK.search(line):
+                            continue
+                        values = [
+                            match.group()
+                            for match in _HOST_TOKEN_LINEAR.finditer(line)
+                            if match.group().rstrip(".").lower().endswith(_PRIVATE_HOST_DOT_SUFFIXES)
+                        ]
+                    elif check_literal:
+                        values = [
+                            match.group("secret") if kind == "secret-hex-pat" else match.group()
+                            for match in pattern.finditer(line)
+                        ]
+                    else:
+                        values = []
                     if kind == "tailnet-suffix":
                         values.extend(_concatenated_tailnet_suffixes(line))
+                    elif kind == "personal-email":
+                        values.extend(_concatenated_personal_emails(line))
                     for value in values:
-                        if kind == "private-host" and not value.rstrip(".").lower().endswith(
-                            tuple(
-                                "." + suffix
-                                for suffix in (
-                                    _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
-                                    "local",
-                                    "internal",
-                                    "lan",
-                                )
-                            )
-                        ):
-                            continue
                         if kind == "slash-token" and "/" not in value:
+                            continue
+                        if kind == "private-ip" and legacy_ipv6_allowed and value.lower() in legacy_ipv6_allowed:
                             continue
                         label = "entropy-token" if kind == "slash-token" else kind
                         if label == "entropy-token" and not high_entropy(value):
                             continue
-                        if kind != "denylist" and any(rule.fullmatch(value) for rule in allowed.get(name, [])):
+                        if kind != "denylist" and any(rule.fullmatch(value) for rule in file_allowed):
                             continue
                         # Always hide at least one character, even for short denylist words.
                         masked = value[:1] + "***" + value[-1:] if len(value) > 2 else "***"
-                        safe_name = name.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
                         print("{}:{}:{}:{}".format(safe_name, number, label, masked))
                         found = True
     return int(found)
