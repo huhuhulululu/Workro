@@ -590,7 +590,7 @@ class TestD706RemoteSuiteMultiStack(unittest.TestCase):
             "    tip = args[args.index('--match-head-commit') + 1]\n"
             "    tree = subprocess.check_output(['git', '--git-dir', remote, 'rev-parse', f'{tip}^{{tree}}'], text=True).strip()\n"
             "    oid = subprocess.check_output(\n"
-            "        ['git', '--git-dir', remote, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',\n"
+            "        ['git', '--git-dir', remote, '-c', 'user.name=Test', '-c', 'user.email=workro-test.invalid',\n"
             "         'commit-tree', tree, '-p', cur],\n"
             "        input='squash\\n', text=True,\n"
             "    ).strip()\n"
