@@ -10,7 +10,7 @@ from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
 ALLOWED_POLICY_ENTRY_KEYS = frozenset({"local_only", "repo_class", "source", "no_self_merge", "require_visual", "denied_placements"})
-DENIABLE_PLACEMENTS = frozenset({"remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud", "cursor_cloud", "vm_pro", "vm_free"})
+DENIABLE_PLACEMENTS = frozenset({"remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud", "cursor_cloud", "codex_cloud", "vm_pro", "vm_free"})
 MAX_DENIED_PLACEMENTS = 16
 VALID_DATA_LEVELS = frozenset({"normal", "local_only", "phi"})
 DATA_LEVEL_RANK = {"normal": 0, "local_only": 1, "phi": 2}

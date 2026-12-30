@@ -79,7 +79,7 @@ class PlaneCapsAndDoctorTests(unittest.TestCase):
     def test_plane_constants_and_omitted_or_null_cloud_normalize_cleanly(self) -> None:
         self.assertEqual(PLANES, frozenset({"cloud", "remote", "vm", "local"}))
         self.assertEqual(REQUIRED_PLANES, frozenset({"local", "remote", "vm"}))
-        self.assertEqual(PURE_VENDOR_CLOUD_PLACEMENTS, frozenset({"cursor_cloud", "claude_cloud", "agy_native_cloud"}))
+        self.assertEqual(PURE_VENDOR_CLOUD_PLACEMENTS, frozenset({"cursor_cloud", "claude_cloud", "agy_native_cloud", "codex_cloud"}))
 
         for label, limits in (
             ("omitted", _base_limits(cloud="OMIT")),

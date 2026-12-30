@@ -335,7 +335,7 @@ _INFRA_FAILURE_REASONS = frozenset({
     "before_submit_point", "pool_cap_reached", "workro_inflight_cap", "vm_plane_breaker_open", "timeout",
     "operator_stopped", "operator_settled", "claude_cloud_no_delivery", "claude_cloud_stale_attempt", "rate_limit",
 })
-_INFRA_FAILURE_PREFIXES = ("vm_acquire_", "vm_writer_identity_", "remote_stall", "claude_cloud_no_delivery")
+_INFRA_FAILURE_PREFIXES = ("vm_acquire_", "vm_writer_identity_", "remote_stall", "claude_cloud_no_delivery", "codex_cloud_no_delivery", "codex_cloud_grpc_")
 _INFRA_FAILURE_SUFFIXES = ("_timeout", "_rate_limit")
 
 
@@ -1435,6 +1435,12 @@ def _confirm_and_release_worker(ledger, fresh, ctx, sub_ev, placement, reason_te
             if state["unknown_submitted"]:
                 return 1, {"released": False, "reason": proof, "proof": "agy_terminal_show", "dispatch_id": sub_ev["sample_ref"]}
             return 1, {"released": False, "reason": proof}
+    elif remote_dispatch.CODEX_CLOUD_PLACEMENT in (placement, submit_placement):
+        if submit_placement != placement or sub_ev.get("agent") != "codex":
+            return 1, {"released": False, "reason": "invalid_remote_submit"}
+        if not state["unknown_submitted"]:
+            return 1, {"released": False, "reason": "submission_live"}
+        proof = "codex_cloud_operator_release"
     else:
         stop_state, stop_reason = workro_dispatch.exec_local.confirm_orca_operator_stop(
             sub_ev, end_task=stop_detail is not None, resolved_placement=placement, runner=command_runner,

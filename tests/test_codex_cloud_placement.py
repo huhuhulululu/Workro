@@ -1,0 +1,780 @@
+"""Tests for pure vendor cloud placement `codex_cloud` and isolated CODEX_HOME dispatch."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+from tests import config_test_dir
+from tests._helpers_remote_dispatch import FAKE_SCRIPT
+from tests._helpers_route import (
+    build_env, make_account, make_lane, make_node, make_rating, orca_remote, verified_writer,
+)
+from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
+from tests.synthetic_shapes import mail_address
+from workro import (
+    accept, cli, dispatch, doctor, exec_local, exec_local_config, exec_local_report,
+    policy, readings, remote_dispatch, rework_writer, route, slot_hold, slots,
+)
+from workro.ledger import Ledger
+
+NOW = "2026-12-09T12:00:00Z"
+REPO_KEY = "org-a/repo-open"
+
+
+def _limits_doc(*, cloud="OMIT", hosts=None, extra=None) -> dict:
+    plane_val = {"local": 2, "remote": 3, "vm": 2}
+    if cloud != "OMIT":
+        plane_val["cloud"] = cloud
+    doc = {
+        "freshness_s": {"value": 600},
+        "remote_host_load_max": {"value": {"writer": 3, "review": 4}},
+        "local_workers": {"value": [1, 2]},
+        "external_procs": {"value": 12},
+        "plane_caps": {"value": plane_val},
+    }
+    if hosts is not None:
+        doc["hosts"] = hosts
+    if extra:
+        doc.update(extra)
+    return doc
+
+
+def _route_env(
+    lanes_spec,
+    *,
+    task_type="implement",
+    cloud="OMIT",
+    hosts=None,
+    extra_limits=None,
+    remote_load=None,
+    denied_placements=None,
+    repo_policy_override=None,
+    data_level=None,
+):
+    ratings, lanes, accounts, seen = [], [], [], set()
+    for idx, (lid, placement, agent, family, model, priority) in enumerate(lanes_spec):
+        group = f"grp-{family}"
+        ratings.append({
+            **make_rating(
+                f"rate-{idx}",
+                task_type=task_type,
+                agent=agent,
+                family=family,
+                group=group,
+                model=model,
+                priority=priority,
+            ),
+            "tier": "S",
+        })
+        lanes.append(make_lane(lid, agent=agent, placement=placement, priority=0, account_lane=agent))
+        key = (agent, family, group)
+        if key not in seen:
+            seen.add(key)
+            accounts.append(make_account(f"acct-{agent}", lane=agent, family=family, group=group))
+    if repo_policy_override is not None:
+        repos = repo_policy_override
+    elif denied_placements is not None:
+        repos = {REPO_KEY: {"local_only": False, "repo_class": "normal", "denied_placements": list(denied_placements)}}
+    else:
+        repos = None
+    config, snapshot = build_env(ratings, lanes, accounts, repos=repos)
+    config["limits"] = _limits_doc(cloud=cloud, hosts=hosts, extra=extra_limits)
+    config["orca_remote"] = orca_remote(agents=("codex",), repo=REPO_KEY)
+    if remote_load is not None:
+        snapshot["remote_load"] = remote_load
+    writer = {"writer": verified_writer("anthropic")} if task_type == "review" else {}
+    node = {
+        **make_node(task_type=task_type, risk="small", repo=REPO_KEY, **writer),
+        "est_lines": 45,
+        "owned_files": ["src/app.py"],
+    }
+    if data_level is not None:
+        node["data_level"] = data_level
+    return node, config, snapshot
+
+
+def _jsonl(*events: dict) -> str:
+    return "\n".join(json.dumps(ev) for ev in events) + "\n"
+
+
+class CodexCloudRoutingAndConcurrencyTests(unittest.TestCase):
+    def test_uncapped_pure_cloud_routing_and_remote_load_exemption(self) -> None:
+        self.assertIn("codex_cloud", route.PURE_VENDOR_CLOUD_PLACEMENTS)
+        self.assertIn("codex_cloud", route.OFF_REMOTE_HOST_PLACEMENTS)
+        self.assertIn("codex_cloud", route.DELIVERABLE_REVIEW_PLACEMENTS)
+        self.assertTrue(route._review_placement_deliverable({"placement": "codex_cloud", "agent": "codex"}, None))
+        self.assertEqual(remote_dispatch.CODEX_CLOUD_PLACEMENT, "codex_cloud")
+        self.assertIn("codex_cloud", remote_dispatch._IMMUTABLE_BASE_PLACEMENTS)
+        self.assertIn("codex_cloud", policy.DENIABLE_PLACEMENTS)
+        self.assertIn("codex_cloud", exec_local_report._KNOWN_REMOTE_PLACEMENTS)
+        self.assertNotIn("codex_cloud", readings.DEFAULT_PLACEMENT_EXEC_HOST)
+
+        host_pool = {"host-peer": {"placements": ["remote-a", "agy_cloud"], "max_total": 2, "max_heavy": 1}}
+        hot_load = {"host": "remote-a", "state": "ok", "load_1m": 9.5, "taken_at": NOW, "reason": None}
+        for cloud_val in ("OMIT", None):
+            with self.subTest(cloud=cloud_val):
+                limits = _limits_doc(cloud=cloud_val, hosts=host_pool)
+                parsed, err = route._parse_plane_caps(limits)
+                self.assertIsNone(err)
+                mapped, map_err = route._parse_host_mapped_placements(limits)
+                self.assertIsNone(map_err)
+                self.assertTrue(route._is_uncapped_pure_vendor_cloud("codex_cloud", parsed, host_mapped_placements=mapped))
+                for task_type in ("implement", "review"):
+                    node, cfg, snap = _route_env(
+                        [
+                            ("codex-cloud", "codex_cloud", "codex", "openai", "gpt-6.3-astra", 0),
+                            ("codex-remote", "remote-a", "codex", "openai", "gpt-6.3-astra", 1),
+                        ],
+                        task_type=task_type,
+                        cloud=cloud_val,
+                        hosts=host_pool,
+                        remote_load=hot_load,
+                    )
+                    res = route.route(
+                        node, cfg, snap, NOW,
+                        inflight_by_lane={"codex-cloud": 12, "codex-remote": 1},
+                        inflight_by_plane={"cloud": 12, "remote": 1},
+                    )
+                    self.assertEqual((res.get("lane_id"), res.get("placement")), ("codex-cloud", "codex_cloud"), res)
+                    excl = {(e["cand"].split("/")[0], e["reason"]) for e in res["excluded"]}
+                    self.assertIn(("codex-remote", route.REMOTE_HOST_LOAD_EXCLUSION), excl)
+                    self.assertNotIn(("codex-cloud", route.REMOTE_HOST_LOAD_EXCLUSION), excl)
+                    self.assertNotIn(("codex-cloud", "plane_inflight_cap"), excl)
+
+    def test_slots_and_rework_decoupled_from_remote_host_pool(self) -> None:
+        with config_test_dir() as td:
+            cfg_dir = Path(os.path.realpath(td)) / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            limits = _limits_doc(
+                cloud=None,
+                hosts={"host-peer": {"placements": ["remote-a", "agy_cloud"], "max_total": 2, "max_heavy": 1}},
+            )
+            lanes = {"lanes": [make_lane("codex-cloud", agent="codex", placement="codex_cloud", priority=0, account_lane="codex")]}
+            (cfg_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
+            (cfg_dir / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+            write_synthetic_repo_policy(cfg_dir, REPO_KEY)
+
+            self.assertTrue(rework_writer._remote_load_can_clear(["codex-cloud/gpt-6.3-astra"], cfg_dir))
+            specs = [(0, "item-1", {"placement_constraint": "codex_cloud"})]
+            self.assertEqual(dispatch.count_cloud_eligible_specs(specs, REPO_KEY, str(cfg_dir), data_level="normal"), 1)
+
+            caps = slots.load_caps(config_dir=cfg_dir)
+            self.assertFalse(slots.placement_has_host("codex_cloud", config_dir=cfg_dir))
+            self.assertFalse(slots.placement_takes_cap_seat("codex_cloud", caps=caps))
+
+    def test_codex_cloud_requires_codex_and_policy_phi_local_only_guards(self) -> None:
+        self.assertIsNone(route.remote_dispatch_exclusion("codex", "codex_cloud"))
+        for bad_agent in ("agy", "grok", "claude", "cursor", "vm"):
+            self.assertEqual(route.remote_dispatch_exclusion(bad_agent, "codex_cloud"), "codex_cloud_requires_codex")
+            self.assertIn(
+                "remote_dispatch_exclusion:codex_cloud_requires_codex",
+                doctor._lane_exclusion_rules(bad_agent, "codex_cloud", {}),
+            )
+        self.assertEqual(doctor._lane_exclusion_rules("codex", "codex_cloud", {}), ())
+
+        for agent, fam, model, want_reason in (
+            ("grok", "xai", "grok-4.7", "codex_cloud_requires_codex"),
+            ("agy", "google", "gemini-4-neon", "agent_placement_banned"),
+            ("claude", "anthropic", "claude-sonnet-4-6", "agent_placement_banned"),
+            ("cursor", "openai", "composer-2", "agent_placement_banned"),
+        ):
+            with self.subTest(agent=agent):
+                node, cfg, snap = _route_env([(f"{agent}-cc", "codex_cloud", agent, fam, model, 0)], cloud=None)
+                res = route.route(node, cfg, snap, NOW)
+                self.assertIsNone(res.get("placement"), res)
+                self.assertTrue(any(e["reason"] == want_reason for e in res["excluded"]), res)
+
+        # denied_placements blocks codex_cloud cleanly and falls back to codex-local
+        node, cfg, snap = _route_env(
+            [
+                ("codex-cloud", "codex_cloud", "codex", "openai", "gpt-6.3-astra", 0),
+                ("codex-local", "local", "codex", "openai", "gpt-6.3-astra", 1),
+            ],
+            cloud=None,
+            denied_placements=["codex_cloud"],
+        )
+        res = route.route(node, cfg, snap, NOW)
+        self.assertEqual((res.get("lane_id"), res.get("placement")), ("codex-local", "local"), res)
+        self.assertTrue(
+            any(e["cand"].startswith("codex-cloud") and e["reason"] == policy.PLACEMENT_DENIED_BY_POLICY_REASON
+                for e in res["excluded"]),
+            res,
+        )
+
+        # local_only keeps codex-local allowed (native_cloud_local_ban does NOT ban codex) and blocks codex_cloud
+        node_lo, cfg_lo, snap_lo = _route_env(
+            [
+                ("codex-cloud", "codex_cloud", "codex", "openai", "gpt-6.3-astra", 0),
+                ("codex-local", "local", "codex", "openai", "gpt-6.3-astra", 1),
+            ],
+            cloud=None,
+            repo_policy_override={REPO_KEY: {"local_only": True, "repo_class": "local_only"}},
+        )
+        res_lo = route.route(node_lo, cfg_lo, snap_lo, NOW)
+        self.assertEqual((res_lo.get("lane_id"), res_lo.get("placement")), ("codex-local", "local"), res_lo)
+        self.assertTrue(any(e["cand"].startswith("codex-cloud") and e["reason"] == "local_only" for e in res_lo["excluded"]))
+
+        # PHI refuses ALL models including codex_cloud
+        node_phi, cfg_phi, snap_phi = _route_env(
+            [("codex-cloud", "codex_cloud", "codex", "openai", "gpt-6.3-astra", 0)],
+            cloud=None,
+            repo_policy_override={REPO_KEY: {"local_only": True, "repo_class": "phi"}},
+        )
+        res_phi = route.route(node_phi, cfg_phi, snap_phi, NOW)
+        self.assertIsNone(res_phi.get("placement"))
+        self.assertEqual(res_phi.get("reason"), policy.DATA_LEVEL_NO_MODEL_REASON)
+
+
+class CodexCloudArgvEnvAndConfigValidationTests(unittest.TestCase):
+    def test_argv_strips_gateway_prefix_and_forbids_rejected_cloud_flags(self) -> None:
+        argv = remote_dispatch.build_codex_cloud_argv(
+            "codex",
+            "Goal: ship feature",
+            model="gpt-6.3-astra",
+            launch_model="gw/codex/gpt-6.3-astra",
+            env_id="env_synth_01",
+        )
+        self.assertEqual(
+            argv,
+            ["codex", "exec", "--cloud", "--json", "-m", "gpt-6.3-astra", "--env", "env_synth_01", "Goal: ship feature"],
+        )
+        argv_provider = remote_dispatch.build_codex_cloud_argv(
+            "codex",
+            "Goal: review diff",
+            model="openai/gpt-6.2-sol",
+        )
+        self.assertEqual(
+            argv_provider,
+            ["codex", "exec", "--cloud", "--json", "-m", "gpt-6.2-sol", "Goal: review diff"],
+        )
+        for exact_flag in ("-c", "--sandbox", "--profile"):
+            self.assertNotIn(exact_flag, argv)
+            self.assertNotIn(exact_flag, argv_provider)
+        for forbidden in ("model_reasoning_effort", "service_tier", "--sandbox", "--profile"):
+            self.assertFalse(any(forbidden in tok for tok in argv), (forbidden, argv))
+            self.assertFalse(any(forbidden in tok for tok in argv_provider), (forbidden, argv_provider))
+
+    def test_isolated_codex_home_env_never_mutates_os_environ(self) -> None:
+        before_home = os.environ.get("CODEX_HOME")
+        with patch.dict(os.environ, {"CODEX_HOME": "/ambient/should-not-leak", "CODEX_PROFILE": "bad-prof"}, clear=False):
+            child_env = remote_dispatch.build_codex_cloud_env("/isolated/acct-cloud-1")
+            self.assertEqual(child_env["CODEX_HOME"], "/isolated/acct-cloud-1")
+            self.assertNotIn("CODEX_PROFILE", child_env)
+            self.assertEqual(os.environ["CODEX_HOME"], "/ambient/should-not-leak")
+            self.assertEqual(os.environ["CODEX_PROFILE"], "bad-prof")
+        self.assertEqual(os.environ.get("CODEX_HOME"), before_home)
+
+    def test_config_validation_rejects_missing_symlink_traversal_and_bad_env_id(self) -> None:
+        with config_test_dir() as td:
+            root = Path(os.path.realpath(td))
+            wt = root / "worktree"
+            wt.mkdir()
+            h1 = root / "homes" / "acct-cloud-1"
+            h2 = root / "homes" / "acct-cloud-2"
+            h1.mkdir(parents=True)
+            h2.mkdir(parents=True)
+            sym_home = root / "homes" / "sym-home"
+            sym_home.symlink_to(h1)
+            sym_parent = root / "sym-parent"
+            sym_parent.symlink_to(root / "homes")
+            not_a_dir = root / "not-a-dir"
+            not_a_dir.write_text("file", encoding="utf-8")
+
+            # Missing codex_homes / account_homes
+            with self.assertRaises(exec_local.ExecLocalError) as exc_missing:
+                exec_local_config.parse_codex_cloud_lane_config({"worktree": str(wt)})
+            self.assertEqual(exc_missing.exception.code, "missing_codex_home")
+
+            # Symlinked CODEX_HOME
+            with self.assertRaises(exec_local.ExecLocalError) as exc_sym:
+                exec_local_config.parse_codex_cloud_lane_config({"worktree": str(wt), "codex_homes": [str(sym_home)]})
+            self.assertEqual(exc_sym.exception.code, "invalid_codex_home")
+
+            # Symlink ancestor in CODEX_HOME
+            with self.assertRaises(exec_local.ExecLocalError) as exc_sym_p:
+                exec_local_config.parse_codex_cloud_lane_config(
+                    {"worktree": str(wt), "codex_homes": [str(sym_parent / "acct-cloud-1")]},
+                )
+            self.assertEqual(exc_sym_p.exception.code, "invalid_codex_home")
+
+            # Parent traversal '..'
+            with self.assertRaises(exec_local.ExecLocalError) as exc_dotdot:
+                exec_local_config.parse_codex_cloud_lane_config(
+                    {"worktree": str(wt), "codex_homes": [f"{root}/homes/../homes/acct-cloud-1"]},
+                )
+            self.assertEqual(exc_dotdot.exception.code, "invalid_codex_home")
+
+            # Non-directory CODEX_HOME
+            with self.assertRaises(exec_local.ExecLocalError) as exc_file:
+                exec_local_config.parse_codex_cloud_lane_config({"worktree": str(wt), "codex_homes": [str(not_a_dir)]})
+            self.assertEqual(exc_file.exception.code, "invalid_codex_home")
+
+            # Non-existent CODEX_HOME
+            with self.assertRaises(exec_local.ExecLocalError) as exc_nonexist:
+                exec_local_config.parse_codex_cloud_lane_config(
+                    {"worktree": str(wt), "codex_homes": [str(root / "homes" / "does-not-exist")]},
+                )
+            self.assertEqual(exc_nonexist.exception.code, "invalid_codex_home")
+
+            # Invalid env_id charset
+            with self.assertRaises(exec_local.ExecLocalError) as exc_env:
+                exec_local_config.parse_codex_cloud_lane_config(
+                    {"worktree": str(wt), "codex_homes": [str(h1)], "env_id": "-bad env;id"},
+                )
+            self.assertEqual(exc_env.exception.code, "invalid_codex_env_id")
+
+            # Valid accounts_root + account_ids and account_homes selection / fallback rotation
+            cfg = exec_local_config.parse_codex_cloud_lane_config(
+                {
+                    "worktree": str(wt),
+                    "accounts_root": str(root / "homes"),
+                    "account_ids": ["acct-cloud-1", "acct-cloud-2"],
+                    "env_id_by_repo": {REPO_KEY: "env_synth_02"},
+                },
+                repo=REPO_KEY,
+            )
+            self.assertEqual(cfg.env_id, "env_synth_02")
+            self.assertEqual(cfg.codex_homes, (str(h1), str(h2)))
+
+            class _FakeDispatch:
+                def __init__(self, acct, attempt=1, selected=None):
+                    self.account_handle = acct
+                    self.selected_account = selected
+                    self.task_id = "t-rot"
+                    self.node_id = "n-rot"
+                    self.attempt_id = attempt
+
+            self.assertEqual(remote_dispatch.resolve_codex_cloud_home(cfg, _FakeDispatch("acct-cloud-2"))[0], str(h2))
+            self.assertEqual(
+                remote_dispatch.resolve_codex_cloud_home(cfg, _FakeDispatch("acct-other", selected="acct-cloud-1"))[0],
+                str(h1),
+            )
+            pick1, err1 = remote_dispatch.resolve_codex_cloud_home(cfg, _FakeDispatch("acct-unmapped", attempt=1))
+            pick2, err2 = remote_dispatch.resolve_codex_cloud_home(cfg, _FakeDispatch("acct-unmapped", attempt=2))
+            self.assertIsNone(err1)
+            self.assertIsNone(err2)
+            self.assertEqual({pick1, pick2}, {str(h1), str(h2)})
+
+            # account_homes only without fallback fails closed for unmapped account
+            cfg_strict = exec_local_config.parse_codex_cloud_lane_config(
+                {"worktree": str(wt), "account_homes": {"acct-cloud-1": str(h1)}},
+                repo=REPO_KEY,
+            )
+            self.assertEqual(
+                remote_dispatch.resolve_codex_cloud_home(cfg_strict, _FakeDispatch("acct-unmapped")),
+                (None, "missing_codex_home"),
+            )
+
+
+class CodexCloudExecutionWriterAndReviewerTests(CliFlowMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.bare_origin = self.root / "origin.git"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo_dir), str(self.bare_origin)], check=True)
+        self.worktree = self.root / "codex-wt"
+        subprocess.run(["git", "clone", "-q", str(self.bare_origin), str(self.worktree)], check=True)
+        self.pusher = self.root / "pusher"
+        subprocess.run(["git", "clone", "-q", str(self.bare_origin), str(self.pusher)], check=True)
+        self.git(self.pusher, "config", "user.name", "Workro Bot")
+        self.git(self.pusher, "config", "user.email", mail_address("workro-bot", "example.invalid"))
+
+        self.homes_root = self.root / "codex-homes"
+        self.home_1 = self.homes_root / "acct-cloud-1"
+        self.home_2 = self.homes_root / "acct-cloud-2"
+        self.home_1.mkdir(parents=True)
+        self.home_2.mkdir(parents=True)
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+        self._write_codex_local_exec()
+
+    def _write_codex_local_exec(self, codex_lane_cfg: dict | None = None, *, include_agy: bool = False) -> None:
+        doc = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
+        doc["repo_push_urls"] = {self.REPO: self.bare_origin.as_uri()}
+        by_lane: dict = {}
+        if include_agy:
+            doc["remote_dispatch"] = {
+                "script": str(FAKE_SCRIPT),
+                "host": "host-peer",
+                "worktree": str(self.repo_dir),
+                "where": "cloud",
+                "wait_timeout_s": 60,
+            }
+            by_lane["agy-native"] = {
+                "script": str(FAKE_SCRIPT),
+                "host": None,
+                "worktree": str(self.repo_dir),
+                "where": "cloud",
+            }
+        by_lane["codex-cloud"] = (
+            codex_lane_cfg
+            if codex_lane_cfg is not None
+            else {
+                "codex_bin": "codex",
+                "worktree": str(self.worktree),
+                "env_id": "env_synth_01",
+                "account_homes": {
+                    "acct-cloud-1": str(self.home_1),
+                    "acct-cloud-2": str(self.home_2),
+                },
+                "codex_homes": [str(self.home_1), str(self.home_2)],
+                "wait_timeout_s": 120,
+            }
+        )
+        doc["remote_dispatch_by_lane"] = by_lane
+        (self.config_dir / "local-exec.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def _record(self, **overrides) -> exec_local.DispatchRecord:
+        base = dict(
+            node_id="n-cc",
+            task_id="t-cc",
+            attempt_id=1,
+            lane="codex-cloud",
+            agent="codex",
+            model="gpt-6.3-astra",
+            effort="high",
+            account_handle="acct-cloud-2",
+            target_repo_key=self.REPO,
+            base_sha=self.base_sha,
+            owned_files=("src/app.py",),
+            spec_text="Goal: implement codex cloud feature",
+            node_type="implement",
+            family="openai",
+            fence=1,
+        )
+        base.update(overrides)
+        return exec_local.DispatchRecord(**base)
+
+    def _push_commit_on_branch(self, branch: str, content: str, msg: str = "Cloud commit") -> str:
+        self.git(self.pusher, "checkout", "-q", "--detach", self.base_sha)
+        (self.pusher / "src" / "app.py").write_text(content, encoding="utf-8")
+        self.git(self.pusher, "add", "src/app.py")
+        self.git(self.pusher, "commit", "-qm", msg)
+        sha = self.git(self.pusher, "rev-parse", "HEAD")
+        self.git(self.pusher, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def test_coexistence_with_agy_lane_in_local_exec_json(self) -> None:
+        self._write_codex_local_exec(include_agy=True)
+        agy_cfg, agy_err = remote_dispatch.load_remote_config(
+            config_dir=self.config_dir, check_exec=False, lane="agy-native", repo=self.REPO,
+        )
+        self.assertIsNone(agy_err)
+        self.assertIsNotNone(agy_cfg)
+        self.assertEqual(agy_cfg["where"], "cloud")
+
+        cc_cfg, cc_err = exec_local_config.load_codex_cloud_config(
+            config_dir=self.config_dir, lane="codex-cloud", repo=self.REPO,
+        )
+        self.assertIsNone(cc_err)
+        self.assertIsNotNone(cc_cfg)
+        self.assertEqual(cc_cfg.env_id, "env_synth_01")
+
+    def test_fail_closed_guards_zero_side_effects(self) -> None:
+        # 1. Non-codex agent rejected
+        for bad_agent in ("agy", "claude", "grok"):
+            ledger = Ledger(str(self.root / f"state-bad-{bad_agent}"))
+            runner = Mock(side_effect=AssertionError("must not invoke codex"))
+            res = remote_dispatch.execute_remote(
+                self._record(agent=bad_agent, family="google" if bad_agent == "agy" else "anthropic" if bad_agent == "claude" else "xai"),
+                placement="codex_cloud", ledger=ledger,
+                handover={"node": "n-cc", "data_level": "normal"},
+                config_dir=self.config_dir, runner=runner, now=1700000000.0,
+            )
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "codex_cloud_requires_codex"))
+            runner.assert_not_called()
+            self.assertEqual(ledger.read_events(), [])
+
+        # 2. PHI and local_only rejected
+        for label, handover, expected_reason in (
+            ("phi", {"node": "n-cc", "data_level": "phi"}, policy.DATA_LEVEL_NO_MODEL_REASON),
+            ("local_only", {"node": "n-cc", "data_level": "local_only"}, "data_level_local_only"),
+        ):
+            ledger = Ledger(str(self.root / f"state-{label}"))
+            runner = Mock(side_effect=AssertionError("must not invoke codex"))
+            res = remote_dispatch.execute_remote(
+                self._record(), placement="codex_cloud", ledger=ledger,
+                handover=handover, config_dir=self.config_dir, runner=runner, now=1700000001.0,
+            )
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, expected_reason))
+            runner.assert_not_called()
+            self.assertEqual(ledger.read_events(), [])
+
+        # 3. denied_placements rejected
+        write_synthetic_repo_policy(
+            self.config_dir,
+            self.REPO,
+            entry={"local_only": False, "repo_class": "normal", "source": "fixture", "denied_placements": ["codex_cloud"]},
+        )
+        ledger_den = Ledger(str(self.root / "state-denied"))
+        runner = Mock(side_effect=AssertionError("must not invoke codex"))
+        res_den = remote_dispatch.execute_remote(
+            self._record(), placement="codex_cloud", ledger=ledger_den,
+            handover={"node": "n-cc", "data_level": "normal"},
+            config_dir=self.config_dir, runner=runner, now=1700000002.0,
+        )
+        self.assertEqual((res_den.status, res_den.submitted, res_den.reason), ("rejected", False, policy.PLACEMENT_DENIED_BY_POLICY_REASON))
+        runner.assert_not_called()
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
+
+        # 4. Origin mismatch rejected
+        other_wt = self.root / "other-wt"
+        subprocess.run(["git", "clone", "-q", str(self.bare_origin), str(other_wt)], check=True)
+        self.git(other_wt, "remote", "set-url", "origin", "https://github.com/org-b/wrong-repo.git")
+        self._write_codex_local_exec({
+            "codex_bin": "codex",
+            "worktree": str(other_wt),
+            "codex_homes": [str(self.home_1)],
+        })
+        ledger_orig = Ledger(str(self.root / "state-origin-mismatch"))
+        res_orig = remote_dispatch.execute_remote(
+            self._record(), placement="codex_cloud", ledger=ledger_orig,
+            handover={"node": "n-cc", "data_level": "normal"},
+            config_dir=self.config_dir, runner=runner, now=1700000003.0,
+        )
+        self.assertEqual((res_orig.status, res_orig.submitted, res_orig.reason), ("rejected", False, "codex_cloud_origin_mismatch"))
+        runner.assert_not_called()
+
+    def test_writer_happy_path_branch_verification_and_no_delivery_settlement(self) -> None:
+        expected_branch = f"workro/{remote_dispatch._cloud_task('t-cc', 1)}"
+        captured: list[dict] = []
+
+        def fake_codex(argv, *, cwd=None, env=None, timeout=None):
+            captured.append({"argv": list(argv), "cwd": cwd, "env": dict(env or {}), "timeout": timeout})
+            pushed_sha = self._push_commit_on_branch(expected_branch, "print('implemented via codex cloud')\n")
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_writer_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": f"Pushed {pushed_sha}"}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        ledger = Ledger(str(self.root / "state-writer-ok"))
+        res = remote_dispatch.execute_remote(
+            self._record(model="gpt-6.3-astra"),
+            placement="codex_cloud",
+            ledger=ledger,
+            handover={"node": "n-cc", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_codex,
+            now=1700000100.0,
+        )
+        self.assertEqual((res.status, res.submitted, res.exit_code), ("completed", True, 0), res)
+        self.assertEqual(res.dispatch_id, "thr_synth_writer_01")
+        self.assertEqual(res.branch, expected_branch)
+        self.assertEqual(len(captured), 1)
+        call = captured[0]
+        self.assertEqual(call["cwd"], str(self.worktree))
+        self.assertEqual(call["env"]["CODEX_HOME"], str(self.home_2))
+        self.assertEqual(call["argv"][:6], ["codex", "exec", "--cloud", "--json", "-m", "gpt-6.3-astra"])
+        self.assertEqual(call["argv"][6:8], ["--env", "env_synth_01"])
+        self.assertNotIn("-c", call["argv"][:-1])
+        for bad_flag in ("model_reasoning_effort", "service_tier", "--sandbox", "--profile"):
+            self.assertFalse(any(bad_flag in tok for tok in call["argv"][:-1]), (bad_flag, call["argv"]))
+
+        # Ledger is cleanly settled (zero unsettled submits)
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger), 0)
+        events = ledger.read_events()
+        receipt = next(ev for ev in events if ev["type"] == "receipt")
+        self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(receipt["placement"], "codex_cloud")
+        self.assertTrue(accept._normalize_git_sha(receipt["commit"]))
+        self.assertNotEqual(receipt["commit"], self.base_sha)
+
+        # Writer exits 0 without pushing expected branch -> fail-closed codex_cloud_no_delivery and settled
+        def fake_no_push(argv, *, cwd=None, env=None, timeout=None):
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_nopush_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": "Done"}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        ledger_np = Ledger(str(self.root / "state-writer-nopush"))
+        res_np = remote_dispatch.execute_remote(
+            self._record(task_id="t-nopush", node_id="n-nopush"),
+            placement="codex_cloud",
+            ledger=ledger_np,
+            handover={"node": "n-nopush", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_no_push,
+            now=1700000110.0,
+        )
+        self.assertEqual((res_np.status, res_np.submitted, res_np.reason), ("failed", True, "codex_cloud_no_delivery"))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_np), 0)
+
+    def test_reviewer_jsonl_extraction_verdict_commit_and_grpc_code_7_failure(self) -> None:
+        writer_branch = "workro/t-writer-rev"
+        writer_tip = self._push_commit_on_branch(writer_branch, "print('reviewed change')\n", msg="Writer change")
+        digest, _, diff_err = accept.compute_diff_sha256(self.pusher, self.base_sha, writer_tip)
+        self.assertIsNone(diff_err)
+
+        def _seed_writer(ledger: Ledger, review_node: str, *, writer_family="anthropic", writer_agent="claude", writer_model="claude-sonnet-4-6") -> None:
+            w_ev = dict(
+                node="writer",
+                graph="writer",
+                feature="writer",
+                node_type="implement",
+                attempt=1,
+                fence=1,
+                placement="claude_cloud",
+                sample_ref="ctx_writer_rev",
+                repo=self.REPO,
+                sha=self.base_sha,
+                branch=writer_branch,
+                agent=writer_agent,
+                model=writer_model,
+                effort="high",
+                account="acct-a1",
+                family=writer_family,
+                timestamp=1700000200.0,
+            )
+            ledger.append_many([
+                dict(w_ev, type="submit", state="submitted", status="submitted"),
+                dict(w_ev, type="receipt", state="completed", status="completed", exit_code=0, commit=writer_tip),
+                {"type": "graph_accepted", "node": review_node, "writer_node_id": "writer"},
+            ])
+
+        # 1. Happy path: extracts final_answer agent_message (ignoring intermediate commentary), writes verdict file
+        verdict_doc = {
+            "repo": self.REPO,
+            "base": self.base_sha,
+            "tip": writer_tip,
+            "diff_sha256": digest,
+            "verdict": "approve",
+        }
+
+        def fake_review_ok(argv, *, cwd=None, env=None, timeout=None):
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_rev_01"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "commentary", "text": "Inspecting diff..."}},
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": f"```json\n{json.dumps(verdict_doc)}\n```"}},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        ledger_ok = Ledger(str(self.root / "state-rev-ok"))
+        _seed_writer(ledger_ok, "rev-cc")
+        res_ok = remote_dispatch.execute_remote(
+            self._record(node_id="rev-cc", task_id="t-rev-ok", node_type="review", owned_files=(), spec_text="Review carefully."),
+            placement="codex_cloud",
+            ledger=ledger_ok,
+            handover={"node": "rev-cc", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_review_ok,
+            now=1700000210.0,
+        )
+        self.assertEqual((res_ok.status, res_ok.submitted, res_ok.exit_code), ("completed", True, 0), res_ok)
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_ok), 0)
+        rec_ev = [ev for ev in ledger_ok.read_events() if ev["type"] == "receipt" and ev["node"] == "rev-cc"][-1]
+        self.assertEqual(rec_ev["commit"], writer_tip)
+        self.assertTrue(rec_ev.get("report_path"))
+        verdict_file = Path(ledger_ok.state_dir) / rec_ev["report_path"]
+        self.assertTrue(verdict_file.is_file())
+        self.assertEqual(json.loads(verdict_file.read_text(encoding="utf-8")), verdict_doc)
+
+        # 2. gRPC code 7 failure handling (fail-closed + settled)
+        def fake_grpc7(argv, *, cwd=None, env=None, timeout=None):
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_grpc7"},
+                {"type": "error", "message": "gRPC code 7: PERMISSION_DENIED on cloud account"},
+            )
+            return exec_local.CommandResult(1, stdout, "Error: gRPC code 7 PERMISSION_DENIED\n")
+
+        ledger_g7 = Ledger(str(self.root / "state-rev-grpc7"))
+        _seed_writer(ledger_g7, "rev-g7")
+        res_g7 = remote_dispatch.execute_remote(
+            self._record(node_id="rev-g7", task_id="t-rev-g7", node_type="review", owned_files=()),
+            placement="codex_cloud",
+            ledger=ledger_g7,
+            handover={"node": "rev-g7", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_grpc7,
+            now=1700000220.0,
+        )
+        self.assertEqual((res_g7.status, res_g7.submitted, res_g7.reason), ("failed", True, "codex_cloud_grpc_permission_denied"))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_g7), 0)
+
+        # 3. Empty final_answer fails closed
+        def fake_empty(argv, *, cwd=None, env=None, timeout=None):
+            stdout = _jsonl(
+                {"type": "thread.started", "thread_id": "thr_synth_empty"},
+                {"type": "turn.started"},
+                {"type": "turn.completed"},
+            )
+            return exec_local.CommandResult(0, stdout, "")
+
+        ledger_emp = Ledger(str(self.root / "state-rev-empty"))
+        _seed_writer(ledger_emp, "rev-empty")
+        res_emp = remote_dispatch.execute_remote(
+            self._record(node_id="rev-empty", task_id="t-rev-empty", node_type="review", owned_files=()),
+            placement="codex_cloud",
+            ledger=ledger_emp,
+            handover={"node": "rev-empty", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_empty,
+            now=1700000230.0,
+        )
+        self.assertEqual((res_emp.status, res_emp.submitted, res_emp.reason), ("failed", True, "codex_cloud_empty_review_output"))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_emp), 0)
+
+        # 4. Same-family writer/reviewer rejected fail-closed by _commit_recorded_verdict
+        ledger_sf = Ledger(str(self.root / "state-rev-samefam"))
+        _seed_writer(ledger_sf, "rev-sf", writer_family="openai", writer_agent="codex", writer_model="gpt-6.2-sol")
+        res_sf = remote_dispatch.execute_remote(
+            self._record(node_id="rev-sf", task_id="t-rev-sf", node_type="review", owned_files=()),
+            placement="codex_cloud",
+            ledger=ledger_sf,
+            handover={"node": "rev-sf", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_review_ok,
+            now=1700000240.0,
+        )
+        self.assertEqual((res_sf.status, res_sf.submitted, res_sf.reason), ("failed", True, "same_family_reviewer"))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_sf), 0)
+
+    def test_timeout_unknown_submitted_and_collect_recovery(self) -> None:
+        def fake_timeout(argv, *, cwd=None, env=None, timeout=None):
+            raise subprocess.TimeoutExpired(argv, timeout or 10)
+
+        ledger_to = Ledger(str(self.root / "state-timeout"))
+        res_to = remote_dispatch.execute_remote(
+            self._record(task_id="t-timeout", node_id="n-timeout"),
+            placement="codex_cloud",
+            ledger=ledger_to,
+            handover={"node": "n-timeout", "data_level": "normal"},
+            config_dir=self.config_dir,
+            runner=fake_timeout,
+            now=1700000300.0,
+        )
+        self.assertEqual((res_to.status, res_to.submitted, res_to.slot_kept, res_to.reason), ("unknown_submitted", None, True, "codex_cloud_timeout"))
+        self.assertGreater(exec_local_config._count_ledger_submitted_unsettled(ledger_to), 0)
+
+        # Crash recovery via collect_remote on an unsettled codex_cloud writer submit
+        branch = f"workro/{remote_dispatch._cloud_task('t-rec', 1)}"
+        pushed_sha = self._push_commit_on_branch(branch, "print('recovered')\n")
+        ledger_rec = Ledger(str(self.root / "state-collect-rec"))
+        sub_rec = self._record(task_id="t-rec", node_id="n-rec", branch=branch)
+        ledger_rec.append(remote_dispatch._event(
+            sub_rec, "codex_cloud", 1700000310.0, "submit",
+            state="submitted", status="submitted", sample_ref="thr_synth_rec_01",
+            branch=branch, reason="codex_cloud:codex_cloud",
+        ))
+        ex_rec = exec_local._result_from_dispatch(
+            sub_rec, status="submitted", submitted=True, retryable=False, slot_kept=True, dispatch_id="thr_synth_rec_01",
+        )
+        col = remote_dispatch.collect_remote(
+            ex_rec, ledger=ledger_rec, placement="codex_cloud", config_dir=self.config_dir, now=1700000320.0,
+        )
+        self.assertEqual((col.outcome, col.exit_code, col.commit), ("pushed", 0, pushed_sha))
+        self.assertEqual(exec_local_config._count_ledger_submitted_unsettled(ledger_rec), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

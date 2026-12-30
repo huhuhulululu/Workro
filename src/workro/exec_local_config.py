@@ -1,4 +1,7 @@
 from __future__ import annotations
+import errno
+import shutil
+from types import MappingProxyType
 from workro.exec_local_validate import *
 from workro import host_reservations
 
@@ -594,5 +597,308 @@ def _check_ledger_dispatch_allowed(ledger: Ledger, dispatch: DispatchRecord) -> 
     if pending_claims:
         return "prior_attempt_pending_claim"
     return None
+
+
+# ---------- Codex Cloud Config (remote_dispatch_by_lane["codex-cloud"]) ----------
+
+CODEX_CLOUD_DEFAULT_LANE = "codex-cloud"
+CODEX_CLOUD_DEFAULT_BIN = "codex"
+CODEX_CLOUD_DEFAULT_WAIT_TIMEOUT_S = 5400.0
+_CODEX_CLOUD_ENV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CODEX_CLOUD_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+CODEX_CLOUD_ONLY_KEYS: FrozenSet[str] = frozenset({
+    "codex_bin",
+    "env_id",
+    "env_id_by_repo",
+    "codex_homes",
+    "account_homes",
+    "accounts_root",
+    "account_ids",
+})
+CODEX_CLOUD_LANE_KEYS: FrozenSet[str] = frozenset({
+    "codex_bin",
+    "worktree",
+    "worktree_by_repo",
+    "env_id",
+    "env_id_by_repo",
+    "codex_homes",
+    "account_homes",
+    "accounts_root",
+    "account_ids",
+    "wait_timeout_s",
+    "base",
+})
+
+
+@dataclass(frozen=True)
+class CodexCloudConfig:
+    codex_bin: str
+    worktree: Optional[str]
+    env_id: Optional[str]
+    codex_homes: Tuple[str, ...]
+    account_homes: Mapping[str, str]
+    wait_timeout_s: float = CODEX_CLOUD_DEFAULT_WAIT_TIMEOUT_S
+    base: Optional[str] = None
+
+
+def is_codex_cloud_lane_entry(lane_key: Any, entry: Any) -> bool:
+    """True when a remote_dispatch_by_lane entry targets the codex-cloud adapter."""
+    return lane_key == CODEX_CLOUD_DEFAULT_LANE or (
+        type(entry) is dict and bool(set(entry).intersection(CODEX_CLOUD_ONLY_KEYS))
+    )
+
+
+def _validate_no_symlink_dir(raw: Any, *, check_exists: bool, code: str) -> str:
+    """Validate an absolute directory path with no '..' segments and (when checked) no symlink components."""
+    if not _is_canonical_str(raw) or "\\" in raw or not os.path.isabs(raw) or _contains_secret_shape(raw):
+        raise ExecLocalError(f"invalid directory path for {code}", code=code)
+    p = Path(raw)
+    if ".." in p.parts:
+        raise ExecLocalError(f"parent traversal rejected for {code}", code=code)
+    if check_exists:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            fd = os.open(p.anchor, dir_flags)
+        except OSError as exc:
+            raise ExecLocalError(f"directory anchor unreadable for {code}", code=code) from exc
+        try:
+            for component in p.parts[1:]:
+                if component in ("", "."):
+                    continue
+                try:
+                    child = os.open(component, dir_flags, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                        raise ExecLocalError(f"symlink or non-directory rejected for {code}", code=code) from exc
+                    raise ExecLocalError(f"directory missing or unreadable for {code}", code=code) from exc
+                os.close(fd)
+                fd = child
+        finally:
+            os.close(fd)
+    norm = os.path.normpath(raw)
+    if not os.path.isabs(norm) or ".." in Path(norm).parts:
+        raise ExecLocalError(f"invalid normalized directory path for {code}", code=code)
+    return norm
+
+
+def _validate_codex_env_id(raw: Any) -> str:
+    if (
+        not _is_canonical_str(raw)
+        or ".." in raw
+        or not _CODEX_CLOUD_ENV_ID_RE.fullmatch(raw)
+        or _contains_secret_shape(raw)
+    ):
+        raise ExecLocalError("invalid codex cloud env_id", code="invalid_codex_env_id")
+    return raw
+
+
+def _validate_codex_account_id(raw: Any) -> str:
+    if (
+        not _is_canonical_str(raw)
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or not _CODEX_CLOUD_ACCOUNT_ID_RE.fullmatch(raw)
+        or not _HANDLE_RE.match(raw)
+        or _contains_secret_shape(raw)
+    ):
+        raise ExecLocalError("invalid codex cloud account id", code="invalid_codex_home")
+    return raw
+
+
+def parse_codex_cloud_lane_config(
+    entry: Any,
+    *,
+    repo: Optional[str] = None,
+    repos_map: Optional[Mapping[str, str]] = None,
+    check_exec: bool = False,
+    check_dirs: bool = True,
+    require_worktree: bool = True,
+) -> CodexCloudConfig:
+    """Parse and fail-closed validate one remote_dispatch_by_lane['codex-cloud'] entry."""
+    if type(entry) is not dict or set(entry).difference(CODEX_CLOUD_LANE_KEYS):
+        raise ExecLocalError("invalid codex-cloud lane config", code="invalid_codex_cloud_config")
+
+    raw_bin = entry.get("codex_bin")
+    if raw_bin is None:
+        codex_bin = CODEX_CLOUD_DEFAULT_BIN
+    else:
+        if (
+            not _is_canonical_str(raw_bin)
+            or any(c.isspace() for c in raw_bin)
+            or _contains_secret_shape(raw_bin)
+            or not _is_trusted_executable(raw_bin)
+        ):
+            raise ExecLocalError("invalid codex_bin", code="invalid_codex_bin")
+        codex_bin = raw_bin
+    if check_exec:
+        if os.path.isabs(codex_bin):
+            if not os.path.isfile(codex_bin) or not os.access(codex_bin, os.X_OK):
+                raise ExecLocalError("codex_bin is not executable", code="codex_bin_not_executable")
+        elif shutil.which(codex_bin) is None:
+            raise ExecLocalError("codex_bin not found on PATH", code="codex_bin_not_executable")
+
+    wt_by_repo: Dict[str, str] = {}
+    if "worktree_by_repo" in entry and entry["worktree_by_repo"] is not None:
+        raw_wt_map = entry["worktree_by_repo"]
+        if type(raw_wt_map) is not dict:
+            raise ExecLocalError("worktree_by_repo must be a mapping", code="invalid_codex_worktree")
+        for rkey, rpath in raw_wt_map.items():
+            _require_repo_key(rkey, "codex-cloud worktree_by_repo")
+            wt_by_repo[rkey] = _validate_no_symlink_dir(rpath, check_exists=False, code="invalid_codex_worktree")
+
+    raw_wt = entry.get("worktree")
+    base_wt = (
+        _validate_no_symlink_dir(raw_wt, check_exists=False, code="invalid_codex_worktree")
+        if raw_wt is not None else None
+    )
+    eff_worktree: Optional[str] = None
+    if isinstance(repo, str) and repo in wt_by_repo:
+        eff_worktree = wt_by_repo[repo]
+    elif base_wt is not None:
+        eff_worktree = base_wt
+    elif isinstance(repo, str) and isinstance(repos_map, Mapping) and repo in repos_map:
+        eff_worktree = repos_map[repo]
+    if eff_worktree is None:
+        if require_worktree:
+            raise ExecLocalError("missing codex-cloud worktree", code="missing_codex_worktree")
+    else:
+        eff_worktree = _validate_no_symlink_dir(eff_worktree, check_exists=check_dirs, code="invalid_codex_worktree")
+
+    raw_env_id = entry.get("env_id")
+    base_env_id = _validate_codex_env_id(raw_env_id) if raw_env_id is not None else None
+    env_by_repo: Dict[str, str] = {}
+    if "env_id_by_repo" in entry and entry["env_id_by_repo"] is not None:
+        raw_env_map = entry["env_id_by_repo"]
+        if type(raw_env_map) is not dict:
+            raise ExecLocalError("env_id_by_repo must be a mapping", code="invalid_codex_env_id")
+        for rkey, eid in raw_env_map.items():
+            _require_repo_key(rkey, "codex-cloud env_id_by_repo")
+            env_by_repo[rkey] = _validate_codex_env_id(eid)
+    eff_env_id = env_by_repo.get(repo, base_env_id) if isinstance(repo, str) else base_env_id
+
+    raw_timeout = entry.get("wait_timeout_s")
+    if raw_timeout is None:
+        wait_timeout_s = CODEX_CLOUD_DEFAULT_WAIT_TIMEOUT_S
+    elif type(raw_timeout) not in (int, float) or not math.isfinite(raw_timeout) or not (0 < raw_timeout <= 86400.0):
+        raise ExecLocalError("invalid codex-cloud wait_timeout_s", code="invalid_wait_timeout_s")
+    else:
+        wait_timeout_s = float(raw_timeout)
+
+    raw_base = entry.get("base")
+    eff_base: Optional[str] = None
+    if raw_base is not None:
+        if (
+            not _is_canonical_str(raw_base)
+            or ".." in raw_base
+            or raw_base.startswith("-")
+            or any(c.isspace() for c in raw_base)
+            or _contains_secret_shape(raw_base)
+        ):
+            raise ExecLocalError("invalid codex-cloud base", code="invalid_remote_base")
+        eff_base = raw_base
+
+    merged_homes: List[str] = []
+    seen_homes: set = set()
+    merged_account_homes: Dict[str, str] = {}
+
+    if "codex_homes" in entry and entry["codex_homes"] is not None:
+        raw_homes = entry["codex_homes"]
+        if type(raw_homes) is not list:
+            raise ExecLocalError("codex_homes must be a list", code="invalid_codex_home")
+        for item in raw_homes:
+            valid_dir = _validate_no_symlink_dir(item, check_exists=check_dirs, code="invalid_codex_home")
+            if valid_dir not in seen_homes:
+                seen_homes.add(valid_dir)
+                merged_homes.append(valid_dir)
+
+    if "account_homes" in entry and entry["account_homes"] is not None:
+        raw_ah = entry["account_homes"]
+        if type(raw_ah) is not dict:
+            raise ExecLocalError("account_homes must be a mapping", code="invalid_codex_home")
+        for aid, hpath in raw_ah.items():
+            clean_aid = _validate_codex_account_id(aid)
+            valid_dir = _validate_no_symlink_dir(hpath, check_exists=check_dirs, code="invalid_codex_home")
+            merged_account_homes[clean_aid] = valid_dir
+
+    raw_root = entry.get("accounts_root")
+    raw_ids = entry.get("account_ids")
+    if (raw_root is None) != (raw_ids is None):
+        raise ExecLocalError("accounts_root and account_ids must be set together", code="invalid_codex_home")
+    if raw_root is not None and raw_ids is not None:
+        valid_root = _validate_no_symlink_dir(raw_root, check_exists=check_dirs, code="invalid_codex_home")
+        if type(raw_ids) is not list or not raw_ids:
+            raise ExecLocalError("account_ids must be a non-empty list", code="invalid_codex_home")
+        root_real = os.path.realpath(valid_root).rstrip(os.sep) + os.sep
+        seen_ids: set = set()
+        for raw_aid in raw_ids:
+            clean_aid = _validate_codex_account_id(raw_aid)
+            if clean_aid in seen_ids:
+                raise ExecLocalError("duplicate account_id in codex-cloud config", code="invalid_codex_home")
+            seen_ids.add(clean_aid)
+            child = os.path.join(valid_root, clean_aid)
+            valid_child = _validate_no_symlink_dir(child, check_exists=check_dirs, code="invalid_codex_home")
+            if check_dirs and not os.path.realpath(valid_child).startswith(root_real):
+                raise ExecLocalError("codex account home escapes accounts_root", code="invalid_codex_home")
+            merged_account_homes.setdefault(clean_aid, valid_child)
+            if valid_child not in seen_homes:
+                seen_homes.add(valid_child)
+                merged_homes.append(valid_child)
+
+    if not merged_homes and not merged_account_homes:
+        raise ExecLocalError("codex-cloud requires at least one validated CODEX_HOME", code="missing_codex_home")
+
+    return CodexCloudConfig(
+        codex_bin=codex_bin,
+        worktree=eff_worktree,
+        env_id=eff_env_id,
+        codex_homes=tuple(merged_homes),
+        account_homes=MappingProxyType(merged_account_homes),
+        wait_timeout_s=wait_timeout_s,
+        base=eff_base,
+    )
+
+
+def load_codex_cloud_config(
+    config_dir: Optional[Union[str, Path]] = None,
+    *,
+    lane: Optional[str] = None,
+    repo: Optional[str] = None,
+    check_exec: bool = False,
+    check_dirs: bool = True,
+    require_worktree: bool = True,
+) -> Tuple[Optional[CodexCloudConfig], Optional[str]]:
+    """Load and validate remote_dispatch_by_lane['codex-cloud'] (or lane override) from local-exec.json."""
+    try:
+        base = resolve_config_dir(config_dir)
+        doc = _read_regular_json(base / "local-exec.json", missing_code="missing_exec_config", invalid_code="invalid_exec_config")
+        repos_map: Dict[str, str] = {}
+        if "repos" in doc:
+            for rkey, rpath in _config_mapping(doc, "repos").items():
+                _require_repo_key(rkey, "exec config")
+                repos_map[rkey] = _validate_abs_config_path(rpath, f"repos[{rkey!r}]", "invalid_exec_config")
+        by_lane = doc.get("remote_dispatch_by_lane")
+        if by_lane is None:
+            return None, "missing_codex_cloud_config"
+        if type(by_lane) is not dict:
+            return None, "invalid_exec_config"
+        entry = None
+        if isinstance(lane, str) and lane in by_lane:
+            entry = by_lane[lane]
+        elif CODEX_CLOUD_DEFAULT_LANE in by_lane:
+            entry = by_lane[CODEX_CLOUD_DEFAULT_LANE]
+        if entry is None:
+            return None, "missing_codex_cloud_config"
+        cfg = parse_codex_cloud_lane_config(
+            entry,
+            repo=repo,
+            repos_map=repos_map,
+            check_exec=check_exec,
+            check_dirs=check_dirs,
+            require_worktree=require_worktree,
+        )
+        return cfg, None
+    except ExecLocalError as exc:
+        return None, exc.code
 
 __all__ = [n for n in globals() if not n.startswith("__")]

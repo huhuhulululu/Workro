@@ -111,7 +111,7 @@ PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 PLANE_CAP_KEY = "plane_caps"
 PLANES = frozenset({"cloud", "remote", "vm", "local"})
 REQUIRED_PLANES = frozenset({"local", "remote", "vm"})
-PURE_VENDOR_CLOUD_PLACEMENTS = frozenset({"cursor_cloud", "claude_cloud", "agy_native_cloud"})
+PURE_VENDOR_CLOUD_PLACEMENTS = frozenset({"cursor_cloud", "claude_cloud", "agy_native_cloud", "codex_cloud"})
 _LIMIT_MAP_WRAPPER_KEYS = frozenset({"value", "source", "trial_until"})
 
 def _clean_cap_string(value):
@@ -218,7 +218,7 @@ LOCAL_HOST_LOAD_EXCLUSION = "local_host_load"
 LOCAL_HOST_MEMORY_EXCLUSION = "local_host_memory"
 LOCAL_DISK_LOW_REASON = local_disk.LOCAL_DISK_LOW_REASON
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
-OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "agy_native_cloud", "vm_free", "vm_pro"})
+OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "agy_native_cloud", "codex_cloud", "vm_free", "vm_pro"})
 
 def _config_dir_from_config(config):
     if not isinstance(config, Mapping):
@@ -321,7 +321,7 @@ TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
 BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
     "agy": frozenset({"agy_cloud", "agy_native_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
 # Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud"})
+DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"})
 # Backup review placement: chosen only when every higher-priority review candidate is gone.
 REVIEW_BACKUP_PLACEMENT = "claude_cloud"
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
@@ -1662,6 +1662,8 @@ def _resolve_orca_remote_config(config):
 def remote_dispatch_exclusion(agent, placement, orca_config=None):
     if placement == "agy_native_cloud":
         return None if agent == "agy" else "agy_native_cloud_requires_agy"
+    if placement == "codex_cloud":
+        return None if agent == "codex" else "codex_cloud_requires_codex"
     if placement != "remote-a":
         return None
     if agent == "agy":
@@ -1683,7 +1685,7 @@ def _review_placement_deliverable(lane, orca_config, cursor_environments=None):
                 and lane.get("id") not in cursor_environments)
     if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
         return False
-    if placement in ("local", "agy_cloud", "agy_native_cloud", "claude_cloud"):
+    if placement in ("local", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"):
         return True
     return orca_config is not None and lane.get("agent") in orca_config.agents
 

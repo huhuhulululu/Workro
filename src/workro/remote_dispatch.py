@@ -27,9 +27,13 @@ AGY_CLOUD_PREAPPROVED_WHERE = "cloud"
 AGY_CLOUD_LANE = "agy-cloud"
 AGY_NATIVE_CLOUD_PLACEMENT = "agy_native_cloud"
 AGY_CLOUD_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT})
+CODEX_CLOUD_PLACEMENT = "codex_cloud"
+CODEX_CLOUD_LANE = exec_local_config.CODEX_CLOUD_DEFAULT_LANE
+CODEX_CLOUD_SUBMIT_POINT = "codex_cloud_invoked"
+CLOUD_BRANCH_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT, CODEX_CLOUD_PLACEMENT})
 CLOUD_ASK_FILE = "CLOUD_ASK.md"
 _RESPONSE_MAX_LINES = 20
-_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT, "remote-a"})
+_IMMUTABLE_BASE_PLACEMENTS = frozenset({"agy_cloud", AGY_NATIVE_CLOUD_PLACEMENT, CODEX_CLOUD_PLACEMENT, "remote-a"})
 def _validate_remote_field(fn: Callable[[Any], Any], raw: Any) -> Any:
     try:
         val = fn(raw)
@@ -62,7 +66,15 @@ def load_remote_config(config_dir=None, *, check_exec: bool = False, lane: Optio
     except exec_local.ExecLocalError as exc:
         return None, exc.code
     for lk, lv in (by_lane or {}).items():
-        if not _valid_tok(lk) or type(lv) is not dict or set(lv).difference(by_sub, {"worktree_by_repo"}):
+        if not _valid_tok(lk) or type(lv) is not dict:
+            return None, "invalid_exec_config"
+        if exec_local_config.is_codex_cloud_lane_entry(lk, lv):
+            try:
+                exec_local_config.parse_codex_cloud_lane_config(lv, check_exec=False, check_dirs=False, require_worktree=False)
+            except exec_local.ExecLocalError:
+                return None, "invalid_exec_config"
+            continue
+        if set(lv).difference(by_sub, {"worktree_by_repo"}):
             return None, "invalid_exec_config"
         for sub, val in lv.items():
             if sub == "worktree_by_repo":
@@ -81,6 +93,8 @@ def load_remote_config(config_dir=None, *, check_exec: bool = False, lane: Optio
             if _validate_remote_field(fn, val) is None:
                 return None, f"invalid_{ek}"
     ov = by_lane.get(lane) if (by_lane and isinstance(lane, str)) else None
+    if ov is not None and exec_local_config.is_codex_cloud_lane_entry(lane, ov):
+        ov = None
     for top, sub, req, fn, ek in fields:
         a, b = doc.get(top), rd.get(sub)
         if a is not None and b is not None and (isinstance(a, bool) != isinstance(b, bool) or a != b):
@@ -2748,15 +2762,848 @@ def _record_vm_writer_outcome(res, *, lease: _VMWriterRunLease, dispatch, sub, s
         return _done(rec, "unknown_submitted" if held else "before_submit_point", "ledger_write_failed", dispatch_id=vm_task_id if held else None, **common)
 
 
+_CODEX_CLOUD_BINDING_PREFIX = f"codex_cloud:{CODEX_CLOUD_PLACEMENT}"
+_CODEX_GRPC_CODE_RE = re.compile(r"(?:gRPC\s+code\s*[:=]?\s*(\d+)|\bcode\s*=\s*(\d+))", re.IGNORECASE)
+_CODEX_GRPC_PERM_RE = re.compile(r"\bPERMISSION_DENIED\b", re.IGNORECASE)
+_CODEX_GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^/@\s]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_CODEX_GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+_CODEX_FENCED_BLOCK_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```$", re.DOTALL | re.IGNORECASE)
+
+
+def _uses_codex_cloud(placement: Optional[str]) -> bool:
+    return placement == CODEX_CLOUD_PLACEMENT
+
+
+def _codex_cloud_bare_model(model: Optional[str], launch_model: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Return bare model name stripped of any gateway/provider prefix for `codex exec --cloud -m`."""
+    raw: Optional[str]
+    if launch_model is not None and not exec_local.is_group_launch_model(launch_model):
+        parsed = exec_local.parse_qualified_launch_model(launch_model)
+        raw = parsed[2] if parsed is not None else (launch_model.rsplit("/", 1)[-1] if "/" in launch_model else launch_model)
+    else:
+        raw = (model.rsplit("/", 1)[-1] if isinstance(model, str) and "/" in model else model)
+    if raw is None:
+        return None, None
+    if (
+        not exec_local._is_canonical_str(raw)
+        or raw.lower() in exec_local.FORBIDDEN_MODELS
+        or raw.startswith("-")
+        or any(ch.isspace() for ch in raw)
+        or exec_local._contains_secret_shape(raw)
+    ):
+        return None, "invalid_launch_model"
+    return raw, None
+
+
+def resolve_codex_cloud_home(
+    cfg: exec_local_config.CodexCloudConfig,
+    dispatch: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve isolated per-account CODEX_HOME without touching global active account or auth files."""
+    selected = getattr(dispatch, "selected_account", None) or getattr(dispatch, "account_handle", None)
+    if isinstance(selected, str) and selected in cfg.account_homes:
+        return cfg.account_homes[selected], None
+    if cfg.codex_homes:
+        task_id = str(getattr(dispatch, "task_id", "") or "")
+        node_id = str(getattr(dispatch, "node_id", "") or "")
+        attempt_raw = getattr(dispatch, "attempt_id", 1)
+        attempt_id = attempt_raw if type(attempt_raw) is int and attempt_raw >= 1 else 1
+        digest = hashlib.sha256(f"{task_id}:{node_id}".encode("utf-8")).digest()
+        idx = (int.from_bytes(digest[:4], "big") + (attempt_id - 1)) % len(cfg.codex_homes)
+        return cfg.codex_homes[idx], None
+    return None, "missing_codex_home"
+
+
+def build_codex_cloud_argv(
+    codex_bin: str,
+    prompt: str,
+    *,
+    model: Optional[str] = None,
+    launch_model: Optional[str] = None,
+    env_id: Optional[str] = None,
+) -> List[str]:
+    """Build `codex exec --cloud --json` argv; never emits flags rejected by `--cloud`."""
+    bare_model, model_err = _codex_cloud_bare_model(model, launch_model)
+    if model_err:
+        raise ValueError(model_err)
+    argv: List[str] = [codex_bin, "exec", "--cloud", "--json"]
+    if bare_model:
+        argv.extend(["-m", bare_model])
+    if env_id:
+        argv.extend(["--env", env_id])
+    argv.append(prompt)
+    return argv
+
+
+def build_codex_cloud_env(
+    codex_home: str,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Build isolated child env with CODEX_HOME set; never mutates os.environ."""
+    src = dict(base_env) if base_env is not None else exec_local._scrubbed_worker_env()
+    cleaned = {k: v for k, v in src.items() if not k.startswith("CODEX_")}
+    cleaned["CODEX_HOME"] = codex_home
+    return cleaned
+
+
+def _parse_github_repo_from_url(url: str) -> Optional[str]:
+    if not isinstance(url, str):
+        return None
+    s = url.strip()
+    for pat in (_CODEX_GITHUB_HTTPS_RE, _CODEX_GITHUB_SSH_RE):
+        m = pat.fullmatch(s)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _normalize_local_git_url(url: str) -> Optional[str]:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    s = url.strip()
+    if s.startswith("file://"):
+        parsed = urlsplit(s)
+        if parsed.scheme == "file" and parsed.path:
+            return os.path.realpath(parsed.path)
+        return None
+    if os.path.isabs(s):
+        return os.path.realpath(s)
+    return None
+
+
+def _verify_codex_cloud_worktree_origin(
+    worktree: str,
+    target_repo_key: str,
+    *,
+    config_dir: Any,
+    git_runner: Any,
+    timeout_s: float,
+) -> Optional[str]:
+    """Confirm `worktree` is a git repo whose `origin` remote matches `target_repo_key`."""
+    try:
+        lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        return exc.code
+    fn = git_runner or exec_local.default_runner
+    argv = [lcfg.git_cmd, "-C", worktree, "-c", f"core.hooksPath={os.devnull}", "remote", "get-url", "origin"]
+    try:
+        res = exec_local._invoke_runner(fn, argv, cwd=worktree, env=accept._clean_git_env(), timeout=min(15.0, float(timeout_s)))
+    except (OSError, subprocess.TimeoutExpired, exec_local.ExecLocalError):
+        return "codex_cloud_origin_mismatch"
+    if res.returncode != 0:
+        return "codex_cloud_origin_mismatch"
+    origin_url = (res.stdout or "").strip()
+    if not origin_url:
+        return "codex_cloud_origin_mismatch"
+    gh_repo = _parse_github_repo_from_url(origin_url)
+    if gh_repo is not None:
+        return None if gh_repo.lower() == target_repo_key.lower() else "codex_cloud_origin_mismatch"
+    push_url = lcfg.repo_push_urls.get(target_repo_key)
+    if isinstance(push_url, str) and push_url.strip():
+        if origin_url == push_url.strip():
+            return None
+        origin_local = _normalize_local_git_url(origin_url)
+        push_local = _normalize_local_git_url(push_url)
+        if origin_local is not None and push_local is not None and origin_local == push_local:
+            return None
+    return "codex_cloud_origin_mismatch"
+
+
+@dataclasses.dataclass(frozen=True)
+class CodexCloudJsonlResult:
+    thread_id: Optional[str]
+    final_message: Optional[str]
+    turn_started: bool
+    turn_completed: bool
+    turn_failed: bool
+    error_message: Optional[str]
+    grpc_error_code: Optional[int]
+    usage: Optional[Mapping[str, Any]] = None
+
+
+def parse_codex_cloud_jsonl(stdout: str, stderr: str = "") -> CodexCloudJsonlResult:
+    """Parse JSONL stream from `codex exec --cloud --json` and classify gRPC / turn errors."""
+    thread_id: Optional[str] = None
+    final_answer: Optional[str] = None
+    last_agent_message: Optional[str] = None
+    turn_started = False
+    turn_completed = False
+    turn_failed = False
+    error_parts: List[str] = []
+    usage: Optional[Dict[str, Any]] = None
+    non_json_lines: List[str] = []
+
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            non_json_lines.append(line)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev_type = obj.get("type")
+        if ev_type == "thread.started":
+            raw_tid = obj.get("thread_id")
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                thread_id = raw_tid.strip()
+        elif ev_type == "turn.started":
+            turn_started = True
+        elif ev_type == "item.completed":
+            item = obj.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    last_agent_message = text
+                    if item.get("phase") == "final_answer":
+                        final_answer = text
+        elif ev_type == "turn.completed":
+            turn_completed = True
+            raw_usage = obj.get("usage")
+            if isinstance(raw_usage, dict):
+                usage = dict(raw_usage)
+        elif ev_type in ("turn.failed", "error"):
+            turn_failed = True
+            err_obj = obj.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                error_parts.append(err_obj["message"])
+            elif isinstance(err_obj, str):
+                error_parts.append(err_obj)
+            elif isinstance(obj.get("message"), str):
+                error_parts.append(obj["message"])
+
+    combined_err = "\n".join(part for part in (*error_parts, stderr or "", *non_json_lines) if part)
+    grpc_code: Optional[int] = None
+    m = _CODEX_GRPC_CODE_RE.search(combined_err)
+    if m:
+        code_str = m.group(1) or m.group(2)
+        if code_str and code_str.isdecimal():
+            grpc_code = int(code_str)
+    if grpc_code is None and _CODEX_GRPC_PERM_RE.search(combined_err):
+        grpc_code = 7
+
+    final_message = final_answer if final_answer is not None else last_agent_message
+    error_message = "; ".join(error_parts) if error_parts else None
+    return CodexCloudJsonlResult(
+        thread_id=thread_id,
+        final_message=final_message,
+        turn_started=turn_started,
+        turn_completed=turn_completed,
+        turn_failed=turn_failed,
+        error_message=error_message,
+        grpc_error_code=grpc_code,
+        usage=usage,
+    )
+
+
+def _extract_codex_cloud_review_verdict(
+    text: Optional[str],
+    *,
+    repo: str,
+    base: str,
+    tip: str,
+    expected_diff_sha256: str,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Extract and strictly validate a 5-key Workro review verdict from Codex Cloud final_answer text."""
+    from . import cursor_cloud
+
+    if not isinstance(text, str) or not text.strip():
+        return None, "codex_cloud_empty_review_output"
+    candidate = text.strip()
+    fenced = _CODEX_FENCED_BLOCK_RE.fullmatch(candidate)
+    if fenced:
+        candidate = fenced.group(1).strip()
+    raw_in = candidate.encode("utf-8")
+    if len(raw_in) > cursor_cloud.REVIEW_VERDICT_MAX_BYTES:
+        return None, "invalid_review_verdict_size"
+    try:
+        doc, detail = accept._loads_json_strict(candidate)
+    except ValueError:
+        return None, "invalid_review_verdict"
+    if detail is not None or doc is None:
+        return None, "invalid_review_verdict"
+    verdict, v_err_code, _ = accept._validate_strict_verdict(doc, expected_binding=(repo, base, tip))
+    if verdict is None:
+        if v_err_code == "invalid_binding":
+            return None, "review_verdict_incomplete"
+        return None, "invalid_review_verdict"
+    if verdict["repo"] != repo or (verdict["base"], verdict["tip"]) != (base, tip):
+        return None, "review_verdict_incomplete"
+    if verdict["diff_sha256"] != expected_diff_sha256:
+        return None, "review_diff_hash_mismatch"
+    canonical = (json.dumps(doc, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(canonical) > cursor_cloud.REVIEW_VERDICT_MAX_BYTES:
+        return None, "invalid_review_verdict_size"
+    return canonical, None
+
+
+def _codex_cloud_dispatch_id(dispatch: exec_local.DispatchRecord, thread_id: Optional[str]) -> str:
+    if (
+        isinstance(thread_id, str)
+        and exec_local._is_valid_dispatch_id(thread_id)
+        and not exec_local._contains_sensitive_ledger_value(thread_id)
+    ):
+        try:
+            remote_adapter.validate_handle(thread_id)
+            return thread_id
+        except ValueError:
+            pass
+    seed = f"{dispatch.task_id}:{dispatch.node_id}:{dispatch.attempt_id}:{dispatch.fence or 0}".encode("utf-8")
+    return f"codex-cloud-{hashlib.sha256(seed).hexdigest()[:12]}-a{dispatch.attempt_id}"
+
+
+def _codex_cloud_policy_error(
+    dispatch: exec_local.DispatchRecord,
+    handover: Optional[Mapping[str, Any]],
+    node: Optional[Mapping[str, Any]],
+    config_dir: Any,
+) -> Tuple[Optional[str], Optional[Tuple[Tuple[str, bool], ...]]]:
+    """Fail-closed PHI, denied_placements, and egress policy check for codex_cloud."""
+    for src in (handover, node):
+        if isinstance(src, Mapping):
+            if src.get("data_level") == policy.NO_MODEL_LEVEL:
+                return policy.DATA_LEVEL_NO_MODEL_REASON, None
+            raw_data = src.get("data")
+            if isinstance(raw_data, Mapping) and policy._is_phi_token(raw_data.get("repo_class")):
+                return policy.DATA_LEVEL_NO_MODEL_REASON, None
+    raw_policy = policy.load_repo_policy(config_dir=config_dir)
+    if policy.policy_repo_is_phi(dispatch.target_repo_key, raw_policy):
+        return policy.DATA_LEVEL_NO_MODEL_REASON, None
+    if CODEX_CLOUD_PLACEMENT in policy.policy_denied_placements(dispatch.target_repo_key, raw_policy):
+        return policy.PLACEMENT_DENIED_BY_POLICY_REASON, None
+    policy_ok, policy_snap = _repo_policy_snapshot(dispatch.target_repo_key, config_dir=config_dir)
+    if not policy_ok or policy_snap is None:
+        return "repo_policy_local_only", None
+    return None, policy_snap
+
+
+def _codex_cloud_review_instructions(
+    repo: str,
+    writer_branch: str,
+    tip: str,
+    base: str,
+    diff_sha256: str,
+) -> str:
+    return "\n".join((
+        "",
+        "Review target (read-only; do NOT push any branch or commit):",
+        f"- Repository: `{repo}`",
+        f"- Writer branch: `{writer_branch}`",
+        f"- Base commit: `{base}`",
+        f"- Tip commit: `{tip}`",
+        f"- Diff SHA-256 (`git diff {base}..{tip}`): `{diff_sha256}`",
+        f"- Fetch/inspect `origin/{writer_branch}` at exact commit `{tip}` against `{base}`.",
+        "- Return ONLY a single strict JSON object as your final answer with exact keys:",
+        '  `{"repo": "...", "base": "...", "tip": "...", "diff_sha256": "...", "verdict": "..."}`',
+        f"- Set `repo`=`{repo}`, `base`=`{base}`, `tip`=`{tip}`, `diff_sha256`=`{diff_sha256}`, and `verdict` to `approve` or `reject: <reasons>`.",
+        "",
+    ))
+
+
+def _codex_cloud_implement_instructions(expected_branch: str, base: str) -> str:
+    return "\n".join((
+        "",
+        "Codex Cloud delivery instructions:",
+        f"- Start from commit `{base}` and commit changes only within the allowed files.",
+        f"- Push ONLY branch `{expected_branch}` to `origin` (`git push origin HEAD:refs/heads/{expected_branch}`).",
+        "- Never push any other branch or tag.",
+        "",
+    ))
+
+
+def _execute_codex_cloud(
+    dispatch: exec_local.DispatchRecord,
+    *,
+    placement: str,
+    ledger: _ledger.Ledger,
+    handover=None,
+    node=None,
+    purpose=None,
+    config_dir=None,
+    runner=None,
+    git_runner=None,
+    now=None,
+    clock: Optional[Callable[[], float]] = None,
+    timeout_s=None,
+    pre_submit_check=None,
+    monotonic: Optional[Callable[[], float]] = None,
+) -> exec_local.ExecutionResult:
+    """Execute implement writer or blind/security reviewer on OpenAI Codex Cloud with isolated CODEX_HOME."""
+    if reason := remote_dispatch_exclusion(dispatch.agent, placement):
+        return _done(dispatch, "rejected", reason)
+    if (lm := _launch_model_err(dispatch, config_dir)):
+        return _done(dispatch, "rejected", lm)
+    bare_model, model_err = _codex_cloud_bare_model(dispatch.model, dispatch.launch_model)
+    if model_err:
+        return _done(dispatch, "rejected", model_err)
+
+    eff_purpose = (
+        purpose
+        if purpose is not None
+        else ((node.get("purpose") if isinstance(node, Mapping) and node.get("purpose") is not None else None) or f"{dispatch.node_type}:{dispatch.node_id}")
+    )
+    with ledger.exclusive_lock():
+        cfg, cfg_err = exec_local_config.load_codex_cloud_config(
+            config_dir=config_dir,
+            lane=dispatch.lane,
+            repo=dispatch.target_repo_key,
+            check_exec=(runner is None),
+            check_dirs=True,
+            require_worktree=True,
+        )
+        eff_timeout = (cfg.wait_timeout_s if cfg else DEFAULT_COLLECT_TIMEOUT_S) if timeout_s is None else timeout_s
+        if not _valid_wait_timeout(eff_timeout):
+            return _done(dispatch, "rejected", "invalid_timeout")
+        block = exec_local._check_ledger_dispatch_allowed(ledger, dispatch)
+        events = [] if block == "ledger_unreadable" else ledger.read_events()
+        eff_base = (
+            (node.get("base") if isinstance(node, Mapping) and node.get("base") is not None else None)
+            or (cfg.base if cfg else None)
+            or dispatch.base_sha
+        )
+        pol_err, _ = _codex_cloud_policy_error(dispatch, handover, node, config_dir)
+        pre_err = (
+            pol_err
+            or _gate_prefix(exec_local.DEFAULT_EXEC_TIMEOUT_S, placement, block, handover, node, events, dispatch.node_id)
+            or ((cfg_err or "invalid_codex_cloud_config") if (cfg_err or not cfg) else None)
+            or _gate_files(dispatch, eff_base, eff_purpose)
+            or block
+            or (pre_submit_check() if pre_submit_check else None)
+        )
+        if pre_err:
+            return _done(dispatch, "rejected", pre_err, slot_kept=(pre_err == block and block != "ledger_unreadable"))
+        assert cfg is not None and cfg.worktree is not None
+        codex_home, home_err = resolve_codex_cloud_home(cfg, dispatch)
+        if home_err or not codex_home:
+            return _done(dispatch, "rejected", home_err or "missing_codex_home")
+        origin_err = _verify_codex_cloud_worktree_origin(
+            cfg.worktree,
+            dispatch.target_repo_key,
+            config_dir=config_dir,
+            git_runner=git_runner,
+            timeout_s=float(eff_timeout),
+        )
+        if origin_err:
+            return _done(dispatch, "rejected", origin_err)
+
+        mono = monotonic or time.monotonic
+        submit_deadline = mono() + float(eff_timeout)
+        dispatch, eff_base, remote_digest, rules_fail = _resolve_remote_base_and_rules(
+            dispatch,
+            events,
+            eff_base,
+            ledger=ledger,
+            config_dir=config_dir,
+            git_runner=git_runner,
+            eff_timeout=float(eff_timeout),
+            submit_deadline=submit_deadline,
+            mono=mono,
+            timeout_reason="codex_cloud_timeout",
+        )
+        if rules_fail:
+            return _done(dispatch, "rejected", rules_fail)
+        dispatch = dataclasses.replace(dispatch, rules_digest=remote_digest)
+
+        is_review = dispatch.node_type == "review"
+        review_tip: Optional[str] = None
+        review_writer_branch: Optional[str] = None
+        review_diff_sha256: Optional[str] = None
+        if is_review:
+            writer, w_receipt = exec_local._bound_writer_completed_pair(events, ledger.state_dir, dispatch.node_id)
+            review_tip = accept._normalize_git_sha(w_receipt.get("commit")) if w_receipt else None
+            review_writer_branch, br_err = _resolve_writer_target_branch(writer, w_receipt)
+            if br_err == "writer_branch_mismatch":
+                return _done(dispatch, "before_submit_point", "writer_branch_mismatch")
+            if review_tip is None or not writer or writer.get("repo") != dispatch.target_repo_key or br_err or not review_writer_branch:
+                return _done(dispatch, "before_submit_point", "missing_remote_writer_revision")
+            if dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_tip:
+                return _done(dispatch, "before_submit_point", "review_tip_mismatch")
+            remote_tip, ref_err = _ls_remote_commit(
+                dispatch.target_repo_key,
+                review_writer_branch,
+                config_dir=config_dir,
+                git_runner=git_runner,
+            )
+            if ref_err in ("deadline_exceeded", "ls_remote_failed", "ls_remote_malformed"):
+                return _done(dispatch, "before_submit_point", ref_err)
+            if ref_err or remote_tip != review_tip:
+                return _done(dispatch, "before_submit_point", "remote_writer_revision_unavailable")
+            review_diff_sha256, diff_err = _compute_remote_review_diff_sha256(
+                dispatch.target_repo_key,
+                review_writer_branch,
+                eff_base,
+                review_tip,
+                state_dir=ledger.state_dir,
+                config_dir=config_dir,
+                git_runner=git_runner,
+                expected_diff_sha256=dispatch.diff_sha256,
+                deadline=submit_deadline,
+                monotonic=mono,
+            )
+            if diff_err or not review_diff_sha256:
+                return _done(dispatch, "before_submit_point", diff_err or "review_diff_compute_failed")
+            clean_spec = _agy_review_spec_text(
+                dispatch.spec_text,
+                local_verdict_paths=_agy_local_verdict_paths(ledger.state_dir, dispatch),
+                state_dir=ledger.state_dir,
+            )
+            dispatch = dataclasses.replace(
+                dispatch,
+                tip_sha=review_tip,
+                branch=review_writer_branch,
+                diff_sha256=review_diff_sha256,
+                spec_text=clean_spec,
+            )
+            expected_branch = review_writer_branch
+        else:
+            task = _cloud_task(dispatch.task_id, dispatch.attempt_id)
+            expected_branch = f"workro/{task}"
+
+        try:
+            ts = _resolve_clock_ts(now, clock)
+            base_prompt = _compose_remote_prompt(dispatch, handover, node, events, cfg.wait_timeout_s, now=ts)
+            if is_review:
+                assert review_writer_branch and review_tip and review_diff_sha256
+                prompt = base_prompt + _codex_cloud_review_instructions(
+                    dispatch.target_repo_key, review_writer_branch, review_tip, eff_base, review_diff_sha256,
+                )
+            else:
+                prompt = base_prompt + _codex_cloud_implement_instructions(expected_branch, eff_base)
+            spec_file = exec_local._write_spec_file(
+                _ledger.resolve_state_dir(ledger.state_dir),
+                dataclasses.replace(dispatch, spec_text=prompt),
+                readonly_review=is_review,
+            )
+        except (exec_local.ExecLocalError, _ledger.LedgerError, OSError, ValueError) as exc:
+            return _done(dispatch, "rejected", _spec_setup_reason(exc))
+
+        argv_check = (
+            cfg.codex_bin,
+            cfg.worktree,
+            codex_home,
+            dispatch.target_repo_key,
+            dispatch.task_id,
+            eff_base,
+            eff_purpose,
+            bare_model or "",
+            cfg.env_id or "",
+        )
+        if any("\x00" in a or exec_local._contains_secret_shape(a) for a in argv_check if a):
+            return _done(dispatch, "rejected", "secret_in_argv", spec_file=spec_file)
+
+        try:
+            argv = build_codex_cloud_argv(
+                cfg.codex_bin,
+                prompt,
+                model=dispatch.model,
+                launch_model=dispatch.launch_model,
+                env_id=cfg.env_id,
+            )
+        except ValueError as exc:
+            return _done(dispatch, "rejected", str(exc), spec_file=spec_file)
+
+        child_env = build_codex_cloud_env(codex_home)
+        before_load = load_telemetry.sample_local_load()
+        ledger.append(_event(dispatch, placement, ts, "claim", state="write_ahead", status="write_ahead", reason=exec_local._entry_binding_tag(cfg.codex_bin)))
+
+        active_runner = runner or exec_local.default_runner
+        try:
+            cmd_res = exec_local._invoke_runner(
+                active_runner,
+                argv,
+                cwd=cfg.worktree,
+                env=child_env,
+                timeout=float(eff_timeout),
+            )
+        except (FileNotFoundError, PermissionError, OSError):
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason="before_submit_point:codex_cloud_exec_failed"))
+            return _done(dispatch, "before_submit_point", "codex_cloud_exec_failed", spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+        except subprocess.TimeoutExpired:
+            rec_ts = ts if now is not None else time.time()
+            did = _codex_cloud_dispatch_id(dispatch, None)
+            uncertain = dataclasses.replace(dispatch, branch=expected_branch)
+            ledger.append_many([
+                _event(uncertain, placement, ts, "submit", state="submitted", status="submitted", sample_ref=did, branch=expected_branch, reason=_CODEX_CLOUD_BINDING_PREFIX, local_load_before=before_load),
+                _unknown_submitted_row(uncertain, placement, rec_ts, "codex_cloud_timeout", sample_ref=did, branch=expected_branch),
+            ])
+            return _done(uncertain, "unknown_submitted", "codex_cloud_timeout", dispatch_id=did, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+        except exec_local.ExecLocalError as exc:
+            ledger.append(_event(dispatch, placement, ts, "receipt", state="before_submit_point", status="submit_not_started", reason=f"before_submit_point:{exc.code}"))
+            return _done(dispatch, "before_submit_point", exc.code, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+
+        rec_ts = ts if now is not None else time.time()
+        load_delta = load_telemetry.delta_from_before(before_load)
+        parsed = parse_codex_cloud_jsonl(cmd_res.stdout, cmd_res.stderr)
+        did = _codex_cloud_dispatch_id(dispatch, parsed.thread_id)
+        sub = dataclasses.replace(dispatch, branch=expected_branch)
+        submit_ev = _event(
+            sub,
+            placement,
+            ts,
+            "submit",
+            state="submitted",
+            status="submitted",
+            sample_ref=did,
+            branch=expected_branch,
+            exit_code=0,
+            reason=_CODEX_CLOUD_BINDING_PREFIX,
+            local_load_before=before_load,
+        )
+        ledger.append(submit_ev)
+
+        fail_reason: Optional[str] = None
+        if parsed.grpc_error_code == 7:
+            fail_reason = "codex_cloud_grpc_permission_denied"
+        elif parsed.grpc_error_code is not None:
+            fail_reason = f"codex_cloud_grpc_error_{parsed.grpc_error_code}"
+        elif cmd_res.returncode != 0:
+            fail_reason = f"codex_cloud_exit_{cmd_res.returncode}"
+        elif parsed.turn_failed:
+            fail_reason = "codex_cloud_turn_failed"
+
+        if fail_reason is not None:
+            fail_rc = cmd_res.returncode if cmd_res.returncode != 0 else 1
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    sub,
+                    placement,
+                    rec_ts,
+                    fail_reason,
+                    sample_ref=did,
+                    branch=expected_branch,
+                    exit_code=fail_rc,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return _done(
+                sub,
+                "failed",
+                fail_reason,
+                dispatch_id=did,
+                exit_code=fail_rc,
+                submitted=True,
+                spec_file=spec_file,
+                submit_point=CODEX_CLOUD_SUBMIT_POINT,
+            )
+
+        if is_review:
+            assert review_writer_branch and review_tip and review_diff_sha256
+            verdict_raw, v_err = _extract_codex_cloud_review_verdict(
+                parsed.final_message,
+                repo=dispatch.target_repo_key,
+                base=eff_base,
+                tip=review_tip,
+                expected_diff_sha256=review_diff_sha256,
+            )
+            if v_err or not verdict_raw:
+                reason_out = v_err or "invalid_review_verdict"
+                _append_terminal_rows(
+                    ledger,
+                    _failed_terminal_rows(
+                        sub, placement, rec_ts, reason_out,
+                        sample_ref=did, branch=expected_branch, exit_code=1,
+                        worker_release_reason="codex_cloud_released",
+                    ),
+                )
+                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+
+            cur_tip, tip_err = _ls_remote_commit(
+                dispatch.target_repo_key,
+                review_writer_branch,
+                config_dir=config_dir,
+                git_runner=git_runner,
+            )
+            if tip_err or cur_tip != review_tip:
+                reason_out = "remote_writer_revision_unavailable" if tip_err == "remote_commit_not_found" else (tip_err if tip_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded") else "review_tip_mismatch")
+                _append_terminal_rows(
+                    ledger,
+                    _failed_terminal_rows(
+                        sub, placement, rec_ts, reason_out,
+                        sample_ref=did, branch=expected_branch, exit_code=1,
+                        worker_release_reason="codex_cloud_released",
+                    ),
+                )
+                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+
+            report_path, fin_err = _commit_recorded_verdict(ledger, sub, submit_ev, verdict_raw)
+            if fin_err or not report_path:
+                reason_out = fin_err or "review_verdict_write_failed"
+                _append_terminal_rows(
+                    ledger,
+                    _failed_terminal_rows(
+                        sub, placement, rec_ts, reason_out,
+                        sample_ref=did, branch=expected_branch, exit_code=1,
+                        worker_release_reason="codex_cloud_released",
+                    ),
+                )
+                return _done(sub, "failed", reason_out, dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+
+            _append_terminal_rows(
+                ledger,
+                [
+                    _terminal_receipt_row(
+                        sub, placement, rec_ts, "completed", "ok",
+                        exit_code=0, sample_ref=did, branch=expected_branch,
+                        commit=review_tip, report_path=report_path, local_load_delta=load_delta,
+                    ),
+                    _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
+                ],
+            )
+            return _done(
+                sub,
+                "completed",
+                None,
+                dispatch_id=did,
+                exit_code=0,
+                receipt={"commit": review_tip, "branch": expected_branch, "report_path": report_path},
+                spec_file=spec_file,
+                submit_point=CODEX_CLOUD_SUBMIT_POINT,
+            )
+
+        # Implement writer: verify pushed branch SHA via git ls-remote.
+        commit_sha, ref_err = _ls_remote_commit(
+            dispatch.target_repo_key,
+            expected_branch,
+            config_dir=config_dir,
+            git_runner=git_runner,
+        )
+        if ref_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded"):
+            unk_reason = f"codex_cloud_{ref_err}"
+            _append_terminal_rows(ledger, [_unknown_submitted_row(sub, placement, rec_ts, unk_reason, sample_ref=did, branch=expected_branch)])
+            return _done(sub, "unknown_submitted", unk_reason, dispatch_id=did, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+        if ref_err == "remote_commit_not_found" or not commit_sha:
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    sub, placement, rec_ts, "codex_cloud_no_delivery",
+                    sample_ref=did, branch=expected_branch, exit_code=1,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return _done(sub, "failed", "codex_cloud_no_delivery", dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+        if commit_sha == eff_base:
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    sub, placement, rec_ts, "codex_cloud_no_new_commit",
+                    sample_ref=did, branch=expected_branch, exit_code=1,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return _done(sub, "failed", "codex_cloud_no_new_commit", dispatch_id=did, exit_code=1, submitted=True, spec_file=spec_file, submit_point=CODEX_CLOUD_SUBMIT_POINT)
+
+        _append_terminal_rows(
+            ledger,
+            [
+                _terminal_receipt_row(
+                    sub, placement, rec_ts, "completed", "pushed",
+                    exit_code=0, sample_ref=did, branch=expected_branch,
+                    commit=commit_sha, local_load_delta=load_delta,
+                ),
+                _worker_release_row(sub, placement, rec_ts, sample_ref=did, reason="codex_cloud_released"),
+            ],
+        )
+        return _done(
+            sub,
+            "completed",
+            None,
+            dispatch_id=did,
+            exit_code=0,
+            receipt={"commit": commit_sha, "branch": expected_branch},
+            spec_file=spec_file,
+            submit_point=CODEX_CLOUD_SUBMIT_POINT,
+        )
+
+
+def _collect_codex_cloud(
+    execution: exec_local.ExecutionResult,
+    *,
+    ledger: _ledger.Ledger,
+    timeout_s: Optional[float] = None,
+    placement=None,
+    config_dir=None,
+    git_runner=None,
+    now=None,
+) -> CollectResult:
+    """Crash-recovery collector for an unsettled codex_cloud submission."""
+    term, tid, br = execution.dispatch_id, execution.task_id, execution.branch
+    refuse = lambda r: CollectResult("refused", term, tid, br, None, r)
+    try:
+        ts = exec_local._resolve_now(now)
+    except (ValueError, exec_local.ExecLocalError):
+        return refuse("invalid_collect_args")
+    if execution.status != "submitted" or execution.submitted is not True or not (term and tid and br):
+        return refuse("not_submitted")
+    with ledger.exclusive_lock():
+        events = ledger.read_events()
+        sub_ev, st_err = _submit_state(events, execution)
+        if st_err or not isinstance(sub_ev, Mapping):
+            return refuse(st_err or "missing_submit")
+        if sub_ev.get("agent") != "codex" or sub_ev.get("placement") != CODEX_CLOUD_PLACEMENT:
+            return refuse("remote_backend_mismatch")
+        eff_placement = CODEX_CLOUD_PLACEMENT
+        rec_ts = ts if now is not None else time.time()
+        if sub_ev.get("node_type") == "review":
+            reason = "codex_cloud_review_collect_unrecoverable"
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    execution, eff_placement, rec_ts, reason,
+                    sample_ref=term, branch=br, exit_code=1,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return CollectResult("failed", term, tid, br, 1, reason)
+        commit_sha, ref_err = _ls_remote_commit(
+            execution.target_repo_key, br, config_dir=config_dir, git_runner=git_runner,
+        )
+        if ref_err in ("ls_remote_failed", "ls_remote_malformed", "deadline_exceeded"):
+            reason = f"collect_{ref_err}"
+            ledger.append(_unknown_submitted_row(execution, eff_placement, rec_ts, reason, sample_ref=term, branch=br))
+            return CollectResult("failed", term, tid, br, None, reason)
+        if ref_err == "remote_commit_not_found" or not commit_sha or commit_sha == sub_ev.get("sha"):
+            reason = "codex_cloud_no_delivery" if ref_err == "remote_commit_not_found" or not commit_sha else "codex_cloud_no_new_commit"
+            _append_terminal_rows(
+                ledger,
+                _failed_terminal_rows(
+                    execution, eff_placement, rec_ts, reason,
+                    sample_ref=term, branch=br, exit_code=1,
+                    worker_release_reason="codex_cloud_released",
+                ),
+            )
+            return CollectResult("failed", term, tid, br, 1, reason)
+        _append_terminal_rows(
+            ledger,
+            [
+                _terminal_receipt_row(
+                    execution, eff_placement, rec_ts, "completed", "pushed",
+                    exit_code=0, sample_ref=term, branch=br, commit=commit_sha,
+                ),
+                _worker_release_row(execution, eff_placement, rec_ts, sample_ref=term, reason="codex_cloud_released"),
+            ],
+        )
+        return CollectResult("pushed", term, tid, br, 0, "pushed", commit_sha)
+
+
 def _classify_collect_backend(execution: exec_local.ExecutionResult, placement: Optional[str], sub_ev: Optional[Mapping[str, Any]]) -> Tuple[str, Optional[str]]:
-    """Route collection strictly from the submit event's recorded placement/agent; never cross Agy and Orca."""
+    """Route collection strictly from the submit event's recorded placement/agent; never cross Agy, Orca, and Codex Cloud."""
     if not isinstance(sub_ev, Mapping):
+        if _uses_codex_cloud(placement):
+            return ("codex_cloud", None)
         return ("orca", None) if _uses_orca_remote(execution.agent, placement) else ("agy", None)
     sub_pl, sub_agent, bound = sub_ev.get("placement"), sub_ev.get("agent"), sub_ev.get("reason", "")
     if placement is not None and isinstance(sub_pl, str) and placement != sub_pl:
         return "refuse", "remote_placement_mismatch"
     if execution.agent is not None and isinstance(sub_agent, str) and execution.agent != sub_agent:
         return "refuse", "remote_agent_mismatch"
+    uses_codex = _uses_codex_cloud(sub_pl)
+    codex_b = isinstance(bound, str) and bound.startswith(_CODEX_CLOUD_BINDING_PREFIX)
+    if uses_codex or codex_b:
+        return ("codex_cloud", None) if (uses_codex and sub_agent == "codex") else ("refuse", "remote_backend_mismatch")
     uses = _uses_orca_remote(sub_agent, sub_pl)
     orca_b = isinstance(bound, str) and bound.startswith(orca_remote.ENV_RECORD_PREFIX)
     agy_b = isinstance(bound, str) and (bound.startswith("remote_host_sha256:") or bound == HOST_BINDING_NONE)
@@ -3249,11 +4096,13 @@ def _hold_quota_lane(lane: str, stderr: str, config_dir, ts: float) -> None:
 
 
 def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
-    """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, else agy-dispatch.sh) and record in ledger."""
+    """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, Codex Cloud, vm_free, else agy-dispatch.sh) and record in ledger."""
     if _uses_orca_remote(dispatch.agent, placement):
         return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     if _uses_vm_free_writer(dispatch, placement):
         return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
+    if _uses_codex_cloud(placement):
+        return _execute_codex_cloud(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     # A fenced route can predate the remote-a routing restriction.
     if reason := remote_dispatch_exclusion(dispatch.agent, placement):
         return _done(dispatch, "rejected", reason)
@@ -3435,6 +4284,13 @@ def collect_remote(execution: exec_local.ExecutionResult, *, ledger: _ledger.Led
             execution, ledger=ledger, timeout_s=timeout_s, placement=placement,
             config_dir=config_dir, runner=runner, git_runner=git_runner, now=now,
             sleep=sleep, monotonic=monotonic, gateway_runner=gateway_runner,
+        )
+    if backend == "codex_cloud":
+        if peek_err is not None:
+            return refuse(peek_err)
+        return _collect_codex_cloud(
+            execution, ledger=ledger, timeout_s=timeout_s, placement=placement,
+            config_dir=config_dir, git_runner=git_runner, now=now,
         )
     cfg, cfg_err = load_remote_config(config_dir=config_dir, check_exec=(runner is None), lane=execution.lane,
                                       repo=execution.target_repo_key, require_worktree=False)

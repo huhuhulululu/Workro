@@ -2506,7 +2506,7 @@ class ReviewPlacementDeliveryTest(unittest.TestCase):
         from workro.route import DELIVERABLE_REVIEW_PLACEMENTS
 
         self.assertIsInstance(DELIVERABLE_REVIEW_PLACEMENTS, frozenset)
-        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud"}))
+        self.assertEqual(DELIVERABLE_REVIEW_PLACEMENTS, frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"}))
 
     def _pause_agy_cloud(self, config):
         for lane in config["lanes"]["lanes"]:
