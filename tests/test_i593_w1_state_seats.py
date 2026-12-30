@@ -453,13 +453,15 @@ class EntrySweepPerformanceTests(unittest.TestCase):
         )
 
         with mock.patch.object(entry_sweep.entry_bot_repo, "record_merges"), \
+                mock.patch.object(entry_sweep.time, "sleep") as sleep_mock, \
                 mock.patch.object(entry_sweep.Ledger, "exclusive_lock", side_effect=AssertionError("must not lock settled stopped ledger")):
             t0 = time.monotonic()
             results = entry_sweep.sweep("owner/product", deps, "workro", lambda *a: None)
             elapsed = time.monotonic() - t0
 
         self.assertEqual(results, {})
-        self.assertLess(elapsed, 0.5, f"1000-run sweep took {elapsed:.3f}s (expected <0.5s)")
+        sleep_mock.assert_not_called()
+        self.assertLess(elapsed, 3.0, f"1000-run sweep took {elapsed:.3f}s (expected <3.0s)")
 
     def test_look_sleeps_only_for_actionable_decision(self) -> None:
         old_mtime = time.time() - 48 * 3600
@@ -557,11 +559,18 @@ class ExtractUnsettledLinearPerformanceTests(unittest.TestCase):
         ]
 
         for label, events in (("distinct_nodes", distinct_events), ("same_node_attempts", same_node_events)):
-            t0 = time.monotonic()
-            got = host_reservations._extract_unsettled_ledger_attempts(events)
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            with mock.patch.object(
+                host_reservations, "_same_attempt", wraps=host_reservations._same_attempt,
+            ) as same_attempt_mock:
+                t0 = time.monotonic()
+                got = host_reservations._extract_unsettled_ledger_attempts(events)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
             self.assertEqual(len(got), 1000, label)
-            self.assertLess(elapsed_ms, 15.0, f"{label} took {elapsed_ms:.2f}ms (expected <15ms)")
+            self.assertEqual(
+                same_attempt_mock.call_count, 0,
+                f"{label} made {same_attempt_mock.call_count} _same_attempt comparisons (expected 0)",
+            )
+            self.assertLess(elapsed_ms, 1000.0, f"{label} took {elapsed_ms:.2f}ms (expected <1000ms)")
 
     def test_differential_equivalence_against_reference_on_edge_cases(self) -> None:
         events = [
