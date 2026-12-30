@@ -101,7 +101,7 @@ def _seed_done_events(ledger, nodes, *, start_fence=1, start_ts=100.0):
 class SchedulerSingleValidateAndSemanticsTests(unittest.TestCase):
     """Verify validate_graph runs once per Scheduler init without weakening checks."""
 
-    def test_validate_graph_and_ledger_read_run_once_per_scheduler_init(self):
+    def test_validate_graph_runs_once_and_preserves_fresh_ledger_reads(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = Ledger(directory)
             nodes = [
@@ -119,24 +119,34 @@ class SchedulerSingleValidateAndSemanticsTests(unittest.TestCase):
             ) as mock_read:
                 sched = Scheduler(nodes, ledger)
                 self.assertEqual(mock_validate.call_count, 1)
-                self.assertEqual(mock_read.call_count, 1)
+                self.assertEqual(mock_read.call_count, 2)
                 self.assertEqual({n["id"] for n in sched.ready(now=500.0)}, {"n1", "n2"})
 
             with patch.object(
                 scheduler_runtime,
                 "validate_graph",
                 wraps=scheduler_runtime.validate_graph,
-            ) as mock_validate:
+            ) as mock_validate, patch.object(
+                ledger,
+                "read_events",
+                wraps=ledger.read_events,
+            ) as mock_read:
                 Scheduler(nodes, ledger, check_overlaps=False)
                 self.assertEqual(mock_validate.call_count, 1)
+                self.assertEqual(mock_read.call_count, 1)
 
             with patch.object(
                 scheduler_runtime,
                 "validate_graph",
                 wraps=scheduler_runtime.validate_graph,
-            ) as mock_validate:
+            ) as mock_validate, patch.object(
+                ledger,
+                "read_events",
+                wraps=ledger.read_events,
+            ) as mock_read:
                 Scheduler(nodes, ledger, auto_generate_reviews=True)
                 self.assertEqual(mock_validate.call_count, 1)
+                self.assertEqual(mock_read.call_count, 2)
 
     def test_single_validate_graph_preserves_cycles_overlaps_and_high_risk_errors(self):
         with tempfile.TemporaryDirectory() as directory:

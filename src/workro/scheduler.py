@@ -17,12 +17,11 @@ class Scheduler(_LedgerScheduler):
     """
 
     def __init__(self, nodes, ledger, **kwargs):
-        declared, terminal, events = {}, frozenset(), None
+        declared, terminal = {}, frozenset()
         if isinstance(ledger, Ledger) and isinstance(nodes, (list, tuple)):
             from .plan_check import declared_node_order
 
-            events = ledger.read_events()
-            declared, terminal = declared_node_order(ledger.state_dir, events)
+            declared, terminal = declared_node_order(ledger.state_dir, ledger.read_events())
         ids = {node.get("id") for node in nodes if isinstance(node, dict)} if declared else set()
         in_graph = {
             child: tuple(parent for parent in parents if parent in ids and parent != child)
@@ -41,7 +40,6 @@ class Scheduler(_LedgerScheduler):
                     node = {**node, "hard_deps": [*(deps or ()), *(dep for dep in extra if dep not in (deps or ()))]}
                 ordered.append(node)
             nodes = ordered
-        self._init_events = events
         super().__init__(nodes, ledger, **kwargs)
         for nid, deps in original.items():
             if deps is None:

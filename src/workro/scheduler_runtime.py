@@ -154,9 +154,6 @@ class Scheduler:
         approved_plans=None, enforce_high_risk_topology=False, writer_bindings=None,
         check_overlaps=True,
     ):
-        init_events = getattr(self, "_init_events", None)
-        if hasattr(self, "_init_events"):
-            del self._init_events
         if not isinstance(ledger, Ledger):
             raise TypeError("ledger must be a Ledger instance")
         if auto_generate_reviews:
@@ -184,7 +181,7 @@ class Scheduler:
         )
         if check_overlaps:
             self._check_shared_resource_overlaps()
-            snap = self._replay_locked(events=init_events)
+            snap = self._replay_locked()
             self._check_owned_file_overlaps(snap)
 
     @staticmethod
@@ -283,10 +280,9 @@ class Scheduler:
         node_graph, ev_graph = self.nodes[nid].get("graph"), event.get("graph")
         return event.get("node") == nid and (not (node_graph and ev_graph) or node_graph == ev_graph)
 
-    def _replay_state_locked(self, *, verify_writer_models=False, events=None):
+    def _replay_state_locked(self, *, verify_writer_models=False):
         """Replay durable scheduler state and model-lineage errors (caller must hold ledger lock)."""
-        if events is None:
-            events = self.ledger.read_events()
+        events = self.ledger.read_events()
         max_fence = 0
         states = {nid: _idle_state(nid) for nid in self.nodes}
         actual_families, actual_errors = {}, {}
@@ -493,9 +489,9 @@ class Scheduler:
             snap["events"] = events
         return snap, actual_errors
 
-    def _replay_locked(self, *, events=None):
+    def _replay_locked(self):
         """Replay durable scheduler state from the ledger (caller must hold ledger lock)."""
-        return self._replay_state_locked(events=events)[0]
+        return self._replay_state_locked()[0]
 
     def _active_stacked_layers(self, states):
         stacked = sum(
