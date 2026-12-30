@@ -220,14 +220,23 @@ LOCAL_DISK_LOW_REASON = local_disk.LOCAL_DISK_LOW_REASON
 # VM leases and providers run on the operator host; writers and suites run on the per-task VM.
 OFF_REMOTE_HOST_PLACEMENTS = frozenset({"local", "claude_cloud", "cursor_cloud", "agy_native_cloud", "vm_free", "vm_pro"})
 
-def _vm_verify_exclusion(lane, node, node_type):
+def _config_dir_from_config(config):
+    if not isinstance(config, Mapping):
+        return None
+    raw = config.get("config_dir")
+    return raw if isinstance(raw, (str, Path)) and str(raw).strip() else None
+
+def _vm_verify_exclusion(lane, node, node_type, *, config_dir=None):
     """The VM writer dispatch's verify command refusal, asked before a free VM lane is chosen."""
     if node_type != "implement" or lane.get("placement") != "vm_free":
         return None
     from . import remote_dispatch, vm_adapter  # remote_dispatch imports this module
 
     task = {"type": "implement", "verify_commands": remote_dispatch._remote_verify_commands(None, node)}
-    reason = vm_adapter.check_vm_suitability(task).reason
+    repo = _norm_str(node.get("repo")) if isinstance(node, Mapping) else None
+    if repo is not None:
+        task["repo"] = repo
+    reason = vm_adapter.check_vm_suitability(task, config_dir=config_dir).reason
     return reason if reason == "vm_unsuitable_verify_env" else None
 
 def _placement_load_exclusion(placement, placement_hosts, remote_host_blocked):
@@ -1620,6 +1629,7 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
                 if host_mapped_err is not None:
                     return {"reason": host_mapped_err}
     local_dir = resolve_config_dir(config_dir, env)
+    config["config_dir"] = str(local_dir)
     try:
         config["settings"] = read_optional_config_object(local_dir / "config.json")
     except ConfigFileError as exc:
@@ -3150,6 +3160,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
 
     excluded, candidates, local_capacity_blocked, visited_matched_lanes = [], [], [], set()
     orca_remote_cfg = _resolve_orca_remote_config(config)
+    config_dir = _config_dir_from_config(config)
     rule_args = {
         "restricted": restricted, "constraint": constraint, "node_type": node_type,
         "orca_remote_cfg": orca_remote_cfg, "denied_placements": denied_placements,
@@ -3224,7 +3235,7 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                     node_work_kinds and rating_work_kinds and node_work_kinds.isdisjoint(rating_work_kinds)) else None,
                 lambda: "agent_placement_banned" if _placement_banned(rating_agent, lane.get("placement"), routing) else None,
             ) or _placement_rule_reason(lane, **rule_args) or _vm_verify_exclusion(
-                lane, node, node_type) or _placement_load_exclusion(
+                lane, node, node_type, config_dir=config_dir) or _placement_load_exclusion(
                 lane["placement"], placement_hosts, remote_host_blocked)
             expected_account_lane = _norm_str(lane.get("account_lane")) if "account_lane" in lane else rating_agent
             is_deepseek_pair = deepseek_rating or expected_account_lane == "deepseek"

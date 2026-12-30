@@ -10,14 +10,34 @@ from . import accept, exec_local, policy, remote_adapter
 SUITE_CMD = "PYTHONPATH=src python3 -m unittest discover -s tests"
 DEFAULT_TIMEOUT_S, DEFAULT_LOG_LIMIT_BYTES = 600.0, 65536
 _SYS_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
-_ALLOWED_KEYS = frozenset({"script", "timeout_s", "log_limit_bytes"})
+_ALLOWED_KEYS = frozenset({"script", "timeout_s", "log_limit_bytes", "suite_cmd", "suite_cmd_by_repo"})
 MAX_TIMEOUT_S = 86400.0
+MAX_SUITE_CMD_LEN = 1024
 
 
 def _checked_timeout(value: Any) -> Optional[float]:
     """Return ``value`` as a bounded float via ``remote_adapter.validate_timeout``, else None."""
     try: return remote_adapter.validate_timeout(value, max_timeout_s=MAX_TIMEOUT_S)
     except ValueError: return None
+
+
+def _validate_suite_cmd(raw: Any) -> Optional[str]:
+    """Validate a single-line operator-configured suite command string; None on invalid/secret input."""
+    if type(raw) is not str or not raw or raw != raw.strip() or len(raw) > MAX_SUITE_CMD_LEN:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if exec_local._contains_secret_shape(raw):
+        return None
+    return raw
+
+
+def _validate_repo_key(raw: Any) -> Optional[str]:
+    if type(raw) is not str or not raw or raw != raw.strip() or ".." in raw:
+        return None
+    if not exec_local._REPO_KEY_RE.fullmatch(raw) or exec_local._contains_secret_shape(raw):
+        return None
+    return raw
 
 
 def _bound_log(raw: Union[bytes, str], limit: int) -> str:
@@ -52,7 +72,84 @@ def _load_suite_config(config_dir: Optional[Union[str, Path]]) -> Tuple[Optional
     raw_l = rs["log_limit_bytes"] if "log_limit_bytes" in rs else DEFAULT_LOG_LIMIT_BYTES
     timeout = _checked_timeout(raw_t)
     if timeout is None or type(raw_l) is not int or raw_l <= 0: return None, "suite_entry_invalid"
-    return {"script": script, "timeout_s": timeout, "log_limit_bytes": raw_l}, None
+    if "suite_cmd" in rs:
+        default_cmd = _validate_suite_cmd(rs["suite_cmd"])
+        if default_cmd is None: return None, "suite_entry_invalid"
+    else:
+        default_cmd = SUITE_CMD
+    by_repo: Dict[str, str] = {}
+    if "suite_cmd_by_repo" in rs:
+        raw_map = rs["suite_cmd_by_repo"]
+        if type(raw_map) is not dict: return None, "suite_entry_invalid"
+        for repo_key, cmd_val in raw_map.items():
+            clean_repo = _validate_repo_key(repo_key)
+            clean_cmd = _validate_suite_cmd(cmd_val)
+            if clean_repo is None or clean_cmd is None:
+                return None, "suite_entry_invalid"
+            by_repo[clean_repo] = clean_cmd
+    repos_map: Dict[str, str] = {}
+    raw_repos = doc.get("repos")
+    if type(raw_repos) is dict:
+        for repo_key, path_val in raw_repos.items():
+            if (
+                _validate_repo_key(repo_key) is not None
+                and type(path_val) is str
+                and path_val
+                and path_val == path_val.strip()
+                and "\x00" not in path_val
+                and os.path.isabs(path_val)
+            ):
+                repos_map[repo_key] = path_val
+    return {
+        "script": script,
+        "timeout_s": timeout,
+        "log_limit_bytes": raw_l,
+        "suite_cmd": default_cmd,
+        "suite_cmd_by_repo": by_repo,
+        "repos": repos_map,
+    }, None
+
+
+def resolve_suite_cmd(
+    cfg: Mapping[str, Any],
+    *,
+    repo: Optional[str] = None,
+    repo_path: Optional[Union[str, Path]] = None,
+    suite_cmd: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve effective suite command: explicit suite_cmd > repo override > config default > SUITE_CMD."""
+    if suite_cmd is not None:
+        clean_cmd = _validate_suite_cmd(suite_cmd)
+        if clean_cmd is None:
+            return None, "suite_entry_invalid"
+        return clean_cmd, None
+    by_repo = cfg.get("suite_cmd_by_repo") or {}
+    if repo is not None:
+        clean_repo = _validate_repo_key(repo)
+        if clean_repo is None:
+            return None, "suite_entry_invalid"
+        if clean_repo in by_repo:
+            return by_repo[clean_repo], None
+    elif by_repo and repo_path is not None:
+        repo_real = os.path.realpath(str(repo_path))
+        matched_cmds = []
+        for repo_key, configured_path in (cfg.get("repos") or {}).items():
+            if repo_key not in by_repo:
+                continue
+            try:
+                if os.path.realpath(configured_path) == repo_real:
+                    cmd = by_repo[repo_key]
+                    if cmd not in matched_cmds:
+                        matched_cmds.append(cmd)
+            except OSError:
+                continue
+        if len(matched_cmds) > 1:
+            return None, "suite_entry_invalid"
+        if len(matched_cmds) == 1:
+            return matched_cmds[0], None
+    return cfg.get("suite_cmd", SUITE_CMD), None
+
+
 def _exec_cmd(
     argv: Sequence[str], cwd: str, env: Mapping[str, str], timeout: float, log_limit: int, runner: Any
 ) -> Tuple[Optional[int], str, bool, Optional[str]]:
@@ -93,17 +190,26 @@ def run_remote_suite(
     tree_sha: str, *, repo_path: Union[str, Path], config_dir: Optional[Union[str, Path]] = None,
     runner: Any = None, timeout_s: Optional[float] = None,
     on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
+    repo: Optional[str] = None,
+    suite_cmd: Optional[str] = None,
 ) -> Tuple[str, Optional[int], str, str]:
     """Run the suite on an archived tree and report each executed entry at completion."""
     cfg, cfg_err = _load_suite_config(config_dir)
     if cfg_err or cfg is None: return "refused", None, "", cfg_err or "suite_entry_invalid"
     eff_t = cfg["timeout_s"] if timeout_s is None else _checked_timeout(timeout_s)
     if eff_t is None: return "refused", None, "", "suite_entry_invalid"
+    if suite_cmd is not None and _validate_suite_cmd(suite_cmd) is None:
+        return "refused", None, "", "suite_entry_invalid"
+    if repo is not None and _validate_repo_key(repo) is None:
+        return "refused", None, "", "suite_entry_invalid"
     sha = accept._normalize_git_sha(tree_sha)
     if not sha or not sha.strip("0") or not isinstance(repo_path, (str, Path)) or not str(repo_path) or "\x00" in str(repo_path):
         return "failed", None, "", "suite_entry_failed"
     repo_real = os.path.realpath(str(repo_path))
     if not os.path.isdir(repo_real): return "failed", None, "", "suite_entry_failed"
+    eff_cmd, cmd_err = resolve_suite_cmd(cfg, repo=repo, repo_path=repo_real, suite_cmd=suite_cmd)
+    if cmd_err or eff_cmd is None:
+        return "refused", None, "", cmd_err or "suite_entry_invalid"
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="workro-rsuite-"))
     try:
         os.chmod(scratch, 0o700)
@@ -115,7 +221,7 @@ def run_remote_suite(
         if g_to or g_err or g_rc != 0 or (runner is None and not os.path.isfile(tarball)):
             return "failed", None, g_out, "suite_entry_failed"
         started_at = time.time()
-        rc, out, timed_out, err = _exec_cmd([cfg["script"], "--tarball", tarball, "--suite-cmd", SUITE_CMD], scratch, env, eff_t, limit, runner)
+        rc, out, timed_out, err = _exec_cmd([cfg["script"], "--tarball", tarball, "--suite-cmd", eff_cmd], scratch, env, eff_t, limit, runner)
         completed_at = time.time()
         if err or (rc is None and not timed_out):
             return "failed", None, out, "suite_entry_failed"

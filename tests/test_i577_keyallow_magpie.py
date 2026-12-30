@@ -377,6 +377,101 @@ class TestPerMemberAndPerGroupDegradation(unittest.TestCase):
         self.assertEqual(catalog.status_map(), {("gw", "grok", "model-y", None): True})
         self.assertIn(("gw", "codex", "model-x", None), catalog.degraded_routes)
 
+    def test_malformed_effort_suffix_never_lets_served_route_win_allowed_true(self) -> None:
+        cases = (
+            (
+                "empty_effort_with_other_route",
+                (
+                    "  Group A   group/a   smart   gw/codex/model-x · gw/grok/model-y\n"
+                    "  Group B   group/b   smart   gw/codex/model-x: (not served: Provider is off)\n"
+                ),
+                ("gw", "codex", "model-x", None),
+                True,
+            ),
+            (
+                "empty_effort_only_route",
+                (
+                    "  Group A   group/a   smart   gw/codex/model-x\n"
+                    "  Group B   group/b   smart   gw/codex/model-x: (not served: Provider is off)\n"
+                ),
+                ("gw", "codex", "model-x", None),
+                False,
+            ),
+            (
+                "empty_effort_with_ctx",
+                (
+                    "  Group A   group/a   smart   gw/codex/model-x@256k · gw/grok/model-y\n"
+                    "  Group B   group/b   smart   gw/codex/model-x@256k: (not served: Provider is off)\n"
+                ),
+                ("gw", "codex", "model-x", "256k"),
+                True,
+            ),
+            (
+                "double_colon_effort",
+                (
+                    "  Group A   group/a   smart   gw/codex/model-x · gw/grok/model-y\n"
+                    "  Group B   group/b   smart   gw/codex/model-x:high:extra (not served: Provider is off)\n"
+                ),
+                ("gw", "codex", "model-x", None),
+                True,
+            ),
+        )
+        lane_keys = keyallow.extract_lane_keys(SAMPLE_LANES_CFG)
+        for label, stdout, route_key, expect_grok_served in cases:
+            with self.subTest(case=label):
+                catalog = keyallow.parse_groups_output(stdout)
+                if expect_grok_served:
+                    self.assertIsNotNone(catalog)
+                    assert catalog is not None
+                    self.assertNotIn(route_key, catalog.status_map())
+                    self.assertIn(route_key, catalog.degraded_routes)
+                    self.assertEqual(catalog.status_map(), {("gw", "grok", "model-y", None): True})
+                else:
+                    self.assertIsNone(catalog)
+
+                model_id = route_key[2] if route_key[3] is None else f"{route_key[2]}@{route_key[3]}"
+                rows = keyallow.evaluate_key_allow(
+                    [
+                        {"lane": "codex", "account": "acct-a1"},
+                        {"lane": "grok", "account": "acct-b1"},
+                    ],
+                    catalog=catalog,
+                    lane_to_provider={"codex": "codex", "grok": "grok"},
+                    lane_keys=lane_keys,
+                    rated_models={"codex": [model_id], "grok": ["model-y"]},
+                    gateway_prefix="gw",
+                )
+                by_acct = {(r["account"], r["model"]): (r["allowed"], r["why"]) for r in rows}
+                self.assertEqual(by_acct[("acct-a1", model_id)], (None, "unknown"))
+                if expect_grok_served:
+                    self.assertEqual(by_acct[("acct-b1", "model-y")], (True, "served"))
+                else:
+                    self.assertEqual(by_acct[("acct-b1", "model-y")], (None, "unknown"))
+
+        # Unidentifiable degraded member (e.g. malformed @ctx or garbage token) fails closed for the whole catalog.
+        for bad_member in (
+            "gw/codex/model-x@ (not served: Provider is off)",
+            "??? (not served: Provider is off)",
+        ):
+            with self.subTest(bad_member=bad_member):
+                stdout = (
+                    "  Group A   group/a   smart   gw/codex/model-x\n"
+                    f"  Group B   group/b   smart   {bad_member}\n"
+                )
+                self.assertIsNone(keyallow.parse_groups_output(stdout))
+                rows = keyallow.evaluate_key_allow(
+                    [{"lane": "codex", "account": "acct-a1"}],
+                    catalog=keyallow.parse_groups_output(stdout),
+                    lane_to_provider={"codex": "codex"},
+                    lane_keys=lane_keys,
+                    rated_models={"codex": ["model-x"]},
+                    gateway_prefix="gw",
+                )
+                self.assertEqual(
+                    rows,
+                    [{"key": "gateway", "account": "acct-a1", "model": "model-x", "allowed": None, "why": "unknown"}],
+                )
+
     def test_contradiction_still_fails_closed_for_entire_catalog(self) -> None:
         stdout = (
             "  Group A   group/a   smart   gw/codex/model-x\n"
