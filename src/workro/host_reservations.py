@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .ledger import EVENT_TYPES, is_append_fragment
+from .notify import needs_resend
 from .orca_probe import is_valid_dispatch_id
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .readings import _parse_local_workers
@@ -1518,47 +1519,70 @@ def _extract_unsettled_ledger_attempts(
     routes: Dict[Tuple[str, Optional[int]], str] = {}
     latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
     active_by_id: Dict[int, Dict[str, Any]] = {}
-    by_node: Dict[str, Dict[Optional[int], List[int]]] = {}
+    by_node: Dict[str, Dict[Optional[int], Dict[Optional[int], List[int]]]] = {}
 
-    def _att_bucket_key(raw_att: Any) -> Optional[int]:
-        return raw_att if _is_strict_int(raw_att) else None
+    def _int_bucket_key(raw: Any) -> Optional[int]:
+        return raw if _is_strict_int(raw) else None
+
+    def _index_add(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
+        by_node.setdefault(node_name, {}).setdefault(att_key, {}).setdefault(fence_key, []).append(iid)
+
+    def _index_remove(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
+        att_buckets = by_node.get(node_name)
+        if att_buckets is None:
+            return
+        fence_buckets = att_buckets.get(att_key)
+        if fence_buckets is None:
+            return
+        bucket = fence_buckets.get(fence_key)
+        if bucket is not None:
+            bucket.remove(iid)
+            if not bucket:
+                del fence_buckets[fence_key]
+        if not fence_buckets:
+            del att_buckets[att_key]
+        if not att_buckets:
+            del by_node[node_name]
+
+    def _select_subbuckets(
+        mapping: Mapping[Optional[int], Any], raw_val: Any, *, observation: bool,
+    ) -> Sequence[Any]:
+        if raw_val is None:
+            if observation:
+                return tuple(mapping.values())
+            exact_none = mapping.get(None)
+            return (exact_none,) if exact_none is not None else ()
+        key = _int_bucket_key(raw_val)
+        if key is None:
+            return tuple(mapping.values())
+        exact = mapping.get(key)
+        wildcard = mapping.get(None)
+        if exact is not None and wildcard is not None:
+            return (exact, wildcard)
+        if exact is not None:
+            return (exact,)
+        if wildcard is not None:
+            return (wildcard,)
+        return ()
 
     def _find_matches(ev: Mapping[str, Any], node: Any, *, observation: bool) -> List[int]:
         if not _is_canonical_token(node):
             return []
-        node_buckets = by_node.get(node)
-        if not node_buckets:
+        att_buckets = by_node.get(node)
+        if not att_buckets:
             return []
-        ev_att = ev.get("attempt")
-        if observation and ev_att is None:
-            candidate_lists: Sequence[List[int]] = tuple(node_buckets.values())
-        elif ev_att is not None:
-            key = _att_bucket_key(ev_att)
-            if key is None:
-                candidate_lists = tuple(node_buckets.values())
-            else:
-                lst_exact = node_buckets.get(key)
-                lst_none = node_buckets.get(None)
-                if lst_exact and lst_none:
-                    candidate_lists = (lst_exact, lst_none)
-                elif lst_exact:
-                    candidate_lists = (lst_exact,)
-                elif lst_none:
-                    candidate_lists = (lst_none,)
-                else:
-                    return []
-        else:
-            lst_none = node_buckets.get(None)
-            if not lst_none:
-                return []
-            candidate_lists = (lst_none,)
+        fence_maps = _select_subbuckets(att_buckets, ev.get("attempt"), observation=observation)
+        if not fence_maps:
+            return []
+        ev_fence = ev.get("fence")
         matched: List[int] = []
-        for bucket in candidate_lists:
-            for iid in bucket:
-                if _same_attempt(active_by_id[iid]["event"], ev, observation=observation):
-                    matched.append(iid)
-                    if len(matched) == 2:
-                        return matched
+        for fence_map in fence_maps:
+            for bucket in _select_subbuckets(fence_map, ev_fence, observation=observation):
+                for iid in bucket:
+                    if _same_attempt(active_by_id[iid]["event"], ev, observation=observation):
+                        matched.append(iid)
+                        if len(matched) == 2:
+                            return matched
         return matched
 
     for index, ev in replay_activity(events):
@@ -1576,18 +1600,14 @@ def _extract_unsettled_ledger_attempts(
             if len(matches) == 1:
                 iid = matches[0]
                 item = active_by_id[iid]
-                old_key = _att_bucket_key(item["event"].get("attempt"))
+                old_att = _int_bucket_key(item["event"].get("attempt"))
+                old_fence = _int_bucket_key(item["event"].get("fence"))
                 _record_activity(item, ev, state)
-                new_key = _att_bucket_key(item["event"].get("attempt"))
-                if new_key != old_key and _is_canonical_token(node):
-                    node_buckets = by_node.get(node)
-                    if node_buckets is not None:
-                        old_list = node_buckets.get(old_key)
-                        if old_list is not None:
-                            old_list.remove(iid)
-                            if not old_list:
-                                del node_buckets[old_key]
-                        node_buckets.setdefault(new_key, []).append(iid)
+                new_att = _int_bucket_key(item["event"].get("attempt"))
+                new_fence = _int_bucket_key(item["event"].get("fence"))
+                if (new_att, new_fence) != (old_att, old_fence) and _is_canonical_token(node):
+                    _index_remove(node, old_att, old_fence, iid)
+                    _index_add(node, new_att, new_fence, iid)
             elif not matches:
                 route = None
                 if _is_canonical_token(node) and (fence is None or _is_strict_int(fence)):
@@ -1601,7 +1621,7 @@ def _extract_unsettled_ledger_attempts(
                     "placement": route or host, "index": index,
                 }
                 if _is_canonical_token(node):
-                    by_node.setdefault(node, {}).setdefault(_att_bucket_key(ev.get("attempt")), []).append(index)
+                    _index_add(node, _int_bucket_key(ev.get("attempt")), _int_bucket_key(ev.get("fence")), index)
             continue
 
         if kind not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
@@ -1611,17 +1631,11 @@ def _extract_unsettled_ledger_attempts(
             iid = matches[0]
             item = active_by_id[iid]
             if _settles(item, ev, host_seat=host_seats):
-                att_key = _att_bucket_key(item["event"].get("attempt"))
+                att_key = _int_bucket_key(item["event"].get("attempt"))
+                fence_key = _int_bucket_key(item["event"].get("fence"))
                 del active_by_id[iid]
-                node_buckets = by_node.get(node)
-                if node_buckets is not None:
-                    bucket = node_buckets.get(att_key)
-                    if bucket is not None:
-                        bucket.remove(iid)
-                        if not bucket:
-                            del node_buckets[att_key]
-                    if not node_buckets:
-                        del by_node[node]
+                if _is_canonical_token(node):
+                    _index_remove(node, att_key, fence_key, iid)
     return list(active_by_id.values())
 
 
@@ -1753,8 +1767,32 @@ def _state_dir_settled_mtime(state_dir: str) -> Optional[float]:
         return None
 
 
+def _peer_has_unsent_report(peer: Path) -> bool:
+    """Return True if peer's notify.json still requires resend_report by entry_sweep."""
+    npath = peer / "notify.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(npath, flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ELOOP  # Symlinks are ignored by entry_sweep; fail closed on transient I/O errors.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            record = json.loads(fh.read())
+    except (OSError, ValueError, RecursionError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return isinstance(record, dict) and needs_resend(record)
+
+
 def _entry_peer_needs_preservation(state_dir: str, summary: _LedgerSummary) -> bool:
-    """Return True if an entry engine dir being pruned may still matter to entry_wait."""
+    """Return True if an entry engine dir being pruned may still matter to entry_wait or entry_sweep."""
     engine = Path(state_dir)
     peer = engine.parent
     if peer.parent.name != "entry" or not _ENTRY_ENGINE_RE.fullmatch(engine.name) or not peer.is_dir():
@@ -1780,6 +1818,8 @@ def _entry_peer_needs_preservation(state_dir: str, summary: _LedgerSummary) -> b
             os.close(fd)
     if not isinstance(doc, dict):
         return True
+    if _peer_has_unsent_report(peer):
+        return True  # Preserve for entry_sweep so a pending resend_report is never missed.
     if doc.get("parts"):
         return False  # Split-order umbrella doc; entry_wait ignores it.
     status = doc.get("status")

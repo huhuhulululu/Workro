@@ -396,6 +396,130 @@ class SafePruningAndEntryPeersTests(unittest.TestCase):
             host_reservations.read_entry_peers(config_dir=bad_cfg)
         self.assertEqual(exc.exception.code, "registry_unreadable")
 
+    def test_closed_unmerged_pr_not_pruned_and_reopened_still_blocks_while_merged_prunes(self) -> None:
+        """Open -> closed(merged=False) -> reopened(open) must keep peer in entry-peers.json
+        and still block entry_wait._find_blockers; only merged=True prunes it cleanly."""
+        now = time.time()
+        old_mtime = now - 7500.0
+
+        _, run1_engine, _ = self._make_entry_run(
+            "run-reopen",
+            started_at=old_mtime,
+            phase="ship",
+            status="done",
+            reason="opened",
+            allowed_files=["src/x.py"],
+            children=[{"task": "t1", "pr": 88}],
+            merges={},
+            ledger_mtime=old_mtime,
+        )
+        run2_dir, run2_engine, run2_journal = self._make_entry_run(
+            "run-waiter",
+            started_at=now,
+            phase="drive",
+            status="running",
+            allowed_files=["src/x.py"],
+            ledger_mtime=now,
+            write_settled=False,
+        )
+
+        host_reservations.register_state_dir(run1_engine, config_dir=self.cfg)
+        host_reservations.register_state_dir(run2_engine, config_dir=self.cfg)
+        self.assertEqual(host_reservations.counts(config_dir=self.cfg, now=now), {})
+
+        run1_real = os.path.realpath(str(run1_engine))
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        pr_state = {"state": "open", "merged": False}
+        deps = self._peer_deps(lambda repo, pr: pr_state if (repo == "owner/product" and pr == 88) else {})
+        my_order = (run2_journal["started_at"], run2_journal["run"])
+
+        # 1. Open PR blocks and stays in entry-peers.json.
+        blockers_open = entry_wait._find_blockers(run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now)
+        self.assertIn("run-reopen", blockers_open)
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        # 2. Closed unmerged PR does not currently block, but MUST NOT be pruned from entry-peers.json.
+        pr_state = {"state": "closed", "merged": False}
+        blockers_closed = entry_wait._find_blockers(
+            run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now + 5.0,
+        )
+        self.assertEqual(blockers_closed, {})
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        # 3. Reopened PR STILL blocks because run-reopen was never pruned.
+        pr_state = {"state": "open", "merged": False}
+        blockers_reopened = entry_wait._find_blockers(
+            run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now + 10.0,
+        )
+        self.assertIn("run-reopen", blockers_reopened)
+        self.assertIn("#88", blockers_reopened["run-reopen"][1])
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        # 4. Confirmed merged PR does not block AND prunes run-reopen cleanly from entry-peers.json.
+        pr_state = {"state": "closed", "merged": True}
+        blockers_merged = entry_wait._find_blockers(
+            run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now + 15.0,
+        )
+        self.assertEqual(blockers_merged, {})
+        self.assertNotIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+    def test_unsent_report_peer_preserved_in_entry_peers_until_sent(self) -> None:
+        """An aged settled peer with a failed/unknown notify.json report must be preserved in
+        entry-peers.json for entry_sweep resend_report, and pruned once the report is sent."""
+        now = time.time()
+        old_mtime = now - 7500.0
+
+        run1_dir, run1_engine, _ = self._make_entry_run(
+            "run-unsent",
+            started_at=old_mtime,
+            phase="ship",
+            status="done",
+            reason="merged",
+            allowed_files=["src/x.py"],
+            children=[{"task": "t1", "pr": 12}],
+            merges={"12": "c" * 40},
+            ledger_mtime=old_mtime,
+        )
+        notify_path = run1_dir / "notify.json"
+        notify_path.write_text(json.dumps({"outcome": "failed", "unanswered": 0}), encoding="utf-8")
+
+        run2_dir, run2_engine, run2_journal = self._make_entry_run(
+            "run-other",
+            started_at=now,
+            phase="drive",
+            status="running",
+            allowed_files=["src/x.py"],
+            ledger_mtime=now,
+            write_settled=False,
+        )
+
+        host_reservations.register_state_dir(run1_engine, config_dir=self.cfg)
+        host_reservations.register_state_dir(run2_engine, config_dir=self.cfg)
+        self.assertEqual(host_reservations.counts(config_dir=self.cfg, now=now), {})
+
+        run1_real = os.path.realpath(str(run1_engine))
+        hot_dirs = json.loads(host_reservations.registry_path(self.cfg).read_text(encoding="utf-8"))["state_dirs"]
+        self.assertNotIn(run1_real, hot_dirs)
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        # entry_wait must not prune run-unsent while its notify.json still needs resend.
+        deps = self._peer_deps(lambda repo, pr: {"state": "closed", "merged": True})
+        my_order = (run2_journal["started_at"], run2_journal["run"])
+        self.assertEqual(
+            entry_wait._find_blockers(run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now),
+            {},
+        )
+        self.assertIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
+        # Once the report is sent, entry_wait prunes run-unsent cleanly from entry-peers.json.
+        notify_path.write_text(json.dumps({"outcome": "sent", "unanswered": 0}), encoding="utf-8")
+        self.assertEqual(
+            entry_wait._find_blockers(run2_dir, run2_journal, my_order, {"src/x.py"}, deps, {}, lambda: now + 5.0),
+            {},
+        )
+        self.assertNotIn(run1_real, host_reservations.read_entry_peers(config_dir=self.cfg))
+
 
 class EntrySweepPerformanceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -598,12 +722,63 @@ class ExtractUnsettledLinearPerformanceTests(unittest.TestCase):
             # Observation omitting attempt matching existing attempt
             {"type": "submit", "node": "n5", "attempt": 4, "fence": 2, "status": "submitted", "sample_ref": "ctx_5"},
             {"type": "unknown_submitted", "node": "n5", "fence": 2, "sample_ref": "ctx_5"},
+            # Submit with attempt but no fence; later unknown observation fills fence -> re-indexed cleanly
+            {"type": "submit", "node": "n6", "attempt": 1, "status": "submitted", "sample_ref": "ctx_6"},
+            {"type": "unknown_submitted", "node": "n6", "attempt": 1, "fence": 7, "sample_ref": "ctx_6"},
+            {"type": "receipt", "node": "n6", "attempt": 1, "fence": 7, "status": "completed", "exit_code": 0, "sample_ref": "ctx_6"},
+            # Distinct fences on same (node, attempt) alongside None-fence receipt
+            {"type": "submit", "node": "n7", "attempt": 1, "fence": 1, "status": "submitted", "sample_ref": "ctx_7a"},
+            {"type": "submit", "node": "n7", "attempt": 1, "fence": 2, "status": "submitted", "sample_ref": "ctx_7b"},
+            {"type": "receipt", "node": "n7", "attempt": 1, "status": "completed", "exit_code": 0},
         ]
         for host_seats in (False, True):
             with self.subTest(host_seats=host_seats):
                 expected = _reference_extract_unsettled(events, host_seats=host_seats)
                 actual = host_reservations._extract_unsettled_ledger_attempts(events, host_seats=host_seats)
                 self.assertEqual(actual, expected)
+
+    def test_same_node_and_attempt_distinct_fences_scales_linearly(self) -> None:
+        """Distinct fences on the same (node, attempt) must scale O(N) instead of O(N^2)
+        in _same_attempt comparisons when scaling from 100 to 200 fences."""
+        def _run_distinct_fences(n: int) -> tuple[int, int]:
+            events = [
+                {
+                    "type": "submit", "node": "hot-node", "graph": "g-1",
+                    "attempt": 1, "fence": i + 1, "placement": "local",
+                    "status": "submitted", "state": "submitted", "sample_ref": f"ctx_f_{i}",
+                }
+                for i in range(n)
+            ]
+            # Also pair with a None-fence wildcard item and matching receipts to exercise
+            # both the exact fence bucket and the None-fence bucket in O(N).
+            events.insert(0, {
+                "type": "submit", "node": "hot-node", "graph": "g-1",
+                "attempt": 1, "placement": "local",
+                "status": "submitted", "state": "submitted", "sample_ref": "ctx_none_fence",
+            })
+            for i in range(n):
+                events.append({
+                    "type": "receipt", "node": "hot-node", "graph": "g-1",
+                    "attempt": 1, "fence": i + 1, "placement": "local",
+                    "status": "completed", "state": "completed", "exit_code": 0, "sample_ref": f"ctx_f_{i}",
+                })
+            with mock.patch.object(
+                host_reservations, "_same_attempt", wraps=host_reservations._same_attempt,
+            ) as same_attempt_mock:
+                got = host_reservations._extract_unsettled_ledger_attempts(events)
+            # Only the None-fence attempt remains unsettled (exact receipts settled all n fenced attempts).
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0]["event"]["sample_ref"], "ctx_none_fence")
+            return len(got), same_attempt_mock.call_count
+
+        _, calls_100 = _run_distinct_fences(100)
+        _, calls_200 = _run_distinct_fences(200)
+        # Strict O(N): each of n submits checks only the 1 None-fence item, and each of n receipts checks
+        # its own fence bucket + the 1 None-fence item => 3*N calls (300 -> 600), never O(N^2) (4950 -> 19900).
+        self.assertGreater(calls_100, 0)
+        self.assertLessEqual(calls_100, 400, f"N=100 made {calls_100} _same_attempt calls")
+        self.assertLessEqual(calls_200, 800, f"N=200 made {calls_200} _same_attempt calls")
+        self.assertAlmostEqual(calls_200 / calls_100, 2.0, delta=0.1)
 
 
 class LedgerReadCacheTests(unittest.TestCase):
@@ -673,6 +848,38 @@ class LedgerReadCacheTests(unittest.TestCase):
         # 6. Deleting ledger returns [] and clears cache.
         os.unlink(self.ledger.path)
         self.assertEqual(self.ledger.read_events(), [])
+
+    def test_same_size_inplace_write_preserving_mtime_invalidates_via_ctime(self) -> None:
+        """Same-size in-place modification that preserves st_mtime_ns via os.utime must still
+        invalidate Ledger.read_events() cache because st_ctime_ns changes on POSIX."""
+        self.ledger.append({"type": "claim", "node": "n-1", "attempt": 1, "fence": 1})
+        self.assertEqual([e["node"] for e in self.ledger.read_events()], ["n-1"])
+        st_before = os.stat(self.ledger.path)
+
+        raw = Path(self.ledger.path).read_bytes()
+        modified = raw.replace(b'"n-1"', b'"n-2"')
+        self.assertEqual(len(modified), len(raw))
+
+        # Wait briefly so kernel filesystem ctime clock advances on coarse-tick kernels.
+        deadline = time.monotonic() + 0.5
+        while True:
+            with open(self.ledger.path, "r+b") as fh:
+                fh.write(modified)
+                fh.flush()
+            os.utime(self.ledger.path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            st_after = os.stat(self.ledger.path)
+            if st_after.st_ctime_ns != st_before.st_ctime_ns or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+
+        self.assertEqual(st_after.st_dev, st_before.st_dev)
+        self.assertEqual(st_after.st_ino, st_before.st_ino)
+        self.assertEqual(st_after.st_size, st_before.st_size)
+        self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
+        self.assertNotEqual(st_after.st_ctime_ns, st_before.st_ctime_ns)
+
+        fresh = self.ledger.read_events()
+        self.assertEqual([e["node"] for e in fresh], ["n-2"])
 
 
 if __name__ == "__main__":

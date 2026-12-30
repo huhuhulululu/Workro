@@ -739,6 +739,10 @@ class Ledger:
             finally:
                 self._invalidate_read_cache()
 
+    @staticmethod
+    def _stat_cache_key(st):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
     def read_events(self):
         """Read all committed ledger events under the single-writer lock."""
         with self.exclusive_lock():
@@ -747,7 +751,7 @@ class Ledger:
             except FileNotFoundError:
                 self._invalidate_read_cache()
                 return []
-            stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+            stat_key = self._stat_cache_key(st)
             if self._read_cache_events is not None and self._read_cache_key == stat_key:
                 return [_clone_event(ev) for ev in self._read_cache_events]
             self._invalidate_read_cache()
@@ -781,7 +785,7 @@ class Ledger:
                 )
             if (
                 not skipped_tail
-                and (st_after.st_mtime_ns, st_after.st_size, st_after.st_ino) == stat_key
+                and self._stat_cache_key(st_after) == stat_key
                 and st_after.st_size == len(data)
             ):
                 self._read_cache_key = stat_key
