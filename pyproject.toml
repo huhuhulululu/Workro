@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "workro"
 version = "1.0.0"
@@ -11,5 +15,12 @@ dependencies = []
 workro = "workro.cli:main"
 aro = "workro.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["workro", "workro._bundled_config"]
+
+[tool.setuptools.package-dir]
+"workro" = "src/workro"
+"workro._bundled_config" = "config"
+
+[tool.setuptools.package-data]
+"workro._bundled_config" = ["*.json"]

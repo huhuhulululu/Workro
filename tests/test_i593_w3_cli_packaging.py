@@ -46,6 +46,7 @@ def _read_pyproject() -> Dict[str, Any]:
         if "=" not in line:
             continue
         key, val = [part.strip() for part in line.split("=", 1)]
+        key = key.strip('"')
         target = parsed
         for part in section.split("."):
             if not part:
@@ -76,6 +77,9 @@ def _invoke_cli(
 class PackagingAndVersionTests(unittest.TestCase):
     def test_pyproject_metadata_entrypoints_and_version_match(self) -> None:
         data = _read_pyproject()
+        build_sys = data["build-system"]
+        self.assertEqual(build_sys["requires"], ["setuptools>=61"])
+        self.assertEqual(build_sys["build-backend"], "setuptools.build_meta")
         project = data["project"]
         self.assertEqual(project["name"], "workro")
         self.assertEqual(project["version"], "1.0.0")
@@ -85,8 +89,48 @@ class PackagingAndVersionTests(unittest.TestCase):
         scripts = project["scripts"]
         self.assertEqual(scripts["workro"], "workro.cli:main")
         self.assertEqual(scripts["aro"], "workro.cli:main")
-        find_cfg = data["tool"]["setuptools"]["packages"]["find"]
-        self.assertEqual(find_cfg["where"], ["src"])
+        setuptools_cfg = data["tool"]["setuptools"]
+        self.assertEqual(setuptools_cfg["packages"], ["workro", "workro._bundled_config"])
+        self.assertEqual(
+            setuptools_cfg["package-dir"],
+            {"workro": "src/workro", "workro._bundled_config": "config"},
+        )
+        self.assertEqual(
+            setuptools_cfg["package-data"],
+            {"workro._bundled_config": ["*.json"]},
+        )
+
+    def test_non_editable_bundled_config_layout_runs_init_exit_0(self) -> None:
+        import shutil
+
+        with tempfile.TemporaryDirectory(prefix="workro-w3-wheel-sim-") as tmp:
+            root = Path(tmp)
+            site_pkg = root / "site-packages"
+            pkg_dir = site_pkg / "workro"
+            shutil.copytree(REPO_ROOT / "src" / "workro", pkg_dir)
+            bundled_cfg = pkg_dir / "_bundled_config"
+            bundled_cfg.mkdir()
+            for src_file in sorted((REPO_ROOT / "config").glob("*.json")):
+                shutil.copy2(src_file, bundled_cfg / src_file.name)
+
+            out_cfg = root / "init-cfg"
+            env = {k: v for k, v in os.environ.items() if k != "WORKRO_CAPACITY_SCRIPT"}
+            env["PYTHONPATH"] = str(site_pkg)
+            env["WORKRO_CONFIG_DIR"] = str(root / "ambient-unused")
+            proc = subprocess.run(
+                [sys.executable, "-m", "workro", "init", "--config-dir", str(out_cfg)],
+                capture_output=True,
+                text=True,
+                cwd=str(root),
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"], payload)
+            expected_names = sorted(p.name for p in (REPO_ROOT / "config").glob("*.json"))
+            installed_names = sorted(p.name for p in out_cfg.glob("*.json"))
+            self.assertEqual(installed_names, expected_names)
 
     def test_cli_version_flag_in_process(self) -> None:
         out, err = StringIO(), StringIO()
@@ -178,6 +222,8 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
                         *,
                         config_dir: Optional[str] = None,
                         check_gateway: bool = False,
+                        no_gateway_exec: Optional[bool] = None,
+                        role: Optional[str] = None,
                         gateway_runner: Any = None,
                         probe: bool = False,
                         probe_runner: Any = None,
@@ -185,6 +231,8 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
                         seen.update(
                             config_dir=config_dir,
                             check_gateway=check_gateway,
+                            no_gateway_exec=no_gateway_exec,
+                            role=role,
                             probe=probe,
                         )
                         return {"ok": True, "findings": []}
@@ -194,6 +242,8 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
                     self.assertEqual(code, 0, err)
                     self.assertEqual(json.loads(out), {"ok": True, "findings": []})
                     self.assertEqual(seen["config_dir"], str(cfg_dir))
+                    self.assertIsNone(seen["no_gateway_exec"])
+                    self.assertIsNone(seen["role"])
 
     def test_doctor_real_run_with_config_dir_does_not_exit_2(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w3-doc-real-") as tmp:
@@ -208,33 +258,10 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
             self.assertIn("ok", payload)
             self.assertIn("findings", payload)
 
-    def test_doctor_no_gateway_exec_and_role_compatible_before_and_after_pr858(self) -> None:
-        # Pre-PR #858 signature (without no_gateway_exec or role): must not raise TypeError.
-        pre_seen: Dict[str, Any] = {}
+    def test_doctor_forwards_no_gateway_exec_and_role_unconditionally(self) -> None:
+        seen: Dict[str, Any] = {}
 
-        def pre_run_doctor(
-            *,
-            config_dir: Optional[str] = None,
-            check_gateway: bool = False,
-            gateway_runner: Any = None,
-            probe: bool = False,
-            probe_runner: Any = None,
-        ) -> Dict[str, Any]:
-            pre_seen.update(config_dir=config_dir, check_gateway=check_gateway, probe=probe)
-            return {"ok": True, "findings": []}
-
-        with patch.object(doctor, "run_doctor", pre_run_doctor):
-            code, out, err = _invoke_cli(
-                ["doctor", "--config-dir", "/tmp/example-cfg", "--no-gateway-exec", "--role", "secondary"]
-            )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out), {"ok": True, "findings": []})
-        self.assertEqual(pre_seen["config_dir"], "/tmp/example-cfg")
-
-        # Post-PR #858 signature (accepts no_gateway_exec and role): forwards both cleanly.
-        post_seen: Dict[str, Any] = {}
-
-        def post_run_doctor(
+        def fake_run_doctor(
             *,
             config_dir: Optional[str] = None,
             check_gateway: bool = False,
@@ -244,7 +271,7 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
             probe: bool = False,
             probe_runner: Any = None,
         ) -> Dict[str, Any]:
-            post_seen.update(
+            seen.update(
                 config_dir=config_dir,
                 check_gateway=check_gateway,
                 no_gateway_exec=no_gateway_exec,
@@ -253,22 +280,78 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
             )
             return {"ok": True, "findings": [], "role": role or "primary"}
 
-        with patch.object(doctor, "run_doctor", post_run_doctor):
-            code, out, err = _invoke_cli(
+        with patch.object(doctor, "run_doctor", fake_run_doctor):
+            code, _out, err = _invoke_cli(
                 ["doctor", "--config-dir", "/tmp/example-cfg", "--no-gateway-exec", "--role", "secondary"]
             )
         self.assertEqual(code, 0, err)
-        self.assertEqual(post_seen["config_dir"], "/tmp/example-cfg")
-        self.assertIs(post_seen["no_gateway_exec"], True)
-        self.assertEqual(post_seen["role"], "secondary")
+        self.assertEqual(seen["config_dir"], "/tmp/example-cfg")
+        self.assertIs(seen["no_gateway_exec"], True)
+        self.assertEqual(seen["role"], "secondary")
 
-        # Omitting --no-gateway-exec leaves it unset (None) so env fallback in PR #858 remains intact.
-        post_seen.clear()
-        with patch.object(doctor, "run_doctor", post_run_doctor):
+        # Omitting --no-gateway-exec passes None so WORKRO_DOCTOR_NO_GATEWAY_EXEC env fallback remains intact.
+        seen.clear()
+        with patch.object(doctor, "run_doctor", fake_run_doctor):
             code, _out, err = _invoke_cli(["doctor", "--config-dir", "/tmp/example-cfg"])
         self.assertEqual(code, 0, err)
-        self.assertIsNone(post_seen["no_gateway_exec"])
-        self.assertIsNone(post_seen["role"])
+        self.assertIsNone(seen["no_gateway_exec"])
+        self.assertIsNone(seen["role"])
+
+    def test_doctor_e2e_no_gateway_exec_and_secondary_role_skips_gateway_runner(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-w3-doc-e2e-") as tmp:
+            root = Path(tmp)
+            cfg = root / "cfg"
+            bin_dir = root / "bin"
+            cfg.mkdir()
+            bin_dir.mkdir()
+
+            gw_stub = bin_dir / "fake-gw"
+            gw_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            gw_stub.chmod(0o755)
+            orca_stub = bin_dir / "orca"
+            orca_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            orca_stub.chmod(0o755)
+
+            (cfg / "config.json").write_text(
+                json.dumps({"gateway_cmd": str(gw_stub), "gateway_prefix": "gw"}),
+                encoding="utf-8",
+            )
+            (cfg / "local-exec.json").write_text(
+                json.dumps({"entries": {"orca_cmd": str(orca_stub)}}),
+                encoding="utf-8",
+            )
+
+            calls: List[tuple] = []
+
+            def runner(*args: Any, **kwargs: Any) -> tuple:
+                calls.append((args, kwargs))
+                return (0, "")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("WORKRO_DOCTOR_NO_GATEWAY_EXEC", "WORKRO_DOCTOR_ROLE", "WORKRO_DEPLOY_ROOT")
+            }
+            clean_env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+            with patch.dict(os.environ, clean_env, clear=True):
+                rc, out, err = _invoke_cli(
+                    ["doctor", "--config-dir", str(cfg), "--no-gateway-exec", "--role", "secondary"],
+                    gateway_runner=runner,
+                )
+            self.assertEqual(rc, 0, err + out)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"], payload)
+            self.assertEqual(payload["role"], "secondary")
+            self.assertEqual(len(calls), 0, f"expected 0 gateway calls with --no-gateway-exec, got {calls!r}")
+
+            # Control: omitting --no-gateway-exec invokes gateway_runner on the same config.
+            with patch.dict(os.environ, clean_env, clear=True):
+                _invoke_cli(
+                    ["doctor", "--config-dir", str(cfg), "--role", "secondary"],
+                    gateway_runner=runner,
+                )
+            self.assertGreaterEqual(len(calls), 1, "expected gateway_runner to be invoked without --no-gateway-exec")
 
     def test_doctor_invalid_role_returns_exit_2_json(self) -> None:
         code, out, _err = _invoke_cli(["doctor", "--role", "invalid-role"])
@@ -276,30 +359,18 @@ class DoctorAndProbeConfigDirTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["reason"], "invalid_arguments")
 
-    def test_doctor_start_check_config_dir_before_and_after_pr858(self) -> None:
-        seen_pre: Dict[str, Any] = {}
+    def test_doctor_start_check_passes_config_dir_directly(self) -> None:
+        seen: Dict[str, Any] = {}
 
-        def pre_start_check() -> Dict[str, Any]:
-            seen_pre["env_config_dir"] = os.environ.get("WORKRO_CONFIG_DIR")
+        def fake_start_check(*, config_dir: Optional[str] = None) -> Dict[str, Any]:
+            seen["config_dir"] = config_dir
             return {"enforced": False, "source": None}
 
-        with patch.object(doctor, "start_check_report", pre_start_check):
+        with patch.object(doctor, "start_check_report", fake_start_check):
             code, out, err = _invoke_cli(["doctor", "--start-check", "--config-dir", "/tmp/start-cfg"])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {"enforced": False, "source": None})
-        self.assertEqual(seen_pre["env_config_dir"], "/tmp/start-cfg")
-
-        seen_post: Dict[str, Any] = {}
-
-        def post_start_check(*, config_dir: Optional[str] = None) -> Dict[str, Any]:
-            seen_post["config_dir"] = config_dir
-            return {"enforced": False, "source": None}
-
-        with patch.object(doctor, "start_check_report", post_start_check):
-            code, out, err = _invoke_cli(["doctor", "--start-check", "--config-dir", "/tmp/start-cfg"])
-        self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out), {"enforced": False, "source": None})
-        self.assertEqual(seen_post["config_dir"], "/tmp/start-cfg")
+        self.assertEqual(seen["config_dir"], "/tmp/start-cfg")
 
     def test_probe_accepts_config_dir_subcommand_and_top_level(self) -> None:
         for argv in (

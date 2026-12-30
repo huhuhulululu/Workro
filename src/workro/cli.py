@@ -6,7 +6,6 @@ import dataclasses
 import fcntl
 import hashlib
 import importlib
-import inspect
 import io
 import json
 import os
@@ -1200,23 +1199,6 @@ def _add_args(command, specs=()):
     return command
 
 
-def _callable_accepts_kwarg(fn, name):
-    """Return True when ``fn`` accepts keyword argument ``name`` (explicitly or via **kwargs)."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
 def _build_parser():
     parser = _JsonArgumentParser(
         prog="workro",
@@ -1333,7 +1315,7 @@ def _build_parser():
     _add_args(sub.add_parser("doctor", parents=[config_dir_again], help="Run read-only configuration and environment health checks."), (
         (("--start-check",), {"action": "store_true", "help": "Verify the engine deployment pin and startup imports."}),
         (("--gateway",), {"action": "store_true", "default": False, "help": "Run live gateway catalog checks."}),
-        (("--no-gateway-exec",), {"action": "store_true", "default": False, "help": "Skip executing external gateway commands during health checks."}),
+        (("--no-gateway-exec",), {"action": "store_true", "default": None, "help": "Skip executing external gateway commands during health checks."}),
         (("--probe",), {"action": "store_true", "default": False, "help": "Run read-only lane availability probes."}),
         (("--role",), {"choices": ("primary", "secondary"), "default": None, "help": "Host role for health checks (primary or secondary)."}),
     ))
@@ -3042,28 +3024,19 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         if args.command == "doctor":
             from . import doctor as workro_doctor
             if args.start_check:
-                if args.config_dir is not None:
-                    if _callable_accepts_kwarg(workro_doctor.start_check_report, "config_dir"):
-                        report = workro_doctor.start_check_report(config_dir=args.config_dir)
-                    else:
-                        with _with_env({"WORKRO_CONFIG_DIR": args.config_dir}):
-                            report = workro_doctor.start_check_report()
-                else:
-                    report = workro_doctor.start_check_report()
+                report = workro_doctor.start_check_report(config_dir=args.config_dir)
                 _emit(report)
                 return 1 if "reason" in report else 0
             doctor_kwargs = {
                 "check_gateway": args.gateway,
+                "no_gateway_exec": args.no_gateway_exec,
+                "role": args.role,
                 "gateway_runner": gateway_runner if gateway_runner is not None else runner,
                 "probe": args.probe,
                 "probe_runner": runner,
             }
             if args.config_dir is not None:
                 doctor_kwargs["config_dir"] = args.config_dir
-            if args.no_gateway_exec and _callable_accepts_kwarg(workro_doctor.run_doctor, "no_gateway_exec"):
-                doctor_kwargs["no_gateway_exec"] = True
-            if args.role is not None and _callable_accepts_kwarg(workro_doctor.run_doctor, "role"):
-                doctor_kwargs["role"] = args.role
             return _emit_report(workro_doctor.run_doctor(**doctor_kwargs))
         if args.command == "probe":
             from . import lane_probe as workro_lane_probe
