@@ -71,8 +71,8 @@ STALE_WAITING_S = DAY_S
 NEEDS_YOU_OVERDUE_S = 4 * 3600
 
 DEFAULT_PLANE_LABELS = {
-    "local": "本机", "claude_cloud": "Claude 云端", "cursor_cloud": "Cursor 云端",
-    "agy_cloud": "AGY 云端", "agy_native_cloud": "AGY 原生云端",
+    "local": "本机", "claude_cloud": "Claude 云端", "codex_cloud": "GPT 云端",
+    "cursor_cloud": "Cursor 云端", "agy_cloud": "AGY 云端", "agy_native_cloud": "AGY 原生云端",
     "remote-a": "远端节点", "vm_free": "免费虚拟机", "vm_pro": "专业虚拟机",
 }
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -283,6 +283,7 @@ def _read_regular(path: Path, limit: int, *, tail: bool = False) -> Optional[byt
 
 
 _CANONICAL_PLANES = frozenset(ops_config.CANONICAL_PLANE_IDS)
+_EXTRA_PURE_VENDOR_CLOUD_PLACEMENTS = frozenset({"codex_cloud"})
 _PLANE_CAP_KEY = "plane_caps"
 _TOTAL_CAP_KEY = "max_inflight_dispatches"
 _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
@@ -294,6 +295,42 @@ _INFLIGHT_EVENT_TYPES = frozenset({
 _MAX_LEDGER_SEAT_CACHE = 256
 _LEDGER_SEAT_CACHE_LOCK = threading.Lock()
 _LEDGER_SEAT_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]]]" = OrderedDict()
+
+
+def _is_uncapped_pure_vendor_cloud(
+    placement: str,
+    plane_caps: Mapping[str, int],
+    *,
+    host_mapped_placements: frozenset,
+    placement_caps: Optional[Mapping[str, int]] = None,
+    lane: Optional[str] = None,
+    lane_caps: Optional[Mapping[str, int]] = None,
+) -> bool:
+    """Delegate pure-cloud exemption to route, while treating codex_cloud as pure cloud before route registers it."""
+    if route._is_uncapped_pure_vendor_cloud(
+        placement,
+        plane_caps,
+        host_mapped_placements=host_mapped_placements,
+        placement_caps=placement_caps,
+        lane=lane,
+        lane_caps=lane_caps,
+    ):
+        return True
+    if placement not in _EXTRA_PURE_VENDOR_CLOUD_PLACEMENTS or placement in route.PURE_VENDOR_CLOUD_PLACEMENTS:
+        return False
+    if not isinstance(plane_caps, Mapping) or "cloud" in plane_caps:
+        return False
+    if host_mapped_placements is None or placement in host_mapped_placements:
+        return False
+    if isinstance(placement_caps, Mapping):
+        pl_cap = placement_caps.get(placement)
+        if type(pl_cap) is int and pl_cap > 0:
+            return False
+    if lane is not None and isinstance(lane_caps, Mapping):
+        ln_cap = lane_caps.get(lane)
+        if type(ln_cap) is int and ln_cap > 0:
+            return False
+    return True
 
 
 def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
@@ -1118,7 +1155,7 @@ class Collector:
                     capped_total += len(host_seats_by_plane.get(pl, ()))
                 else:
                     for seat_lane in merged_cloud_seat_lanes.get(pl, ()):
-                        if not route._is_uncapped_pure_vendor_cloud(
+                        if not _is_uncapped_pure_vendor_cloud(
                             pl,
                             plane_caps,
                             host_mapped_placements=eff_host_mapped_frozen,
@@ -1212,7 +1249,7 @@ class Collector:
                     live_lane_targets.append(None)
                 plane_exempt_from_total = any(
                     (lid is None or lane_caps.get(lid) != 0)
-                    and route._is_uncapped_pure_vendor_cloud(
+                    and _is_uncapped_pure_vendor_cloud(
                         plane,
                         plane_caps,
                         host_mapped_placements=eff_host_mapped_frozen,

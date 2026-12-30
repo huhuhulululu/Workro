@@ -134,7 +134,7 @@ class LiveBoardConfigTest(_TmpBase):
         self.assertEqual(ops_config.ALLOWED_REMOTE_BOT_KEYS, frozenset({"bot", "environment"}))
         self.assertEqual(
             ops_config.CANONICAL_PLANE_IDS,
-            ("local", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud", "remote-a", "vm_free", "vm_pro"),
+            ("local", "claude_cloud", "codex_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud", "remote-a", "vm_free", "vm_pro"),
         )
 
     def test_committed_example_validates_without_exec_check(self):
@@ -168,7 +168,7 @@ class LiveBoardConfigTest(_TmpBase):
         self.assertEqual(out["local_bots"], ["看板机器人", "bot β"])
         self.assertEqual(out["allowed_hosts"], hosts)
         self.assertEqual(out["allowed_host_suffixes"], suffixes)
-        self.assertEqual(len(out["plane_labels"]), 8)
+        self.assertEqual(len(out["plane_labels"]), 9)
 
     def test_number_bounds_accepted(self):
         for ttl, budget in ((0.5, 0.5), (60, 30), (60.0, 30.0), (1, 1)):

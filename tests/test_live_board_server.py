@@ -212,8 +212,11 @@ class FailClosedStartTest(_BoardBase):
         self.assertRegex(snap["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual([plane["id"] for plane in snap["planes"]], list(ops_config.CANONICAL_PLANE_IDS))
         by_plane = {plane["id"]: plane for plane in snap["planes"]}
-        self.assertEqual((by_plane["local"]["label"], by_plane["agy_native_cloud"]["label"], by_plane["remote-a"]["label"]),
-                         ("本机", "AGY 原生云端", "远端节点"))
+        self.assertEqual(
+            (by_plane["local"]["label"], by_plane["codex_cloud"]["label"],
+             by_plane["agy_native_cloud"]["label"], by_plane["remote-a"]["label"]),
+            ("本机", "GPT 云端", "AGY 原生云端", "远端节点"),
+        )
         self.assertEqual(set(snap["planes"][0]), {"id", "label", "placements", "inflight", "cap", "heavy_inflight",
                                                   "heavy_cap", "full", "heavy_full", "status", "seats",
                                                   "mode", "live_lanes", "uncapped"})
