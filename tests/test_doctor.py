@@ -290,16 +290,18 @@ class DoctorTest(DoctorTestBase):
         code, stdout, stderr = self._invoke(gateway_runner=fake_gateway)
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        self.assertEqual(calls, [], "gateway runner must not run without --gateway")
+        self.assertEqual(len(calls), 1, "default doctor runs parse-only gateway check when gateway_runner is provided")
+        self.assertEqual(calls[0][0], ["/opt/workro-example/bin/gw", "groups"])
+        self.assertEqual(calls[0][1], keyallow.DEFAULT_GATEWAY_TIMEOUT_S)
         self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
 
         code_gw, stdout_gw, stderr_gw = self._invoke("--gateway", gateway_runner=fake_gateway)
         self.assertEqual(code_gw, 0)
         self.assertEqual(stderr_gw, "")
         self.assertEqual(json.loads(stdout_gw), {"ok": True, "findings": []})
-        self.assertEqual(len(calls), 1, "gateway catalog command must run once")
-        self.assertEqual(calls[0][0], ["/opt/workro-example/bin/gw", "groups"])
-        self.assertEqual(calls[0][1], keyallow.DEFAULT_GATEWAY_TIMEOUT_S)
+        self.assertEqual(len(calls), 2, "gateway catalog command must run once per invocation")
+        self.assertEqual(calls[1][0], ["/opt/workro-example/bin/gw", "groups"])
+        self.assertEqual(calls[1][1], keyallow.DEFAULT_GATEWAY_TIMEOUT_S)
 
         after_files = {
             p.name: p.read_bytes() for p in sorted(self.cfg_dir.iterdir())
@@ -1234,6 +1236,155 @@ class DoctorTest(DoctorTestBase):
         code, stdout, stderr = self._invoke()
         self.assertEqual((code, stderr), (0, ""))
         self.assertEqual(json.loads(stdout), {"ok": True, "findings": []})
+
+    def test_default_doctor_surfaces_catalog_parse_failed_without_gateway_flag(self) -> None:
+        self._write_clean_base(with_gateway=True)
+        bad_cases = (
+            ("empty", ""),
+            ("unparsable", "not a valid gateway catalog line\n"),
+            (
+                "contradictory",
+                "  Group A   group/a   smart   gw/codex/gpt-5.4\n"
+                "  Group B   group/b   smart   gw/codex/gpt-5.4 (not served: Codex is off)\n",
+            ),
+            (
+                "degraded_single_group_unidentifiable_member",
+                "  Group A   group/a   smart   gw/codex/gpt-5.4\n"
+                "  Group B   group/b   smart   ??? (not served: Provider is off)\n",
+            ),
+            (
+                "degraded_single_group_member",
+                "  Group A   group/a   smart   gw/codex/gpt-5.4 · gw/anthropic/claude-sonnet-4-6 (future-flag)\n",
+            ),
+            (
+                "degraded_single_group_mode",
+                "  Group A   group/a   smart          gw/codex/gpt-5.4\n"
+                "  Group B   group/b   bad_mode 99x   gw/anthropic/claude-sonnet-4-6\n",
+            ),
+        )
+        for label, bad_stdout in bad_cases:
+            with self.subTest(case=label):
+                def _runner(argv, timeout=None, env=None, out=bad_stdout):
+                    return 0, out
+
+                report = doctor.run_doctor(
+                    config_dir=self.cfg_dir,
+                    check_gateway=False,
+                    gateway_runner=_runner,
+                )
+                self.assertFalse(report["ok"])
+                self.assertEqual(
+                    [(f["check"], f["severity"]) for f in report["findings"]],
+                    [("catalog_parse_failed", "error")],
+                )
+                self.assertNotIn("/opt/workro-example/bin/gw", json.dumps(report))
+
+                code, stdout, stderr = self._invoke(gateway_runner=_runner)
+                self.assertEqual((code, stderr), (1, ""))
+                payload = json.loads(stdout)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(
+                    [(f["check"], f["severity"]) for f in payload["findings"]],
+                    [("catalog_parse_failed", "error")],
+                )
+
+    def test_default_doctor_runs_executable_gateway_cmd_without_runner(self) -> None:
+        self._write_clean_base(with_gateway=False)
+        gw_bin = self.cap_dir / "fake-gw-cli"
+        gw_bin.write_text(
+            "#!/bin/sh\nprintf '  Group A   group/a   smart   gw/codex/gpt-5.4\\n  Group B   group/b   smart   ???\\n'\n",
+            encoding="utf-8",
+        )
+        gw_bin.chmod(0o755)
+        self._write_json("config.json", {"gateway_cmd": str(gw_bin)})
+
+        report_bad = doctor.run_doctor(config_dir=self.cfg_dir, check_gateway=False)
+        self.assertFalse(report_bad["ok"])
+        self.assertEqual(
+            [(f["check"], f["severity"]) for f in report_bad["findings"]],
+            [("catalog_parse_failed", "error")],
+        )
+
+        # Clean catalog stays ok=True with 0 findings even without gateway_prefix or keyallow-map.json.
+        gw_bin.write_text(
+            "#!/bin/sh\nprintf '  Group A   group/a   smart   gw/codex/gpt-5.4\\n'\n",
+            encoding="utf-8",
+        )
+        report_ok = doctor.run_doctor(config_dir=self.cfg_dir, check_gateway=False)
+        self.assertEqual(report_ok, {"ok": True, "findings": []})
+
+    def test_default_doctor_stays_clean_on_clean_missing_or_failed_gateway(self) -> None:
+        self._write_clean_base(with_gateway=True)
+
+        # Clean catalog where some rated models are NOT in catalog: stays clean (no rated_model_not_in_catalog warn).
+        def partial_catalog_runner(argv, timeout=None, env=None):
+            return 0, "  Group Alpha   group/alpha   smart   gw/codex/gpt-5.4:xhigh\n"
+
+        report_clean = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            check_gateway=False,
+            gateway_runner=partial_catalog_runner,
+        )
+        self.assertEqual(report_clean, {"ok": True, "findings": []})
+
+        # Command failures stay completely silent without --gateway (no gateway_catalog_unavailable warn).
+        def timeout_runner(argv, timeout=None, env=None):
+            raise subprocess.TimeoutExpired(argv, timeout or 1.0)
+
+        def os_error_runner(argv, timeout=None, env=None):
+            raise OSError("missing binary")
+
+        def runtime_error_runner(argv, timeout=None, env=None):
+            raise RuntimeError("unexpected crash")
+
+        def nonzero_runner(argv, timeout=None, env=None):
+            return 1, "not valid catalog output"
+
+        for label, bad_runner in (
+            ("timeout", timeout_runner),
+            ("oserror", os_error_runner),
+            ("runtime_error", runtime_error_runner),
+            ("nonzero", nonzero_runner),
+        ):
+            with self.subTest(failure=label):
+                report = doctor.run_doctor(
+                    config_dir=self.cfg_dir,
+                    check_gateway=False,
+                    gateway_runner=bad_runner,
+                )
+                self.assertEqual(report, {"ok": True, "findings": []})
+
+        # Missing gateway_cmd in config.json stays silent and does not invoke gateway_runner.
+        (self.cfg_dir / "config.json").unlink()
+        calls = []
+
+        def must_not_call(argv, timeout=None, env=None):
+            calls.append(list(argv))
+            return 0, "unparsable"
+
+        report_missing = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            check_gateway=False,
+            gateway_runner=must_not_call,
+        )
+        self.assertEqual(report_missing, {"ok": True, "findings": []})
+        self.assertEqual(calls, [])
+
+    def test_local_exec_invalid_utf8_bytes_fail_closed(self) -> None:
+        self._write_clean_base()
+        (self.cfg_dir / "local-exec.json").write_bytes(b'{"repos": "\xff\xfe"}')
+        report = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any(
+                f["check"] in ("local_exec_invalid", "capacity_source_invalid") and f["severity"] == "error"
+                for f in report["findings"]
+            ),
+            report,
+        )
+        direct = doctor._check_local_exec_json(self.cfg_dir)
+        self.assertEqual(len(direct), 1)
+        self.assertEqual((direct[0]["check"], direct[0]["severity"]), ("local_exec_invalid", "error"))
 
 
 if __name__ == "__main__":
