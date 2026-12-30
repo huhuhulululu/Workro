@@ -330,13 +330,84 @@ def run_isolated_capped(
     rc = None if timed_out else proc.returncode
     return rc, timed_out, bytes(tail if rc else buf)
 
+def _parse_remote_verify_command(raw: Any) -> Optional[Tuple[List[str], Dict[str, str], str]]:
+    argv, env_ov, err = _parse_policy_command(raw)
+    if err is not None or argv is None or any(
+        k in _REMOTE_VERIFY_FORBIDDEN_OVERRIDE_KEYS or k.startswith(_REMOTE_VERIFY_FORBIDDEN_OVERRIDE_PREFIXES)
+        for k in env_ov
+    ):
+        return None
+    display = raw.strip() if isinstance(raw, str) else shlex.join(argv)
+    return argv, env_ov, display
+
+
+def _restore_isolated_home_permissions(root: str) -> None:
+    """Restore owner permissions inside an isolated temp HOME without following symlinks."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            with contextlib.suppress(OSError):
+                os.chmod(current, 0o700)
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                with contextlib.suppress(OSError):
+                                    os.chmod(entry.path, 0o600)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        elif stat.S_ISREG(st.st_mode):
+            with contextlib.suppress(OSError):
+                os.chmod(current, 0o600)
+
+
+def _rmtree_isolated_home(path: str) -> None:
+    """Remove an isolated temporary HOME directory without masking verification outcomes."""
+    for _ in range(3):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            _restore_isolated_home_permissions(path)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _prepare_remote_group_home_root(env: Mapping[str, str]) -> Optional[str]:
+    raw_home = env.get("HOME")
+    if not isinstance(raw_home, str) or not raw_home.strip():
+        return None
+    if os.path.islink(raw_home):
+        raise OSError("HOME must not be a symlink")
+    os.makedirs(raw_home, exist_ok=True, mode=0o700)
+    if os.path.islink(raw_home) or not os.path.isdir(raw_home):
+        raise OSError("HOME is not a directory")
+    return os.path.realpath(raw_home)
+
+
 def guard_remote_snapshot(
     scratch_repo: str,
     *,
     base_sha: str,
     tip_sha: str,
     allowed_files: Sequence[str],
-    verify_commands: Sequence[Any],
+    verify_commands: Sequence[Any] = (),
     env: Mapping[str, str],
     timeout_s: float,
     verify_timeout_s: Optional[float] = None,
@@ -346,12 +417,14 @@ def guard_remote_snapshot(
     git_runner: Optional[RunnerFn] = None,
     output_cap_bytes: int = REMOTE_VERIFY_OUTPUT_CAP_BYTES,
     high_risk_check: Optional[Callable[[Sequence[str]], Tuple[Optional[str], Optional[str]]]] = None,
+    verify_groups: Optional[Sequence[Sequence[Any]]] = None,
 ) -> RemoteAcceptResult:
     """Guard a remote writer's receipt SHA using only objects fetched into ``scratch_repo`` by the driver.
 
     Never consumes a file list or diff hash reported by the remote side; any failure is a closed-set refusal.
     A git call without an answer, after its repeats, ends with one of ``GIT_NO_ANSWER_REASONS``.
     ``high_risk_check`` maps the changed paths to (reason, listed path); a writer at tier high has none.
+    When ``verify_groups`` is provided, each group runs in its own fresh isolated temporary ``HOME`` directory.
     """
     base, tip = _normalize_git_sha(base_sha), _normalize_git_sha(tip_sha)
     if base is None or tip is None:
@@ -403,86 +476,142 @@ def guard_remote_snapshot(
         fields["diff_sha256_compared"] = True
         if _normalize_sha256(recorded_diff_sha256) != fields["diff_sha256"]:
             return _remote_decision("diff_sha_mismatch", **fields)
-    if not verify_commands:
-        return _remote_decision("missing_verify_commands", **fields)
-    parsed: List[Tuple[List[str], Dict[str, str], str]] = []
-    for raw in verify_commands:
-        argv, env_ov, err = _parse_policy_command(raw)
-        if err is not None or argv is None or any(
-            k in _REMOTE_VERIFY_FORBIDDEN_OVERRIDE_KEYS or k.startswith(_REMOTE_VERIFY_FORBIDDEN_OVERRIDE_PREFIXES) for k in env_ov
-        ):
+
+    isolate_group_homes = verify_groups is not None
+    command_groups: List[List[Tuple[List[str], Dict[str, str], str]]] = []
+    if verify_groups is not None:
+        if _not_str_sequence(verify_groups):
             return _remote_decision("verify_command_invalid", **fields)
-        display = raw.strip() if isinstance(raw, str) else shlex.join(argv)
-        parsed.append((argv, env_ov, display))
+        if not verify_groups:
+            return _remote_decision("missing_verify_commands", **fields)
+        for raw_group in verify_groups:
+            if _not_str_sequence(raw_group) or not raw_group:
+                return _remote_decision("verify_command_invalid", **fields)
+            parsed_group: List[Tuple[List[str], Dict[str, str], str]] = []
+            for raw in raw_group:
+                item = _parse_remote_verify_command(raw)
+                if item is None:
+                    return _remote_decision("verify_command_invalid", **fields)
+                parsed_group.append(item)
+            command_groups.append(parsed_group)
+    else:
+        if _not_str_sequence(verify_commands):
+            return _remote_decision("verify_command_invalid", **fields)
+        if not verify_commands:
+            return _remote_decision("missing_verify_commands", **fields)
+        parsed: List[Tuple[List[str], Dict[str, str], str]] = []
+        for raw in verify_commands:
+            item = _parse_remote_verify_command(raw)
+            if item is None:
+                return _remote_decision("verify_command_invalid", **fields)
+            parsed.append(item)
+        command_groups.append(parsed)
+
+    group_home_root: Optional[str] = None
+    if isolate_group_homes:
+        try:
+            group_home_root = _prepare_remote_group_home_root(env)
+        except OSError:
+            return _remote_decision("scratch_unavailable", **fields)
+
     out = b""
-    for idx, (argv, env_ov, display) in enumerate(parsed, 1):
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return _remote_decision(
-                "verify_timeout",
-                verify_commands_run=idx - 1,
-                verify_output=out,
-                **fields,
-            )
-        cmd_limit = min(rem, eff_verify_timeout_s)
-        for attempt in (0, 1):
-            if attempt == 1:
-                sys.stderr.write("verify command repeated\n")
-                cmd_limit = eff_verify_timeout_s
-            remaining_output = max(0, output_cap_bytes - len(out))
-            # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
-            capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
-            t0 = time.monotonic()
-            rc, timed_out, chunk = run_isolated_capped(argv, cwd=scratch_repo, env={**env, **env_ov}, timeout_s=cmd_limit,
-                                                       cap_bytes=capture_limit + 1)
-            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
-            failure_output = chunk
-            if rc and len(chunk) > capture_limit:
-                preceding, chunk = chunk[:1], chunk[1:]
-                # A partial first line may be missing the key or prefix needed to redact a value.
-                failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
-            retained = chunk[:remaining_output]
-            if (
-                timed_out
-                and attempt == 0
-                and cmd_limit == eff_verify_timeout_s
-                and (deadline - time.monotonic()) >= eff_verify_timeout_s
-            ):
-                continue
-            break
-        out += retained
-        if timed_out:
-            reported_limit = (
-                eff_verify_timeout_s
-                if cmd_limit == eff_verify_timeout_s
-                else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
-            )
-            return _remote_decision(
-                "verify_timeout",
-                verify_commands_run=idx,
-                verify_output=out,
-                command=display,
-                timeout_s=reported_limit,
-                elapsed_s=elapsed_s,
-                **fields,
-            )
-        if rc is None:
-            return _remote_decision("verify_launch_failed", verify_commands_run=idx, verify_output=out, failed_command=display, **fields)
-        if rc != 0:
-            summary_output = failure_output[:remaining_output]
-            if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
-                summary_output = summary_output.rpartition(b"\n")[0]
-            return _remote_decision(
-                "verify_failed",
-                verify_commands_run=idx,
-                verify_exit_code=rc,
-                verify_output=out,
-                failed_command=display,
-                verify_failure_summary=_summarize_verify_failure(idx, summary_output),
-                verify_output_tail=_verify_failure_tail(failure_output),
-                **fields,
-            )
-    return _remote_decision("ok", verify_commands_run=len(parsed), verify_exit_code=0, verify_output=out, **fields)
+    idx = 0
+    for group_idx, group_cmds in enumerate(command_groups):
+        group_home: Optional[str] = None
+        try:
+            if isolate_group_homes:
+                try:
+                    group_home = os.path.realpath(
+                        tempfile.mkdtemp(prefix=f"workro-verify-group-{group_idx}-", dir=group_home_root)
+                    )
+                except OSError:
+                    return _remote_decision("scratch_unavailable", verify_commands_run=idx, verify_output=out, **fields)
+                group_env: Mapping[str, str] = {
+                    **env,
+                    "HOME": group_home,
+                    **({"USERPROFILE": group_home} if "USERPROFILE" in env else {}),
+                }
+            else:
+                group_env = env
+
+            for argv, env_ov, display in group_cmds:
+                idx += 1
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return _remote_decision(
+                        "verify_timeout",
+                        verify_commands_run=idx - 1,
+                        verify_output=out,
+                        **fields,
+                    )
+                cmd_limit = min(rem, eff_verify_timeout_s)
+                cmd_env = {**group_env, **env_ov}
+                if group_home is not None:
+                    cmd_env["HOME"] = group_home
+                for attempt in (0, 1):
+                    if attempt == 1:
+                        sys.stderr.write("verify command repeated\n")
+                        cmd_limit = eff_verify_timeout_s
+                    remaining_output = max(0, output_cap_bytes - len(out))
+                    # Keep failure context even after the aggregate buffer fills, plus one byte to check the first line.
+                    capture_limit = max(remaining_output, 2 * REMOTE_VERIFY_FAILURE_TAIL_MAX_BYTES)
+                    t0 = time.monotonic()
+                    rc, timed_out, chunk = run_isolated_capped(
+                        argv, cwd=scratch_repo, env=cmd_env, timeout_s=cmd_limit, cap_bytes=capture_limit + 1,
+                    )
+                    elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+                    failure_output = chunk
+                    if rc and len(chunk) > capture_limit:
+                        preceding, chunk = chunk[:1], chunk[1:]
+                        # A partial first line may be missing the key or prefix needed to redact a value.
+                        failure_output = chunk if preceding == b"\n" else chunk.partition(b"\n")[2]
+                    retained = chunk[:remaining_output]
+                    if (
+                        timed_out
+                        and attempt == 0
+                        and cmd_limit == eff_verify_timeout_s
+                        and (deadline - time.monotonic()) >= eff_verify_timeout_s
+                    ):
+                        continue
+                    break
+                out += retained
+                if timed_out:
+                    reported_limit = (
+                        eff_verify_timeout_s
+                        if cmd_limit == eff_verify_timeout_s
+                        else (round(cmd_limit, 3) if cmd_limit >= 0.001 else cmd_limit)
+                    )
+                    return _remote_decision(
+                        "verify_timeout",
+                        verify_commands_run=idx,
+                        verify_output=out,
+                        command=display,
+                        timeout_s=reported_limit,
+                        elapsed_s=elapsed_s,
+                        **fields,
+                    )
+                if rc is None:
+                    return _remote_decision(
+                        "verify_launch_failed", verify_commands_run=idx, verify_output=out, failed_command=display, **fields
+                    )
+                if rc != 0:
+                    summary_output = failure_output[:remaining_output]
+                    if failure_output[remaining_output:remaining_output + 1] not in (b"", b"\n"):
+                        summary_output = summary_output.rpartition(b"\n")[0]
+                    return _remote_decision(
+                        "verify_failed",
+                        verify_commands_run=idx,
+                        verify_exit_code=rc,
+                        verify_output=out,
+                        failed_command=display,
+                        verify_failure_summary=_summarize_verify_failure(idx, summary_output),
+                        verify_output_tail=_verify_failure_tail(failure_output),
+                        **fields,
+                    )
+        finally:
+            if group_home is not None:
+                _rmtree_isolated_home(group_home)
+    return _remote_decision("ok", verify_commands_run=idx, verify_exit_code=0, verify_output=out, **fields)
 
 def record_remote_accept_decision(
     ledger: Ledger, *, node: str, repo: Optional[str], attempt: Any, fence: Any, result: RemoteAcceptResult, timestamp: float,

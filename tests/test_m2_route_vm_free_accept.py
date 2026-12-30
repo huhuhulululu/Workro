@@ -47,7 +47,7 @@ def _vm_lane(placement: str = "vm_free", **overrides) -> dict:
     return lane
 
 
-class FreeLaneAcceptRouteTests(unittest.TestCase):
+class VmUnpaidAcceptRoutingTests(unittest.TestCase):
     def test_vm_accept_routes_to_vm_free_vm_lane(self) -> None:
         lane = _vm_lane("vm_free")
         self.assertIsNone(vm_placement_refusal("vm_free", "vm_accept"))
