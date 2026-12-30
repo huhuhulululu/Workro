@@ -37,7 +37,7 @@ _RELEASE_ROOT = Path(__file__).resolve().parents[2]
 if str(_RELEASE_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_RELEASE_ROOT / "src"))
 
-from workro import route, schema
+from workro import policy, route, schema
 
 TARGET_FILES: Dict[str, str] = {"routing": "routing.json", "lanes": "lanes.json"}
 
@@ -55,8 +55,13 @@ LANE_CONTRACT_TEXT_FIELDS = ("entry", "submit_point", "probe")
 # No directory globbing: credentials and .env files must never reach the stage.
 STAGE_COPY_ALLOWLIST = (
     "routing.json", "lanes.json", "limits.json", "readings-map.json", "keyallow-map.json",
-    "local-exec.json", "repo-policy.json", "deploy.json", "capacity.json", "live-board.json",
+    "local-exec.json", "repo-policy.json", "legacy-repo-policy.json", "deploy.json", "capacity.json",
+    "live-board.json",
 )
+
+# External gateway catalog degradation must remain advisory during live-board saves so operators
+# can still disable broken lanes or reroute traffic.
+DOCTOR_ADVISORY_CHECKS: FrozenSet[str] = frozenset({"catalog_parse_failed"})
 
 MAX_BACKUPS = 20
 MAX_CONFIG_BYTES = 4 * 1024 * 1024
@@ -70,6 +75,7 @@ BACKUP_MARK = ".bak-ui-"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRONG_ETAG_RE = re.compile(r'^"([0-9a-f]{64})"$')
 _BACKUP_TAIL_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d{1,9}))?$")
+_SAFE_LEGACY_POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$")
 _CHILD_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 # Non-secret locations read by the doctor's grok-vm and capacity checks.
 _DOCTOR_ENV_KEEP = (
@@ -77,7 +83,7 @@ _DOCTOR_ENV_KEEP = (
     "WORKRO_INSTABOX_KEYCHAIN_SERVICE_PREFIX", "WORKRO_INSTABOX_KEY_DIR", "WORKRO_VM_STATE_BASE",
     "WORKRO_CAPACITY_SCRIPT",
 )
-# Non-secret config.json keys needed by staged doctor (grok-vm provider + gateway_snapshot).
+# Non-secret config.json keys needed by staged doctor (grok-vm provider + gateway_snapshot + legacy policy ref).
 _STAGED_CONFIG_KEYS = (
     "vm_provider_cmd",
     "gateway_cmd",
@@ -93,6 +99,7 @@ _STAGED_CONFIG_KEYS = (
     "gateway_max_output_bytes",
     "agy_quota_argv",
     "agy_quota_account",
+    "legacy_repo_policy_path",
 )
 
 _PREFLIGHT_SCRIPT = r"""
@@ -712,7 +719,18 @@ class RoutingConfigStore:
         env["WORKRO_CONFIG_DIR"] = stage_dir
         return env
 
-    def _run_doctor(self, stage_dir: str) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _safe_staged_legacy_policy_name(raw: Any) -> Optional[str]:
+        """Return a safe same-dir .json filename for a legacy repo policy, or None."""
+        if type(raw) is not str or not raw or raw != raw.strip():
+            return None
+        if ".." in raw or "/" in raw or "\\" in raw or "\x00" in raw:
+            return None
+        if raw == "config.json" or _SAFE_LEGACY_POLICY_NAME_RE.fullmatch(raw) is None:
+            return None
+        return raw
+
+    def _run_doctor(self, stage_dir: str) -> List[Dict[str, str]]:
         if not self.workro_bin:
             raise _rejected("doctor_rejected", "workro doctor is unavailable", {"reason": "workro_bin_unset"})
         state, returncode, stdout = run_bounded(
@@ -726,23 +744,53 @@ class RoutingConfigStore:
         except RoutingConfigError:
             raise _rejected("doctor_rejected", "workro doctor gave no JSON report", {"reason": "bad_output"}) from None
         findings = report.get("findings")
-        if returncode != 0 or report.get("ok") is not True or type(findings) is not list:
+        ok = report.get("ok")
+        if type(ok) is not bool or type(findings) is not list:
             checks = sorted({
                 item["check"] for item in findings if isinstance(item, dict) and type(item.get("check")) is str
             })[:20] if type(findings) is list else []
             raise _rejected("doctor_rejected", "workro doctor reported findings",
                             {"reason": "findings", "checks": checks})
-        blocking = [
-            item for item in findings
-            if type(item) is not dict or item.get("severity") != "warn" or type(item.get("check")) is not str
-        ]
+
+        blocking: List[Any] = []
+        advisory_checks: List[str] = []
+        has_advisory_error = False
+        for item in findings:
+            if type(item) is not dict or type(item.get("check")) is not str:
+                blocking.append(item)
+                continue
+            check = item["check"]
+            severity = item.get("severity")
+            if severity == "warn":
+                advisory_checks.append(check)
+            elif severity == "error" and check in DOCTOR_ADVISORY_CHECKS:
+                has_advisory_error = True
+                advisory_checks.append(check)
+            else:
+                blocking.append(item)
+
         if blocking:
             checks = sorted({
                 item["check"] for item in blocking if isinstance(item, dict) and type(item.get("check")) is str
             })[:20]
             raise _rejected("doctor_rejected", "workro doctor reported findings",
                             {"reason": "findings", "checks": checks})
-        return findings
+
+        if ok is True:
+            if returncode != 0:
+                raise _rejected("doctor_rejected", "workro doctor reported findings",
+                                {"reason": "findings", "checks": []})
+        elif returncode != 1 or not has_advisory_error:
+            checks = sorted({
+                item["check"] for item in findings if isinstance(item, dict) and type(item.get("check")) is str
+            })[:20]
+            raise _rejected("doctor_rejected", "workro doctor reported findings",
+                            {"reason": "findings", "checks": checks})
+
+        return [
+            {"check": check[:80], "severity": "warn"}
+            for check in sorted(set(advisory_checks))[:20]
+        ]
 
     def _run_preflight(self, stage_dir: str) -> None:
         src, catalog = self.workro_src, self.catalog_file
@@ -783,6 +831,8 @@ class RoutingConfigStore:
             return type(value) in (int, float) and math.isfinite(value) and value > 0
         if key == "gateway_max_output_bytes":
             return type(value) is int and value > 0
+        if key == "legacy_repo_policy_path":
+            return RoutingConfigStore._safe_staged_legacy_policy_name(value) is not None
         return False
 
     def _staged_provider_cmd(self) -> Optional[Dict[str, Any]]:
@@ -799,9 +849,57 @@ class RoutingConfigStore:
         }
         return staged or None
 
+    def _staged_extra_legacy_policies(
+        self,
+        repo_policy_bytes: Optional[bytes],
+        staged_cfg: Optional[Dict[str, Any]],
+    ) -> List[Tuple[str, bytes]]:
+        """Stage validated sibling .json legacy policy files referenced outside STAGE_COPY_ALLOWLIST.
+
+        Never escapes config_dir, never follows symlinks, never copies config.json, and only stages
+        files matching LEGACY_POLICY so secrets can never enter the stage.
+        """
+        candidates: List[str] = []
+        seen = set(STAGE_COPY_ALLOWLIST)
+        if repo_policy_bytes is not None:
+            try:
+                rp_doc = strict_json_loads(repo_policy_bytes)
+            except RoutingConfigError:
+                rp_doc = None
+            if isinstance(rp_doc, dict) and "legacy_policy_path" in rp_doc:
+                name = self._safe_staged_legacy_policy_name(rp_doc["legacy_policy_path"])
+                if name is not None and name not in seen:
+                    seen.add(name)
+                    candidates.append(name)
+        if isinstance(staged_cfg, dict) and "legacy_repo_policy_path" in staged_cfg:
+            name = self._safe_staged_legacy_policy_name(staged_cfg["legacy_repo_policy_path"])
+            if name is not None and name not in seen:
+                seen.add(name)
+                candidates.append(name)
+
+        staged: List[Tuple[str, bytes]] = []
+        for name in candidates:
+            try:
+                data = _read_private_file(self.config_dir, name)
+            except RoutingConfigError as exc:
+                if exc.code == "config_missing":
+                    continue
+                raise
+            try:
+                legacy_doc = strict_json_loads(data)
+            except RoutingConfigError:
+                continue
+            if (
+                isinstance(legacy_doc, dict)
+                and ("repos" in legacy_doc or "local_only" in legacy_doc)
+                and policy._valid_legacy_policy_schema(legacy_doc)
+            ):
+                staged.append((name, data))
+        return staged
+
     def _stage_two(
         self, target: str, candidate: Dict[str, Any], candidate_bytes: bytes, previous: Dict[str, Any],
-    ) -> None:
+    ) -> List[Dict[str, str]]:
         # All three checks must see the same bytes, including the file we are not changing.
         other = "lanes" if target == "routing" else "routing"
         other_bytes, other_doc, _, _ = self._read_target(other)
@@ -812,6 +910,7 @@ class RoutingConfigStore:
             if os.path.realpath(stage) != stage:
                 raise _rejected("stage_unavailable", "staging directory is not symlink-free")
             validate_builtin(target, candidate, other_doc, previous)
+            repo_policy_bytes: Optional[bytes] = None
             for name in STAGE_COPY_ALLOWLIST:
                 data = snapshot.get(name)
                 if data is None:
@@ -821,12 +920,17 @@ class RoutingConfigStore:
                         if exc.code == "config_missing":
                             continue
                         raise
+                if name == "repo-policy.json":
+                    repo_policy_bytes = data
                 _write_private_file(Path(stage) / name, data)
             staged_cfg = self._staged_provider_cmd()
             if staged_cfg is not None:
                 _write_private_file(Path(stage) / "config.json", _serialize(staged_cfg))
-            self._run_doctor(stage)
+            for name, data in self._staged_extra_legacy_policies(repo_policy_bytes, staged_cfg):
+                _write_private_file(Path(stage) / name, data)
+            warnings = self._run_doctor(stage)
             self._run_preflight(stage)
+            return warnings
 
     # -- stage 3 ----------------------------------------------------------
 
@@ -857,7 +961,14 @@ class RoutingConfigStore:
                 pass
         return removed
 
-    def _commit(self, target: str, live_bytes: bytes, new_bytes: bytes) -> Dict[str, Any]:
+    def _commit(
+        self,
+        target: str,
+        live_bytes: bytes,
+        new_bytes: bytes,
+        *,
+        warnings: Sequence[Dict[str, str]] = (),
+    ) -> Dict[str, Any]:
         filename = TARGET_FILES[target]
         backup = self._new_backup(filename, live_bytes)
         tmp = self.config_dir / f".{filename}.tmp-ui-{os.getpid()}-{secrets.token_hex(6)}"
@@ -880,6 +991,8 @@ class RoutingConfigStore:
             "ok": True, "target": target, "revision": number, "sha256": sha, "etag": '"' + sha + '"',
             "backup": backup, "pruned": pruned,
         }
+        if warnings:
+            result["warnings"] = list(warnings)
         if self._on_change is not None:
             try:
                 self._on_change(target, dict(result))
@@ -898,11 +1011,11 @@ class RoutingConfigStore:
             self._check_preconditions(wanted, sha, revision)
             candidate, candidate_bytes = build()
             try:
-                self._stage_two(target, candidate, candidate_bytes, live_doc)
+                warnings = self._stage_two(target, candidate, candidate_bytes, live_doc)
             except OSError:
                 raise _rejected("stage_unavailable", "could not stage the change") from None
             try:
-                return self._commit(target, live_bytes, candidate_bytes)
+                return self._commit(target, live_bytes, candidate_bytes, warnings=warnings)
             except OSError:
                 raise RoutingConfigError(500, "commit_failed", "the change could not be written") from None
         finally:
