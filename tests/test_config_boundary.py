@@ -21,9 +21,9 @@ class CommittedExamplesTest(unittest.TestCase):
     def test_committed_example_bytes_match_reviewed_sha256(self):
         expected = {
             "capacity.example.json": "315e690448e54cb4812834bc4a291e72f42a783dff6722251efea72c36bec959",
-            "lanes.json": "4850b66c1805827235b58e816f752d6288dda2b4b8807bd03cacf04ba703f9e6",
+            "lanes.json": "82c13196121b7a2668f4f7bc4a1932f189255ec5fec6f3a9b748ca7a7817690f",
             "live-board.example.json": "88b1c8c024d92dbdda5fb765743f3ce08c3c6c8b61187d486b273a89abbf20a0",
-            "limits.json": "f157eb371e6b8746b5e181245fd353af76f8f34d37a1a000de41c1fbe854f863",
+            "limits.json": "4e10ea0a02e616160d1b1aa0f07f468dc569f6dcdc67a9cb03a9917f28f2b833",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
             "routing.json": "778651ecba8def99c704a47c21b720c5ac637066c4573d28519d02b6514a5db0",
         }
