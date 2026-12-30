@@ -252,6 +252,160 @@ class MultiStackSuggestTargetedVerifyTests(unittest.TestCase):
             ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
         )
 
+    def test_python_pytest_nested_config_overrides_root_pythonpath(self) -> None:
+        co = self._new_checkout("py-pytest-nested-ini")
+        self._write(co, "pytest.ini", "[pytest]\npythonpath = src\n")
+        self._write(co, "tests/pytest.ini", "[pytest]\naddopts = -q\n")
+        self._write(co, "src/mylib/core.py", "VALUE = 1\n")
+        self._write(co, "src/mylib/untested.py", "VALUE = 2\n")
+        self._write(co, "tests/test_core.py", "import mylib.core\n")
+        self._write(co, "other/test_other.py", "import mylib.core\n")
+
+        # Nested tests/pytest.ini lacks pythonpath = src, so targeted commands MUST retain PYTHONPATH=src.
+        by_src = plan_check.suggest_targeted_verify(["src/mylib/core.py"], co)
+        self.assertEqual(by_src, ["PYTHONPATH=src python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, by_src)
+
+        by_test = plan_check.suggest_targeted_verify(["tests/test_core.py"], co)
+        self.assertEqual(by_test, ["PYTHONPATH=src python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, by_test)
+
+        # Multiple targets spanning tests/ and other/ share repo root as common ancestor,
+        # so pytest selects only root pytest.ini (pythonpath = src) and omits PYTHONPATH=src.
+        by_multi = plan_check.suggest_targeted_verify(["tests/test_core.py", "other/test_other.py"], co)
+        self.assertEqual(
+            by_multi,
+            ["python3 -m pytest other/test_other.py tests/test_core.py"],
+        )
+        _assert_plain_verify_commands(self, by_multi)
+
+        # Bare pytest at repo root still uses root pytest.ini (pythonpath = src).
+        bare = plan_check.suggest_targeted_verify(["src/mylib/untested.py"], co)
+        self.assertEqual(bare, ["python3 -m pytest"])
+        _assert_plain_verify_commands(self, bare)
+
+        # When tests/pytest.ini sets pythonpath = src, nested config supersedes root and
+        # resolves src relative to tests/ (tests/src != src), so single-dir targets under tests/ retain PYTHONPATH=src,
+        # while spanning targets across tests/ and other/ still select root pytest.ini.
+        self._write(co, "tests/pytest.ini", "[pytest]\npythonpath = src\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/core.py"], co),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py", "other/test_other.py"], co),
+            ["python3 -m pytest other/test_other.py tests/test_core.py"],
+        )
+
+        # Relative ../src from tests/pytest.ini resolves to repo-root src, allowing omission.
+        self._write(co, "tests/pytest.ini", "[pytest]\npythonpath = ../src\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py", "other/test_other.py"], co),
+            ["python3 -m pytest other/test_other.py tests/test_core.py"],
+        )
+
+        # When tests/pytest.ini does not exist, root pytest.ini applies and omitting PYTHONPATH=src is allowed.
+        (co / "tests" / "pytest.ini").unlink()
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+
+        # Nested pyproject.toml without [tool.pytest.ini_options] falls through to root pytest.ini.
+        self._write(co, "tests/pyproject.toml", '[project]\nname = "nested"\n')
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+
+        # Adding [tool.pytest.ini_options] without pythonpath supersedes root pytest.ini.
+        self._write(co, "tests/pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-q"\n')
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+        (co / "tests" / "pyproject.toml").unlink()
+
+        # Escaping symlink at tests/pytest.ini fails closed and retains PYTHONPATH=src.
+        outside_ini = self.root / "outside_pytest.ini"
+        outside_ini.write_text("[pytest]\npythonpath = ../src\n", encoding="utf-8")
+        (co / "tests" / "pytest.ini").symlink_to(outside_ini)
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+
+    def test_python_pytest_nested_config_without_root_resolves_relative_pythonpath(self) -> None:
+        # Case 1: Repo with src/mylib, NO root pytest config, and tests/pytest.ini with pythonpath = src.
+        # pytest resolves `src` to `tests/src` != `src`, so PYTHONPATH=src MUST be retained.
+        co = self._new_checkout("py-pytest-nested-no-root")
+        self._write(co, "src/mylib/__init__.py", "")
+        self._write(co, "src/mylib/core.py", "VALUE = 1\n")
+        self._write(co, "src/mylib/untested.py", "VALUE = 2\n")
+        self._write(co, "tests/pytest.ini", "[pytest]\npythonpath = src\n")
+        self._write(co, "tests/test_core.py", "import mylib.core\n")
+
+        by_test = plan_check.suggest_targeted_verify(["tests/test_core.py"], co)
+        self.assertEqual(by_test, ["PYTHONPATH=src python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, by_test)
+
+        by_src = plan_check.suggest_targeted_verify(["src/mylib/core.py"], co)
+        self.assertEqual(by_src, ["PYTHONPATH=src python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, by_src)
+
+        # Case 2: Updating tests/pytest.ini to pythonpath = ../src resolves to repo-root src,
+        # allowing omission of PYTHONPATH=src for targets under tests/ (while root fallback keeps it).
+        self._write(co, "tests/pytest.ini", "[pytest]\npythonpath = ../src\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/core.py"], co),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/untested.py"], co),
+            ["PYTHONPATH=src python3 -m pytest"],
+        )
+
+        # Deeply nested tests/unit/pytest.ini resolves relative to tests/unit/.
+        self._write(co, "tests/unit/test_sub.py", "import mylib.core\n")
+        self._write(co, "tests/unit/pytest.ini", "[pytest]\npythonpath = ../src\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/unit/test_sub.py"], co),
+            ["PYTHONPATH=src python3 -m pytest tests/unit/test_sub.py"],
+        )
+        self._write(co, "tests/unit/pytest.ini", "[pytest]\npythonpath = ../../src\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/unit/test_sub.py"], co),
+            ["python3 -m pytest tests/unit/test_sub.py"],
+        )
+
+        # Direct helper checks for root vs nested resolution and unsafe config_dir handling.
+        self.assertTrue(plan_check._pythonpath_entries_include("src", "src"))
+        self.assertTrue(plan_check._pythonpath_entries_include("./src/", "src", config_dir="."))
+        self.assertFalse(plan_check._pythonpath_entries_include("src", "src", config_dir="tests"))
+        self.assertFalse(plan_check._pythonpath_entries_include("./src", "src", config_dir="tests"))
+        self.assertTrue(plan_check._pythonpath_entries_include("../src", "src", config_dir="tests"))
+        self.assertTrue(plan_check._pythonpath_entries_include(".././src/", "src", config_dir="tests/"))
+        self.assertFalse(plan_check._pythonpath_entries_include("../src", "src", config_dir="tests/unit"))
+        self.assertTrue(plan_check._pythonpath_entries_include("../../src", "src", config_dir="tests/unit"))
+        self.assertFalse(plan_check._pythonpath_entries_include("../src", "src", config_dir="../escape"))
+        self.assertFalse(plan_check._pythonpath_entries_include("src", "src", config_dir="/etc"))
+
     def test_node_preserves_configured_test_script_runtime_setup(self) -> None:
         # node --test with --require setup must NOT be downgraded to bare `node --test <target>`.
         co_node_setup = self._new_checkout("node-test-require-setup")
@@ -888,6 +1042,263 @@ class CheckVerifyCommandsMultiStackTests(unittest.TestCase):
             ["python3 -m pytest tests/test_example.py && echo -o pythonpath=src"],
             repo_no_pp,
             sha_no_pp,
+        )
+
+    def test_nested_pytest_config_supersedes_root_pythonpath_for_targeted_paths(self) -> None:
+        # Root pytest.ini sets pythonpath = src, but tests/pytest.ini omits pythonpath.
+        repo_nested, sha_nested = self._make_git_repo(
+            "py-src-nested-pytest-ini",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pytest.ini": "[pytest]\naddopts = -q\n",
+                "src/mylib/__init__.py": "",
+                "src/mylib/core.py": "VALUE = 1\n",
+                "tests/test_core.py": "import mylib.core\n",
+                "tests/unit/test_sub.py": "import mylib.core\n",
+                "other/test_other.py": "import mylib.core\n",
+            },
+        )
+        for cmd in (
+            "python3 -m pytest tests/test_core.py",
+            "pytest tests/test_core.py",
+            "python3 -m pytest -q tests/test_core.py",
+            "python3 -m pytest --maxfail 1 tests/test_core.py",
+            "python3 -m pytest tests/test_core.py::test_ok",
+            "python3 -m pytest tests",
+            "python3 -m pytest tests/",
+            "python3 -m pytest tests/unit/test_sub.py",
+            "python3 -m pytest -- tests/test_core.py",
+        ):
+            with self.subTest(refused=cmd):
+                self._assert_refused([cmd], repo_nested, sha_nested)
+
+        # Prefixing PYTHONPATH=src, running bare pytest at repo root, or spanning directories
+        # whose common ancestor is repo root selects root pytest.ini (pythonpath = src) and is accepted.
+        self._check(
+            [
+                "PYTHONPATH=src python3 -m pytest tests/test_core.py",
+                "PYTHONPATH=src pytest tests/test_core.py",
+                "python3 -m pytest",
+                "pytest -q",
+                "python3 -m pytest other/test_other.py",
+                "python3 -m pytest tests/test_core.py other/test_other.py",
+            ],
+            repo_nested,
+            sha_nested,
+        )
+
+        # Case 3: Root pytest.ini has pythonpath = src AND tests/pytest.ini has pythonpath = src ->
+        # nested supersedes root and resolves src to tests/src != src, so targeted commands MUST be refused.
+        repo_nested_pp, sha_nested_pp = self._make_git_repo(
+            "py-src-nested-pytest-ini-pp",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pytest.ini": "[pytest]\npythonpath = src\n",
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._assert_refused(["python3 -m pytest tests/test_core.py"], repo_nested_pp, sha_nested_pp)
+        self._assert_refused(["pytest tests/test_core.py"], repo_nested_pp, sha_nested_pp)
+        self._check(
+            [
+                "PYTHONPATH=src python3 -m pytest tests/test_core.py",
+                "PYTHONPATH=src pytest tests/test_core.py",
+                "python3 -m pytest",
+            ],
+            repo_nested_pp,
+            sha_nested_pp,
+        )
+
+        # Case 1: Repo with src/mylib, NO root pytest config, and tests/pytest.ini with pythonpath = src ->
+        # pytest resolves src to tests/src != src, so bare pytest commands MUST be refused.
+        repo_no_root_nested_src, sha_no_root_nested_src = self._make_git_repo(
+            "py-src-no-root-nested-src",
+            {
+                "tests/pytest.ini": "[pytest]\npythonpath = src\n",
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._assert_refused(["python3 -m pytest tests/test_core.py"], repo_no_root_nested_src, sha_no_root_nested_src)
+        self._assert_refused(["pytest tests/test_core.py"], repo_no_root_nested_src, sha_no_root_nested_src)
+        self._check(
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+            repo_no_root_nested_src,
+            sha_no_root_nested_src,
+        )
+
+        # Case 2: Repo with src/mylib, NO root pytest config, and tests/pytest.ini with pythonpath = ../src ->
+        # resolves to repo-root src, so targeted commands under tests/ may omit PYTHONPATH=src.
+        repo_no_root_nested_rel, sha_no_root_nested_rel = self._make_git_repo(
+            "py-src-no-root-nested-rel",
+            {
+                "tests/pytest.ini": "[pytest]\npythonpath = ../src\n",
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._check(
+            ["python3 -m pytest tests/test_core.py", "pytest tests/test_core.py"],
+            repo_no_root_nested_rel,
+            sha_no_root_nested_rel,
+        )
+        self._assert_refused(["python3 -m pytest"], repo_no_root_nested_rel, sha_no_root_nested_rel)
+
+        # Relative ../src in tests/pytest.ini with root pytest.ini also resolves to repo-root src.
+        repo_nested_rel, sha_nested_rel = self._make_git_repo(
+            "py-src-nested-pytest-ini-rel",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pytest.ini": "[pytest]\npythonpath = ../src\n",
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._check(["python3 -m pytest tests/test_core.py"], repo_nested_rel, sha_nested_rel)
+
+        # Deeply nested tests/unit/pytest.ini requires ../../src (not ../src) to resolve to repo-root src.
+        repo_deep_nested, sha_deep_nested = self._make_git_repo(
+            "py-src-deep-nested-pytest-ini",
+            {
+                "tests/unit/pytest.ini": "[pytest]\npythonpath = ../src\n",
+                "tests/integration/pytest.ini": "[pytest]\npythonpath = ../../src\n",
+                "src/mylib/__init__.py": "",
+                "tests/unit/test_u.py": "import mylib\n",
+                "tests/integration/test_i.py": "import mylib\n",
+            },
+        )
+        self._assert_refused(["python3 -m pytest tests/unit/test_u.py"], repo_deep_nested, sha_deep_nested)
+        self._check(["python3 -m pytest tests/integration/test_i.py"], repo_deep_nested, sha_deep_nested)
+
+        # Same repo when tests/pytest.ini does NOT exist -> omitting PYTHONPATH=src is allowed.
+        repo_root_only, sha_root_only = self._make_git_repo(
+            "py-src-root-only-pytest-ini",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._check(["python3 -m pytest tests/test_core.py", "pytest tests/test_core.py"], repo_root_only, sha_root_only)
+
+        # Nested pyproject.toml without [tool.pytest.ini_options] falls through to root pytest.ini.
+        repo_nested_pyproject_pass, sha_nested_pyproject_pass = self._make_git_repo(
+            "py-src-nested-pyproject-pass",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pyproject.toml": '[project]\nname = "nested"\n',
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._check(["python3 -m pytest tests/test_core.py"], repo_nested_pyproject_pass, sha_nested_pyproject_pass)
+
+        # Nested pyproject.toml WITH [tool.pytest.ini_options] lacking pythonpath or using un-relativized ["src"] supersedes root pytest.ini.
+        repo_nested_pyproject_block, sha_nested_pyproject_block = self._make_git_repo(
+            "py-src-nested-pyproject-block",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-q"\n',
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._assert_refused(["python3 -m pytest tests/test_core.py"], repo_nested_pyproject_block, sha_nested_pyproject_block)
+
+        repo_nested_pyproject_src, sha_nested_pyproject_src = self._make_git_repo(
+            "py-src-nested-pyproject-src",
+            {
+                "tests/pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._assert_refused(["python3 -m pytest tests/test_core.py"], repo_nested_pyproject_src, sha_nested_pyproject_src)
+
+        repo_nested_pyproject_rel, sha_nested_pyproject_rel = self._make_git_repo(
+            "py-src-nested-pyproject-rel",
+            {
+                "tests/pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["../src"]\n',
+                "src/mylib/__init__.py": "",
+                "tests/test_core.py": "import mylib\n",
+            },
+        )
+        self._check(["python3 -m pytest tests/test_core.py"], repo_nested_pyproject_rel, sha_nested_pyproject_rel)
+
+    def test_spanning_targets_resolve_single_common_ancestor_pytest_config(self) -> None:
+        # Root pytest.ini sets pythonpath = src, while tests/pytest.ini is empty.
+        repo, sha = self._make_git_repo(
+            "py-src-spanning-empty-nested-ini",
+            {
+                "pytest.ini": "[pytest]\npythonpath = src\n",
+                "tests/pytest.ini": "",
+                "src/mylib/__init__.py": "",
+                "src/mylib/core.py": "VALUE = 1\n",
+                "tests/test_core.py": "import mylib.core\n",
+                "other/test_other.py": "import mylib.core\n",
+            },
+        )
+
+        # Spanning targets have common ancestor at repo root -> effective config is root pytest.ini.
+        # Both check_verify_commands and the checkout-based resolver accept omitting PYTHONPATH=src.
+        self._check(
+            [
+                "python3 -m pytest tests/test_core.py other/test_other.py",
+                "pytest tests/test_core.py other/test_other.py",
+            ],
+            repo,
+            sha,
+        )
+        self.assertTrue(
+            plan_check._checkout_pytest_has_pythonpath_for_targets(
+                repo, ["tests/test_core.py", "other/test_other.py"], "src"
+            )
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py", "other/test_other.py"], repo),
+            ["python3 -m pytest other/test_other.py tests/test_core.py"],
+        )
+
+        # Single target tests/test_core.py has common ancestor tests/ -> effective config is empty
+        # tests/pytest.ini, so PYTHONPATH=src is still required by both resolvers.
+        self._assert_refused(["python3 -m pytest tests/test_core.py"], repo, sha)
+        self._check(["PYTHONPATH=src python3 -m pytest tests/test_core.py"], repo, sha)
+        self.assertFalse(
+            plan_check._checkout_pytest_has_pythonpath_for_targets(repo, ["tests/test_core.py"], "src")
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["tests/test_core.py"], repo),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+
+        # Spanning targets sharing a nested common ancestor (tests/) use tests/pytest.ini (pythonpath = ../src)
+        # and do not re-check empty tests/unit/pytest.ini, whereas targeting tests/unit/test_u.py alone does.
+        nested_repo, nested_sha = self._make_git_repo(
+            "py-src-spanning-shared-nested-ancestor",
+            {
+                "tests/pytest.ini": "[pytest]\npythonpath = ../src\n",
+                "tests/unit/pytest.ini": "",
+                "src/mylib/__init__.py": "",
+                "tests/unit/test_u.py": "import mylib\n",
+                "tests/integration/test_i.py": "import mylib\n",
+            },
+        )
+        self._check(
+            ["python3 -m pytest tests/unit/test_u.py tests/integration/test_i.py"],
+            nested_repo,
+            nested_sha,
+        )
+        self.assertTrue(
+            plan_check._checkout_pytest_has_pythonpath_for_targets(
+                nested_repo, ["tests/unit/test_u.py", "tests/integration/test_i.py"], "src"
+            )
+        )
+        self._assert_refused(["python3 -m pytest tests/unit/test_u.py"], nested_repo, nested_sha)
+        self.assertFalse(
+            plan_check._checkout_pytest_has_pythonpath_for_targets(
+                nested_repo, ["tests/unit/test_u.py"], "src"
+            )
         )
 
     def test_parameterization_and_checkoutless_fallback(self) -> None:

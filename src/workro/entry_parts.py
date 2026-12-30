@@ -7,11 +7,12 @@ from pathlib import Path
 import sys
 
 from . import entry, entry_bot_repo, entry_wait, notify
-from .accept_core import _normalize_git_sha
+from .accept_core import _is_valid_branch_name, _normalize_git_sha
 
 POLL_SECONDS = 15
 SCAN_ROUNDS = 20  # About five minutes.
 HELD_REPORT = "the split order tells this report"
+DEFAULT_BASE_BRANCH = "main"
 
 
 def run_id(order, name):
@@ -62,10 +63,60 @@ def _needs(journal):
     return {spec["id"]: entry._spec_deps(spec) for spec in specs}
 
 
-def _landing(doc, pull):
+def _valid_base_branch(value):
+    return value if _is_valid_branch_name(value) else None
+
+
+def _read_recorded_base_branch(directory, *, repo=None, base_sha=None):
+    if directory is None:
+        return None
+    try:
+        data = entry_wait._read_regular_json(Path(directory) / "entry-base-branch.json")
+    except entry_wait._READ_ERRORS:
+        return None
+    if repo and data.get("repo") != repo:
+        return None
+    if base_sha and data.get("base_sha") != base_sha:
+        return None
+    return _valid_base_branch(data.get("base_branch"))
+
+
+def _journal_base_branch(doc, *, directory=None, match_base_sha=True):
+    if not isinstance(doc, dict):
+        return None
+    for key in ("base_branch", "default_branch"):
+        branch = _valid_base_branch(doc.get(key))
+        if branch is not None:
+            return branch
+    if directory is None:
+        state_dir = doc.get("state_dir")
+        if isinstance(state_dir, str) and state_dir:
+            directory = Path(state_dir).parent
+    repo = doc.get("repo") if isinstance(doc.get("repo"), str) and doc.get("repo") else None
+    sha = doc.get("base_sha") if match_base_sha and isinstance(doc.get("base_sha"), str) and doc.get("base_sha") else None
+    return _read_recorded_base_branch(directory, repo=repo, base_sha=sha)
+
+
+def _order_base_branch(run_dir, journal, deps=None):
+    branch = _journal_base_branch(journal, directory=run_dir, match_base_sha=False)
+    if branch is not None:
+        return branch
+    drive_base = getattr(deps, "_drive_base_branch", None)
+    if callable(drive_base):
+        try:
+            branch = _valid_base_branch(drive_base(journal))
+        except Exception:
+            branch = None
+        if branch is not None:
+            return branch
+    return None
+
+
+def _landing(doc, pull, expected_base=None):
     """Return the merge commits of a finished part, or None and the state of the pull request that is missing.
 
     A pull request that cannot be read raises an exception: its state is unknown."""
+    default_base = _journal_base_branch(doc) or _valid_base_branch(expected_base) or DEFAULT_BASE_BRANCH
     commits = []
     for child in doc["children"]:
         commit = doc["merges"].get(str(child["pr"]))
@@ -77,7 +128,8 @@ def _landing(doc, pull):
                 return None, f"pull request {info['state']}"
             if info["head"]["sha"] != child["head"]:
                 return None, "pull request merged with another head"
-            if info["base"]["ref"] != "main":
+            target_base = _valid_base_branch(child.get("base_branch")) or default_base
+            if info["base"]["ref"] != target_base:
                 return None, "pull request merged into another branch"
             commit = _normalize_git_sha(info.get("merge_commit_sha"))
             if not commit:
@@ -86,7 +138,7 @@ def _landing(doc, pull):
     return (commits, "landed") if commits else (None, "no pull request")
 
 
-def _look(directory, *, pull=None, alive=False):
+def _look(directory, *, pull=None, alive=False, expected_base=None):
     """Describe one part. `told` is what a report says about it, and what the journal of the order keeps."""
     from . import entry_sweep
 
@@ -103,8 +155,9 @@ def _look(directory, *, pull=None, alive=False):
     if done:
         note = "pull request not read"
         if pull is not None:
+            part_base = _journal_base_branch(doc, directory=directory) or _valid_base_branch(expected_base)
             try:
-                row["commits"], note = _landing(doc, pull)
+                row["commits"], note = _landing(doc, pull, expected_base=part_base)
             except Exception:
                 note = "pull request unreadable"
         row["unknown"] = note in ("pull request not read", "pull request unreadable")
@@ -150,9 +203,13 @@ def progress(journal):
 def due(journal, pull):
     """True if a split order that waits with parts_open has something to do or something new to tell."""
     parts, needs = folders(journal), _needs(journal)
+    order_base = _order_base_branch(_order_dir(journal), journal)
     missing = [name for name, directory in parts.items() if _read_journal(directory) is None]
     awaited = {dep for name in missing for dep in needs[name]}
-    rows = {name: _look(directory, pull=pull if name in awaited else None) for name, directory in parts.items()}
+    rows = {
+        name: _look(directory, pull=pull if name in awaited else None, expected_base=order_base)
+        for name, directory in parts.items()
+    }
     told = journal.get("parts_told") or {}
     return (all(map(_is_done, rows.values())) or bool(_ready(rows, needs))
             or any(_is_done(rows[name]) and rows[name]["ended"] and rows[name]["told"] != told.get(name)
@@ -179,10 +236,14 @@ def _write_folder(journal, name, directory, deps):
             plan = Path(journal["plan_dir"])
             spec = json.loads((plan / f"{name}.json").read_text(encoding="utf-8"))
             risk = max(journal["risk"], spec.get("risk") or journal["risk"], key=entry._RISKS.index)
+            extra = dict(parent=journal["run"], started_at=deps.clock())
+            order_base = _order_base_branch(order, journal, deps)
+            if order_base is not None:
+                extra["base_branch"] = order_base
             doc = entry._new_folder(
                 directory, (order / journal["goal_file"]).read_bytes(), repo=journal["repo"],
                 checkout=journal["checkout"], origin=journal.get("origin"), risk=risk, phase="split",
-                parent=journal["run"], started_at=deps.clock())
+                **extra)
             spec.pop("hard_deps", None)
             (directory / "plan" / f"{name}.md").write_bytes((plan / f"{name}.md").read_bytes())
             entry._write_json(directory / "plan" / f"{name}.json", dict(spec, depends_on=[]))
@@ -201,7 +262,7 @@ def _write_folder(journal, name, directory, deps):
 
 
 def follow(run_dir, journal, *, deps):
-    """Start every part as soon as its prerequisites are on main. Return when the starter has to know something."""
+    """Start every part as soon as its prerequisites are on the base branch. Return when the starter has to know something."""
     retry = deps.manual_command("resume", journal)
     try:
         parts, needs = folders(journal), _needs(journal)
@@ -221,7 +282,13 @@ def follow(run_dir, journal, *, deps):
         if name in landed:
             return landed[name]
         process = processes.get(name)
-        row = _look(parts[name], pull=deps.pull, alive=process is not None and process.poll() is None)
+        expected_base = _order_base_branch(run_dir, journal, deps)
+        row = _look(
+            parts[name],
+            pull=deps.pull,
+            alive=process is not None and process.poll() is None,
+            expected_base=expected_base,
+        )
         previous = told.get(name, {})
         if row["working"]:
             row["news"] = _record_wait(row, previous)
@@ -238,8 +305,8 @@ def follow(run_dir, journal, *, deps):
         processes[name] = deps.start_part(parts[name])
         rows[name] = look(name)
 
-    def on_main(names):
-        """Keep the parts whose prerequisites a fresh main contains."""
+    def on_base(names):
+        """Keep the parts whose prerequisites a fresh base branch contains."""
         found, base = [], None
         for name in names:
             commits = list(dict.fromkeys(commit for dep in needs[name] for commit in rows[dep]["commits"]))
@@ -249,7 +316,8 @@ def follow(run_dir, journal, *, deps):
                     if not deps.base_contains(journal["repo"], base, commits):
                         continue
             except Exception as exc:
-                print(f"workro go: could not check main for {name} ({getattr(exc, 'reason', type(exc).__name__)})",
+                base_label = _order_base_branch(run_dir, journal, deps) or DEFAULT_BASE_BRANCH
+                print(f"workro go: could not check {base_label} for {name} ({getattr(exc, 'reason', type(exc).__name__)})",
                       file=sys.stderr)
                 continue
             found.append(name)
@@ -272,7 +340,7 @@ def follow(run_dir, journal, *, deps):
                     start(name)
         first = False
         ready = [] if halted else _ready(rows, needs)
-        for name in on_main(ready):
+        for name in on_base(ready):
             if _write_folder(journal, name, parts[name], deps):
                 start(name)
             else:
