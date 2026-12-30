@@ -1,6 +1,6 @@
 """Thin non-local dispatch and wait adapter over operator-configured agy-dispatch.sh."""
 from __future__ import annotations
-import collections, dataclasses, datetime, fcntl, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, stat, subprocess, sys, tempfile, threading, time, uuid
+import collections, dataclasses, datetime, errno, fcntl, hashlib, json, math, os, pathlib, re, selectors, shlex, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -2230,6 +2230,361 @@ def _remote_orca_oauth_select_lock(
         os.close(fd)
 
 
+_REMOTE_ORCA_WORKER_BOUND_STATES = (
+    exec_local._ORCA_WORKER_BOUND_STATES
+    | frozenset({"done", "cancelled", "canceled", "abandoned"})
+)
+
+
+def _remote_orca_oauth_pending_path(config_dir: pathlib.Path, environment: str) -> pathlib.Path:
+    env_val, err = orca_remote.validate_environment(environment)
+    if err or env_val is None:
+        raise exec_local.ExecLocalError("remote_oauth_pending_unconfirmed", code="remote_oauth_pending_unconfirmed")
+    return config_dir / f".remote-orca-oauth-pending-{env_val}.json"
+
+
+def _read_remote_orca_oauth_pending(config_dir: pathlib.Path, environment: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Read .remote-orca-oauth-pending-<env>.json safely (O_NOFOLLOW + regular file + schema check)."""
+    try:
+        exec_local._check_orca_oauth_config_dir(config_dir, tighten_mode=False)
+        pending_path = _remote_orca_oauth_pending_path(config_dir, environment)
+    except (OSError, exec_local.ExecLocalError):
+        return "invalid", None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(pending_path, flags)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "invalid", None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > exec_local._ORCA_OAUTH_PENDING_MAX_BYTES:
+            return "invalid", None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(exec_local._ORCA_OAUTH_PENDING_MAX_BYTES + 1)
+    except OSError:
+        return "invalid", None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > exec_local._ORCA_OAUTH_PENDING_MAX_BYTES:
+        return "invalid", None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError, MemoryError, TypeError):
+        return "invalid", None
+    if not isinstance(doc, dict) or "dispatch_id" not in doc:
+        return "invalid", None
+    dispatch_id = doc.get("dispatch_id")
+    if dispatch_id is not None and not orca_remote.is_valid_dispatch_id(dispatch_id):
+        return "invalid", None
+    account_handle = doc.get("account_handle")
+    if not exec_local._is_valid_orca_oauth_account_handle(account_handle):
+        return "invalid", None
+    reason = doc.get("reason")
+    recorded_at = doc.get("recorded_at")
+    try:
+        if not exec_local._is_canonical_str(reason) or not exec_local._is_nonneg_num(recorded_at):
+            return "invalid", None
+        recorded_at_f = float(recorded_at)
+    except OverflowError:
+        return "invalid", None
+    return "present", {
+        "dispatch_id": dispatch_id,
+        "account_handle": account_handle,
+        "reason": reason,
+        "recorded_at": recorded_at_f,
+    }
+
+
+def _write_remote_orca_oauth_pending(
+    config_dir: pathlib.Path,
+    environment: str,
+    *,
+    dispatch_id: Optional[str],
+    account_handle: str,
+    reason: str,
+    recorded_at: float,
+) -> None:
+    """Atomically write sanitized .remote-orca-oauth-pending-<env>.json, refusing symlinks/non-regular files."""
+    exec_local._check_orca_oauth_config_dir(config_dir, tighten_mode=False)
+    pending_path = _remote_orca_oauth_pending_path(config_dir, environment)
+    if os.path.lexists(pending_path):
+        st = os.lstat(pending_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, "pending guard must be a regular file")
+    safe_did = dispatch_id if (dispatch_id is not None and orca_remote.is_valid_dispatch_id(dispatch_id)) else None
+    payload = (
+        json.dumps(
+            {
+                "dispatch_id": safe_did,
+                "account_handle": account_handle,
+                "reason": reason,
+                "recorded_at": float(recorded_at),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    exec_local._atomic_write_bytes(str(pending_path), payload)
+
+
+def _clear_remote_orca_oauth_pending(config_dir: pathlib.Path, environment: str) -> None:
+    """Remove .remote-orca-oauth-pending-<env>.json if present."""
+    exec_local._check_orca_oauth_config_dir(config_dir, tighten_mode=False)
+    pending_path = _remote_orca_oauth_pending_path(config_dir, environment)
+    try:
+        os.unlink(pending_path)
+    except FileNotFoundError:
+        pass
+
+
+def _remote_worker_start_is_bound(stdout: str, dispatch_id: str) -> bool:
+    """Return True only when worker-start --json explicitly confirms dispatch_id is already bound."""
+    doc = exec_local._try_parse_orca_oauth_json_obj(stdout)
+    if not isinstance(doc, dict) or doc.get("ok") is False:
+        return False
+    if doc.get("ok") is not None and doc.get("ok") is not True:
+        return False
+    container = doc.get("result") if "result" in doc else doc
+    if not isinstance(container, dict):
+        return False
+    if exec_local._server_record(container):
+        return False
+    if container.get("dispatchId") != dispatch_id:
+        return False
+    state = container.get("state")
+    if state is None and isinstance(container.get("worker"), dict):
+        state = container["worker"].get("state")
+    return exec_local._is_canonical_str(state) and state.lower() in _REMOTE_ORCA_WORKER_BOUND_STATES
+
+
+def _classify_remote_orca_worker_show(
+    rc: Optional[int],
+    stdout: str,
+    stderr: str,
+    run_err: Optional[str],
+    dispatch_id: str,
+) -> str:
+    """Classify remote `worker-show --json` into 'bound', 'absent', 'pending', or 'unconfirmed'."""
+    if run_err is not None or type(rc) is not int or not isinstance(stdout, str):
+        return "unconfirmed"
+    doc = exec_local._try_parse_orca_oauth_json_obj(stdout)
+    if doc is None and rc != 0 and isinstance(stderr, str) and stderr:
+        doc = exec_local._try_parse_orca_oauth_json_obj(stderr)
+    if not isinstance(doc, dict):
+        return "unconfirmed"
+    if rc == 0 and doc.get("ok") is True:
+        result = doc.get("result")
+        if not isinstance(result, dict):
+            return "unconfirmed"
+        for cand in (
+            result.get("dispatchId"),
+            result["dispatch"].get("id") if isinstance(result.get("dispatch"), dict) else None,
+            result["worker"].get("dispatchId") if isinstance(result.get("worker"), dict) else None,
+        ):
+            if cand is not None and (type(cand) is not str or cand != dispatch_id):
+                return "unconfirmed"
+        if exec_local._server_record(result):
+            return "unconfirmed"
+        worker = result.get("worker") if isinstance(result.get("worker"), dict) else None
+        state = result.get("state")
+        if state is None and worker is not None:
+            state = worker.get("state")
+        liveness = result.get("liveness")
+        if liveness is None and worker is not None:
+            liveness = worker.get("liveness")
+        if (state is not None and type(state) is not str) or (liveness is not None and type(liveness) is not str):
+            return "unconfirmed"
+        if (exec_local._is_canonical_str(state) and state.lower() in _REMOTE_ORCA_WORKER_BOUND_STATES) or (
+            exec_local._is_canonical_str(liveness) and liveness.lower() == "exited"
+        ):
+            return "bound"
+        return "pending"
+    if doc.get("ok") is False:
+        err = doc.get("error")
+        code = err.get("code") if isinstance(err, dict) else None
+        if type(code) is str and code in exec_local._ORCA_WORKER_ABSENT_ERROR_CODES:
+            return "absent"
+    return "unconfirmed"
+
+
+def _query_remote_orca_worker_show(
+    runner: Any,
+    orca_cfg: orca_remote.OrcaRemoteConfig,
+    dispatch_id: str,
+    *,
+    timeout_s: float,
+    deadline: Optional[float] = None,
+    monotonic: Optional[Callable[[], float]] = None,
+) -> str:
+    """Query remote `orca orchestration worker-show` and return 'bound', 'absent', 'pending', or 'unconfirmed'."""
+    try:
+        argv = orca_remote.build_worker_show_argv(orca_cfg, dispatch_id)
+        rc, stdout, stderr, run_err = _spawn_orca_subprocess(
+            argv,
+            runner=runner,
+            timeout_s=float(timeout_s),
+            deadline=deadline,
+            monotonic=monotonic,
+            require_complete_stderr=False,
+        )
+        return _classify_remote_orca_worker_show(rc, stdout, stderr, run_err, dispatch_id)
+    except Exception:
+        return "unconfirmed"
+
+
+def _wait_for_remote_orca_worker_bound(
+    runner: Any,
+    orca_cfg: orca_remote.OrcaRemoteConfig,
+    dispatch_id: str,
+    *,
+    timeout_s: float,
+    monotonic: Optional[Callable[[], float]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+) -> bool:
+    """Poll remote `worker-show` inside the selector lock until bound/exited or timeout expires."""
+    mono = monotonic or time.monotonic
+    slp = sleep or time.sleep
+    deadline = mono() + float(timeout_s)
+    while True:
+        remaining = deadline - mono()
+        if remaining <= 0:
+            return False
+        status = _query_remote_orca_worker_show(
+            runner,
+            orca_cfg,
+            dispatch_id,
+            timeout_s=min(exec_local._ORCA_OAUTH_CMD_TIMEOUT_S, remaining),
+            deadline=deadline,
+            monotonic=mono,
+        )
+        if status == "bound":
+            return True
+        remaining = deadline - mono()
+        if remaining <= 0:
+            return False
+        slp(min(exec_local._ORCA_OAUTH_READY_POLL_INTERVAL_S, remaining))
+
+
+def _check_remote_orca_oauth_pending_before_select(
+    config_dir: pathlib.Path,
+    orca_cfg: orca_remote.OrcaRemoteConfig,
+    *,
+    runner: Any,
+    submit_deadline: float,
+    monotonic: Callable[[], float],
+) -> Optional[str]:
+    """Fail closed before `account select` if a prior remote-a Codex OAuth launch is unconfirmed."""
+    guard_state, pending_doc = _read_remote_orca_oauth_pending(config_dir, orca_cfg.environment)
+    if guard_state == "absent":
+        return None
+    if guard_state != "present" or pending_doc is None:
+        return "remote_oauth_pending_unconfirmed"
+    pending_did = pending_doc["dispatch_id"]
+    if pending_did is None:
+        return "remote_oauth_pending_unconfirmed"
+    remaining = submit_deadline - monotonic()
+    if remaining <= 0:
+        return "remote_oauth_pending_unconfirmed"
+    show_status = _query_remote_orca_worker_show(
+        runner,
+        orca_cfg,
+        pending_did,
+        timeout_s=min(exec_local._ORCA_OAUTH_CMD_TIMEOUT_S, remaining),
+        deadline=submit_deadline,
+        monotonic=monotonic,
+    )
+    if show_status not in ("bound", "absent"):
+        return "remote_oauth_pending_unconfirmed"
+    try:
+        _clear_remote_orca_oauth_pending(config_dir, orca_cfg.environment)
+    except (OSError, exec_local.ExecLocalError):
+        return "remote_oauth_pending_unconfirmed"
+    return None
+
+
+def _finalize_remote_orca_oauth_codex_launch(
+    config_dir: pathlib.Path,
+    orca_cfg: orca_remote.OrcaRemoteConfig,
+    *,
+    runner: Any,
+    status: str,
+    submitted: Optional[bool],
+    dispatch_id: Optional[str],
+    stdout: str,
+    account_handle: str,
+    recorded_at: float,
+    submit_deadline: float,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> None:
+    """Clear or persist .remote-orca-oauth-pending-<env>.json according to worker-start outcome (caller holds select lock)."""
+    if (
+        status in ("before_submit_point", "rejected")
+        and submitted is False
+        and not dispatch_id
+    ):
+        try:
+            _clear_remote_orca_oauth_pending(config_dir, orca_cfg.environment)
+        except (OSError, exec_local.ExecLocalError):
+            pass
+    elif (
+        status == "submitted"
+        and dispatch_id
+        and orca_remote.is_valid_dispatch_id(dispatch_id)
+    ):
+        fast_ready = _remote_worker_start_is_bound(stdout, dispatch_id)
+        remaining_s = max(0.0, submit_deadline - monotonic())
+        confirmed = fast_ready or _wait_for_remote_orca_worker_bound(
+            runner,
+            orca_cfg,
+            dispatch_id,
+            timeout_s=min(exec_local._ORCA_OAUTH_READY_TIMEOUT_S, remaining_s),
+            monotonic=monotonic,
+            sleep=sleep,
+        )
+        if confirmed:
+            try:
+                _clear_remote_orca_oauth_pending(config_dir, orca_cfg.environment)
+            except (OSError, exec_local.ExecLocalError):
+                pass
+        else:
+            try:
+                _write_remote_orca_oauth_pending(
+                    config_dir,
+                    orca_cfg.environment,
+                    dispatch_id=dispatch_id,
+                    account_handle=account_handle,
+                    reason="remote_oauth_binding_unconfirmed",
+                    recorded_at=recorded_at,
+                )
+            except (OSError, exec_local.ExecLocalError):
+                pass
+    else:
+        pending_did = dispatch_id if orca_remote.is_valid_dispatch_id(dispatch_id) else None
+        pending_reason = (
+            "remote_oauth_worker_unknown_submitted"
+            if status == "unknown_submitted"
+            else "remote_oauth_binding_unconfirmed"
+        )
+        try:
+            _write_remote_orca_oauth_pending(
+                config_dir,
+                orca_cfg.environment,
+                dispatch_id=pending_did,
+                account_handle=account_handle,
+                reason=pending_reason,
+                recorded_at=recorded_at,
+            )
+        except (OSError, exec_local.ExecLocalError):
+            pass
+
+
 def _resolve_remote_codex_oauth_account(
     dispatch: exec_local.DispatchRecord,
     orca_cfg: orca_remote.OrcaRemoteConfig,
@@ -2260,7 +2615,7 @@ def _resolve_remote_codex_oauth_account(
     return remote_id, None
 
 
-def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
+def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None, sleep: Optional[Callable[[float], None]] = None) -> exec_local.ExecutionResult:
     """Invoke Orca supervised worker CLI for remote-a Codex/Grok and record in ledger."""
     orca_cfg, orca_err = orca_remote.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
     if orca_err == "orca_command_not_executable":
@@ -2303,6 +2658,7 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         gate_snapshot = _OrcaSubmitGateSnapshot(repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment, orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector, oauth_remote_account_id=remote_oauth_account_id, oauth_select_ssh_host=oauth_ssh_host)
         final_gate = _safe_final_gate(lambda: _recheck_orca_egress_policy(dispatch, handover=handover, node=node, ledger=ledger, config_dir=config_dir, snapshot=gate_snapshot))
         mono = monotonic or time.monotonic
+        slp = sleep or time.sleep
         submit_deadline = mono() + float(eff_timeout)
         review, expected_branch = None, f"workro/{_cloud_task(dispatch.task_id, dispatch.attempt_id)}"
         if dispatch.node_type == "review":
@@ -2353,25 +2709,45 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
         # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
         if pre_claim_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
             return _reject_unlinking(dispatch, pre_claim_err, spec_file)
-        # Lock order is strictly ledger.exclusive_lock() -> remote_orca_oauth_select_lock; the selector lock
-        # serializes remote account selection + worker-start and is always released immediately after spawn.
+        # Lock order is ledger.exclusive_lock() -> remote_orca_oauth_select_lock; inside the selector lock
+        # we check the pending guard, run remote account select, persist the write-ahead pending guard,
+        # record the ledger write_ahead claim, spawn worker-start, and confirm binding (or persist pending)
+        # before releasing the selector lock.
         select_lock_cm = None
+        resolved_oauth_cfg_dir: Optional[pathlib.Path] = None
         if remote_oauth_account_id is not None:
+            resolved_oauth_cfg_dir = policy.resolve_config_dir(config_dir)
             try:
                 select_lock_cm = _remote_orca_oauth_select_lock(
-                    policy.resolve_config_dir(config_dir),
+                    resolved_oauth_cfg_dir,
                     orca_cfg.environment,
                     deadline=submit_deadline,
                     monotonic=mono,
+                    sleep=slp,
                 )
                 select_lock_cm.__enter__()
             except _RemoteOAuthLockTimeout:
                 return _reject_unlinking(dispatch, "orca_submit_timeout", spec_file)
             except exec_local.ExecLocalError:
                 return _reject_unlinking(dispatch, "remote_oauth_select_lock_failed", spec_file)
+        worker_start_entered = False
+        oauth_guard_written = False
+        oauth_finalized = False
+        observed_dispatch_id: Optional[str] = None
         try:
             if remote_oauth_account_id is not None:
-                assert select_argv is not None
+                assert select_argv is not None and resolved_oauth_cfg_dir is not None
+                if post_lock_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
+                    return _reject_unlinking(dispatch, post_lock_err, spec_file)
+                pending_err = _check_remote_orca_oauth_pending_before_select(
+                    resolved_oauth_cfg_dir,
+                    orca_cfg,
+                    runner=runner,
+                    submit_deadline=submit_deadline,
+                    monotonic=mono,
+                )
+                if pending_err is not None:
+                    return _reject_unlinking(dispatch, pending_err, spec_file)
                 sel_runner = account_select_runner if account_select_runner is not None else runner
                 sel_rc, sel_stdout, _sel_stderr, sel_run_err = _spawn_orca_subprocess(
                     select_argv,
@@ -2393,33 +2769,92 @@ def _execute_orca_remote(dispatch: exec_local.DispatchRecord, *, placement: str,
                     return _reject_unlinking(dispatch, sel_parse_err, spec_file)
                 if post_select_err := _gate_and_deadline(final_gate, submit_deadline, mono, "orca_submit_timeout"):
                     return _reject_unlinking(dispatch, post_select_err, spec_file)
+                try:
+                    _write_remote_orca_oauth_pending(
+                        resolved_oauth_cfg_dir,
+                        orca_cfg.environment,
+                        dispatch_id=None,
+                        account_handle=dispatch.account_handle,
+                        reason="remote_oauth_launch_in_progress",
+                        recorded_at=ts,
+                    )
+                    oauth_guard_written = True
+                except (OSError, exec_local.ExecLocalError):
+                    return _reject_unlinking(dispatch, "remote_oauth_pending_unconfirmed", spec_file)
             _append_write_ahead_claim(ledger, dispatch, placement, ts, orca_cfg.command)
+            worker_start_entered = True
             # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
             rc, stdout, stderr, run_err = _spawn_orca_subprocess(argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate)
+
+            def _finalize_oauth(status: str, *, submitted: Optional[bool], dispatch_id: Optional[str], out: str = "") -> None:
+                nonlocal oauth_finalized
+                if remote_oauth_account_id is not None:
+                    assert resolved_oauth_cfg_dir is not None
+                    oauth_finalized = True
+                    _finalize_remote_orca_oauth_codex_launch(
+                        resolved_oauth_cfg_dir,
+                        orca_cfg,
+                        runner=runner,
+                        status=status,
+                        submitted=submitted,
+                        dispatch_id=dispatch_id,
+                        stdout=out,
+                        account_handle=dispatch.account_handle,
+                        recorded_at=ts,
+                        submit_deadline=submit_deadline,
+                        monotonic=mono,
+                        sleep=slp,
+                    )
+
+            def _gate_reject(reason, *, exit_code=None, oauth_status="rejected"):
+                _finalize_oauth(oauth_status, submitted=False, dispatch_id=None)
+                extra = {} if exit_code is None else {"exit_code": exit_code}
+                _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason, **extra)])
+                return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, **extra)
+
+            if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
+                return _gate_reject(run_err.split(":", 1)[1], oauth_status="before_submit_point")
+            if run_err == "deadline_exceeded":
+                return _gate_reject("orca_submit_timeout", oauth_status="before_submit_point")
+            verdict = orca_remote.classify_submit_outcome(rc, stdout, stderr, run_err)
+            if verdict.dispatch_id and orca_remote.is_valid_dispatch_id(verdict.dispatch_id):
+                observed_dispatch_id = verdict.dispatch_id
+            if verdict.outcome == "rejected":
+                return _gate_reject(verdict.reason or "orca_submit_rejected", exit_code=rc, oauth_status="rejected")
+            if verdict.outcome == "submitted" and verdict.dispatch_id:
+                sub = _append_submit(ledger, dispatch, placement, ts, sample_ref=verdict.dispatch_id, branch=expected_branch, binding=binding, before_load=before_load)
+                _finalize_oauth("submitted", submitted=True, dispatch_id=verdict.dispatch_id, out=stdout)
+                return _done(sub, "submitted", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=0)
+            # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
+            unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
+            failed_disp = dataclasses.replace(dispatch, branch=expected_branch)
+            _append_terminal_rows(ledger, _failed_terminal_rows(failed_disp, placement, ts, unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc, before_submit=True))
+            _finalize_oauth("unknown_submitted", submitted=None, dispatch_id=verdict.dispatch_id, out=stdout)
+            return _done(failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=rc)
+        except BaseException:
+            if remote_oauth_account_id is not None and oauth_guard_written and not oauth_finalized:
+                assert resolved_oauth_cfg_dir is not None
+                if not worker_start_entered:
+                    try:
+                        _clear_remote_orca_oauth_pending(resolved_oauth_cfg_dir, orca_cfg.environment)
+                    except (OSError, exec_local.ExecLocalError):
+                        pass
+                else:
+                    try:
+                        _write_remote_orca_oauth_pending(
+                            resolved_oauth_cfg_dir,
+                            orca_cfg.environment,
+                            dispatch_id=observed_dispatch_id,
+                            account_handle=dispatch.account_handle,
+                            reason="remote_oauth_binding_unconfirmed",
+                            recorded_at=ts,
+                        )
+                    except (OSError, exec_local.ExecLocalError):
+                        pass
+            raise
         finally:
             if select_lock_cm is not None:
                 select_lock_cm.__exit__(None, None, None)
-
-        def _gate_reject(reason, *, exit_code=None):
-            extra = {} if exit_code is None else {"exit_code": exit_code}
-            _append_terminal_rows(ledger, [_before_submit_receipt(dispatch, placement, ts, reason, **extra)])
-            return _done(dispatch, "rejected", reason, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, **extra)
-
-        if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
-            return _gate_reject(run_err.split(":", 1)[1])
-        if run_err == "deadline_exceeded":
-            return _gate_reject("orca_submit_timeout")
-        verdict = orca_remote.classify_submit_outcome(rc, stdout, stderr, run_err)
-        if verdict.outcome == "rejected":
-            return _gate_reject(verdict.reason or "orca_submit_rejected", exit_code=rc)
-        if verdict.outcome == "submitted" and verdict.dispatch_id:
-            sub = _append_submit(ledger, dispatch, placement, ts, sample_ref=verdict.dispatch_id, branch=expected_branch, binding=binding, before_load=before_load)
-            return _done(sub, "submitted", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=0)
-        # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
-        unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
-        failed_disp = dataclasses.replace(dispatch, branch=expected_branch)
-        _append_terminal_rows(ledger, _failed_terminal_rows(failed_disp, placement, ts, unk_ledger_reason, sample_ref=verdict.dispatch_id, branch=expected_branch, exit_code=fail_rc, before_submit=True))
-        return _done(failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id, spec_file=spec_file, submit_point=orca_remote.SUBMIT_POINT, exit_code=rc)
 
 
 VM_FREE_PLACEMENT = "vm_free"
@@ -4529,10 +4964,10 @@ def _hold_quota_lane(lane: str, stderr: str, config_dir, ts: float) -> None:
         pass
 
 
-def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None) -> exec_local.ExecutionResult:
+def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, purpose=None, config_dir=None, runner=None, account_select_runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, monotonic: Optional[Callable[[], float]] = None, sleep: Optional[Callable[[float], None]] = None) -> exec_local.ExecutionResult:
     """Invoke operator-configured remote backend (Orca supervised worker for remote-a Codex/Grok, Codex Cloud, vm_free, else agy-dispatch.sh) and record in ledger."""
     if _uses_orca_remote(dispatch.agent, placement):
-        return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, account_select_runner=account_select_runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
+        return _execute_orca_remote(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, runner=runner, account_select_runner=account_select_runner, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic, sleep=sleep)
     if _uses_vm_free_writer(dispatch, placement):
         return _execute_vm_free_writer(dispatch, placement=placement, ledger=ledger, handover=handover, node=node, purpose=purpose, config_dir=config_dir, git_runner=git_runner, now=now, clock=clock, timeout_s=timeout_s, pre_submit_check=pre_submit_check, monotonic=monotonic)
     if _uses_codex_cloud(placement):

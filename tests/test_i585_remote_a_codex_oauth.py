@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -523,7 +524,7 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
                 )
             if argv and argv[0] == "orca":
                 return exec_local.CommandResult(
-                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth001"}}), ""
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth001", "state": "ready"}}), ""
                 )
             raise AssertionError(f"unexpected argv: {argv}")
 
@@ -544,6 +545,7 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
         # Selector flock held across both account select and worker-start, then released immediately after.
         self.assertEqual(lock_states, [True, True])
         self.assertFalse(_is_lock_held(lock_path))
+        self.assertFalse((self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json").exists())
         self.assertEqual([e["type"] for e in ledger.read_events()], ["claim", "submit"])
 
     def test_unmapped_oauth_account_fails_closed_before_write_ahead_and_spawn(self) -> None:
@@ -631,6 +633,7 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][:5], ["orca", "orchestration", "worker-start", "--on", "remote-a-env"])
         self.assertEqual(calls[0][calls[0].index("--model") + 1], "gw/bob/gpt-6.3-astra")
+        self.assertFalse((self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json").exists())
 
     def test_local_only_and_phi_guards_remain_enforced_for_remote_a_codex_oauth(self) -> None:
         self._write_configs(
@@ -671,7 +674,7 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
         def worker_runner(argv, **kwargs):
             worker_calls.append(list(argv))
             return exec_local.CommandResult(
-                0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth002"}}), ""
+                0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_oauth002", "state": "ready"}}), ""
             )
 
         rec = self._make_dispatch(account_handle="acct-bbb222", node_id="n-sep-1", task_id="t-sep-1")
@@ -720,6 +723,391 @@ class TestRemoteACodexOAuthDispatch(unittest.TestCase):
             self.assertFalse(any(p.is_file() for p in remaining), remaining)
         finally:
             os.close(fd)
+
+    def _fake_clock(self, start: float = 100.0):
+        state = {"now": start, "sleeps": []}
+
+        def monotonic() -> float:
+            return state["now"]
+
+        def sleep(dt: float) -> None:
+            state["sleeps"].append(dt)
+            state["now"] += dt
+
+        return monotonic, sleep, state
+
+    def test_starting_worker_confirmed_by_worker_show_clears_pending_and_allows_account_b(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host="remote-host-1",
+        )
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        pending_path = self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json"
+        mono, slp, _clk = self._fake_clock()
+
+        calls1 = []
+        show_obs = []
+        show_n = {"n": 0}
+
+        def runner1(argv, **kwargs):
+            calls1.append(list(argv))
+            if argv[0] == "ssh":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}}), ""
+                )
+            if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                self.assertTrue(_is_lock_held(lock_path))
+                self.assertTrue(pending_path.exists())
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_start001", "state": "starting"}}), ""
+                )
+            if argv[:3] == ["orca", "orchestration", "worker-show"]:
+                show_n["n"] += 1
+                show_obs.append((_is_lock_held(lock_path), pending_path.exists()))
+                st_name = "starting" if show_n["n"] == 1 else "running"
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_start001", "state": st_name}}), ""
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        ledger1 = Ledger(str(self.root / "state-bind-1"))
+        rec1 = self._make_dispatch(account_handle="acct-aaa111", node_id="n-bind-1", task_id="t-bind-1")
+        res1 = remote_dispatch.execute_remote(
+            rec1,
+            placement="remote-a",
+            ledger=ledger1,
+            config_dir=self.config_dir,
+            runner=runner1,
+            now=1700000001.0,
+            monotonic=mono,
+            sleep=slp,
+        )
+        self.assertEqual((res1.status, res1.submitted, res1.dispatch_id), ("submitted", True, "ctx_start001"), res1)
+        self.assertEqual(show_obs, [(True, True), (True, True)])
+        self.assertFalse(_is_lock_held(lock_path))
+        self.assertFalse(pending_path.exists())
+
+        # Second back-to-back dispatch to Account B selects Account B and succeeds.
+        calls2 = []
+
+        def runner2(argv, **kwargs):
+            calls2.append(list(argv))
+            if argv[0] == "ssh":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-2"}}), ""
+                )
+            if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_start002", "state": "ready"}}), ""
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        ledger2 = Ledger(str(self.root / "state-bind-2"))
+        rec2 = self._make_dispatch(account_handle="acct-bbb222", node_id="n-bind-2", task_id="t-bind-2")
+        res2 = remote_dispatch.execute_remote(
+            rec2,
+            placement="remote-a",
+            ledger=ledger2,
+            config_dir=self.config_dir,
+            runner=runner2,
+            now=1700000002.0,
+            monotonic=mono,
+            sleep=slp,
+        )
+        self.assertEqual((res2.status, res2.submitted, res2.dispatch_id), ("submitted", True, "ctx_start002"), res2)
+        self.assertEqual(calls2[0][-2], "remote-acct-2")
+        self.assertEqual(len(calls2), 2)
+        self.assertFalse(pending_path.exists())
+
+    def test_starting_worker_unconfirmed_persists_pending_and_blocks_account_b_and_unlinks_spec(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host="remote-host-1",
+        )
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        pending_path = self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json"
+
+        for label, show_reply in (
+            (
+                "stays_starting",
+                exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_stuck001", "state": "starting"}}), ""
+                ),
+            ),
+            (
+                "show_fails",
+                exec_local.CommandResult(1, "", "remote show failed"),
+            ),
+        ):
+            with self.subTest(case=label):
+                if pending_path.exists():
+                    pending_path.unlink()
+                mono, slp, _clk = self._fake_clock()
+
+                def runner1(argv, **kwargs):
+                    if argv[0] == "ssh":
+                        return exec_local.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}}), ""
+                        )
+                    if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                        return exec_local.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_stuck001", "state": "starting"}}), ""
+                        )
+                    if argv[:3] == ["orca", "orchestration", "worker-show"]:
+                        return show_reply
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                ledger1 = Ledger(str(self.root / f"state-unconf-1-{label}"))
+                rec1 = self._make_dispatch(account_handle="acct-aaa111", node_id=f"n-unconf-1-{label}", task_id=f"t-unconf-1-{label}")
+                with patch.object(exec_local, "_ORCA_OAUTH_READY_TIMEOUT_S", 0.5), \
+                     patch.object(exec_local, "_ORCA_OAUTH_READY_POLL_INTERVAL_S", 0.25):
+                    res1 = remote_dispatch.execute_remote(
+                        rec1,
+                        placement="remote-a",
+                        ledger=ledger1,
+                        config_dir=self.config_dir,
+                        runner=runner1,
+                        now=1700000010.0,
+                        monotonic=mono,
+                        sleep=slp,
+                    )
+                self.assertEqual((res1.status, res1.submitted, res1.dispatch_id), ("submitted", True, "ctx_stuck001"), res1)
+                self.assertFalse(_is_lock_held(lock_path))
+                self.assertTrue(pending_path.exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(pending_path).st_mode), 0o600)
+                raw_txt = pending_path.read_text(encoding="utf-8")
+                self.assertNotIn("remote-acct-1", raw_txt)
+                self.assertEqual(
+                    json.loads(raw_txt),
+                    {
+                        "account_handle": "acct-aaa111",
+                        "dispatch_id": "ctx_stuck001",
+                        "reason": "remote_oauth_binding_unconfirmed",
+                        "recorded_at": 1700000010.0,
+                    },
+                )
+
+                # Second back-to-back dispatch to Account B fails closed BEFORE account select and worker-start, unlinking spec.
+                calls2 = []
+
+                def runner2(argv, **kwargs):
+                    calls2.append(list(argv))
+                    if argv[:3] == ["orca", "orchestration", "worker-show"]:
+                        return show_reply
+                    raise AssertionError(f"must not call ssh account select or worker-start: {argv}")
+
+                state2 = self.root / f"state-unconf-2-{label}"
+                ledger2 = Ledger(str(state2))
+                rec2 = self._make_dispatch(account_handle="acct-bbb222", node_id=f"n-unconf-2-{label}", task_id=f"t-unconf-2-{label}")
+                res2 = remote_dispatch.execute_remote(
+                    rec2,
+                    placement="remote-a",
+                    ledger=ledger2,
+                    config_dir=self.config_dir,
+                    runner=runner2,
+                    now=1700000011.0,
+                    monotonic=mono,
+                    sleep=slp,
+                )
+                self.assertEqual(
+                    (res2.status, res2.submitted, res2.reason),
+                    ("rejected", False, "remote_oauth_pending_unconfirmed"),
+                    res2,
+                )
+                self.assertEqual(len(calls2), 1)
+                self.assertEqual(calls2[0][:3], ["orca", "orchestration", "worker-show"])
+                self.assertFalse(any(c[0] == "ssh" for c in calls2))
+                self.assertFalse(any(c[:3] == ["orca", "orchestration", "worker-start"] for c in calls2))
+                self.assertEqual(ledger2.read_events(), [])
+                specs_dir = state2 / "specs"
+                remaining = list(specs_dir.rglob("*")) if specs_dir.exists() else []
+                self.assertFalse(any(p.is_file() for p in remaining), remaining)
+                self.assertTrue(pending_path.exists())
+
+        # Corrupt pending marker fails closed before account select with zero subprocess calls.
+        pending_path.write_text("{corrupt-json", encoding="utf-8")
+        state_bad = self.root / "state-corrupt-pending"
+        ledger_bad = Ledger(str(state_bad))
+        bad_calls = []
+        res_bad = remote_dispatch.execute_remote(
+            self._make_dispatch(account_handle="acct-bbb222", node_id="n-corrupt-1", task_id="t-corrupt-1"),
+            placement="remote-a",
+            ledger=ledger_bad,
+            config_dir=self.config_dir,
+            runner=lambda argv, **kw: bad_calls.append(list(argv)),
+            now=1700000012.0,
+        )
+        self.assertEqual((res_bad.status, res_bad.submitted, res_bad.reason), ("rejected", False, "remote_oauth_pending_unconfirmed"))
+        self.assertEqual(bad_calls, [])
+        specs_bad = state_bad / "specs"
+        self.assertFalse(any(p.is_file() for p in (specs_bad.rglob("*") if specs_bad.exists() else [])))
+
+    def test_unknown_submitted_persists_pending_and_blocks_account_b_while_gateway_stays_unaffected(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host="remote-host-1",
+        )
+        lock_path = self.config_dir / ".remote-codex-oauth-remote-a-env.lock"
+        pending_path = self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json"
+
+        def runner_unk(argv, **kwargs):
+            if argv[0] == "ssh":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}}), ""
+                )
+            if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 1))
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        ledger1 = Ledger(str(self.root / "state-unk-1"))
+        rec1 = self._make_dispatch(account_handle="acct-aaa111", node_id="n-unk-1", task_id="t-unk-1")
+        res1 = remote_dispatch.execute_remote(
+            rec1, placement="remote-a", ledger=ledger1, config_dir=self.config_dir, runner=runner_unk, now=1700000020.0
+        )
+        self.assertEqual((res1.status, res1.submitted, res1.reason), ("failed", False, "orca_submit_unknown"), res1)
+        self.assertFalse(_is_lock_held(lock_path))
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(
+            json.loads(pending_path.read_text(encoding="utf-8")),
+            {
+                "account_handle": "acct-aaa111",
+                "dispatch_id": None,
+                "reason": "remote_oauth_worker_unknown_submitted",
+                "recorded_at": 1700000020.0,
+            },
+        )
+
+        # Second dispatch to Account B fails closed WITHOUT calling worker-show, account select, or worker-start.
+        state2 = self.root / "state-unk-2"
+        ledger2 = Ledger(str(state2))
+        calls2 = []
+
+        def never_runner(argv, **kwargs):
+            calls2.append(list(argv))
+            raise AssertionError(f"must not invoke ssh or orca while unknown_submitted pending guard is active: {argv}")
+
+        rec2 = self._make_dispatch(account_handle="acct-bbb222", node_id="n-unk-2", task_id="t-unk-2")
+        res2 = remote_dispatch.execute_remote(
+            rec2, placement="remote-a", ledger=ledger2, config_dir=self.config_dir, runner=never_runner, now=1700000021.0
+        )
+        self.assertEqual((res2.status, res2.submitted, res2.reason), ("rejected", False, "remote_oauth_pending_unconfirmed"), res2)
+        self.assertEqual(calls2, [])
+        self.assertEqual(ledger2.read_events(), [])
+        specs2 = state2 / "specs"
+        self.assertFalse(any(p.is_file() for p in (specs2.rglob("*") if specs2.exists() else [])))
+
+        # Gateway lane (codex-remote-bob) NEVER touches or gets blocked by the OAuth pending marker.
+        gw_calls = []
+
+        def gw_runner(argv, **kwargs):
+            gw_calls.append(list(argv))
+            return exec_local.CommandResult(0, json.dumps({"ok": True, "result": {"dispatchId": "ctx_gwbob02"}}), "")
+
+        ledger_gw = Ledger(str(self.root / "state-unk-gw"))
+        rec_gw = self._make_dispatch(
+            lane="codex-remote-bob",
+            account_handle="bob",
+            launch_model="gw/bob/gpt-6.3-astra",
+            node_id="n-gw-2",
+            task_id="t-gw-2",
+        )
+        with patch.object(keyallow, "load_gateway_prefix", return_value="gw"), \
+             patch.object(keyallow, "load_keyallow_map", return_value={"codex": {"bob": {"provider": "bob", "key": "gateway", "models": ["gpt-6.3-astra"]}}}), \
+             patch.object(exec_local, "_expected_gateway_provider", return_value="bob"):
+            res_gw = remote_dispatch.execute_remote(
+                rec_gw, placement="remote-a", ledger=ledger_gw, config_dir=self.config_dir, runner=gw_runner, now=1700000022.0
+            )
+        self.assertEqual((res_gw.status, res_gw.submitted, res_gw.dispatch_id), ("submitted", True, "ctx_gwbob02"), res_gw)
+        self.assertEqual(len(gw_calls), 1)
+        self.assertEqual(gw_calls[0][:3], ["orca", "orchestration", "worker-start"])
+        self.assertTrue(pending_path.exists())
+
+    def test_pending_recovery_once_worker_show_reports_bound_and_pre_submit_reject_clears_pending(self) -> None:
+        self._write_configs(
+            oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+            oauth_select_ssh_host="remote-host-1",
+        )
+        pending_path = self.config_dir / ".remote-orca-oauth-pending-remote-a-env.json"
+
+        # Recovery: persisted dispatch_id later reports bound via worker-show -> clears pending, selects Account B, succeeds.
+        for idx, (label, show_payload) in enumerate(
+            (
+                ("ready", {"ok": True, "result": {"dispatchId": "ctx_prev001", "state": "ready"}}),
+                ("running", {"ok": True, "result": {"dispatchId": "ctx_prev001", "state": "running"}}),
+                ("completed", {"ok": True, "result": {"dispatchId": "ctx_prev001", "state": "completed"}}),
+                ("exited_liveness", {"ok": True, "result": {"dispatchId": "ctx_prev001", "state": "starting", "liveness": "exited"}}),
+            ),
+            start=1,
+        ):
+            with self.subTest(recovery=label):
+                pending_path.write_text(
+                    json.dumps(
+                        {
+                            "account_handle": "acct-aaa111",
+                            "dispatch_id": "ctx_prev001",
+                            "reason": "remote_oauth_binding_unconfirmed",
+                            "recorded_at": 1700000000.0,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(pending_path, 0o600)
+                calls = []
+
+                def rec_runner(argv, **kwargs):
+                    calls.append(list(argv))
+                    if argv[:3] == ["orca", "orchestration", "worker-show"]:
+                        return exec_local.CommandResult(0, json.dumps(show_payload), "")
+                    if argv[0] == "ssh":
+                        # Pending marker must already be cleared before switching to Account B.
+                        self.assertFalse(pending_path.exists())
+                        return exec_local.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-2"}}), ""
+                        )
+                    if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                        return exec_local.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"dispatchId": f"ctx_rec00{idx}", "state": "ready"}}), ""
+                        )
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                ledger = Ledger(str(self.root / f"state-rec-{label}"))
+                rec = self._make_dispatch(account_handle="acct-bbb222", node_id=f"n-rec-{idx}", task_id=f"t-rec-{idx}")
+                res = remote_dispatch.execute_remote(
+                    rec, placement="remote-a", ledger=ledger, config_dir=self.config_dir, runner=rec_runner, now=1700000030.0 + idx
+                )
+                self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, f"ctx_rec00{idx}"), res)
+                self.assertEqual([c[0] for c in calls], ["orca", "ssh", "orca"])
+                self.assertEqual(calls[0][:3], ["orca", "orchestration", "worker-show"])
+                self.assertEqual(calls[1][-2], "remote-acct-2")
+                self.assertEqual(calls[2][:3], ["orca", "orchestration", "worker-start"])
+                self.assertFalse(pending_path.exists())
+
+        # Clean pre-submit rejection from worker-start clears the write-ahead pending marker.
+        ledger_rej = Ledger(str(self.root / "state-presub-rej"))
+        saw_pending_at_start = []
+
+        def rej_runner(argv, **kwargs):
+            if argv[0] == "ssh":
+                return exec_local.CommandResult(
+                    0, json.dumps({"ok": True, "result": {"activeAccountId": "remote-acct-1"}}), ""
+                )
+            if argv[:3] == ["orca", "orchestration", "worker-start"]:
+                saw_pending_at_start.append(pending_path.exists())
+                return exec_local.CommandResult(
+                    1,
+                    json.dumps({"ok": False, "error": {"code": "invalid_repo", "data": {"effectsApplied": False}}}),
+                    "",
+                )
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        rec_rej = self._make_dispatch(account_handle="acct-aaa111", node_id="n-rej-1", task_id="t-rej-1")
+        res_rej = remote_dispatch.execute_remote(
+            rec_rej, placement="remote-a", ledger=ledger_rej, config_dir=self.config_dir, runner=rej_runner, now=1700000040.0
+        )
+        self.assertEqual((res_rej.status, res_rej.submitted), ("rejected", False), res_rej)
+        self.assertEqual(saw_pending_at_start, [True])
+        self.assertFalse(pending_path.exists())
 
 
 if __name__ == "__main__":
