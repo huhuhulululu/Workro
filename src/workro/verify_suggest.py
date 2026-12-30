@@ -1221,11 +1221,11 @@ def check_verify_commands(
         return pinned
 
     commands = pinned[2]
-    candidates: List[Tuple[int, str, List[str], Any]] = []
+    candidates: List[Tuple[int, str, List[str]]] = []
     for pos, cmd in enumerate(commands, start=1):
         parsed = _parse_python_test_verify(cmd, pythonpath_dir=norm_dir)
         if parsed is not None and parsed[1]:
-            candidates.append((pos, parsed[0], parsed[2], cmd))
+            candidates.append((pos, parsed[0], parsed[2]))
     if not candidates:
         return pinned
 
@@ -1245,7 +1245,7 @@ def check_verify_commands(
 
     if repo_path is None or base_sha is None:
         workro_candidates = [
-            pos for pos, kind, tail, _ in candidates
+            pos for pos, kind, tail in candidates
             if kind == "unittest" and any(_WORKRO_TEST_MOD_RE.fullmatch(arg) for arg in tail)
         ]
         if workro_candidates:
@@ -1255,31 +1255,24 @@ def check_verify_commands(
     if _git_base_has_python_src(git_cmd, repo_path, base_sha, norm_dir, env) is not True:
         return pinned
 
-    if any(kind == "pytest" for _, kind, _, _ in candidates):
+    if any(kind == "pytest" for _, kind, _ in candidates):
         dir_config_cache: Dict[str, Optional[bool]] = {}
-        editable_pkg: Optional[bool] = None
-        remaining: List[Tuple[int, str, List[str], Any]] = []
-        for pos, kind, tail, raw_cmd in candidates:
+        remaining: List[Tuple[int, str, List[str]]] = []
+        for pos, kind, tail in candidates:
             if kind != "pytest":
-                remaining.append((pos, kind, tail, raw_cmd))
+                remaining.append((pos, kind, tail))
                 continue
-            exempt = _is_venv_pytest_command(raw_cmd)
+            exempt = _pytest_candidate_has_pythonpath(
+                tail,
+                git_cmd,
+                repo_path,
+                base_sha,
+                norm_dir,
+                env,
+                dir_config_cache,
+            )
             if not exempt:
-                if editable_pkg is None:
-                    editable_pkg = _git_base_has_editable_python_package(git_cmd, repo_path, base_sha, env)
-                exempt = editable_pkg
-            if not exempt:
-                exempt = _pytest_candidate_has_pythonpath(
-                    tail,
-                    git_cmd,
-                    repo_path,
-                    base_sha,
-                    norm_dir,
-                    env,
-                    dir_config_cache,
-                )
-            if not exempt:
-                remaining.append((pos, kind, tail, raw_cmd))
+                remaining.append((pos, kind, tail))
         candidates = remaining
         if not candidates:
             return pinned

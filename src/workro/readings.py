@@ -120,6 +120,10 @@ _CURSOR_TOTAL_ZERO_RE = re.compile(r"(?:^|·)\s*Total\s+0(?:\.0+)?%(?:\s|$|·)",
 _BALANCE_RE = re.compile(r"余额\s*[≈=~:]?\s*([+-]?\$?\s*[+-]?\d+(?:,\d{3})*(?:\.\d+)?)")
 _SHORT_RESET_RE = re.compile(r"^(\d{2})-(\d{2})T(\d{2}):(\d{2})Z$")
 _FULL_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
+_SECRET_RE = re.compile(
+    r"(?:^|\b)(?:sk[-_][A-Za-z0-9_-]{6,}|ibk_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|"
+    r"github_pat_[A-Za-z0-9_-]+|xox[bp]-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,})"
+)
 
 # External process matching rules aligned with workflow scripts/cloud/local-run.sh (OPS-18).
 _DIRECT_TARGETS = frozenset({"cursor-agent", "grok", "agy"})
@@ -629,7 +633,12 @@ def _parse_reset_at(raw: str, ref_dt: datetime) -> Optional[str]:
 def _sensitive_string_reason(value: str) -> Optional[str]:
     from .ops_config import sensitive_string_reason
 
-    return sensitive_string_reason(value)
+    reason = sensitive_string_reason(value)
+    if reason is not None:
+        return reason
+    if _SECRET_RE.search(value):
+        return "credential_shape_rejected"
+    return None
 
 
 def _sanitize_handle(raw: str) -> str:

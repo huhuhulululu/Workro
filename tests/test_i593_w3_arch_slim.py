@@ -4,7 +4,7 @@ Covers:
 1. Zero-dependency ``workro.sys_io`` helpers (atomic write + fsync/dir_fsync, O_NOFOLLOW regular read, process-group reaping).
 2. ``workro.readings`` fsync cache write + ``ops_config.sensitive_string_reason`` parity + zero circular imports.
 3. ``workro.exec_local_report.record_worker_report`` native ``empty_diff`` guard + removal of ``_EmptyDiffLedger`` proxy + ``exec_local_support`` import cleanup.
-4. ``workro.verify_suggest`` extraction, pure Python 3.9 TOML parser, dead helper removal, editable ``pytest`` exemption, default-on local PATH check with explicit cloud-placement opt-out, deduplicated ``emit_task_specs`` DAG check, and ``intake_split`` polyglot ``Verify: auto``.
+4. ``workro.verify_suggest`` extraction, pure Python 3.9 TOML parser, dead helper removal, snapshot-bound ``PYTHONPATH=src`` enforcement, default-on local PATH check with explicit cloud-placement opt-out, deduplicated ``emit_task_specs`` DAG check, and ``intake_split`` polyglot ``Verify: auto``.
 """
 
 from __future__ import annotations
@@ -204,6 +204,48 @@ class ReadingsSlimTests(unittest.TestCase):
         self.assertTrue(rows[0]["key"].startswith("acct-"))
         self.assertTrue(rows[0]["account"].startswith("acct-"))
 
+    def test_redaction_preserves_legacy_sk_underscore_in_capacity_and_key_allow(self) -> None:
+        sk_under = "sk_" + "0123456789abcdef" * 2
+        short_sk_dash = "sk-" + "abcdef"
+        short_ibk = "ibk_" + "123456"
+        short_ghp = "ghp_" + "123456"
+        short_akia = "AK" + "IA" + "12345678"
+        short_jwt = "eyJ" + "abcdefgh"
+        short_xoxb = "xoxb-" + "123456"
+
+        for secret in (sk_under, short_sk_dash, short_ibk, short_ghp, short_akia, short_jwt, short_xoxb):
+            with self.subTest(secret=secret):
+                sanitized = readings._sanitize_handle(secret)
+                self.assertTrue(sanitized.startswith("acct-"), sanitized)
+                self.assertNotIn(secret, sanitized)
+
+        # Capacity parser must redact sk_ account handle rather than emitting it unchanged.
+        cap_text = "\n".join((
+            "实时余量（阈值 10%，生成于 2026-12-09T17:47:29Z）",
+            "通道       账户      关键窗口剩余                                   状态     重置/恢复             来源",
+            f"codex    {sk_under}    5 hours 100% · 7 days 23%                可用     12-09T22:47Z      实测/remote",
+        ))
+        now = datetime(2026, 12, 9, 17, 48, tzinfo=timezone.utc)
+        cap_rows = readings.parse_capacity_summary(cap_text, now=now)
+        self.assertEqual(len(cap_rows), 1)
+        self.assertTrue(cap_rows[0]["account"].startswith("acct-"), cap_rows[0]["account"])
+        self.assertNotIn(sk_under, cap_rows[0]["account"])
+
+        # _build_key_allow must redact sk_ across key, account, and model fields.
+        ka_rows = readings._build_key_allow(
+            [],
+            is_fresh=True,
+            key_allow_provider=lambda _a: [
+                {"key": sk_under, "account": sk_under, "model": sk_under, "allowed": True, "why": "ok"},
+            ],
+        )
+        self.assertEqual(len(ka_rows), 1)
+        self.assertTrue(ka_rows[0]["key"].startswith("acct-"), ka_rows[0]["key"])
+        self.assertNotIn(sk_under, ka_rows[0]["key"])
+        self.assertTrue(ka_rows[0]["account"].startswith("acct-"), ka_rows[0]["account"])
+        self.assertNotIn(sk_under, ka_rows[0]["account"])
+        self.assertEqual(ka_rows[0]["model"], "*")
+
     def test_remote_load_cache_uses_fsync_and_rejects_symlink_on_read(self) -> None:
         cache_file = self.root / "remote-load.json"
         now_dt = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
@@ -366,50 +408,109 @@ class PlanCheckAndVerifySuggestSlimTests(unittest.TestCase):
         self.assertEqual(parsed["tool"]["pytest"]["ini_options"]["pythonpath"], ["src"])
         self.assertIsNone(verify_suggest._parse_toml("[unterminated\n"))
 
-    def test_check_verify_commands_exempts_editable_and_venv_pytest(self) -> None:
-        # 1. PEP 517/518 [build-system] repo exempts pytest, while unittest still requires PYTHONPATH=src.
+    def test_check_verify_commands_requires_pythonpath_src_on_packaged_snapshots(self) -> None:
+        # 1. PEP 517/518 [build-system] + src/ without explicit pythonpath still requires/suggests PYTHONPATH=src.
         repo_pep517, sha_pep517, env1 = _make_git_repo(
             self.root,
-            "editable-pep517",
+            "packaged-pep517",
             {
-                "pyproject.toml": '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n[project]\nname = "demo"\n',
+                "pyproject.toml": (
+                    '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+                    '[project]\nname = "demo"\n[project.optional-dependencies]\ndev = ["pytest"]\n'
+                ),
                 "src/demo/__init__.py": "",
-                "tests/test_demo.py": "import demo\n",
+                "src/demo/mod.py": "VALUE = 1\n",
+                "tests/test_demo.py": "import demo.mod\n",
             },
         )
-        pinned_py = (self.root / "ap.json", "0" * 64, ["pytest tests/test_demo.py", "python3 -m pytest -q"])
-        self.assertIs(plan_check.check_verify_commands(pinned_py, "git", str(repo_pep517), sha_pep517, env1), pinned_py)
+        for cmd in (
+            "pytest tests/test_demo.py",
+            "python3 -m pytest -q",
+            "python3 -B -m unittest tests.test_demo",
+        ):
+            with self.subTest(pep517_refused=cmd):
+                with self.assertRaises(ValueError) as ctx:
+                    plan_check.check_verify_commands(
+                        (self.root / "ap.json", "0" * 64, [cmd]),
+                        "git", str(repo_pep517), sha_pep517, env1,
+                    )
+                self.assertEqual(getattr(ctx.exception, "code", None), plan_check.VERIFY_MISSING_PYTHONPATH_SRC)
+
+        pinned_ok = (
+            self.root / "ap.json",
+            "0" * 64,
+            ["PYTHONPATH=src python3 -m pytest tests/test_demo.py", "PYTHONPATH=src python3 -B -m unittest tests.test_demo"],
+        )
+        self.assertIs(plan_check.check_verify_commands(pinned_ok, "git", str(repo_pep517), sha_pep517, env1), pinned_ok)
+        self.assertEqual(
+            verify_suggest.suggest_targeted_verify(["src/demo/mod.py"], repo_pep517),
+            ["PYTHONPATH=src python3 -m pytest tests/test_demo.py"],
+        )
+
+        # 2. Explicit [tool.pytest.ini_options] pythonpath = ["src"] binds the pinned snapshot for pytest only.
+        repo_pp, sha_pp, env2 = _make_git_repo(
+            self.root,
+            "packaged-pep517-pythonpath",
+            {
+                "pyproject.toml": (
+                    '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+                    '[tool.pytest.ini_options]\npythonpath = ["src"]\n'
+                ),
+                "src/demo/__init__.py": "",
+                "src/demo/mod.py": "VALUE = 1\n",
+                "tests/test_demo.py": "import demo.mod\n",
+            },
+        )
+        pinned_pp = (self.root / "ap.json", "0" * 64, ["pytest tests/test_demo.py", "python3 -m pytest -q"])
+        self.assertIs(plan_check.check_verify_commands(pinned_pp, "git", str(repo_pp), sha_pp, env2), pinned_pp)
+        self.assertEqual(
+            verify_suggest.suggest_targeted_verify(["src/demo/mod.py"], repo_pp),
+            ["python3 -m pytest tests/test_demo.py"],
+        )
         with self.assertRaises(ValueError) as ctx_u:
             plan_check.check_verify_commands(
                 (self.root / "ap.json", "0" * 64, ["python3 -B -m unittest tests.test_demo"]),
-                "git", str(repo_pep517), sha_pep517, env1,
+                "git", str(repo_pp), sha_pp, env2,
             )
         self.assertEqual(getattr(ctx_u.exception, "code", None), plan_check.VERIFY_MISSING_PYTHONPATH_SRC)
 
-        # 2. setup.py repo exempts pytest.
-        repo_setup, sha_setup, env2 = _make_git_repo(
+        # 3. setup.py + src/ without explicit pytest pythonpath still requires PYTHONPATH=src.
+        repo_setup, sha_setup, env3 = _make_git_repo(
             self.root,
-            "editable-setup",
+            "packaged-setup",
             {"setup.py": "from setuptools import setup\nsetup(name='demo')\n", "src/demo/__init__.py": ""},
         )
-        pinned_s = (self.root / "ap.json", "0" * 64, ["pytest -q"])
-        self.assertIs(plan_check.check_verify_commands(pinned_s, "git", str(repo_setup), sha_setup, env2), pinned_s)
+        with self.assertRaises(ValueError) as ctx_s:
+            plan_check.check_verify_commands(
+                (self.root / "ap.json", "0" * 64, ["pytest -q"]),
+                "git", str(repo_setup), sha_setup, env3,
+            )
+        self.assertEqual(getattr(ctx_s.exception, "code", None), plan_check.VERIFY_MISSING_PYTHONPATH_SRC)
+        pinned_s_ok = (self.root / "ap.json", "0" * 64, ["PYTHONPATH=src pytest -q"])
+        self.assertIs(plan_check.check_verify_commands(pinned_s_ok, "git", str(repo_setup), sha_setup, env3), pinned_s_ok)
 
-        # 3. Bare src/ repo without packaging still refuses bare pytest, but exempts .venv/bin/pytest.
-        repo_bare, sha_bare, env3 = _make_git_repo(
+        # 4. Bare src/ repo refuses bare pytest and venv pytest alike unless PYTHONPATH=src is set.
+        repo_bare, sha_bare, env4 = _make_git_repo(
             self.root, "bare-src", {"src/demo/__init__.py": "", "tests/test_demo.py": "import demo\n"},
         )
-        with self.assertRaises(ValueError):
-            plan_check.check_verify_commands(
-                (self.root / "ap.json", "0" * 64, ["pytest tests/test_demo.py"]),
-                "git", str(repo_bare), sha_bare, env3,
-            )
-        pinned_venv = (
+        for cmd in (
+            "pytest tests/test_demo.py",
+            ".venv/bin/pytest tests/test_demo.py",
+            "./venv/bin/python3 -m pytest -q",
+        ):
+            with self.subTest(bare_refused=cmd):
+                with self.assertRaises(ValueError) as ctx_b:
+                    plan_check.check_verify_commands(
+                        (self.root / "ap.json", "0" * 64, [cmd]),
+                        "git", str(repo_bare), sha_bare, env4,
+                    )
+                self.assertEqual(getattr(ctx_b.exception, "code", None), plan_check.VERIFY_MISSING_PYTHONPATH_SRC)
+        pinned_venv_ok = (
             self.root / "ap.json",
             "0" * 64,
-            [".venv/bin/pytest tests/test_demo.py", "./venv/bin/python3 -m pytest -q"],
+            ["PYTHONPATH=src .venv/bin/pytest tests/test_demo.py", "PYTHONPATH=src ./venv/bin/python3 -m pytest -q"],
         )
-        self.assertIs(plan_check.check_verify_commands(pinned_venv, "git", str(repo_bare), sha_bare, env3), pinned_venv)
+        self.assertIs(plan_check.check_verify_commands(pinned_venv_ok, "git", str(repo_bare), sha_bare, env4), pinned_venv_ok)
 
     def test_emit_shutil_which_default_on_with_cloud_opt_out_and_single_toposort(self) -> None:
         missing_prog = "workro_nonexistent_cloud_tool_xyz"
