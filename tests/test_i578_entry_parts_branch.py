@@ -243,12 +243,20 @@ class EntryPartsLandingBaseBranchTests(unittest.TestCase):
 
         with unittest.mock.patch.object(entry_parts.entry_bot_repo, "decide", return_value=(True, None)):
             # First test: when base_contains raises, stderr names "master" instead of hardcoded "main".
+            class _StopFollow(Exception):
+                pass
+
+            def _fail_base_sha(_repo):
+                raise entry.PhaseRefused("base_sha_unavailable")
+
+            def _stop_sleep(_seconds):
+                raise _StopFollow()
+
             err_buf = io.StringIO()
             failing_deps = SimpleNamespace(
-                **{**deps.__dict__, "base_sha": lambda repo: (_ for _ in ()).throw(entry.PhaseRefused("base_sha_unavailable")),
-                   "sleep": lambda seconds: (_ for _ in ()).throw(StopIteration)}
+                **{**deps.__dict__, "base_sha": _fail_base_sha, "sleep": _stop_sleep}
             )
-            with contextlib.redirect_stderr(err_buf), self.assertRaises(StopIteration):
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(_StopFollow):
                 entry_parts.follow(order_dir, dict(order_journal), deps=failing_deps)
             self.assertIn("could not check master for b", err_buf.getvalue())
 

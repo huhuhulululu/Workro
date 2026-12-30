@@ -2358,12 +2358,7 @@ def _git_base_pytest_has_pythonpath_for_targets(
         target_dirs.append(start_dir)
 
     common_dir = _common_ancestor_dir(target_dirs)
-    if not _resolve_from_dir(common_dir):
-        return False
-    for td in dict.fromkeys(target_dirs):
-        if td != common_dir and not _resolve_from_dir(td):
-            return False
-    return True
+    return _resolve_from_dir(common_dir)
 
 
 _PYTEST_SHORT_BOOL_OPTS = frozenset({"v", "q", "x", "s", "l", "V", "h"})
@@ -3101,12 +3096,7 @@ def _checkout_pytest_has_pythonpath_for_targets(
         target_dirs.append(posixpath.dirname(norm_target))
 
     common_dir = _common_ancestor_dir(target_dirs)
-    if not _resolve_from_dir(common_dir):
-        return False
-    for td in dict.fromkeys(target_dirs):
-        if td != common_dir and not _resolve_from_dir(td):
-            return False
-    return True
+    return _resolve_from_dir(common_dir)
 
 
 def _checkout_pytest_info(root: Path, test_imports: Mapping[str, Set[str]]) -> Tuple[bool, bool]:
