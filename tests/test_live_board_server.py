@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 from xml.etree import ElementTree
 
-from tests.synthetic_shapes import macos_home_path, mail_address, private_ipv4, tailnet_host, tilde_home_path
+from tests.synthetic_shapes import macos_home_path, mail_address, private_host, private_ipv4, tailnet_host, tilde_home_path
 from tests.test_live_board_store import _TmpBase, _fixture_docs, _stub, _write_private
 from workro import ops_config
 
@@ -897,6 +897,119 @@ class RoutingWriteTest(_BoardBase):
             self.assertEqual((status, doc["error"], doc["code"]), (422, "immutable_rating_field", "immutable_rating_field"))
             self.assertTrue(doc["details"]["ratings"])
         self.assertEqual(json.loads(self.live("routing")), self.routing)
+
+    def test_routing_round_trip_preserves_sanitized_sources_without_leaking_secrets(self):
+        docs_ban = private_host("docs", "internal") + "/ban"
+        docs_rating = private_host("docs", "internal") + "/rating"
+        acct_ban = "acct-x"
+        acct_rating = "acct-rating-1"
+        secret_ban = "ref " + _SYNTH_SK + " " + mail_address()
+        path_rating = macos_home_path("synth-op", "routing.md") + " " + private_ipv4()
+        routing = copy.deepcopy(self.routing)
+        routing["disabled_models"].extend([
+            {"model": "legacy-docs-model", "source": docs_ban},
+            {"model": "legacy-acct-model", "source": acct_ban},
+            {"model": "legacy-secret-model", "source": secret_ban},
+        ])
+        routing["ratings"][0]["source"] = docs_rating
+        routing["ratings"][1]["source"] = acct_rating
+        routing["ratings"][2]["source"] = path_rating
+        _write_private(self.cfg_dir / "routing.json", routing)
+
+        self.serve(write=True)
+        status, view = self.get_json("/api/routing-config")
+        self.assertEqual(status, 200)
+        view_text = json.dumps(view, ensure_ascii=False)
+        for sensitive in (_SYNTH_SK, mail_address(), macos_home_path("synth-op", "routing.md"),
+                          private_ipv4(), private_host("docs", "internal"), acct_ban, acct_rating):
+            self.assertNotIn(sensitive, view_text, sensitive)
+
+        # Round-trip 1: edit disabled_models only using GET payload verbatim (catches silent source corruption).
+        draft_disabled = copy.deepcopy(view["disabled_models"])
+        draft_disabled.append({"model": "synthetic-unused-model", "source": "ui-live-board"})
+        status, saved, _ = self.post(
+            "save",
+            {"target": "routing", "disabled_models": draft_disabled,
+             "expected_version_sha256": view["targets"]["routing"]["sha256"],
+             "expected_revision": view["targets"]["routing"]["revision"]},
+            if_match=view["targets"]["routing"]["etag"],
+        )
+        self.assertEqual(status, 200, saved)
+        after_first = json.loads(self.live("routing"))
+        by_model = {entry["model"]: entry["source"] for entry in after_first["disabled_models"]}
+        self.assertEqual(by_model["legacy-docs-model"], docs_ban)
+        self.assertEqual(by_model["legacy-acct-model"], acct_ban)
+        self.assertEqual(by_model["legacy-secret-model"], secret_ban)
+        self.assertEqual(by_model["synthetic-unused-model"], "ui-live-board")
+
+        # Round-trip 2: edit an unrelated rating's priority and submit both ratings & disabled_models from GET.
+        status, view2 = self.get_json("/api/routing-config")
+        self.assertEqual(status, 200)
+        draft_ratings = copy.deepcopy(view2["ratings"])
+        draft_ratings[3]["priority"] += 1
+        status, saved2, _ = self.post(
+            "save",
+            {"target": "routing", "ratings": draft_ratings, "disabled_models": copy.deepcopy(view2["disabled_models"]),
+             "expected_version_sha256": view2["targets"]["routing"]["sha256"],
+             "expected_revision": view2["targets"]["routing"]["revision"]},
+            if_match=view2["targets"]["routing"]["etag"],
+        )
+        self.assertEqual(status, 200, saved2)
+        after_second = json.loads(self.live("routing"))
+        self.assertEqual(after_second["ratings"][0]["source"], docs_rating)
+        self.assertEqual(after_second["ratings"][1]["source"], acct_rating)
+        self.assertEqual(after_second["ratings"][2]["source"], path_rating)
+        self.assertEqual(after_second["ratings"][3]["priority"], routing["ratings"][3]["priority"] + 1)
+        by_model2 = {entry["model"]: entry["source"] for entry in after_second["disabled_models"]}
+        self.assertEqual(by_model2["legacy-docs-model"], docs_ban)
+        self.assertEqual(by_model2["legacy-acct-model"], acct_ban)
+        self.assertEqual(by_model2["legacy-secret-model"], secret_ban)
+        self.assertNotIn(lbs.REDACTED, json.dumps(after_second, ensure_ascii=False))
+
+    def test_routing_save_still_rejects_tampered_immutable_source_and_allows_explicit_disabled_edits(self):
+        docs_ban = private_host("docs", "internal") + "/ban"
+        docs_rating = private_host("docs", "internal") + "/rating"
+        routing = copy.deepcopy(self.routing)
+        routing["disabled_models"].append({"model": "legacy-docs-model", "source": docs_ban})
+        routing["ratings"][0]["source"] = docs_rating
+        _write_private(self.cfg_dir / "routing.json", routing)
+
+        self.serve(write=True)
+        _, view = self.get_json("/api/routing-config")
+        before = self.live("routing")
+
+        # Tampering with a redacted immutable rating source must still be rejected with 422.
+        tampered = copy.deepcopy(view["ratings"])
+        tampered[0]["source"] = "tampered-source"
+        status, doc, _ = self.post("save", {"target": "routing", "ratings": tampered}, if_match=self.etag("routing"))
+        self.assertEqual((status, doc["error"]), (422, "immutable_rating_field"))
+
+        # Replacing an unredacted rating source with [redacted] must also be rejected with 422.
+        tampered_unredacted = copy.deepcopy(view["ratings"])
+        tampered_unredacted[1]["source"] = lbs.REDACTED
+        status, doc, _ = self.post("save", {"target": "routing", "ratings": tampered_unredacted},
+                                   if_match=self.etag("routing"))
+        self.assertEqual((status, doc["error"]), (422, "immutable_rating_field"))
+        self.assertEqual(self.live("routing"), before)
+
+        # Explicitly editing a disabled model's source to a new value must still succeed.
+        edited_disabled = copy.deepcopy(view["disabled_models"])
+        for entry in edited_disabled:
+            if entry["model"] == "legacy-docs-model":
+                entry["source"] = "explicit-policy"
+        status, saved, _ = self.post("save", {"target": "routing", "disabled_models": edited_disabled},
+                                     if_match=self.etag("routing"))
+        self.assertEqual(status, 200, saved)
+        after_edit = {e["model"]: e["source"] for e in json.loads(self.live("routing"))["disabled_models"]}
+        self.assertEqual(after_edit["legacy-docs-model"], "explicit-policy")
+
+        # Removing that disabled model must still succeed.
+        pruned = [e for e in edited_disabled if e["model"] != "legacy-docs-model"]
+        status, saved2, _ = self.post("save", {"target": "routing", "disabled_models": pruned},
+                                      if_match=self.etag("routing"))
+        self.assertEqual(status, 200, saved2)
+        after_prune = {e["model"] for e in json.loads(self.live("routing"))["disabled_models"]}
+        self.assertNotIn("legacy-docs-model", after_prune)
 
 
 class GrokVmStageTest(_BoardBase):

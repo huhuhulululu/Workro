@@ -694,6 +694,89 @@ def _lane_view(lane: Mapping[str, Any]) -> Dict[str, Any]:
     return {**lane, "toggleable": reason is None, "toggle_block_reason": reason}
 
 
+def _restore_redacted_value(incoming: Any, original: Any) -> Any:
+    """Restore a field unchanged from the sanitized GET view without hiding real edits."""
+    if type(incoming) is str and type(original) is str:
+        sanitized = sanitize_text(original, 2000)
+        if sanitized != original and incoming == sanitized:
+            return original
+        return incoming
+    if type(incoming) is list and type(original) is list:
+        sanitized = sanitize_json(original)
+        if sanitized != original and incoming == sanitized:
+            return copy.deepcopy(original)
+        return incoming
+    return incoming
+
+
+def _restore_ratings(incoming: Sequence[Any], current: Any) -> List[Any]:
+    if type(current) is not list:
+        return list(incoming)
+    exact: Dict[str, Mapping[str, Any]] = {}
+    sanitized_ids: Dict[str, Optional[Mapping[str, Any]]] = {}
+    for row in current:
+        if type(row) is dict and type(row.get("id")) is str:
+            exact[row["id"]] = row
+            san_id = sanitize_text(row["id"], 2000)
+            if san_id != row["id"]:
+                sanitized_ids[san_id] = None if san_id in sanitized_ids else row
+    out: List[Any] = []
+    for item in incoming:
+        if type(item) is not dict or type(item.get("id")) is not str:
+            out.append(item)
+            continue
+        orig = exact.get(item["id"])
+        if orig is None:
+            orig = sanitized_ids.get(item["id"])
+        if orig is None:
+            out.append(item)
+            continue
+        restored = dict(item)
+        for key, orig_val in orig.items():
+            if key in restored:
+                restored[key] = _restore_redacted_value(restored[key], orig_val)
+        out.append(restored)
+    return out
+
+
+def _restore_disabled_models(incoming: Sequence[Any], current: Any) -> List[Any]:
+    if type(current) is not list:
+        return list(incoming)
+    exact: Dict[str, Mapping[str, Any]] = {}
+    lower: Dict[str, Optional[Mapping[str, Any]]] = {}
+    sanitized_models: Dict[str, Optional[Mapping[str, Any]]] = {}
+    for row in current:
+        if type(row) is dict and type(row.get("model")) is str:
+            model = row["model"]
+            exact[model] = row
+            low = model.lower()
+            lower[low] = None if low in lower else row
+            san_model = sanitize_text(model, 2000)
+            if san_model != model:
+                san_low = san_model.lower()
+                sanitized_models[san_low] = None if san_low in sanitized_models else row
+    out: List[Any] = []
+    for item in incoming:
+        if type(item) is not dict or type(item.get("model")) is not str:
+            out.append(item)
+            continue
+        model = item["model"]
+        orig = exact.get(model)
+        if orig is None:
+            orig = lower.get(model.lower())
+        if orig is None:
+            orig = sanitized_models.get(model.lower())
+        if orig is None:
+            out.append(item)
+            continue
+        restored = dict(item)
+        for key in ("model", "source"):
+            if key in restored and key in orig:
+                restored[key] = _restore_redacted_value(restored[key], orig[key])
+        out.append(restored)
+    return out
+
+
 class BoardApp:
     """Everything one server instance needs: config, collector, and the optional routing store."""
 
@@ -792,7 +875,10 @@ class BoardApp:
             for key in patch:
                 if type(body[key]) is not list:
                     raise _bad("invalid_payload", "ratings and disabled_models must be lists")
-                doc[key] = body[key]
+                if key == "ratings":
+                    doc[key] = _restore_ratings(body[key], current["doc"].get("ratings"))
+                else:
+                    doc[key] = _restore_disabled_models(body[key], current["doc"].get("disabled_models"))
         else:
             changes = body["lane_status"]
             lanes = {lane.get("id"): lane for lane in doc.get("lanes", []) if type(lane) is dict}
