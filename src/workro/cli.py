@@ -20,47 +20,64 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import deploy_hosts, engine_checkout, engine_pin, host_busy, host_reservations, notify
-from . import lane_probe as workro_lane_probe
-from . import plan_check as workro_plan_check
-from . import route as workro_route
-from .accept_core import _LedgerReadError, _LocalDecisionLedger, _redact_error_text
-from . import keyallow
-from . import gateway_usage
-from . import readings
-from .host_reservations import unknown_submitted_nodes
 from .ledger import Ledger, LedgerError
 from . import policy as workro_policy
 from .policy import ConfigFileError, _stricter_data_level, read_optional_config_object, resolve_config_dir
-from .route import _valid_family, load_config, parse_repo_policy, parse_run_placement_constraint, route as route_node
 from .model_lineage import infer_family_from_model
 from .types import VALID_FAMILIES
-from .scheduler import HIGH_RISK_REVIEW_ROLES, GraphError, Scheduler, replay_lineage, review_exclusion_order
+from .scheduler_graph import HIGH_RISK_REVIEW_ROLES, GraphError
 from .schema import BOOLEAN, INTEGER, NODE, NODE_DATA, NODE_STAGE, OBSERVED_EST_LINES_SCHEMA, OBSERVED_WORK_KINDS_SCHEMA, TASK_SIZE, TEXT, validate
 
 # Modules that only some commands use, by their name in this module. Importing cli loads none of them.
 # __getattr__ serves readers of cli.<name>. It does not serve a plain name inside a function here:
-# each function imports what it uses.
+# each function imports what it uses or resolves monkeypatchable attributes via _lazy_attr.
 _COMMAND_MODULES = {
-    "delivery": "delivery", "entry": "entry", "entry_bot_repo": "entry_bot_repo", "entry_handoff": "entry_handoff",
-    "entry_parts": "entry_parts", "entry_ship": "entry_ship", "entry_wait": "entry_wait",
-    "plane_status": "plane_status", "ship": "ship", "signature_request": "signature_request",
-    "workro_dispatch": "dispatch", "entry_branches": "entry_branches", "entry_sweep": "entry_sweep",
-    "workro_doctor": "doctor", "rework_writer": "rework_writer", "cursor_cloud": "cursor_cloud",
+    "delivery": "delivery", "deploy_hosts": "deploy_hosts", "engine_checkout": "engine_checkout",
+    "engine_pin": "engine_pin", "entry": "entry", "entry_bot_repo": "entry_bot_repo",
+    "entry_handoff": "entry_handoff", "entry_parts": "entry_parts", "entry_ship": "entry_ship",
+    "entry_wait": "entry_wait", "gateway_usage": "gateway_usage", "host_busy": "host_busy",
+    "host_reservations": "host_reservations", "keyallow": "keyallow", "notify": "notify",
+    "plane_status": "plane_status", "readings": "readings", "ship": "ship",
+    "signature_request": "signature_request", "workro_dispatch": "dispatch",
+    "entry_branches": "entry_branches", "entry_sweep": "entry_sweep",
+    "workro_doctor": "doctor", "workro_lane_probe": "lane_probe", "workro_plan_check": "plan_check",
+    "workro_route": "route", "rework_writer": "rework_writer", "cursor_cloud": "cursor_cloud",
     "orca_remote": "orca_remote", "remote_dispatch": "remote_dispatch", "vm_adapter": "vm_adapter",
     "intake_split": "intake_split", "split_worker": "split_worker",
+}
+
+_LAZY_SYMBOLS = {
+    "_lanes_burned_by_events": ("dispatch", "failed_lanes"),
+    "_LedgerReadError": ("accept_core", "_LedgerReadError"),
+    "_LocalDecisionLedger": ("accept_core", "_LocalDecisionLedger"),
+    "_redact_error_text": ("accept_core", "_redact_error_text"),
+    "unknown_submitted_nodes": ("host_reservations", "unknown_submitted_nodes"),
+    "_valid_family": ("route", "_valid_family"),
+    "load_config": ("route", "load_config"),
+    "parse_repo_policy": ("route", "parse_repo_policy"),
+    "parse_run_placement_constraint": ("route", "parse_run_placement_constraint"),
+    "route_node": ("route", "route"),
+    "Scheduler": ("scheduler", "Scheduler"),
+    "replay_lineage": ("scheduler", "replay_lineage"),
+    "review_exclusion_order": ("scheduler", "review_exclusion_order"),
 }
 
 
 def __getattr__(name):
     if name in _COMMAND_MODULES:
         value = importlib.import_module(f".{_COMMAND_MODULES[name]}", __package__)
-    elif name == "_lanes_burned_by_events":
-        from .dispatch import failed_lanes as value
+    elif name in _LAZY_SYMBOLS:
+        mod_name, attr_name = _LAZY_SYMBOLS[name]
+        value = getattr(importlib.import_module(f".{mod_name}", __package__), attr_name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value
     return value
+
+
+def _lazy_attr(name):
+    """Resolve a lazily-loaded module or symbol while honouring unittest.mock patches on cli."""
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def _load_command_modules():
@@ -243,6 +260,7 @@ def run_task_specs_preflighted(a, raw_argv, levels, driver, run_task, pool_facto
                 raise ValueError(f"batch: local-exec.json missing repos[{a.repo!r}]")
             return Path(path).resolve(strict=True)
 
+        from .route import parse_run_placement_constraint
         dag = plan_check.prepare_dependency_batch(
             a.task_spec, a.repo, workro_dispatch.validate_batch_specs,
             parse_run_placement_constraint, checkout=fixed_checkout,
@@ -350,6 +368,7 @@ def _substantive_failure_count(events, node_id):
 
 def _raise_min_tier(route_input, tier):
     """Raise the writer floor of route_input to tier; never lower it. The router refuses an invalid floor itself."""
+    from . import route as workro_route
     order = workro_route.COMPLEXITY_ORDER
     current = route_input.get("min_tier")
     if "min_tier" not in route_input or (isinstance(current, str) and current in order and order[tier] > order[current]):
@@ -409,7 +428,7 @@ def _route_excluded(reason, excluded=None):
 
 
 def _state_dir():
-    return os.environ.get("WORKRO_STATE_DIR") or os.path.join(os.path.expanduser("~/.config/workro"), "state")
+    return os.environ.get("WORKRO_STATE_DIR") or str(resolve_config_dir() / "state")
 
 
 def _load_json(path):
@@ -875,6 +894,7 @@ def _restricted_node_data(data_level=None):
 def _derive_node_data(repo, data_level, config):
     """Derive compliant NODE data from data_level and trusted repo policy; fail closed."""
     if data_level != "normal" or not validate(repo, TEXT) or not isinstance(config, dict): return _restricted_node_data(data_level)
+    from .route import parse_repo_policy
     effective_policy = parse_repo_policy(config.get("repo_policy"))
     if effective_policy is None: return _restricted_node_data(data_level)
     _, is_local_only, ambig = workro_policy._lookup_repo_entry(dict(effective_policy.repos), repo)
@@ -1075,6 +1095,9 @@ def _review_draft_count(events):
 
 def _scheduler_for(events, ledger, handover_id=None):
     from . import dispatch as workro_dispatch
+    from .route import _valid_family
+    from .scheduler import replay_lineage
+    scheduler_cls = _lazy_attr("Scheduler")
     handovers = _accepted_handovers(events)
     if not handovers or (handover_id and not any(h.get("node") == handover_id for h in handovers)): raise GraphError("handover not found")
     nodes, writer_bindings = [], {}
@@ -1099,7 +1122,7 @@ def _scheduler_for(events, ledger, handover_id=None):
                     node["writer"] = writer
                 if "risk" in binding: node["risk"] = binding["risk"]
             nodes.append(node)
-    scheduler = Scheduler(nodes, ledger, review_drafts=_review_draft_count(events), writer_bindings=writer_bindings)
+    scheduler = scheduler_cls(nodes, ledger, review_drafts=_review_draft_count(events), writer_bindings=writer_bindings)
     lineage = replay_lineage(events, scheduler.review_upstreams)
     for nid, writer_ids in scheduler.review_upstreams.items():
         has_high_writer = any(scheduler.nodes[wid].get("risk") == "high" for wid in writer_ids)
@@ -1134,7 +1157,8 @@ def _find_node_context(events, ledger, node_id):
 
 
 def _find_release_node_context(events, ledger, node_id):
-    return _find_scoped_node(events, ledger, node_id, lambda nodes, handover: Scheduler(nodes, ledger, check_overlaps=False))
+    scheduler_cls = _lazy_attr("Scheduler")
+    return _find_scoped_node(events, ledger, node_id, lambda nodes, handover: scheduler_cls(nodes, ledger, check_overlaps=False))
 
 
 def _review_plan_from_route_result(result):
@@ -1648,6 +1672,7 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
 
 def _is_operator_stopped_review_receipt(events, node_id, *, execution=None):
     from . import remote_dispatch
+    from .host_reservations import unknown_submitted_nodes
     if node_id in unknown_submitted_nodes(events):
         return False
     tail, _, sub_pair = remote_dispatch._latest_claim_submit(events, node_id)
@@ -1737,15 +1762,19 @@ def _persist_readings_snapshot(state_dir, snapshot):
 
 def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.sleep):
     """Route the decompose diagnose node, waiting while local capacity can clear; no ledger, no reservations."""
-    from . import rework_writer, split_worker
+    from . import host_busy, rework_writer, route as workro_route, split_worker
     policy_ref = []
 
     def route_once(node):
+        load_cfg = _lazy_attr("load_config")
+        route_fn_target = _lazy_attr("route_node")
+        keyallow_mod = _lazy_attr("keyallow")
+        readings_mod = _lazy_attr("readings")
         cfg_dir = resolve_config_dir()
         load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
-        if policy_ref and load_config is workro_route.load_config:
+        if policy_ref and load_cfg is workro_route.load_config:
             load_kw["_repo_policy"] = policy_ref[0]
-        config = load_config(**load_kw)
+        config = load_cfg(**load_kw)
         if not isinstance(config, dict) or "reason" in config:
             return {"reason": config.get("reason") if isinstance(config, dict) else "invalid_routing_config"}
         pdec = workro_policy.classify_repo_policy(node.get("repo"), config.get("repo_policy"))
@@ -1767,16 +1796,16 @@ def _split_route_fn(runner, gateway_runner, *, clock=time.monotonic, sleep=time.
         node = {**node, "data_level": derived_level, "data": _derive_node_data(node.get("repo"), derived_level, config)}
         gateway_exec = gateway_runner if gateway_runner is not None else runner
         try:
-            provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
+            provider = keyallow_mod.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
         except ConfigFileError as exc:
             return {"reason": str(exc)}
         snapshot_kwargs = {"key_allow_provider": provider, "config_dir": cfg_dir}
-        if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
+        if "limits" in config: snapshot_kwargs["parsed_limits"] = readings_mod.parse_limits(config["limits"])
         if runner is not None: snapshot_kwargs["run_cmd"] = runner
-        snapshot = readings.snapshot(**snapshot_kwargs)
+        snapshot = readings_mod.snapshot(**snapshot_kwargs)
         if isinstance(snapshot, dict) and "reason" in snapshot: return {"reason": snapshot["reason"]}
-        route_kw = {"trusted_local_only": trusted_local_only} if route_node is workro_route.route else {}
-        return route_node(node, config, snapshot, datetime.now(timezone.utc).isoformat(), **route_kw)
+        route_kw = {"trusted_local_only": trusted_local_only} if route_fn_target is workro_route.route else {}
+        return route_fn_target(node, config, snapshot, datetime.now(timezone.utc).isoformat(), **route_kw)
 
     def route_fn(node):
         deadline = clock() + split_worker.DEFAULT_TIMEOUT_S
@@ -1998,6 +2027,7 @@ class _GoDeps:
         self._resuming, self._run, self._repo, self._checkout = args.resume is not None, args.resume or "", args.repo or "", ""
         self._split_reply_source, self._split_route_fn, self._runner, self._gateway_runner = split_reply_source, split_route_fn, runner, gateway_runner
         self._launch, self._config_checked, self._wave_commit = None, False, None
+        self._base_branches = {}
         self._peer_wait_duration = entry_wait.DEFAULT_WAIT_DEADLINE_S
         self._peer_wait_deadline_at = None
         self.split_via = ""  # How the last split got its plan: passed_through or model.
@@ -2021,7 +2051,7 @@ class _GoDeps:
         self._peer_wait_duration = seconds
 
     def _observe_peer_registry(self, observe, *, announcing=False):
-        from . import entry
+        from . import entry, host_reservations
         if self._peer_wait_deadline_at is None:
             self._peer_wait_deadline_at = self.clock() + self.wait_deadline
         first = True
@@ -2068,6 +2098,7 @@ class _GoDeps:
             self._note_session_bot(run_id)
 
     def _note_session_bot(self, run_id):
+        from . import notify
         if not self._state_root or not notify.origin_from_env(self.env):
             return
         try:
@@ -2094,12 +2125,14 @@ class _GoDeps:
             return
 
     def announce_state_dir(self, state_dir):
+        from . import host_reservations
         def register(timeout):
             host_reservations.register_state_dir(state_dir, config_dir=resolve_config_dir(), lock_timeout_s=timeout)
 
         self._observe_peer_registry(register, announcing=True)
 
     def peer_state_dirs(self, *, timeout=None):
+        from . import host_reservations
         def read(timeout):
             cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
             if not cfg_dir.exists():
@@ -2112,6 +2145,7 @@ class _GoDeps:
 
     def read_state_dirs(self):
         """Read the registry without its lock: the file is always replaced as a whole."""
+        from . import host_reservations
         cfg_dir = host_reservations._resolve_validated_config_dir(resolve_config_dir(), create=False)
         return host_reservations._read_registry_locked(cfg_dir)["state_dirs"]
 
@@ -2120,13 +2154,13 @@ class _GoDeps:
     def _bind(self, journal):
         self._run, self._repo, self._checkout = journal.get("run") or self._run, journal.get("repo") or self._repo, journal.get("checkout") or self._checkout
     def _check_launch_config(self):
-        from . import entry
+        from . import engine_checkout, entry
         if not self._config_checked:
             try: engine_checkout.check_launch_config(config_dir=resolve_config_dir(), environ=self.env)
             except engine_checkout.EngineCheckoutRefused as exc: raise entry.PhaseRefused(exc.reason) from exc
             self._config_checked = True
     def _resolve_pointer_commit(self, resume_cmd=""):
-        from . import entry
+        from . import engine_checkout, entry
         cfg_dir = resolve_config_dir()
         try:
             droot = engine_checkout.deploy_root(cfg_dir, self.env)
@@ -2143,7 +2177,7 @@ class _GoDeps:
             raise entry.PhaseRefused(exc.reason, resume_cmd) from exc
         return pointer
     def _wave_engine_json_commit(self, journal, resume_cmd=""):
-        from . import entry
+        from . import engine_pin, entry
         # Only the batch record pins an old go journal. Individual children can
         # already have PRs in the ledger even when the batch has no record.
         batch_dir = Path(journal["state_dir"]) / "runs" / entry._wave_batch_id(journal)
@@ -2157,7 +2191,7 @@ class _GoDeps:
         self._bind(journal)
         return self._resolve_pointer_commit(self.resume_command(journal))
     def _prepare_launch(self, *, commit=None, allow_create=True, resume_cmd="", refresh=False):
-        from . import entry
+        from . import engine_checkout, entry
         if not refresh and self._launch is not None and commit is not None and self._launch[0].commit == commit:
             return self._launch
         cfg_dir = resolve_config_dir()
@@ -2217,7 +2251,9 @@ class _GoDeps:
     def start_part(self, run_dir):
         from . import entry_sweep
         return entry_sweep.spawn(run_dir, _workro_bin(), self.session_env(), "--part")
-    def origin(self): return notify.origin_from_env(self.env)
+    def origin(self):
+        from . import notify
+        return notify.origin_from_env(self.env)
 
     def checkout(self, repo):
         from . import dispatch as workro_dispatch, entry
@@ -2242,8 +2278,44 @@ class _GoDeps:
     def go_command(self, repo, risk): return shlex.join([*self._prefix(), "go", "<requirement>", "--repo", repo, "--risk", risk])
     def manual_command(self, phase, journal): return self.go_command(journal["repo"], journal["risk"]) if phase == "go" else self.resume_command(journal)
 
+    @staticmethod
+    def _parse_ls_remote_default_branch(stdout, is_valid_branch):
+        symref_branch = None
+        has_head_sha = False
+        for raw_line in (stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) != 2 or parts[1] != "HEAD":
+                continue
+            left = parts[0]
+            if left.startswith("ref: refs/heads/"):
+                candidate = left[len("ref: refs/heads/"):]
+                if is_valid_branch(candidate):
+                    symref_branch = candidate
+            elif len(left) in (40, 64) and all(c in "0123456789abcdef" for c in left.lower()):
+                has_head_sha = True
+        return symref_branch if symref_branch and has_head_sha else None
+
+    def _detect_default_branch(self, repo_path, remote, cred_args, fetch_env, scratch, run_g, is_valid_branch):
+        lsr = run_g([*cred_args, "ls-remote", "--symref", "--", remote, "HEAD"], cwd=scratch, env=fetch_env, t=15)
+        if lsr.returncode == 0:
+            detected = self._parse_ls_remote_default_branch(lsr.stdout, is_valid_branch)
+            if detected is not None:
+                return detected
+        sym = run_g(["-C", repo_path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], t=15)
+        if sym.returncode == 0:
+            raw_ref = sym.stdout.strip()
+            prefix = "refs/remotes/origin/"
+            if raw_ref.startswith(prefix):
+                candidate = raw_ref[len(prefix):]
+                if is_valid_branch(candidate):
+                    return candidate
+        return "main"
+
     def _base_sha_try(self, cfg, repo_path, remote, push_url, resume):
-        from . import delivery, entry
+        from . import delivery, entry, plan_check as workro_plan_check
         git, local_env = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"], delivery.accept._clean_git_env()
         run_g = lambda args, *, cwd=None, env=local_env, t=60: subprocess.run([*git, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=t)
         with tempfile.TemporaryDirectory(prefix="workro-go-base-") as tmp:
@@ -2254,20 +2326,83 @@ class _GoDeps:
             r = run_g(["init", "-q", "--bare"], cwd=scratch, t=15)
             if r.returncode != 0:
                 raise _GoBaseShaTryFailed()
-            r = run_g([*cred_args, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote, "+refs/heads/main:refs/heads/main"], cwd=scratch, env=fetch_env)
+            branch = self._detect_default_branch(
+                repo_path, remote, cred_args, fetch_env, scratch, run_g, delivery.accept._is_valid_branch_name,
+            )
+            ref = f"refs/heads/{branch}"
+            r = run_g([*cred_args, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote, f"+{ref}:{ref}"], cwd=scratch, env=fetch_env)
             if r.returncode != 0:
                 raise _GoBaseShaTryFailed()
-            r = run_g(["-C", scratch, "rev-parse", "--verify", "refs/heads/main^{commit}"], t=15)
+            r = run_g(["-C", scratch, "rev-parse", "--verify", f"{ref}^{{commit}}"], t=15)
             sha = r.stdout.strip().lower() if r.returncode == 0 else ""
             if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
                 raise _GoBaseShaTryFailed()
-            imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, "refs/heads/main"])
+            imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, ref])
             if imp.returncode != 0 or run_g(["-C", repo_path, "cat-file", "-e", f"{sha}^{{commit}}"], t=15).returncode != 0:
                 raise _GoBaseShaTryFailed()
-        return sha
+        return sha, branch
+
+    def _entry_run_dir(self, journal=None):
+        run_id = (journal.get("run") if isinstance(journal, dict) else None) or getattr(self, "_run", "")
+        state_root = getattr(self, "_state_root", "")
+        if state_root and isinstance(run_id, str) and run_id and Path(run_id).name == run_id and run_id not in (".", ".."):
+            candidate = Path(state_root) / "entry" / run_id
+            if journal is None or candidate.is_dir():
+                return candidate
+        if isinstance(journal, dict) and isinstance(journal.get("state_dir"), str) and journal["state_dir"]:
+            return Path(journal["state_dir"]).parent
+        return None
+
+    def _record_base_branch(self, repo, sha, branch):
+        from . import delivery, entry
+        if not isinstance(branch, str) or not delivery.accept._is_valid_branch_name(branch):
+            return
+        cache = getattr(self, "_base_branches", None)
+        if cache is None:
+            cache = self._base_branches = {}
+        cache[(repo, sha)] = branch
+        run_dir = self._entry_run_dir()
+        if run_dir is not None and not run_dir.is_symlink() and run_dir.is_dir():
+            path = run_dir / "entry-base-branch.json"
+            if not path.is_symlink():
+                try:
+                    entry._write_json(path, {"repo": repo, "base_sha": sha, "base_branch": branch})
+                except OSError:
+                    pass
+
+    def _drive_base_branch(self, journal):
+        from . import delivery
+        is_valid = delivery.accept._is_valid_branch_name
+        repo = journal.get("repo")
+        base_sha = journal.get("base_sha")
+        cache = getattr(self, "_base_branches", None)
+        if isinstance(cache, dict):
+            cached = cache.get((repo, base_sha))
+            if isinstance(cached, str) and is_valid(cached):
+                return cached
+        run_dir = self._entry_run_dir(journal)
+        if run_dir is not None and not run_dir.is_symlink() and run_dir.is_dir():
+            path = run_dir / "entry-base-branch.json"
+            try:
+                if not path.is_symlink() and path.is_file():
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(doc, dict)
+                        and doc.get("repo") == repo
+                        and doc.get("base_sha") == base_sha
+                        and isinstance(doc.get("base_branch"), str)
+                        and is_valid(doc["base_branch"])
+                    ):
+                        return doc["base_branch"]
+            except (OSError, ValueError):
+                pass
+        explicit = journal.get("base_branch")
+        if isinstance(explicit, str) and is_valid(explicit):
+            return explicit
+        return None
 
     def base_sha(self, repo):
-        from . import delivery, dispatch as workro_dispatch, entry
+        from . import delivery, dispatch as workro_dispatch, entry, plan_check as workro_plan_check
         resume = self.resume_command()
         try:
             cfg = workro_dispatch.exec_local.load_local_exec_config(config_dir=resolve_config_dir())
@@ -2294,7 +2429,9 @@ class _GoDeps:
             last_exc = None
             for attempt in range(1, _GO_BASE_FETCH_TRIES + 1):
                 try:
-                    return self._base_sha_try(cfg, repo_path, remote, push_url, resume)
+                    sha, branch = self._base_sha_try(cfg, repo_path, remote, push_url, resume)
+                    self._record_base_branch(repo, sha, branch)
+                    return sha
                 except entry.PhaseRefused:
                     raise
                 except (_GoBaseShaTryFailed, subprocess.TimeoutExpired, OSError) as exc:
@@ -2374,6 +2511,7 @@ class _GoDeps:
                     ids = [t["id"] for t in intake_split.parse_plan_reply(reply)["tasks"]]
                 specs = self._read_specs(plan_dir, [f"{task}.json" for task in ids])
                 by_id = {spec["id"]: spec for spec in specs}
+                from . import plan_check as workro_plan_check
                 return [by_id[task] for wave in workro_plan_check.group_waves(specs) for task in wave]
         except (OSError, ValueError, KeyError, TypeError, intake_split.SplitRefused) as exc:
             raise entry.PhaseRefused("plan_dir_incomplete", retry) from exc
@@ -2452,8 +2590,10 @@ class _GoDeps:
         )
         try: data_level, _ = intake_split._derive_split_data_level(journal["repo"])
         except intake_split.SplitRefused as exc: raise entry.PhaseRefused(exc.kind, self.resume_command(journal)) from exc
+        base_branch = self._drive_base_branch(journal)
         cmd = [sys.executable, "-B", str(info.checkout / "bin" / "workro-run"), "--repo", journal["repo"],
                "--run-id", run, "--state-dir", journal["state_dir"], "--base-sha", journal["base_sha"],
+               *(("--base-branch", base_branch) if base_branch and base_branch != "main" else ()),
                "--risk", journal["risk"], "--data-level", data_level, "--config-dir", str(cfg_dir),
                "--engine-pin", info.commit, "--timeout", str(DRIVE_TIMEOUT_SECONDS), "--no-auto-merge"]
         for spec_path in specs: cmd.extend(["--task-spec", spec_path])
@@ -2499,22 +2639,23 @@ class _GoDeps:
             except SystemExit as exc: rc = exc.code if isinstance(exc.code, int) else 1
         return rc, buf.getvalue()
     def deploy(self, repo, commit, record):
+        deploy_hosts_mod = _lazy_attr("deploy_hosts")
         if self.before_phase: self.before_phase()
-        try: hosts = deploy_hosts.configured_hosts()
+        try: hosts = deploy_hosts_mod.configured_hosts()
         except (OSError, ValueError, RecursionError): return "invalid_hosts"
-        answer = deploy_hosts.deploy_hosts(repo, commit, hosts, deploy_hosts._run_bounded, record)
+        answer = deploy_hosts_mod.deploy_hosts(repo, commit, hosts, deploy_hosts_mod._run_bounded, record)
         if answer == "ok":
             try: self.base_sha(repo)
             except Exception as exc: print(getattr(exc, "reason", type(exc).__name__), file=sys.stderr)
         return answer
     def deploy_command(self, commit):
-        from . import entry
+        from . import engine_checkout, entry
         root = engine_checkout.deploy_root(resolve_config_dir(), self.env)
         if root is None:
             raise entry.PhaseRefused("engine_deploy_root_unset", self.resume_command())
         return shlex.join([str(root / "scripts/deploy-host.sh"), "deploy", commit])
     def notify(self, run_dir, fields, origin, message_type):
-        from . import entry_parts
+        from . import entry_parts, notify
         if self.notified_wait and fields["state"] == "waiting" and fields["reason"] == self.notified_wait:
             return
         # A scan sends what the split order has not told for a while, even if that one still works.
@@ -2553,7 +2694,7 @@ SCAN_LOCK_FILENAME = "go-scan.lock"
 
 def _scan_soon(env):
     """Start a detached scan of all repos. A caller without a session or a registry starts none."""
-    from . import entry_sweep
+    from . import entry_sweep, host_reservations
     try:
         if (any(not str(env.get(name) or "").strip() for name in ORCA_SESSION_ENV)
                 or not host_reservations.registry_path(resolve_config_dir(env=env)).exists()):
@@ -2586,7 +2727,7 @@ def _end_scan(signum, frame):
 
 
 def _run_sweep(args, deps):
-    from . import entry_branches, entry_sweep
+    from . import entry_branches, entry_sweep, host_reservations
     if not host_reservations.registry_path().exists():
         _emit({})
         return 3 if args.check else 0
@@ -2681,19 +2822,113 @@ class _ReconciliationLedger:
         return self._ledger.exclusive_lock()
 
 
+_RECONCILE_SUBMIT_COPY_FIELDS = (
+    "node", "graph", "feature", "node_type", "placement", "lane", "agent",
+    "model", "launch_model", "effort", "account", "family", "attempt", "fence",
+    "sample_ref", "branch", "repo", "sha", "rules_digest",
+)
+
+
+def _index_latest_submit_and_after(events):
+    """Build per-node latest scheduler-bound submit and relevant trailing events in one O(N) pass."""
+    claim_meta = {}
+    latest_sub = {}
+    after_sub = {}
+    candidates = set()
+    for ev in events:
+        nid = ev.get("node")
+        if not isinstance(nid, str) or not nid:
+            continue
+        etype = ev.get("type")
+        if (
+            etype == "claim"
+            and ev.get("status") not in ("heartbeat", "write_ahead")
+            and ev.get("state") != "write_ahead"
+        ):
+            claim_meta[nid] = (ev.get("fence"), ev.get("attempt"))
+            latest_sub.pop(nid, None)
+            after_sub.pop(nid, None)
+            candidates.discard(nid)
+            continue
+        if (
+            etype == "submit"
+            and ev.get("status") == "submitted"
+            and ev.get("state") in (None, "submitted")
+        ):
+            cf, ca = claim_meta.get(nid, (None, None))
+            if (cf is None or ev.get("fence") == cf) and (ca is None or ev.get("attempt") == ca):
+                latest_sub[nid] = ev
+                after_sub[nid] = []
+                if not isinstance(ev.get("agent"), str):
+                    candidates.add(nid)
+                else:
+                    candidates.discard(nid)
+                continue
+        if nid in latest_sub and etype in ("worker_release", "receipt", "release", "reject"):
+            after_sub[nid].append(ev)
+            if etype == "worker_release":
+                candidates.add(nid)
+    return latest_sub, after_sub, candidates
+
+
+def _collect_unsettled_released_orca_indexed(events, *, usage_windows=None):
+    """O(N) forward-indexed reconciliation check equivalent to remote_dispatch._collect_unsettled_released_orca_events."""
+    latest_sub, after_sub, candidates = _index_latest_submit_and_after(events)
+    if not candidates:
+        return []
+    from . import remote_dispatch
+    from .host_reservations import unknown_submitted_nodes
+    unknown_nodes = unknown_submitted_nodes(events)
+    to_append = []
+    for nid in sorted(candidates):
+        if nid in unknown_nodes:
+            continue
+        sub_ev = latest_sub[nid]
+        after = after_sub[nid]
+        unsettled = remote_dispatch._unsettled_released_orca_failure(after, sub_ev)
+        if unsettled is None:
+            continue
+        failed_rec, rel_ev = unsettled
+        ts_val = rel_ev.get("timestamp") if isinstance(rel_ev.get("timestamp"), (int, float)) else time.time()
+        fail_reason = str((failed_rec.get("reason") if failed_rec else None) or rel_ev.get("reason") or "orca_worker_failed")
+        base_fields = {k: sub_ev[k] for k in _RECONCILE_SUBMIT_COPY_FIELDS if k in sub_ev and sub_ev[k] is not None}
+        if failed_rec is None:
+            to_append.append({**base_fields, "type": "receipt", "state": "failed", "status": "failed", "reason": fail_reason, "exit_code": 1, "timestamp": ts_val})
+        if not remote_dispatch._has_attempt_failed_release(after, sub_ev.get("fence")):
+            to_append.append({**base_fields, "type": "release", "status": "attempt_failed", "reason": fail_reason, "timestamp": ts_val})
+        if usage_windows is not None and sub_ev.get("agent") == "codex":
+            receipt_ts = failed_rec.get("timestamp") if failed_rec is not None else None
+            usage_windows.append((sub_ev, receipt_ts if receipt_ts is not None else ts_val))
+    return to_append
+
+
+def _index_gateway_usage_by_node(events):
+    """Index gateway_usage events by node id in one O(N) forward pass."""
+    by_node = {}
+    for ev in events:
+        if ev.get("type") == "gateway_usage":
+            nid = ev.get("node")
+            if isinstance(nid, str) and nid:
+                by_node.setdefault(nid, []).append(ev)
+    return by_node
+
+
 def _reconcile_released_workers(ledger):
     if not os.path.exists(ledger.path):
         return
     events = ledger.read_events()
-    # Reconciliation checks the submit's agent before looking for its release.
-    # Let it handle malformed submits even when there is no release to settle.
-    if any(
-        event.get("type") == "worker_release"
-        or (event.get("type") == "submit" and not isinstance(event.get("agent"), str))
-        for event in events
-    ):
-        from . import remote_dispatch
-        remote_dispatch.reconcile_released_orca_failures(_ReconciliationLedger(ledger, events))
+    if not _collect_unsettled_released_orca_indexed(events):
+        return
+    from . import remote_dispatch
+    usage_windows = []
+    with ledger.exclusive_lock():
+        fresh = ledger.read_events()
+        to_append = _collect_unsettled_released_orca_indexed(fresh, usage_windows=usage_windows)
+        if not to_append:
+            return
+        ledger.append_many(to_append)
+    for submit, receipt_ts in usage_windows:
+        remote_dispatch._record_remote_gateway_usage(ledger, None, submit, receipt_ts)
 
 
 def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, split_route_fn=None):
@@ -2734,6 +2969,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
         return 2
     if args.command == "doctor" and args.start_check:
         _load_command_modules()  # A deploy must not go live with a command that cannot be imported.
+    ledger_read_err = ()
     try:
         if args.command == "init":
             from . import doctor as workro_doctor
@@ -2757,6 +2993,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 probe_runner=runner,
             ))
         if args.command == "probe":
+            from . import lane_probe as workro_lane_probe
             report = workro_lane_probe.probe_lanes(apply=args.apply, runner=runner)
             if args.json:
                 _emit(report)
@@ -2771,7 +3008,9 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return _run_go(args, split_reply_source, split_route_fn, runner, gateway_runner)
         ledger = Ledger(args.state_dir or _state_dir())
         if args.command in ("accept", "open-pr"):
+            from .accept_core import _LedgerReadError, _LocalDecisionLedger
             ledger = _LocalDecisionLedger(ledger)
+            ledger_read_err = (_LedgerReadError,)
         if args.command not in ("collect", "stop"):
             _reconcile_released_workers(ledger)
         events = ledger.read_events()
@@ -2879,7 +3118,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 elif "draft_split" in record: _validate_draft_split_reviews(nodes)
                 occupied = _occupied_node_ids(events, ledger, exclude_handover=handover)
                 if str(record["item_ref"]) in occupied or any(str(node["id"]) in occupied for node in nodes): raise GraphError("node id exists in ledger history", code="node_id_collision")
-                Scheduler(nodes, ledger, enforce_high_risk_topology="draft_split" in record)
+                _lazy_attr("Scheduler")(nodes, ledger, enforce_high_risk_topology="draft_split" in record)
             except (GraphError, ValueError, KeyError, TypeError) as exc:
                 reason = getattr(exc, "code", None) or str(exc)
                 ledger.append({"type": "graph_rejected", "node": args.handover_id, "reason": reason, "timestamp": datetime.now(timezone.utc).timestamp()})
@@ -2945,28 +3184,29 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return _emit_result(*_stop_node(ledger, args.node_id, args.reason.strip(), runner=runner, config_dir=args.config_dir))
         if args.command == "route":
             from . import shadow_route as workro_shadow_route
-            with workro_shadow_route.deferred_shadow_after_lock(ledger.exclusive_lock(), state_dir=ledger.state_dir):
-                events = ledger.read_events()
-                accepted = _accepted_handovers(events)
-                if not accepted: return _route_excluded("graph_not_accepted")
+
+            def _prepare_route(cur_events, *, loaded_config=None):
+                accepted = _accepted_handovers(cur_events)
+                if not accepted: return None, _route_excluded("graph_not_accepted")
                 target_handover = next((handover for handover in reversed(accepted) if any(node.get("id") == args.node_id for node in _nodes_from_handover(handover, ledger.state_dir))), None)
-                if target_handover is None: return _route_excluded("unknown_node")
-                from . import dispatch as workro_dispatch, plane_status, rework_writer
-                scheduler = _scheduler_for(events, ledger, target_handover.get("node"))
+                if target_handover is None: return None, _route_excluded("unknown_node")
+                from . import dispatch as workro_dispatch, route as workro_route
+                from .scheduler import review_exclusion_order
+                scheduler = _scheduler_for(cur_events, ledger, target_handover.get("node"))
                 node = scheduler.nodes.get(args.node_id)
-                if node is None: return _route_excluded("unknown_node")
+                if node is None: return None, _route_excluded("unknown_node")
                 if args.exclude_writer_family and node.get("type") != "implement":
-                    return _route_excluded("writer_family_exclusion_requires_implement")
+                    return None, _route_excluded("writer_family_exclusion_requires_implement")
                 snap = scheduler._replay_locked()
                 state = snap["states"][args.node_id]
-                if not state["active"] or state["done"] or state["unknown_submitted"]: return _route_excluded("node_not_claimed")
-                if snap["active_submits"].get(args.node_id) is not None: return _route_excluded("already_submitted")
-                binding = next((event for event in events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
+                if not state["active"] or state["done"] or state["unknown_submitted"]: return None, _route_excluded("node_not_claimed")
+                if snap["active_submits"].get(args.node_id) is not None: return None, _route_excluded("already_submitted")
+                binding = next((event for event in cur_events if event.get("type") == "graph_accepted" and event.get("node") == target_handover.get("node")), None)
                 writer_node_id = binding.get("writer_node_id") if binding else None
                 if binding and writer_node_id:
-                    err_code = _family_error_code(events, writer_node_id)
-                    if err_code: return _route_excluded(err_code)
-                    if _writer_binding_mismatched(events, writer_node_id, binding.get("family")): return _route_excluded("writer_family_mismatch")
+                    err_code = _family_error_code(cur_events, writer_node_id)
+                    if err_code: return None, _route_excluded(err_code)
+                    if _writer_binding_mismatched(cur_events, writer_node_id, binding.get("family")): return None, _route_excluded("writer_family_mismatch")
                 review_exclusions = [frozenset()]
                 earlier_writer_families = frozenset()
                 required_reviewer_families = None
@@ -2976,56 +3216,55 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     detail = scheduler.review_exclusion(args.node_id, now=0)
                     if detail["blocked"]:
                         blocked = detail["reason"]
-                        return _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
+                        return None, _route_excluded(blocked, [{"cand": family, "reason": blocked} for family in sorted(detail["excluded"])])
                     review_exclusions = review_exclusion_order(detail)
                     earlier_writer_families = detail.get("earlier_writer_families", frozenset())
                     required_reviewer_families = detail["required_reviewer_families"]
                     allow_single_seat_last_resort = bool(detail.get("live_sibling") and not detail.get("sibling_last_resort"))
                     review_excluded_accounts = detail.get("sibling_accounts") or frozenset()
                 if args.placement is not None:
-                    pl_err, _ = parse_run_placement_constraint(args.placement)
-                    if pl_err is not None: return _route_excluded(pl_err)
+                    pl_err, _ = workro_route.parse_run_placement_constraint(args.placement)
+                    if pl_err is not None: return None, _route_excluded(pl_err)
                 handover_record = _handover_record(target_handover, ledger.state_dir)
                 inherited_data_level = _review_inherited_data_level(
-                    node,
-                    handover_record,
-                    target_handover,
-                    binding,
-                    events,
-                    ledger.state_dir,
-                    scheduler.nodes,
+                    node, handover_record, target_handover, binding, cur_events, ledger.state_dir, scheduler.nodes,
                 )
                 model_free = node.get("type") == "vm_accept"
-                cfg_dir = resolve_config_dir()
-                merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=cfg_dir)
+                if loaded_config is None:
+                    cfg_dir = resolve_config_dir()
+                    merged_policy, policy_err, _ = workro_policy.load_repo_policy_checked(config_dir=cfg_dir)
+                else:
+                    cfg_dir, merged_policy, policy_err, config = loaded_config
                 eff_level, dl_err, _ = resolve_node_effective_data_level(
-                    node, handover_record, target_handover, binding, events,
+                    node, handover_record, target_handover, binding, cur_events,
                     ledger.state_dir, scheduler.nodes, config_dir=cfg_dir,
                     merged_policy=merged_policy, policy_err=policy_err,
                     inherited_data_level=inherited_data_level,
                 )
                 if dl_err is not None:
-                    return _route_excluded(dl_err)
-                load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
-                if model_free:
-                    load_kw["model_free"] = True
-                if load_config is workro_route.load_config:
-                    load_kw["_repo_policy"] = merged_policy
-                config = load_config(**load_kw)
-                if not isinstance(config, dict):
-                    return _route_excluded("invalid_routing_config")
-                if "reason" in config:
-                    return _route_excluded(config["reason"])
+                    return None, _route_excluded(dl_err)
+                if loaded_config is None:
+                    load_cfg = _lazy_attr("load_config")
+                    load_kw = {"config_dir": cfg_dir, "enforce_launch_qualification": False}
+                    if model_free:
+                        load_kw["model_free"] = True
+                    if load_cfg is workro_route.load_config:
+                        load_kw["_repo_policy"] = merged_policy
+                    config = load_cfg(**load_kw)
+                    if not isinstance(config, dict):
+                        return None, _route_excluded("invalid_routing_config")
+                    if "reason" in config:
+                        return None, _route_excluded(config["reason"])
                 route_inherited = eff_level if _data_restriction_level(node.get("data")) is None else inherited_data_level
                 route_input = _project_node_for_route(node, handover_record, target_handover, config, inherited_data_level=route_inherited)
-                if route_input is None: return _route_excluded("invalid_node")
+                if route_input is None: return None, _route_excluded("invalid_node")
                 if workro_route._data_level_is_phi(route_input, config):
-                    return _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
+                    return None, _route_excluded(workro_policy.DATA_LEVEL_NO_MODEL_REASON)
                 if model_free and (route_input.get("data_level") != "normal" or eff_level != "normal"):
-                    return _route_excluded("data_level_local_only")
+                    return None, _route_excluded("data_level_local_only")
                 if route_input.get("type") == "implement" and "owned_files" in node:
                     route_input["owned_files"] = node["owned_files"]
-                if route_input.get("type") == "implement" and (failures := _substantive_failure_count(events, args.node_id)):
+                if route_input.get("type") == "implement" and (failures := _substantive_failure_count(cur_events, args.node_id)):
                     floor = workro_route.escalate_min_tier_for_substantive_failures(
                         workro_route.classify_complexity(route_input, config), failures)
                     _raise_min_tier(route_input, floor["min_tier"])
@@ -3037,20 +3276,79 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                         set(route_input.get("excluded_writer_families", ())) | set(args.exclude_writer_family)
                     )
                 round_one_writer = (node["type"] == "implement"
-                                    and workro_dispatch.last_rework(events, args.node_id) is None)
-                snapshot = {}
-                if not model_free:
-                    gateway_exec = gateway_runner if gateway_runner is not None else runner
-                    try:
-                        provider = keyallow.make_key_allow_provider(lanes_cfg=config["lanes"], routing_cfg=config["routing"], config_dir=cfg_dir, runner=gateway_exec, settings=config.get("settings"))
-                    except ConfigFileError as exc: return _route_excluded(str(exc))
-                    snapshot_kwargs = {"key_allow_provider": provider, "config_dir": cfg_dir}
-                    if "limits" in config: snapshot_kwargs["parsed_limits"] = readings.parse_limits(config["limits"])
-                    if runner is not None: snapshot_kwargs["run_cmd"] = runner
-                    snapshot = readings.snapshot(**snapshot_kwargs)
-                    if isinstance(snapshot, dict) and "reason" in snapshot: return _route_excluded(snapshot["reason"])
-                    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]: raise ValueError("fresh snapshot required")
-                    _persist_readings_snapshot(ledger.state_dir, snapshot)
+                                    and workro_dispatch.last_rework(cur_events, args.node_id) is None)
+                return {
+                    "target_handover": target_handover, "scheduler": scheduler, "node": node, "state": state,
+                    "binding": binding, "review_exclusions": review_exclusions,
+                    "earlier_writer_families": earlier_writer_families,
+                    "required_reviewer_families": required_reviewer_families,
+                    "allow_single_seat_last_resort": allow_single_seat_last_resort,
+                    "review_excluded_accounts": review_excluded_accounts,
+                    "handover_record": handover_record, "model_free": model_free,
+                    "cfg_dir": cfg_dir, "merged_policy": merged_policy, "policy_err": policy_err,
+                    "config": config, "route_input": route_input, "codex_rewrite": codex_rewrite,
+                    "round_one_writer": round_one_writer,
+                }, None
+
+            # Collect live readings outside ledger.exclusive_lock() so external probes do not stall
+            # concurrent ledger writers; re-validate ledger state under the lock before appending.
+            ctx, early_rc = _prepare_route(events)
+            if early_rc is not None:
+                return early_rc
+            snapshot = {}
+            if not ctx["model_free"]:
+                keyallow_mod = _lazy_attr("keyallow")
+                readings_mod = _lazy_attr("readings")
+                gateway_exec = gateway_runner if gateway_runner is not None else runner
+                try:
+                    provider = keyallow_mod.make_key_allow_provider(
+                        lanes_cfg=ctx["config"]["lanes"], routing_cfg=ctx["config"]["routing"],
+                        config_dir=ctx["cfg_dir"], runner=gateway_exec, settings=ctx["config"].get("settings"),
+                    )
+                except ConfigFileError as exc:
+                    return _route_excluded(str(exc))
+                snapshot_kwargs = {"key_allow_provider": provider, "config_dir": ctx["cfg_dir"]}
+                if "limits" in ctx["config"]:
+                    snapshot_kwargs["parsed_limits"] = readings_mod.parse_limits(ctx["config"]["limits"])
+                if runner is not None:
+                    snapshot_kwargs["run_cmd"] = runner
+                snapshot = readings_mod.snapshot(**snapshot_kwargs)
+                if isinstance(snapshot, dict) and "reason" in snapshot:
+                    return _route_excluded(snapshot["reason"])
+                if not isinstance(snapshot, dict) or not isinstance(snapshot.get("taken_at"), str) or not snapshot["taken_at"]:
+                    raise ValueError("fresh snapshot required")
+                _persist_readings_snapshot(ledger.state_dir, snapshot)
+
+            with workro_shadow_route.deferred_shadow_after_lock(ledger.exclusive_lock(), state_dir=ledger.state_dir):
+                locked_events = ledger.read_events()
+                if locked_events != events:
+                    events = locked_events
+                    ctx, early_rc = _prepare_route(
+                        events,
+                        loaded_config=(ctx["cfg_dir"], ctx["merged_policy"], ctx["policy_err"], ctx["config"]),
+                    )
+                    if early_rc is not None:
+                        return early_rc
+                from . import dispatch as workro_dispatch, plane_status, rework_writer, route as workro_route
+                route_fn_target = _lazy_attr("route_node")
+                target_handover = ctx["target_handover"]
+                scheduler = ctx["scheduler"]
+                node = ctx["node"]
+                state = ctx["state"]
+                binding = ctx["binding"]
+                review_exclusions = ctx["review_exclusions"]
+                earlier_writer_families = ctx["earlier_writer_families"]
+                required_reviewer_families = ctx["required_reviewer_families"]
+                allow_single_seat_last_resort = ctx["allow_single_seat_last_resort"]
+                review_excluded_accounts = ctx["review_excluded_accounts"]
+                handover_record = ctx["handover_record"]
+                model_free = ctx["model_free"]
+                merged_policy = ctx["merged_policy"]
+                config = ctx["config"]
+                route_input = ctx["route_input"]
+                codex_rewrite = ctx["codex_rewrite"]
+                round_one_writer = ctx["round_one_writer"]
+
                 instant = datetime.now(timezone.utc)
                 now = instant.isoformat()
                 config = plane_status.routing_config(config, events, instant.timestamp(), ledger.state_dir)
@@ -3074,11 +3372,11 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                     ledger.state_dir, scheduler.nodes, merged_policy,
                 )
                 route_extra = {"placement_constraint": args.placement} if args.placement is not None else {}
-                if route_node is workro_route.route:
+                if route_fn_target is workro_route.route:
                     route_extra["trusted_local_only"] = trusted_local_only
-                router_fn = route_node
+                router_fn = route_fn_target
                 if allow_single_seat_last_resort:
-                    router_fn = lambda *r_args, **r_kwargs: route_node(
+                    router_fn = lambda *r_args, **r_kwargs: route_fn_target(
                         *r_args,
                         **r_kwargs,
                         allow_single_seat_last_resort=True,
@@ -3175,6 +3473,7 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             return _emit_result(code, payload)
         if args.command == "collect":
             from . import cursor_cloud, dispatch as workro_dispatch, remote_dispatch
+            from .host_reservations import unknown_submitted_nodes
             execution, placement, err = remote_dispatch.load_submitted_remote_execution(events, args.node_id)
             if err or execution is None:
                 if err == "already_collected" and _is_operator_stopped_review_receipt(events, args.node_id):
@@ -3225,11 +3524,14 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
             )
         if args.command == "status":
             from . import dispatch as workro_dispatch
+            gw_by_node = _index_gateway_usage_by_node(events)
+            gw_mod = _lazy_attr("gateway_usage") if gw_by_node else None
             nodes = {}
             for nid, st in workro_dispatch.replay_ledger_nodes(events).items():
                 entry = {k: st[k] for k in ("state", "lease_holder", "lease_until", "fence", "unknown_submitted")}
-                if (gw_line := gateway_usage.latest_derived_line(events, nid, fence=st.get("fence"))):
-                    entry["gateway_usage"] = gw_line
+                if gw_mod is not None and (gw_events := gw_by_node.get(nid)):
+                    if (gw_line := gw_mod.latest_derived_line(gw_events, nid, fence=st.get("fence"))):
+                        entry["gateway_usage"] = gw_line
                 nodes[nid] = entry
             payload = {"events": len(events), "unknown_submitted": sum(state["unknown_submitted"] for state in nodes.values()), "nodes": nodes}
             if args.planes:
@@ -3237,12 +3539,13 @@ def main(argv=None, runner=None, gateway_runner=None, split_reply_source=None, s
                 payload["planes"] = plane_status.plane_counts(events)
             _emit(payload)
             return 0
-    except _LedgerReadError:
+    except ledger_read_err:
         if args.command == "open-pr":
             from . import delivery
             return _emit_result(*delivery._refuse_pr("corrupt_ledger"))
         return _emit_result(1, {"accepted": False, "reason": "corrupt_ledger"})
     except (OSError, ValueError, KeyError, TypeError, LedgerError, GraphError, json.JSONDecodeError) as exc:
+        from .accept_core import _redact_error_text
         safe_msg = _redact_error_text(str(exc))
         print(safe_msg, file=sys.stderr)
         _emit({"error": safe_msg})
