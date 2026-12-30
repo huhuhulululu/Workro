@@ -305,6 +305,32 @@ cmd_stop() {
   echo "stopped"
 }
 
+cmd_restart() {
+  local pid uid target new_pid tries=0
+  ensure_state_dir
+  acquire_lock
+  if ! verified_pid >/dev/null 2>&1 && pid=$(detect_launchd_pid); then
+    rm -f "$PID_FILE"
+    uid=$(id -u)
+    target="gui/${uid}/${LABEL}"
+    launchctl kickstart -k "$target" || die "launchctl kickstart -k failed for ${target}"
+    new_pid=$(detect_launchd_pid || true)
+    while [ "$tries" -lt 10 ] && { [ -z "$new_pid" ] || [ "$new_pid" = "$pid" ]; }; do
+      tries=$((tries + 1))
+      sleep 0.1
+      new_pid=$(detect_launchd_pid || true)
+    done
+    if [ -n "$new_pid" ]; then
+      echo "restarted under launchd pid=$new_pid"
+    else
+      echo "restarted under launchd label=$LABEL"
+    fi
+    return 0
+  fi
+  cmd_stop
+  cmd_start
+}
+
 cmd_status() {
   local pid
   if pid=$(verified_pid); then
@@ -591,7 +617,7 @@ done
 case "$COMMAND" in
   start) load_config; cmd_start ;;
   stop) load_config; cmd_stop ;;
-  restart) load_config; cmd_stop; cmd_start ;;
+  restart) load_config; cmd_restart ;;
   status) load_config; cmd_status ;;
   print-plist) load_config; cmd_print_plist ;;
   smoke) cmd_smoke ;;

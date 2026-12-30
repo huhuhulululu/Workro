@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only fleet capacity collector, summary renderer, and channel selector (Python 3.9+ stdlib only)."""
+"""Read-only fleet capacity collector and summary renderer (Python 3.9+ stdlib only)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def _bootstrap_workro_src() -> None:
 
 _bootstrap_workro_src()
 
-from workro import gateway_snapshot, ops_config, policy, readings  # noqa: E402
+from workro import gateway_snapshot, ops_config, readings  # noqa: E402
 
 ALL_ROUTES: Tuple[str, ...] = ("remote", "local", "agy", "claude", "models", "usage")
 QUOTA_ROUTES: Tuple[str, ...] = ("remote", "local", "agy", "claude")
@@ -74,24 +74,11 @@ SKIP_WINDOWS = frozenset({"Image generation", "Free usage"})
 REQUIRED_WINDOWS = {"codex": ("5 hours", "7 days"), "claude": ("5 hours", "weekly")}
 TOTAL_WINDOW = "Total"
 
-PURPOSES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
-    "gate": ("写门与守卫脚本、修审计发现", ("codex", "agy", "claude")),
-    "block": ("成块且接口定死的实现", ("cursor", "codex", "agy", "claude")),
-    "small": ("小改动", ("agy", "claude", "codex")),
-    "tiny": ("很小很明确", ("agy", "claude", "codex")),
-    "review": ("独立审查", ("gemini", "agy", "codex", "grok")),
-}
-
-STATUS_RANK: Dict[str, int] = {"ok": 0, "unknown": 1, "low": 2, "held": 3}
 STATUS_ZH: Dict[str, str] = {"ok": "可用", "unknown": "未知", "low": "余量低", "held": "暂停", "partial": "部分受限"}
 
 _THRESHOLD_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _MAX_AGE_RE = re.compile(r"^[1-9][0-9]*$")
 _USAGE_WIN_RE = re.compile(r"^[1-9][0-9]*[mh]$")
-_SAFE_CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_HARD_DENIED_MODELS = frozenset({"auto", "default", "inherit", "fast"})
-_CURSOR_ALLOWED_MODEL_RE = re.compile(r"^(composer|grok)-[0-9]", re.IGNORECASE)
-_VERSION_RUN_RE = re.compile(r"(?<![a-z])\d+(?:[.-]\d+)*")
 
 _CLAUDE_5H_HEAD_RE = re.compile(r"^(?:Current\s+session|5\s*hours?|5h)\s*:\s*(?P<rest>.+)$", re.IGNORECASE)
 _CLAUDE_WEEK_HEAD_RE = re.compile(
@@ -622,11 +609,11 @@ def fetch_route(
         done_dt = datetime.now(timezone.utc)
         if run_err is not None:
             clean = scrub_text(str(run_err), _build_cfg_redact_re(cfg))
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
         if rc != 0:
             clean = f"exit_code_{rc}"
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
 
         try:
@@ -635,7 +622,7 @@ def fetch_route(
                     gateway_snapshot.load_json(stdout),
                     route,
                     channel_of=cfg["channel_of"],
-                    now=now_dt,
+                    now=done_dt,
                 )
                 rows: List[Dict[str, Any]] = [project_quota_row(r, cfg) for r in raw_rows]
             elif route == "agy":
@@ -651,15 +638,15 @@ def fetch_route(
                 rows = [project_model_row(r, cfg) for r in raw_models]
             elif route == "usage":
                 parsed_usage = gateway_snapshot.parse_usage(stdout)
-                rows = _merge_usage_rows(prior_usage_rows, parsed_usage, now_dt, cfg)
+                rows = _merge_usage_rows(prior_usage_rows, parsed_usage, done_dt, cfg)
             else:
                 raise RuntimeError("unknown_route")
         except Exception as exc:
             clean = scrub_text(str(exc) or f"{route}_parse_error", _build_cfg_redact_re(cfg))
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
 
-        payload = {"fetched_at": gateway_snapshot.iso(now_dt), "rows": rows}
+        payload = {"fetched_at": gateway_snapshot.iso(done_dt), "rows": rows}
         _atomic_write_json(cache_path, payload)
         try:
             err_path.unlink()
@@ -1100,39 +1087,6 @@ def _group_quota_rows(
     return grouped, failed_rows
 
 
-def _evaluate_channel(
-    channel: str,
-    grouped: Mapping[Tuple[str, str], Sequence[Mapping[str, Any]]],
-    threshold_dec: Decimal,
-    now_dt: datetime,
-    max_age_sec: int,
-    *,
-    model: Optional[str] = None,
-) -> Dict[str, Any]:
-    acct_results: List[Tuple[str, Dict[str, Any]]] = []
-    for (ch, acct), rows in grouped.items():
-        if ch != channel:
-            continue
-        acct_results.append((acct, evaluate_account(ch, rows, threshold_dec, now_dt, max_age_sec, model=model)))
-    if not acct_results:
-        return {"channel": channel, "status": "unknown", "reset_at": None, "accounts": [], "cursor_classes": {}}
-
-    status, reset_at = _merge_statuses([(res["status"], res["reset_at"]) for _, res in acct_results])
-    cursor_classes: Dict[str, Tuple[str, Optional[datetime]]] = {}
-    if channel == "cursor":
-        for cls_name in ("composer", "grok", "other"):
-            cls_items = [res["cursor_classes"][cls_name] for _, res in acct_results if cls_name in res.get("cursor_classes", {})]
-            if cls_items:
-                cursor_classes[cls_name] = _merge_statuses(cls_items)
-    return {
-        "channel": channel,
-        "status": status,
-        "reset_at": reset_at,
-        "accounts": acct_results,
-        "cursor_classes": cursor_classes,
-    }
-
-
 def _format_account_detail(channel: str, rows: Sequence[Mapping[str, Any]], ev: Mapping[str, Any]) -> str:
     if channel in REQUIRED_WINDOWS:
         rows = [r for r in rows if r.get("kind") != "balance"]
@@ -1293,285 +1247,6 @@ def render_summary(
     return deep_scrub("\n".join(lines), cfg)
 
 
-def _is_canonical_nonempty_str(val: Any) -> bool:
-    return (
-        type(val) is str
-        and bool(val)
-        and val == val.strip()
-        and not ops_config._has_control_chars(val)
-    )
-
-
-def load_strict_disabled_models(
-    config_dir: Optional[Any] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> Tuple[Optional[Set[str]], Optional[str]]:
-    """Fail-closed loader for routing.json disabled_models (never treats missing/null as empty)."""
-    routing_path = policy.resolve_config_dir(config_dir=config_dir, env=env) / "routing.json"
-    try:
-        doc = policy.read_config_object(routing_path)
-    except policy.ConfigFileError as exc:
-        return None, f"routing.json 不可读（{exc.kind}）"
-    if "disabled_models" not in doc:
-        return None, "routing.json 缺少 disabled_models 字段"
-    raw = doc["disabled_models"]
-    if type(raw) is not list:
-        return None, "routing.json 的 disabled_models 必须为列表"
-    tokens: Set[str] = set()
-    for item in raw:
-        if type(item) is str:
-            if not _is_canonical_nonempty_str(item):
-                return None, "routing.json 的 disabled_models 含非法字符串项"
-            model_raw = item
-        elif type(item) is dict:
-            keys = set(item.keys())
-            if "model" not in keys or not (keys <= {"model", "source"}):
-                return None, "routing.json 的 disabled_models 对象含非法键"
-            if not _is_canonical_nonempty_str(item["model"]):
-                return None, "routing.json 的 disabled_models 对象 model 非法"
-            if "source" in item and not _is_canonical_nonempty_str(item["source"]):
-                return None, "routing.json 的 disabled_models 对象 source 非法"
-            model_raw = item["model"]
-        else:
-            return None, "routing.json 的 disabled_models 含非法条目类型"
-        full_low, base, leaf = _norm_model_forms(model_raw)
-        tokens.update((full_low, base, leaf))
-    return tokens, None
-
-
-def is_model_denied(
-    provider: str,
-    model: str,
-    *,
-    disabled_tokens: Set[str],
-    denied_fragment_res: Sequence[re.Pattern],
-) -> bool:
-    full_low, base, leaf = _norm_model_forms(model)
-    forms = (full_low, base, leaf)
-    if any(f in _HARD_DENIED_MODELS for f in forms):
-        return True
-    if any("fast" in f for f in forms):
-        return True
-    if any(rx.search(f) for rx in denied_fragment_res for f in forms):
-        return True
-    if any(f in disabled_tokens for f in forms):
-        return True
-    if provider.strip().lower() == "cursor":
-        if _CURSOR_ALLOWED_MODEL_RE.search(base) is None or "fast" in base:
-            return True
-    return False
-
-
-def _model_family_and_version(model: str) -> Optional[Tuple[str, Tuple[int, ...]]]:
-    base_no_ctx = model.split("@", 1)[0]
-    seg = base_no_ctx.split(":", 1)[0].rsplit("/", 1)[-1].lower()
-    matches = list(_VERSION_RUN_RE.finditer(seg))
-    if not matches:
-        return None
-    nums: List[int] = []
-    for m in matches:
-        for part in re.split(r"[.-]", m.group()):
-            if part.isdigit():
-                nums.append(int(part))
-                if len(nums) >= 3:
-                    break
-        if len(nums) >= 3:
-            break
-    if not nums:
-        return None
-    family_key = _VERSION_RUN_RE.sub("#", seg)
-    return family_key, tuple(nums)
-
-
-def compute_idle_recommendations(
-    collected: Mapping[str, Mapping[str, Any]],
-    cfg: Mapping[str, Any],
-    *,
-    config_dir: Optional[Any] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> Tuple[Optional[List[Tuple[str, str]]], Optional[str]]:
-    disabled_tokens, routing_err = load_strict_disabled_models(config_dir=config_dir, env=env)
-    if routing_err is not None or disabled_tokens is None:
-        return None, f"闲置推荐已拒绝：{routing_err}，按失败关闭策略不输出候选模型"
-
-    models_res = collected.get("models") or {}
-    usage_res = collected.get("usage") or {}
-    if not models_res.get("ok") or not isinstance(models_res.get("rows"), list):
-        return None, "闲置推荐已拒绝：模型目录不可用，按失败关闭策略不输出候选模型"
-    if not usage_res.get("ok") or not isinstance(usage_res.get("rows"), list):
-        return None, "闲置推荐已拒绝：近 24 小时用量不可用，按失败关闭策略不输出候选模型"
-
-    denied_res = [re.compile(re.escape(frag), re.IGNORECASE) for frag in cfg["denied_model_fragments"]]
-
-    # Collapse @context variants, apply deny filter, and group by (provider, family_key) for latest-two.
-    seen_collapsed: Dict[Tuple[str, str], Tuple[str, Tuple[int, ...]]] = {}
-    denied_collapsed: Set[Tuple[str, str]] = set()
-    for mr in models_res["rows"]:
-        raw_prov = str(mr.get("provider") or "")
-        raw_model = str(mr.get("model") or "")
-        if not raw_prov or not raw_model:
-            continue
-        prov = cfg["provider_of"].get(raw_prov, raw_prov)
-        base_model = raw_model.split("@", 1)[0]
-        if is_model_denied(prov, raw_model, disabled_tokens=disabled_tokens, denied_fragment_res=denied_res):
-            # If the raw variant itself is denied and has no @ctx or base is denied, mark base denied if base is also denied.
-            if is_model_denied(prov, base_model, disabled_tokens=disabled_tokens, denied_fragment_res=denied_res):
-                denied_collapsed.add((prov, base_model))
-            continue
-        if is_model_denied(prov, base_model, disabled_tokens=disabled_tokens, denied_fragment_res=denied_res):
-            denied_collapsed.add((prov, base_model))
-            continue
-        fv = _model_family_and_version(base_model)
-        if fv is None:
-            continue
-        key = (prov, base_model)
-        if key not in seen_collapsed:
-            seen_collapsed[key] = fv
-
-    by_family: Dict[Tuple[str, str], List[Tuple[str, Tuple[int, ...]]]] = {}
-    for (prov, base_model), (family_key, ver_tuple) in seen_collapsed.items():
-        if (prov, base_model) in denied_collapsed:
-            continue
-        by_family.setdefault((prov, family_key), []).append((base_model, ver_tuple))
-
-    used_pairs: Set[Tuple[str, str]] = set()
-    for ur in usage_res["rows"]:
-        raw_p = str(ur.get("p") or "")
-        raw_m = str(ur.get("m") or "")
-        if not raw_p or not raw_m:
-            continue
-        base_m = raw_m.split("@", 1)[0]
-        used_pairs.add((raw_p, base_m))
-        mapped_p = cfg["provider_of"].get(raw_p, raw_p)
-        used_pairs.add((mapped_p, base_m))
-
-    kept: List[Tuple[str, str]] = []
-    for (prov, _family_key), items in sorted(by_family.items()):
-        top2 = set(sorted({ver for _, ver in items}, reverse=True)[:2])
-        for base_model, ver in sorted(items, key=lambda x: (-len(x[1]), x[1], x[0]), reverse=True):
-            if ver not in top2:
-                continue
-            if (prov, base_model) in used_pairs:
-                continue
-            kept.append((prov, base_model))
-
-    kept_sorted = sorted(set(kept))
-    return kept_sorted, None
-
-
-def _select_model_for_channel(channel: str, purpose: Optional[str], explicit_model: Optional[str]) -> Optional[str]:
-    if explicit_model is not None:
-        return explicit_model
-    if channel == "agy" and purpose is not None:
-        return None if purpose == "review" else "claude"
-    return None
-
-
-def _format_channel_line(ch_ev: Mapping[str, Any]) -> str:
-    ch = ch_ev["channel"]
-    st = ch_ev["status"]
-    st_zh = STATUS_ZH.get(st, "未知")
-    rst = _format_short_reset(ch_ev.get("reset_at"))
-    extra = ""
-    if ch == "cursor" and ch_ev.get("cursor_classes"):
-        cls_parts = []
-        for cls_name in ("composer", "grok", "other"):
-            if cls_name in ch_ev["cursor_classes"]:
-                cst, crst = ch_ev["cursor_classes"][cls_name]
-                cls_parts.append(f"{cls_name}:{STATUS_ZH.get(cst, '未知')}({_format_short_reset(crst)})")
-        if cls_parts:
-            extra = " [" + ", ".join(cls_parts) + "]"
-    return f"  {ch:<10} {st_zh:<6} 恢复={rst}{extra}"
-
-
-def run_select(
-    args: argparse.Namespace,
-    cfg: Mapping[str, Any],
-    cache_root: Path,
-    threshold_dec: Decimal,
-    now_dt: datetime,
-    max_age_sec: int,
-    deadline: float,
-    env: Mapping[str, str],
-) -> int:
-    purpose = args.purpose
-    require = args.require
-    explicit_model = args.model
-    want_idle = bool(args.idle)
-
-    if purpose is not None and purpose not in PURPOSES:
-        sys.stderr.write("ERROR: unknown purpose: [redacted]\n")
-        return 2
-    if require is not None and _SAFE_CHANNEL_RE.fullmatch(require) is None:
-        sys.stderr.write("ERROR: invalid --require channel\n")
-        return 2
-    if purpose is None and require is None and not want_idle:
-        sys.stderr.write("ERROR: select requires a purpose, --require, or --idle\n")
-        return 2
-
-    routes = ALL_ROUTES if want_idle else QUOTA_ROUTES
-    collected = collect(routes, cfg, cache_root, deadline=deadline, now_dt=now_dt, env=env)
-    now_dt = datetime.now(timezone.utc)
-    grouped, _failed = _group_quota_rows(collected, now_dt, max_age_sec)
-    thr_str = format_threshold(threshold_dec)
-    now_iso = gateway_snapshot.iso(now_dt) or ""
-
-    out_lines: List[str] = []
-    exit_code = 0
-
-    if require is not None:
-        eff_model = _select_model_for_channel(require, purpose, explicit_model)
-        ch_ev = _evaluate_channel(require, grouped, threshold_dec, now_dt, max_age_sec, model=eff_model)
-        out_lines.append(f"通道检查（{require}，阈值 {thr_str}%，生成于 {now_iso}）")
-        out_lines.append(_format_channel_line(ch_ev))
-        if ch_ev["status"] == "ok":
-            exit_code = 0
-        elif ch_ev["status"] in ("low", "held"):
-            exit_code = 3
-            rst = _format_short_reset(ch_ev.get("reset_at"))
-            sys.stderr.write(scrub_text(f"通道 {require} 当前{STATUS_ZH[ch_ev['status']]}，预计恢复：{rst}\n", _build_cfg_redact_re(cfg)))
-        else:
-            exit_code = 4
-            sys.stderr.write(scrub_text(f"通道 {require} 状态未知\n", _build_cfg_redact_re(cfg)))
-    elif purpose is not None:
-        label, base_order = PURPOSES[purpose]
-        evals = [
-            _evaluate_channel(
-                ch, grouped, threshold_dec, now_dt, max_age_sec,
-                model=_select_model_for_channel(ch, purpose, explicit_model),
-            )
-            for ch in base_order
-        ]
-        ranked = sorted(evals, key=lambda item: STATUS_RANK[item["status"]])
-        out_lines.append(f"用途：{purpose}（{label}，阈值 {thr_str}%，生成于 {now_iso}）")
-        for item in ranked:
-            out_lines.append(_format_channel_line(item))
-        if any(item["status"] == "ok" for item in ranked):
-            exit_code = 0
-        else:
-            exit_code = 1
-            resets = [item["reset_at"] for item in ranked if item.get("reset_at") is not None]
-            earliest = _format_short_reset(min(resets)) if resets else "无预计恢复时间"
-            sys.stderr.write(scrub_text(f"所有候选通道当前不可用，最早恢复：{earliest}\n", _build_cfg_redact_re(cfg)))
-    else:
-        out_lines.append(f"闲置模型检查（阈值 {thr_str}%，生成于 {now_iso}）")
-
-    if want_idle:
-        out_lines.append("")
-        out_lines.append("闲置模型推荐（近 24 小时未使用，每族保留最新 2 版）：")
-        candidates, refusal = compute_idle_recommendations(collected, cfg, env=env)
-        if refusal is not None or candidates is None:
-            out_lines.append(f"  {refusal or '闲置推荐已拒绝：按失败关闭策略不输出候选模型'}")
-        elif not candidates:
-            out_lines.append("  无")
-        else:
-            for prov, model_name in candidates:
-                out_lines.append(f"  {prov}/{model_name}")
-
-    sys.stdout.write(deep_scrub("\n".join(out_lines), cfg) + "\n")
-    return exit_code
-
-
 class _UsageError(Exception):
     pass
 
@@ -1581,8 +1256,6 @@ class _ScrubbedParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:  # type: ignore[override]
         # argparse can embed arbitrary argument text, including escaped paths, in diagnostics.
-        if message in ("argument --require: expected one argument", "argument --model: expected one argument"):
-            raise _UsageError(message)
         raise _UsageError(f"{self.prog}: 参数无效 [redacted]，请用 --help 查看用法")
 
 
@@ -1599,11 +1272,6 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("collect")
     sub.add_parser("summary")
-    sel = sub.add_parser("select")
-    sel.add_argument("purpose", nargs="?", default=None)
-    sel.add_argument("--require", dest="require", default=None)
-    sel.add_argument("--model", dest="model", default=None)
-    sel.add_argument("--idle", action="store_true", default=False)
     return parser
 
 
@@ -1618,8 +1286,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 2
         return 2 if code != 0 else 0
-    if args.cmd not in ("collect", "summary", "select"):
-        sys.stderr.write("ERROR: expected subcommand: collect | summary | select\n")
+    if args.cmd not in ("collect", "summary"):
+        sys.stderr.write("ERROR: expected subcommand: collect | summary\n")
         return 2
 
     env = dict(os.environ)
@@ -1644,7 +1312,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     now_dt = datetime.now(timezone.utc)
 
     if args.cmd == "collect":
-        collected = collect(ALL_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
+        collected = collect(QUOTA_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
         for route in QUOTA_ROUTES:
             res = collected.get(route) or {}
             for r in res.get("rows") or ():
@@ -1652,12 +1320,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sys.stdout.write(json.dumps(clean_row, ensure_ascii=False, separators=(",", ":")) + "\n")
         return 0
 
-    if args.cmd == "summary":
-        collected = collect(ALL_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
-        sys.stdout.write(render_summary(collected, cfg, threshold_dec, datetime.now(timezone.utc), max_age_sec) + "\n")
-        return 0
-
-    return run_select(args, cfg, cache_root, threshold_dec, now_dt, max_age_sec, global_deadline, env)
+    collected = collect(ALL_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
+    sys.stdout.write(render_summary(collected, cfg, threshold_dec, datetime.now(timezone.utc), max_age_sec) + "\n")
+    return 0
 
 
 if __name__ == "__main__":

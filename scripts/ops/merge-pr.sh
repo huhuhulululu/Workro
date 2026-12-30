@@ -35,7 +35,7 @@
 #   Also refuses (exit 9) unless <gate-record> contains at least two "<N> passed" lines,
 #   no failure/error/conflict line, leak=0, and suite_seconds=<int>, and unless the PR is
 #   open/unmerged targeting main on WORKRO_OPS_REPO with head <head-sha> and zero
-#   unresolved review threads (<= 100 total). Then squash-merges with --match-head-commit.
+#   unresolved review threads (paginated). Then squash-merges with --match-head-commit.
 #   Reuses repo/SHA validation, sanitized git execution, GitHub REST API wrapper, and PR base validation
 #   from scripts/lib/deploy_gate.py.
 #   Every gh call targets the verified host github.com: GH_HOST is pinned for the checks and the
@@ -137,6 +137,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 VERIFIED_GH_HOST = "github.com"
 HOSTED_WORKFLOW_PATH = ".github/workflows/merge-gate.yml"
@@ -210,21 +211,67 @@ def _workro_config_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".config", "workro")
 
 
-def _compile_denylist_entry(entry: str, *, entry_no: int) -> re.Pattern:
+_BLOB_HEADER_RE = re.compile(rb"([0-9a-f]+) blob ([0-9]{1,18})\n")
+_NON_LF_LINEBREAK_CHARS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
+
+
+class _DenylistMatcher:
+    def __init__(
+        self,
+        patterns: list,
+        cs_lits: list,
+        ascii_ci_lits: list,
+        other_ci_lits: list,
+        ml_regexes: list,
+        fallback_regexes: list,
+    ) -> None:
+        self.patterns = patterns
+        self.cs_lits = tuple(cs_lits)
+        self.ascii_ci_lits = tuple(ascii_ci_lits)
+        self.other_ci_lits = tuple(other_ci_lits)
+        self.ml_regexes = tuple(ml_regexes)
+        self.fallback_regexes = tuple(fallback_regexes)
+        self.ascii_ci_re = (
+            re.compile("|".join(f"(?:{pat.pattern})" for _, pat in ascii_ci_lits), re.IGNORECASE)
+            if ascii_ci_lits else None
+        )
+        self.other_ci_re = (
+            re.compile("|".join(f"(?:{pat.pattern})" for _, pat in other_ci_lits), re.IGNORECASE)
+            if other_ci_lits else None
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.patterns)
+
+
+def _compile_denylist_entry(entry: str, *, entry_no: int) -> tuple:
     if entry.startswith("re:"):
+        raw = entry[3:]
         try:
-            return re.compile(entry[3:])
+            pat = re.compile(raw)
         except re.error as exc:
             raise ValueError(f"local denylist entry #{entry_no} has invalid regex") from exc
+        ml_pat = None
+        if r"\A" not in raw and r"\Z" not in raw and "(?-" not in raw:
+            try:
+                ml_pat = re.compile(raw, re.MULTILINE)
+            except re.error:
+                ml_pat = None
+        return ("re", raw, pat, ml_pat)
     escaped = re.escape(entry)
     prefix = r"(?<![A-Za-z0-9])" if entry[0].isalnum() else ""
     suffix = r"(?![A-Za-z0-9])" if entry[-1].isalnum() else ""
     is_short_upper = len(entry) <= 3 and any(ch.isupper() for ch in entry)
     flags = 0 if is_short_upper else re.IGNORECASE
-    return re.compile(prefix + escaped + suffix, flags)
+    pat = re.compile(prefix + escaped + suffix, flags)
+    if is_short_upper:
+        return ("cs_lit", entry, pat, None)
+    if entry.isascii():
+        return ("ascii_ci_lit", entry.lower(), pat, None)
+    return ("other_ci_lit", entry, pat, None)
 
 
-def _load_denylist_patterns(denylist_path: str) -> list:
+def _load_denylist_patterns(denylist_path: str) -> _DenylistMatcher:
     try:
         os.lstat(denylist_path)
     except FileNotFoundError:
@@ -254,34 +301,123 @@ def _load_denylist_patterns(denylist_path: str) -> list:
         sys.exit(9)
 
     patterns = []
+    cs_lits = []
+    ascii_ci_lits = []
+    other_ci_lits = []
+    ml_regexes = []
+    fallback_regexes = []
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         try:
-            patterns.append(_compile_denylist_entry(line, entry_no=len(patterns) + 1))
+            kind, key, pat, ml_pat = _compile_denylist_entry(line, entry_no=len(patterns) + 1)
         except ValueError:
             print("merge-pr: denylist unavailable")
             sys.exit(9)
-    return patterns
+        patterns.append(pat)
+        if kind == "cs_lit":
+            cs_lits.append((key, pat))
+        elif kind == "ascii_ci_lit":
+            ascii_ci_lits.append((key, pat))
+        elif kind == "other_ci_lit":
+            other_ci_lits.append((key, pat))
+        elif ml_pat is not None:
+            ml_regexes.append((ml_pat, pat))
+        else:
+            fallback_regexes.append(pat)
+    return _DenylistMatcher(patterns, cs_lits, ascii_ci_lits, other_ci_lits, ml_regexes, fallback_regexes)
 
 
-def _denylist_text_hits(text: str, patterns: list) -> int:
-    if not text or not patterns:
+def _has_non_lf_linebreak(text: str) -> bool:
+    for ch in _NON_LF_LINEBREAK_CHARS:
+        if ch in text:
+            return True
+    return False
+
+
+def _denylist_text_any_hit(text: str, matcher: _DenylistMatcher) -> bool:
+    if not text or not matcher:
+        return False
+    is_ascii = text.isascii()
+    for lit, pat in matcher.cs_lits:
+        if lit in text and pat.search(text):
+            return True
+    if matcher.ascii_ci_lits:
+        if is_ascii:
+            lower = text.lower()
+            for lit_low, pat in matcher.ascii_ci_lits:
+                if lit_low in lower and pat.search(text):
+                    return True
+        elif matcher.ascii_ci_re is not None and matcher.ascii_ci_re.search(text):
+            return True
+    if matcher.other_ci_re is not None and matcher.other_ci_re.search(text):
+        return True
+    re_candidates = []
+    if matcher.ml_regexes:
+        if is_ascii and not _has_non_lf_linebreak(text):
+            for ml_pat, orig_pat in matcher.ml_regexes:
+                if ml_pat.search(text):
+                    re_candidates.append(orig_pat)
+        else:
+            re_candidates.extend(orig_pat for _, orig_pat in matcher.ml_regexes)
+    if matcher.fallback_regexes:
+        re_candidates.extend(matcher.fallback_regexes)
+    if not re_candidates:
+        return False
+    for line in text.splitlines():
+        for pat in re_candidates:
+            if pat.search(line):
+                return True
+    return False
+
+
+def _denylist_text_hits(text: str, matcher: _DenylistMatcher) -> int:
+    if not text or not matcher:
+        return 0
+    is_ascii = text.isascii()
+    candidates = []
+    for lit, pat in matcher.cs_lits:
+        if lit in text and pat.search(text):
+            candidates.append(pat)
+    if matcher.ascii_ci_lits:
+        if is_ascii:
+            lower = text.lower()
+            for lit_low, pat in matcher.ascii_ci_lits:
+                if lit_low in lower and pat.search(text):
+                    candidates.append(pat)
+        elif matcher.ascii_ci_re is not None and matcher.ascii_ci_re.search(text):
+            for _, pat in matcher.ascii_ci_lits:
+                if pat.search(text):
+                    candidates.append(pat)
+    if matcher.other_ci_re is not None and matcher.other_ci_re.search(text):
+        for _, pat in matcher.other_ci_lits:
+            if pat.search(text):
+                candidates.append(pat)
+    if matcher.ml_regexes:
+        if is_ascii and not _has_non_lf_linebreak(text):
+            for ml_pat, orig_pat in matcher.ml_regexes:
+                if ml_pat.search(text):
+                    candidates.append(orig_pat)
+        else:
+            candidates.extend(orig_pat for _, orig_pat in matcher.ml_regexes)
+    if matcher.fallback_regexes:
+        candidates.extend(matcher.fallback_regexes)
+    if not candidates:
         return 0
     hits = 0
     for line in text.splitlines():
-        for pat in patterns:
+        for pat in candidates:
             if pat.search(line):
                 hits += 1
                 break
     return hits
 
 
-def _denylist_field_hit(text: str, patterns: list) -> int:
-    if not text or not patterns:
+def _denylist_field_hit(text: str, matcher: _DenylistMatcher) -> int:
+    if not text or not matcher:
         return 0
-    for pat in patterns:
+    for pat in matcher.patterns:
         if pat.search(text):
             return 1
     return 0
@@ -306,8 +442,8 @@ def _git_tree_bytes(*args: str, stdin_bytes: bytes = b"") -> bytes:
     return cp.stdout
 
 
-def _tree_hit_paths(tree_sha: str, patterns: list):
-    if not patterns:
+def _tree_hit_paths(tree_sha: str, matcher: _DenylistMatcher):
+    if not matcher:
         return
     ls_raw = _git_tree_bytes("ls-tree", "-r", "-z", tree_sha)
     blobs = []
@@ -324,7 +460,7 @@ def _tree_hit_paths(tree_sha: str, patterns: list):
     raw = _git_tree_bytes("cat-file", "--batch", stdin_bytes=b"".join(sha + b"\n" for sha, _ in blobs))
     pos = 0
     for blob_sha, path in blobs:
-        header = re.compile(rb"([0-9a-f]+) blob ([0-9]{1,18})\n").match(raw, pos)
+        header = _BLOB_HEADER_RE.match(raw, pos)
         end = header.end() + int(header[2]) if header else 0
         if not header or header[1] != blob_sha or raw[end:end + 1] != b"\n":
             print("merge-pr: cannot scan merge tree for denylist")
@@ -333,7 +469,7 @@ def _tree_hit_paths(tree_sha: str, patterns: list):
         pos = end + 1
         if b"\x00" in payload:
             continue
-        if _denylist_text_hits(payload.decode("utf-8", errors="replace"), patterns) > 0:
+        if _denylist_text_any_hit(payload.decode("utf-8", errors="replace"), matcher):
             yield path
     if pos != len(raw):
         print("merge-pr: cannot scan merge tree for denylist")
@@ -369,26 +505,26 @@ def _pr_commit_messages_for_denylist() -> list:
 
 def _check_denylist_before_merge(tree_sha: str) -> None:
     denylist_path = os.path.join(_workro_config_dir(), "denylist.txt")
-    patterns = _load_denylist_patterns(denylist_path)
+    matcher = _load_denylist_patterns(denylist_path)
 
     pr_title = pr.get("title") if isinstance(pr.get("title"), str) else ""
     pr_body = pr.get("body") if isinstance(pr.get("body"), str) else ""
-    title_hits = _denylist_field_hit(pr_title, patterns)
-    body_hits = _denylist_text_hits(pr_body, patterns)
+    title_hits = _denylist_field_hit(pr_title, matcher)
+    body_hits = _denylist_text_hits(pr_body, matcher)
 
     commit_hits = 0
     for message in _pr_commit_messages_for_denylist():
-        if _denylist_text_hits(message, patterns) > 0:
+        if _denylist_text_any_hit(message, matcher):
             commit_hits += 1
 
     tree_hits = 0
     safe_paths = []
-    for raw_path in _tree_hit_paths(tree_sha, patterns):
+    for raw_path in _tree_hit_paths(tree_sha, matcher):
         tree_hits += 1
         if gate_mode == "pre-check":
             path = os.fsdecode(raw_path)
             display = path if path.isprintable() else ascii(path)
-            if not _denylist_field_hit(path, patterns) and not _denylist_field_hit(display, patterns):
+            if not _denylist_field_hit(path, matcher) and not _denylist_field_hit(display, matcher):
                 safe_paths.append(display)
     if not (title_hits or body_hits or commit_hits or tree_hits):
         return
@@ -678,18 +814,35 @@ def _check_heads_not_in_main(main_sha: str) -> None:
 
 def _fetch_hosted_heads() -> str:
     try:
-        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}", head)
+        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}", head)
     except SystemExit:
         _fetch_failed(head)
     if fetch_cp.returncode != 0:
         _fetch_failed(head)
     for other in batch_heads:
         try:
-            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
+            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", other)
         except SystemExit:
             _fetch_failed(other)
         if other_fetch.returncode != 0:
             _fetch_failed(other)
+    try:
+        main_cp = deploy_gate.run_git(engine, "rev-parse", "--verify", f"{ORIGIN_MAIN_REF}^{{commit}}")
+    except SystemExit:
+        _fetch_failed()
+    main_sha = main_cp.stdout.strip()
+    if main_cp.returncode != 0 or not deploy_gate.SHA_RE.fullmatch(main_sha):
+        _fetch_failed()
+    return main_sha.lower()
+
+
+def _fetch_hosted_main_only() -> str:
+    try:
+        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}")
+    except SystemExit:
+        _fetch_failed()
+    if fetch_cp.returncode != 0:
+        _fetch_failed()
     try:
         main_cp = deploy_gate.run_git(engine, "rev-parse", "--verify", f"{ORIGIN_MAIN_REF}^{{commit}}")
     except SystemExit:
@@ -718,18 +871,20 @@ def _github_main_sha(gh_bin: str) -> str:
 gh_bin = None
 merge_base = "origin/main"
 if gate_mode == "run":
-    _check_heads_not_in_main(_fetch_hosted_heads())
+    merge_base = _fetch_hosted_heads()
+    _check_heads_not_in_main(merge_base)
     gh_bin = shutil.which("gh")
     if not gh_bin:
         print("merge-pr: gh not found")
         sys.exit(9)
     raw_lines = _load_hosted_gate_lines(gh_bin, gate_arg)
-    merge_base = _fetch_hosted_heads()
     github_main = _github_main_sha(gh_bin)
     if merge_base != github_main:
-        print(f"merge-pr: fetched origin/main {merge_base} != GitHub main {github_main}, refusing")
-        sys.exit(9)
-    _check_heads_not_in_main(merge_base)
+        merge_base = _fetch_hosted_main_only()
+        if merge_base != github_main:
+            print(f"merge-pr: fetched origin/main {merge_base} != GitHub main {github_main}, refusing")
+            sys.exit(9)
+        _check_heads_not_in_main(merge_base)
 elif gate_mode == "pre-check":
     merge_base = gate_arg
 else:
@@ -845,61 +1000,100 @@ if not deploy_gate.valid_pr_base(pr) or pr.get("state") != "open" or pr.get("mer
     sys.exit(9)
 
 owner, name = repo.split("/", 1)
-query = (
+query_first = (
     "query($owner:String!,$name:String!,$n:Int!){"
     "repository(owner:$owner,name:$name){"
     "pullRequest(number:$n){"
-    "reviewThreads(first:100){totalCount nodes{isResolved}}"
+    "reviewThreads(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{isResolved}}"
     "}}}"
 )
-try:
-    gql = subprocess.run(
-        [
-            gh_bin,
-            "api",
-            "graphql",
-            "--hostname",
-            "github.com",
-            "-f",
-            f"query={query}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"name={name}",
-            "-F",
-            f"n={pr_num}",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=deploy_gate.GH_TIMEOUT_SECONDS,
-    )
-except (OSError, subprocess.TimeoutExpired):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-if gql.returncode != 0:
-    print("merge-pr: cannot read review threads")
+query_next = (
+    "query($owner:String!,$name:String!,$n:Int!,$after:String!){"
+    "repository(owner:$owner,name:$name){"
+    "pullRequest(number:$n){"
+    "reviewThreads(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{isResolved}}"
+    "}}}"
+)
+nodes = []
+total = None
+cursor = None
+seen_cursors = set()
+max_thread_pages = 100
+for _page in range(max_thread_pages):
+    gql_cmd = [
+        gh_bin,
+        "api",
+        "graphql",
+        "--hostname",
+        VERIFIED_GH_HOST,
+        "-f",
+        f"query={query_next if cursor is not None else query_first}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"name={name}",
+        "-F",
+        f"n={pr_num}",
+    ]
+    if cursor is not None:
+        gql_cmd.extend(["-f", f"after={cursor}"])
+    try:
+        gql = subprocess.run(
+            gql_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=deploy_gate.GH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+    if gql.returncode != 0:
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+
+    try:
+        payload = json.loads(gql.stdout)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError("graphql error")
+        threads = payload["data"]["repository"]["pullRequest"]["reviewThreads"]
+        page_total = threads["totalCount"]
+        page_nodes = threads["nodes"]
+        page_info = threads.get("pageInfo")
+    except (ValueError, KeyError, TypeError):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+
+    if not isinstance(page_total, int) or isinstance(page_total, bool) or page_total < 0 or not isinstance(page_nodes, list):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+    if total is None:
+        total = page_total
+    elif page_total != total:
+        print("merge-pr: incomplete review threads, refusing")
+        sys.exit(9)
+
+    nodes.extend(page_nodes)
+
+    if page_info is None:
+        break
+    if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
+        print("merge-pr: cannot read review threads")
+        sys.exit(9)
+    if not page_info["hasNextPage"]:
+        break
+    end_cursor = page_info.get("endCursor")
+    if not isinstance(end_cursor, str) or not end_cursor or end_cursor in seen_cursors:
+        print("merge-pr: incomplete review threads, refusing")
+        sys.exit(9)
+    seen_cursors.add(end_cursor)
+    cursor = end_cursor
+else:
+    print("merge-pr: incomplete review threads, refusing")
     sys.exit(9)
 
-try:
-    payload = json.loads(gql.stdout)
-    if not isinstance(payload, dict) or payload.get("errors"):
-        raise ValueError("graphql error")
-    threads = payload["data"]["repository"]["pullRequest"]["reviewThreads"]
-    total = threads["totalCount"]
-    nodes = threads["nodes"]
-except (ValueError, KeyError, TypeError):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-
-if not isinstance(total, int) or isinstance(total, bool) or not isinstance(nodes, list):
-    print("merge-pr: cannot read review threads")
-    sys.exit(9)
-if total > 100:
-    print("merge-pr: more than 100 threads, refusing")
-    sys.exit(9)
-if len(nodes) < total:
+if total is None or len(nodes) < total:
     print("merge-pr: incomplete review threads, refusing")
     sys.exit(9)
 
@@ -1037,19 +1231,81 @@ merge_cmd = [
     squash_body,
 ]
 
-if gate_mode == "run":
-    github_main = _github_main_sha(gh_bin)
-    if github_main != merge_base:
-        print(f"merge-pr: main moved before merge ({merge_base} -> {github_main}), refusing")
-        sys.exit(9)
+_TRANSIENT_MERGE_ERR_RE = re.compile(
+    r"(?:"
+    r"base branch was modified"
+    r"|try(?:\s+the\s+merge)?\s+again"
+    r"|not\s+mergeable"
+    r"|mergeable\s+state"
+    r"|status\s+check.*pending"
+    r"|50[0234]\b"
+    r"|internal\s+server\s+error"
+    r"|bad\s+gateway"
+    r"|service\s+unavailable"
+    r"|gateway\s+timeout"
+    r"|connection\s+reset"
+    r"|tls\s+handshake\s+timeout"
+    r"|unexpected\s+eof"
+    r")",
+    re.IGNORECASE,
+)
+_NON_TRANSIENT_MERGE_ERR_RE = re.compile(
+    r"(?:"
+    r"head\s+branch\s+was\s+modified"
+    r"|expected\s+head\s+oid"
+    r"|already\s+merged"
+    r"|not\s+open"
+    r"|pull\s+request\s+is\s+closed"
+    r"|review\s+is\s+required"
+    r"|forbidden|unauthorized|401\b|403\b|404\b"
+    r")",
+    re.IGNORECASE,
+)
 
-sys.stdout.flush()
-try:
-    merged = subprocess.run(merge_cmd, timeout=deploy_gate.GH_TIMEOUT_SECONDS)
-except (OSError, subprocess.TimeoutExpired):
-    print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
-    sys.exit(9)
-if merged.returncode != 0:
+_MERGE_RETRY_DELAYS = (1, 2, 3)
+merged = None
+for attempt in range(len(_MERGE_RETRY_DELAYS) + 1):
+    if gate_mode == "run":
+        github_main = _github_main_sha(gh_bin)
+        if github_main != merge_base:
+            print(f"merge-pr: main moved before merge ({merge_base} -> {github_main}), refusing")
+            sys.exit(9)
+    sys.stdout.flush()
+    try:
+        merged = subprocess.run(
+            merge_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=deploy_gate.GH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print(f"merge-pr: squash merge outcome unknown for PR {pr_num}; inspect main and PR merge status")
+        sys.exit(9)
+    if merged.returncode == 0:
+        if merged.stdout:
+            sys.stdout.write(merged.stdout)
+        if merged.stderr:
+            sys.stderr.write(merged.stderr)
+        break
+    combined_err = (merged.stderr or "") + "\n" + (merged.stdout or "")
+    is_transient = (
+        bool(_TRANSIENT_MERGE_ERR_RE.search(combined_err))
+        and not _NON_TRANSIENT_MERGE_ERR_RE.search(combined_err)
+    )
+    if is_transient and attempt < len(_MERGE_RETRY_DELAYS):
+        delay = _MERGE_RETRY_DELAYS[attempt]
+        sys.stderr.write(
+            f"merge-pr: transient squash merge failure on PR {pr_num} "
+            f"(attempt {attempt + 1}/{len(_MERGE_RETRY_DELAYS) + 1}, rc={merged.returncode}); retrying in {delay}s\n"
+        )
+        time.sleep(delay)
+        continue
+    if merged.stdout:
+        sys.stdout.write(merged.stdout)
+    if merged.stderr:
+        sys.stderr.write(merged.stderr)
     sys.exit(merged.returncode)
 
 if gate_mode == "run":

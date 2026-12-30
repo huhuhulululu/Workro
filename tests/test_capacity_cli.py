@@ -761,98 +761,43 @@ class FixedDecimalThresholdTests(_CapacityFixtureBase):
         self.assertFalse(marker.exists())
 
 
-class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
-    """5. Select truth table, required windows, stale readings, latest-two, and deny-model tests."""
+class AccountEvaluationAndModelsTests(_CapacityFixtureBase):
+    """5. Account evaluation truth table, required windows, stale readings, and parse_models tests."""
 
-    def test_five_purposes_ranking_and_exit_codes(self) -> None:
+    def test_select_subcommand_removed_and_model_evaluation_preserved(self) -> None:
+        mod = _load_capacity_module()
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
         fut = _iso(now + timedelta(hours=3))
-        # codex=low(5%), cursor=ok(60%), grok=held(0%), gemini=ok($20), agy: gemini=ok, claude=held(0%), claude=ok
-        remote_quota = [
-            {
-                "provider": "codex", "user": "c1", "readAt": now_s, "kind": "subscription",
-                "windows": [
-                    {"name": "5 hours", "remaining": 90, "resetsAt": fut},
-                    {"name": "7 days", "remaining": 5, "resetsAt": fut},
-                ],
-            },
-            {
-                "provider": "cursor", "user": "cur1", "readAt": now_s, "kind": "subscription",
-                "windows": [
-                    {"name": "Cursor Models", "remaining": 60, "resetsAt": fut},
-                    {"name": "Total", "remaining": 80, "resetsAt": fut},
-                ],
-            },
-            {
-                "provider": "grok", "user": "g1", "readAt": now_s, "kind": "subscription",
-                "windows": [{"name": "7 days", "remaining": 0, "resetsAt": fut}],
-            },
-            {"provider": "google", "user": "gem1", "readAt": now_s, "kind": "balance", "balance": "$20.00"},
+        agy_rows = [
+            gateway_snapshot.row("agy", "a1b2c3", "Gemini Models/5h", 0.9, fut, False, now_s, "agy", kind="subscription"),
+            gateway_snapshot.row("agy", "a1b2c3", "Gemini Models/weekly", 0.8, fut, False, now_s, "agy", kind="subscription"),
+            gateway_snapshot.row("agy", "a1b2c3", "Claude and GPT models/5h", 0.0, fut, True, now_s, "agy", kind="subscription"),
+            gateway_snapshot.row("agy", "a1b2c3", "Claude and GPT models/weekly", 0.0, fut, True, now_s, "agy", kind="subscription"),
         ]
-        agy_doc = {
-            "status": "SUCCESS",
-            "command": {"data": {"groups": [
-                {"name": "Gemini Models", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.9, "reset_time": fut},
-                    {"window": "weekly", "remaining_fraction": 0.8, "reset_time": fut},
-                ]},
-                {"name": "Claude and GPT models", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.0, "reset_time": fut},
-                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": fut},
-                ]},
-            ]}},
-        }
-        self._install_default_stubs(remote_quota=remote_quota, agy_doc=agy_doc)
+        cursor_rows = [
+            gateway_snapshot.row("cursor", "c1d2e3", "Cursor Models", 0.6, fut, False, now_s, "remote", kind="subscription"),
+            gateway_snapshot.row("cursor", "c1d2e3", "Total", 0.8, fut, False, now_s, "remote", kind="subscription"),
+        ]
+        self.assertEqual(mod.evaluate_account("agy", agy_rows, Decimal("10"), now, 3600, model="gemini-2.5-pro")["status"], "ok")
+        self.assertEqual(mod.evaluate_account("agy", agy_rows, Decimal("10"), now, 3600, model="claude-4@200k:high")["status"], "held")
+        self.assertEqual(mod.evaluate_account("agy", agy_rows, Decimal("10"), now, 3600, model="composer-2")["status"], "ok")
+        self.assertEqual(mod.evaluate_account("agy", agy_rows, Decimal("10"), now, 3600, model="grok-4")["status"], "ok")
+        self.assertEqual(mod.evaluate_account("agy", agy_rows, Decimal("10"), now, 3600, model="mistral-7b")["status"], "unknown")
+        self.assertEqual(mod.evaluate_account("cursor", cursor_rows, Decimal("10"), now, 3600, model="composer-2@200k:high")["status"], "ok")
+        self.assertEqual(mod.evaluate_account("cursor", cursor_rows, Decimal("10"), now, 3600, model="grok-4")["status"], "ok")
+        self.assertEqual(mod.evaluate_account("cursor", cursor_rows, Decimal("10"), now, 3600, model="other-model")["status"], "unknown")
+
+        self._install_default_stubs()
         self._write_capacity_json(self._base_config())
+        self.assertEqual(self._run_capacity("select", "gate").returncode, 2)
 
-        # gate: base (codex=low, agy[default claude]=held, claude=ok) -> ranked: claude, codex, agy
-        r_gate = self._run_capacity("select", "gate")
-        self.assertEqual(r_gate.returncode, 0, r_gate.stderr)
-        gate_ch = [line.strip().split()[0] for line in r_gate.stdout.splitlines()[1:] if line.startswith("  ")]
-        self.assertEqual(gate_ch, ["claude", "codex", "agy"])
-
-        # review: base (gemini=ok, agy[default all -> gemini ok]=ok, codex=low, grok=held)
-        r_rev = self._run_capacity("select", "review")
-        self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
-        rev_ch = [line.strip().split()[0] for line in r_rev.stdout.splitlines()[1:] if line.startswith("  ")]
-        self.assertEqual(rev_ch, ["gemini", "agy", "codex", "grok"])
-
-        # block: cursor(ok), claude(ok), codex(low), agy(held) -> cursor before claude, reports both composer & grok
-        r_blk = self._run_capacity("select", "block")
-        self.assertEqual(r_blk.returncode, 0, r_blk.stderr)
-        blk_ch = [line.strip().split()[0] for line in r_blk.stdout.splitlines()[1:] if line.startswith("  ")]
-        self.assertEqual(blk_ch, ["cursor", "claude", "codex", "agy"])
-        self.assertIn("composer:", r_blk.stdout)
-        self.assertIn("grok:", r_blk.stdout)
-
-        # small and tiny: claude(ok), codex(low), agy(held)
-        for purp in ("small", "tiny"):
-            r_p = self._run_capacity("select", purp)
-            self.assertEqual(r_p.returncode, 0)
-            p_ch = [line.strip().split()[0] for line in r_p.stdout.splitlines()[1:] if line.startswith("  ")]
-            self.assertEqual(p_ch, ["claude", "codex", "agy"])
-
-        # Unknown purpose exits 2
-        self.assertEqual(self._run_capacity("select", "nonexistent").returncode, 2)
-
-        # --model on agy: gemini-2.5-pro -> ok (0), claude-4@200k:high -> held (3), composer-2 -> all groups -> ok (0), mistral-7b -> unknown (4)
-        self.assertEqual(self._run_capacity("select", "--require", "agy", "--model", "gemini-2.5-pro").returncode, 0)
-        self.assertEqual(self._run_capacity("select", "--require", "agy", "--model", "claude-4@200k:high").returncode, 3)
-        self.assertEqual(self._run_capacity("select", "--require", "agy", "--model", "composer-2").returncode, 0)
-        self.assertEqual(self._run_capacity("select", "--require", "agy", "--model", "grok-4").returncode, 0)
-        self.assertEqual(self._run_capacity("select", "--require", "agy", "--model", "mistral-7b").returncode, 4)
-
-        # --model on cursor: composer-2@200k:high -> ok (0), grok-4 -> ok (0), other-model -> unknown (4)
-        self.assertEqual(self._run_capacity("select", "--require", "cursor", "--model", "composer-2@200k:high").returncode, 0)
-        self.assertEqual(self._run_capacity("select", "--require", "cursor", "--model", "grok-4").returncode, 0)
-        self.assertEqual(self._run_capacity("select", "--require", "cursor", "--model", "other-model").returncode, 4)
-
-    def test_cursor_total_strict_veto_and_all_unavailable_exit_1(self) -> None:
+    def test_cursor_total_strict_veto_in_evaluate_and_summary(self) -> None:
+        mod = _load_capacity_module()
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
         fut = _iso(now + timedelta(hours=2))
-        # Total == 10% (strict <= threshold 10% blocks!), all gate/block channels unavailable
+        # Total == 10% (strict <= threshold 10% blocks!)
         remote_quota = [
             {
                 "provider": "cursor", "user": "cur1", "readAt": now_s, "kind": "subscription",
@@ -861,38 +806,19 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                     {"name": "Total", "remaining": 10, "resetsAt": fut},
                 ],
             },
-            {
-                "provider": "codex", "user": "c1", "readAt": now_s, "kind": "subscription",
-                "windows": [
-                    {"name": "5 hours", "remaining": 0, "resetsAt": fut},
-                    {"name": "7 days", "remaining": 0, "resetsAt": fut},
-                ],
-            },
         ]
-        agy_doc = {
-            "status": "SUCCESS",
-            "command": {"data": {"groups": [
-                {"name": "Claude and GPT models", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.0, "reset_time": fut},
-                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": fut},
-                ]},
-            ]}},
-        }
-        claude_doc = {
-            "type": "result", "is_error": False,
-            "result": "Current session: 100% used\nCurrent week (all models): 100% used\n",
-        }
-        self._install_default_stubs(remote_quota=remote_quota, agy_doc=agy_doc, claude_doc=claude_doc)
+        cursor_rows = [
+            gateway_snapshot.row("cursor", "c1d2e3", "Cursor Models", 0.8, fut, False, now_s, "remote", kind="subscription"),
+            gateway_snapshot.row("cursor", "c1d2e3", "Total", 0.1, fut, False, now_s, "remote", kind="subscription"),
+        ]
+        self.assertEqual(mod.evaluate_account("cursor", cursor_rows, Decimal("10"), now, 3600, model="composer-2")["status"], "low")
+        self.assertEqual(mod.evaluate_account("cursor", cursor_rows, Decimal("10"), now, 3600, model="other-model")["status"], "low")
+
+        self._install_default_stubs(remote_quota=remote_quota)
         self._write_capacity_json(self._base_config())
-
-        # Cursor Total == threshold -> low (exit 3) even for composer and other-model veto
-        self.assertEqual(self._run_capacity("select", "--require", "cursor", "--model", "composer-2").returncode, 3)
-        self.assertEqual(self._run_capacity("select", "--require", "cursor", "--model", "other-model").returncode, 3)
-
-        # All unavailable on block -> exit 1 with earliest recovery time on stderr
-        r_all = self._run_capacity("select", "block")
-        self.assertEqual(r_all.returncode, 1)
-        self.assertIn(fut[5:16], r_all.stderr)
+        summary = self._run_capacity("summary")
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertRegex(summary.stdout, r"(?m)^cursor\s+[a-f0-9]{6}\s+.*余量低")
 
     def test_stable_agy_and_claude_account_codes_ignore_volatile_identifiers(self) -> None:
         mod = _load_capacity_module()
@@ -933,7 +859,7 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 self.assertTrue(rows)
                 self.assertEqual(rows[0]["account"], expected_agy)
 
-    def test_claude_common_window_select_exit_codes(self) -> None:
+    def test_claude_common_window_summary_statuses(self) -> None:
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
         fut = _iso(now + timedelta(hours=4))
@@ -941,32 +867,31 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
 
         cases = [
             ("weekly_only_ok", {"readAt": now_s, "result": "Current week (all models): 52% used\n"},
-             {"WF_CAPACITY_THRESHOLD": "48"}, 0),
-            ("weekly_only_low", {"readAt": now_s, "result": "Current week (all models): 95% used\n"}, {}, 3),
+             {"WF_CAPACITY_THRESHOLD": "48"}, "可用"),
+            ("weekly_only_low", {"readAt": now_s, "result": "Current week (all models): 95% used\n"}, {}, "余量低"),
             ("weekly_only_stale", {"readAt": old_s, "result": "Current week (all models): 10% used\n"},
-             {"WF_CAPACITY_MAX_AGE_SEC": "60"}, 4),
+             {"WF_CAPACITY_MAX_AGE_SEC": "60"}, "未知"),
             ("both_5h_low", {
                 "readAt": now_s,
                 "result": "Current session: 95% used\nCurrent week (all models): 10% used\n",
-            }, {}, 3),
+            }, {}, "余量低"),
             ("both_5h_stale", {
                 "readAt": old_s,
                 "result": "Current session: 10% used resets "
                           f"{_iso(now - timedelta(seconds=60))}\nCurrent week (all models): 10% used\n",
-            }, {"WF_CAPACITY_MAX_AGE_SEC": "3600"}, 4),
-            ("no_common_window", {"readAt": now_s, "result": "Current week (Fable): 10% used\n"}, {}, 4),
+            }, {"WF_CAPACITY_MAX_AGE_SEC": "3600"}, "未知"),
+            ("no_common_window", {"readAt": now_s, "result": "Current week (Fable): 10% used\n"}, {}, "未知"),
         ]
         ts = 40
-        for label, doc_extra, extra_env, expected in cases:
+        for label, doc_extra, extra_env, expected_zh in cases:
             with self.subTest(case=label):
                 claude_doc = {"type": "result", "is_error": False, **doc_extra}
                 self._install_default_stubs(claude_doc=claude_doc)
                 self._write_capacity_json(self._base_config(timeout_s=ts))
                 ts += 1
-                self.assertEqual(
-                    self._run_capacity("select", "--require", "claude", extra_env=extra_env).returncode,
-                    expected,
-                )
+                res = self._run_capacity("summary", extra_env=extra_env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertRegex(res.stdout, rf"(?m)^claude\s+(?:[a-f0-9]{{6}}|-)\s+.*{expected_zh}")
 
         self._install_default_stubs(remote_quota=[
             {
@@ -975,7 +900,9 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             },
         ])
         self._write_capacity_json(self._base_config(timeout_s=ts))
-        self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
+        res_codex = self._run_capacity("summary")
+        self.assertEqual(res_codex.returncode, 0, res_codex.stderr)
+        self.assertRegex(res_codex.stdout, r"(?m)^codex\s+[a-f0-9]{6}\s+.*未知")
 
     def test_claude_requires_a_common_window_even_with_fresh_sub_bucket(self) -> None:
         mod = _load_capacity_module()
@@ -1010,7 +937,7 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 self.assertEqual(got["status"], expected)
 
         # Through the CLI: the only claude account has healthy common windows and one exhausted extra window.
-        for extra, ts, expected in ((0, 31, 3), (90, 32, 0)):
+        for extra, ts, expected_zh in ((0, 31, "(?:余量低|暂停)"), (90, 32, "可用")):
             with self.subTest(cli_extra=extra):
                 self._install_default_stubs(
                     remote_quota=[{
@@ -1024,14 +951,16 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                     claude_doc={"type": "result", "is_error": True, "result": ""},
                 )
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, expected)
+                res = self._run_capacity("summary")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertRegex(res.stdout, rf"(?m)^claude\s+[a-f0-9]{{6}}\s+.*{expected_zh}")
 
     def test_codex_extra_low_window_missing_required_and_claude_missing_and_stale(self) -> None:
         now = datetime.now(timezone.utc)
         now_s = _iso(now)
         fut = _iso(now + timedelta(hours=4))
 
-        # 1. Codex healthy 5h & 7d + skipped 0% -> ok (0); plus extra low non-skipped window -> low (3)
+        # 1. Codex healthy 5h & 7d + skipped 0% -> ok; plus extra low non-skipped window -> low
         self._install_default_stubs(remote_quota=[
             {
                 "provider": "codex", "user": "c1", "readAt": now_s, "kind": "subscription",
@@ -1044,7 +973,7 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             },
         ])
         self._write_capacity_json(self._base_config(timeout_s=11))
-        self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 0)
+        self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^codex\s+[a-f0-9]{6}\s+.*可用")
 
         self._install_default_stubs(remote_quota=[
             {
@@ -1057,9 +986,9 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
             },
         ])
         self._write_capacity_json(self._base_config(timeout_s=12))
-        self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 3)
+        self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^codex\s+[a-f0-9]{6}\s+.*余量低")
 
-        # 2. Codex missing 5 hours or 7 days -> unknown (4)
+        # 2. Codex missing 5 hours or 7 days -> unknown
         for win_name, ts in (("5 hours", 13), ("7 days", 14)):
             self._install_default_stubs(remote_quota=[
                 {
@@ -1068,7 +997,7 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 },
             ])
             self._write_capacity_json(self._base_config(timeout_s=ts))
-            self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
+            self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^codex\s+[a-f0-9]{6}\s+.*未知")
 
         # 3. Claude: one fresh common window above threshold is enough (weekly-only and 5h-only)
         claude_ok_cases = [
@@ -1082,7 +1011,7 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                     "type": "result", "is_error": False, "readAt": now_s, "result": body,
                 })
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                self.assertEqual(self._run_capacity("select", "--require", "claude").returncode, 0)
+                self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^claude\s+[a-f0-9]{6}\s+.*可用")
 
         # 4. Stale readings: age > WF_CAPACITY_MAX_AGE_SEC, missing readAt, or resets_at < now while read_at <= resets_at
         old_s = _iso(now - timedelta(seconds=500))
@@ -1106,7 +1035,10 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                     entry["readAt"] = r_at
                 self._install_default_stubs(remote_quota=[entry])
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                self.assertEqual(self._run_capacity("select", "--require", "codex", extra_env=extra_env).returncode, 4)
+                self.assertRegex(
+                    self._run_capacity("summary", extra_env=extra_env).stdout,
+                    r"(?m)^codex\s+[a-f0-9]{6}\s+.*未知",
+                )
 
     def test_balance_cannot_replace_required_windows(self) -> None:
         balances = [{"provider": ch, "user": "sample", "readAt": _iso(datetime.now(timezone.utc)),
@@ -1117,7 +1049,6 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
         self.assertEqual(summary.returncode, 0, summary.stderr)
         for ch in ("codex", "claude"):
             with self.subTest(channel=ch):
-                self.assertEqual(self._run_capacity("select", "--require", ch).returncode, 4)
                 self.assertRegex(summary.stdout, rf"(?m)^{ch}\s+[a-f0-9]{{6}}\s+.*未知")
 
     def test_duplicate_window_prefers_fresh_then_lowest_at_equal_time(self) -> None:
@@ -1129,133 +1060,41 @@ class SelectTruthTableAndIdleTests(_CapacityFixtureBase):
                 extras = [{"name": "extra", "remaining": n} for n in values]
                 self._install_default_stubs(remote_quota=[{**entry, "windows": windows + extras}])
                 self._write_capacity_json(self._base_config(timeout_s=30 + index))
-                self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 3)
-                self.assertNotIn("extra 99%", self._run_capacity("summary").stdout)
+                out = self._run_capacity("summary").stdout
+                self.assertRegex(out, r"(?m)^codex\s+[a-f0-9]{6}\s+.*(?:余量低|暂停)")
+                self.assertNotIn("extra 99%", out)
 
         future = {**entry, "readAt": _iso(now + timedelta(days=1))}
         for index, (remote, local) in enumerate(((future, entry), (entry, future))):
             with self.subTest(future_route=index):
                 self._install_default_stubs(remote_quota=[remote], local_quota=[local])
                 self._write_capacity_json(self._base_config(timeout_s=40 + index))
-                self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 0)
                 self.assertRegex(self._run_capacity("summary").stdout, r"(?m)^codex\s+.*可用")
 
-    def test_idle_deny_models_latest_two_parse_models_and_fail_closed_routing(self) -> None:
+    def test_parse_models_gateway_prefix_stripping_in_summary(self) -> None:
         now_s = _iso(datetime.now(timezone.utc))
-        legacy_frags = [
-            "glm", "zhipu", "kimi", "moonshot", "minimax", "gemma",
-            "lyria", "imagen", "veo", "tts", "embed", "audio",
-            "image", "search", "realtime",
-        ]
         model_lines = [
-            # Gateway prefix stripping, double-prefix filtering, not_providers filtering, subpath preservation
-            "  gw-primary/openai/gpt-3.0",
             "  gw-primary/openai/gpt-4.0",
             "  gw-primary/openai/gpt-5.0@200k",
             "  gw-primary/openai/gpt-5.0",
-            "  gw-primary/openai/gpt-latest",
             "  gw-legacy/anthropic/claude-4.5",
             "  gw-primary/openrouter/anthropic/claude-4.6",
             "  gw-primary/gw-legacy/openai/gpt-9.9",
             "  group/openai/gpt-8.8",
             "  auto/openai/gpt-7.7",
-            # Disabled models and @context/:effort variants
-            "  openai/custom-model@200k",
-            "  openai/custom-model",
-            "  openai/blocked-str-model",
-            "  openai/custom-model-2",
-            "  openai/blocked-str-model-3:high",
-            "  openai/auto@100k",
-            "  openai/default:high",
-            "  openai/inherit",
-            # Cursor allowed vs denied
-            "  cursor/composer-1",
-            "  cursor/composer-2",
-            "  cursor/composer-3",
-            "  cursor/composer-2-fast:high",
-            "  cursor/grok-4-fast@200k",
-            "  cursor/grok-4",
-            "  cursor/gpt-5.0",
-        ] + [f"  openai/model-{frag}-2.0" for frag in legacy_frags]
-
+        ]
         usage_csv = (
             "request_id,time,provider,model,requested_model,status,error,cost_usd,swapped,handed_on\n"
             f"u1,{now_s},openai,gpt-5.0@200k,openai/gpt-5.0,200,false,0.05,false,false\n"
         )
         self._install_default_stubs(models_text="\n".join(model_lines) + "\n", usage_csv=usage_csv)
         self._write_capacity_json(self._base_config())
-
-        # Positive routing.json with object entries (model + source) and string entries
-        self._write_routing_json({"disabled_models": []})
-        baseline = self._run_capacity("select", "block", "--idle")
-        self.assertEqual(baseline.returncode, 0, baseline.stderr)
-        self.assertIn("openai/custom-model-2", baseline.stdout)
-        self.assertIn("openai/blocked-str-model-3:high", baseline.stdout)
-        self._write_routing_json({
-            "disabled_models": [
-                {"model": "auto", "source": "P-023"},
-                {"model": "custom-model@200k", "source": "ops"},
-                "blocked-str-model",
-                {"model": "custom-model-2@200k", "source": "ops"},
-                "blocked-str-model-3",
-            ]
-        })
-        res = self._run_capacity("select", "block", "--idle")
+        res = self._run_capacity("summary")
         self.assertEqual(res.returncode, 0, res.stderr)
-        idle_block = res.stdout.split("闲置模型推荐", 1)[1]
-        # Kept: top-2 unused per family + subpath preserved
-        self.assertIn("openai/gpt-4.0", idle_block)  # gpt-5.0 was used in 24h, gpt-3.0 is 3rd version (dropped!)
-        self.assertNotIn("openai/gpt-5.0", idle_block)
-        self.assertNotIn("openai/gpt-3.0", idle_block)
-        self.assertNotIn("gpt-latest", idle_block)
-        self.assertIn("anthropic/claude-4.5", idle_block)
-        self.assertIn("openrouter/anthropic/claude-4.6", idle_block)
-        self.assertNotIn("gpt-9.9", idle_block)
-        self.assertNotIn("gpt-8.8", idle_block)
-        self.assertNotIn("gpt-7.7", idle_block)
-        # Cursor: composer-3 & composer-2 kept (composer-1 dropped), grok-4 kept; fast/non-composer denied
-        self.assertIn("cursor/composer-3", idle_block)
-        self.assertIn("cursor/composer-2", idle_block)
-        self.assertNotIn("cursor/composer-1", idle_block)
-        self.assertIn("cursor/grok-4", idle_block)
-        self.assertNotIn("grok-4-fast", idle_block)
-        self.assertNotIn("composer-2-fast", idle_block)
-        self.assertNotIn("cursor/gpt-5.0", idle_block)
-        # Disabled & hard-denied & legacy fragments all excluded
-        for denied in ("custom-model", "blocked-str-model", "auto", "default", "inherit", *legacy_frags):
-            self.assertNotIn(denied, idle_block)
-
-        # Fail-closed routing.json cases -> zero recommendations + Chinese refusal notice
-        r_path = self.cfg_dir / "routing.json"
-        target_r = self.root / "linked-routing.json"
-        target_r.write_text('{"disabled_models": []}', encoding="utf-8")
-
-        bad_routing_cases = [
-            ("missing", "delete"),
-            ("symlink", "symlink"),
-            ("absent_key", {}),
-            ("null_list", {"disabled_models": None}),
-            ("not_list", {"disabled_models": "auto"}),
-            ("unknown_obj_key", {"disabled_models": [{"model": "auto", "extra": "x"}]}),
-            ("bad_obj_model_type", {"disabled_models": [{"model": 123}]}),
-            ("bad_obj_source_type", {"disabled_models": [{"model": "auto", "source": 123}]}),
-            ("empty_str", {"disabled_models": [""]}),
-            ("padded_str", {"disabled_models": [" auto "]}),
-        ]
-        for label, payload in bad_routing_cases:
-            with self.subTest(routing_case=label):
-                if r_path.is_symlink() or r_path.exists():
-                    r_path.unlink()
-                if payload == "symlink":
-                    r_path.symlink_to(target_r)
-                elif payload != "delete":
-                    self._write_routing_json(payload)
-                r_bad = self._run_capacity("select", "block", "--idle")
-                self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
-                idle_sec = r_bad.stdout.split("闲置模型推荐", 1)[1]
-                self.assertIn("闲置推荐已拒绝", idle_sec)
-                self.assertNotIn("openai/gpt-4.0", idle_sec)
-                self.assertNotIn("cursor/composer-3", idle_sec)
+        # openai has 2 base models (gpt-4.0, gpt-5.0); double-prefix / group / auto entries are excluded.
+        self.assertRegex(res.stdout, r"(?m)^openai\s+2\s+")
+        self.assertRegex(res.stdout, r"(?m)^openrouter\s+1\s+")
+        self.assertRegex(res.stdout, r"(?m)^anthropic\s+1\s+")
 
 
 class ReadingsConfigForwardingTests(_CapacityFixtureBase):
@@ -1391,7 +1230,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         r1 = self._run_capacity("collect")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         calls_after_1 = len(ssh_log.read_text(encoding="utf-8").splitlines())
-        self.assertGreaterEqual(calls_after_1, 3)
+        self.assertEqual(calls_after_1, 1)
 
         # Second call with same config hits cache (no new SSH calls)
         r2 = self._run_capacity("collect")
@@ -1428,8 +1267,21 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         self._install_default_stubs(ssh_log=ssh_log)
         self._write_capacity_json(self._base_config())
 
-        res = self._run_capacity("collect")
-        self.assertEqual(res.returncode, 0, res.stderr)
+        # collect fetches QUOTA_ROUTES only (1 SSH call, skipping unused models/usage routes).
+        res_collect = self._run_capacity("collect")
+        self.assertEqual(res_collect.returncode, 0, res_collect.stderr)
+        collect_invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(collect_invocations), 1)
+        self.assertEqual(collect_invocations[0][:5], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
+        self.assertEqual(collect_invocations[0][5], "synth-gw-host")
+        self.assertEqual(len(collect_invocations[0]), 7)
+        collect_tokens = collect_invocations[0][6].split(" ")
+        self.assertEqual(collect_tokens[:4], ["/usr/bin/docker", "exec", "synth-gw-box", "/opt/workro-example/bin/gateway-cli"])
+        self.assertEqual(tuple(collect_tokens[4:]), ("quota", "--json"))
+
+        # summary fetches ALL_ROUTES (reusing cached quota and fetching models + usage).
+        res_summary = self._run_capacity("summary")
+        self.assertEqual(res_summary.returncode, 0, res_summary.stderr)
         invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(invocations), 3)
         seen_subcmds = set()
@@ -1460,7 +1312,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         self._write_capacity_json(cfg)
         loaded = ops_config.load_capacity_config(config_dir=self.cfg_dir, check_exec=True)
 
-        self.assertEqual(self._run_capacity("collect").returncode, 0)
+        self.assertEqual(self._run_capacity("summary").returncode, 0)
         usage_cache = self.cache_dir / "v1" / loaded["config_digest"] / "usage.json"
         doc = json.loads(usage_cache.read_text(encoding="utf-8"))
         # Backdate fetched_at by 3 minutes (past 60s TTL) and inject one expired (>24h) row
@@ -1480,7 +1332,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         (self.fixtures_dir / "usage.csv").write_text(usage_csv_2, encoding="utf-8")
         ssh_log.write_text("", encoding="utf-8")
 
-        self.assertEqual(self._run_capacity("collect").returncode, 0)
+        self.assertEqual(self._run_capacity("summary").returncode, 0)
         inc_invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         usage_calls = [inv[6].split(" ")[4:] for inv in inc_invocations if "usage" in inv[6]]
         self.assertEqual(len(usage_calls), 1)
@@ -1520,12 +1372,11 @@ class ReadAtArgumentErrorAndCacheRaceTests(_CapacityFixtureBase):
                 clock.now.return_value = start + timedelta(seconds=3)
                 return result
 
-            for args, expected in ((["select", "--require", "claude"], 4), (["summary"], 0)):
-                with self.subTest(args=args), patch.object(mod, "collect", delayed_collect), \
-                        patch("sys.stdout", new_callable=io.StringIO) as out, patch("sys.stderr", io.StringIO()):
-                    clock.now.return_value = start
-                    self.assertEqual(mod.main(args), expected)
-                    self.assertRegex(out.getvalue(), r"(?m)^\s*claude\s+.*未知")
+            with patch.object(mod, "collect", delayed_collect), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out, patch("sys.stderr", io.StringIO()):
+                clock.now.return_value = start
+                self.assertEqual(mod.main(["summary"]), 0)
+                self.assertRegex(out.getvalue(), r"(?m)^\s*claude\s+.*未知")
 
     def test_agy_claude_read_at_is_command_finish_time_and_cache_keeps_it(self) -> None:
         self._install_default_stubs()
@@ -1557,15 +1408,18 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
             self.assertLessEqual(read_dt, after)
         # The slow command is stamped when it finished, not when the collector started.
         self.assertGreaterEqual(gateway_snapshot.parse_time(stamps["agy"]), before + timedelta(seconds=2))
+        fresh_summary = self._run_capacity("summary")
+        self.assertEqual(fresh_summary.returncode, 0, fresh_summary.stderr)
         for channel in ("agy", "claude"):
-            self.assertEqual(self._run_capacity("select", "--require", channel).returncode, 0)
+            self.assertRegex(fresh_summary.stdout, rf"(?m)^{channel}\s+[a-f0-9]{{6}}\s+.*可用")
 
         # Rows read from the cache keep the first read_at; once older than the max age they are unknown.
         time.sleep(3.2)
+        aged_summary = self._run_capacity("summary", extra_env={"WF_CAPACITY_MAX_AGE_SEC": "2"})
+        self.assertEqual(aged_summary.returncode, 0, aged_summary.stderr)
         for channel in ("agy", "claude"):
             with self.subTest(cached=channel):
-                aged = self._run_capacity("select", "--require", channel, extra_env={"WF_CAPACITY_MAX_AGE_SEC": "2"})
-                self.assertEqual(aged.returncode, 4, aged.stderr)
+                self.assertRegex(aged_summary.stdout, rf"(?m)^{channel}\s+[a-f0-9]{{6}}\s+.*未知")
                 self.assertEqual({r["read_at"] for r in self._cache_rows(channel)}, {stamps[channel]})
         again = self._run_capacity("collect")
         self.assertEqual(again.returncode, 0, again.stderr)
@@ -1592,9 +1446,11 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
         }
         self._install_default_stubs(agy_doc=agy_doc, claude_doc=claude_doc)
         self._write_capacity_json(self._base_config(timeout_s=22))
+        res_malformed = self._run_capacity("summary")
+        self.assertEqual(res_malformed.returncode, 0, res_malformed.stderr)
         for channel in ("agy", "claude"):
             with self.subTest(malformed=channel):
-                self.assertEqual(self._run_capacity("select", "--require", channel).returncode, 4)
+                self.assertRegex(res_malformed.stdout, rf"(?m)^{channel}\s+[a-f0-9]{{6}}\s+.*未知")
                 self.assertEqual({r.get("read_at") for r in self._cache_rows(channel)}, {None})
 
         entry = {
@@ -1611,7 +1467,9 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
             with self.subTest(missing_read_at=route):
                 self._install_default_stubs(**kwargs)
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                self.assertEqual(self._run_capacity("select", "--require", "codex").returncode, 4)
+                res = self._run_capacity("summary")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertRegex(res.stdout, r"(?m)^codex\s+[a-f0-9]{6}\s+.*未知")
                 self.assertEqual({r.get("read_at") for r in self._cache_rows(route)}, {None})
 
     def test_argument_errors_are_scrubbed_and_exit_2_without_spawning(self) -> None:
@@ -1642,9 +1500,9 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
                 self.assertEqual(len(res.stderr.splitlines()), 1)
                 for secret in (home_val, mail_val, host_val, "alice", system_home):
                     self.assertNotIn(secret, res.stderr)
-        missing = self._run_capacity("select", "--require")
-        self.assertEqual(missing.returncode, 2)
-        self.assertTrue(missing.stderr.startswith("ERROR: usage: "), missing.stderr)
+        removed = self._run_capacity("select")
+        self.assertEqual(removed.returncode, 2)
+        self.assertTrue(removed.stderr.startswith("ERROR: usage: "), removed.stderr)
         self.assertFalse(ssh_log.exists())
         self.assertFalse(self.cache_dir.exists())
 
@@ -1652,9 +1510,9 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
         now = datetime.now(timezone.utc)
         fut = _iso(now + timedelta(days=3))
         self.assertLess(20, readings.MAX_FUTURE_SKEW_S)
-        for label, delta, ts, want in (
-            ("one_day_ahead", timedelta(days=1), 25, 4),
-            ("small_skew", timedelta(seconds=20), 26, 0),
+        for label, delta, ts, want_zh in (
+            ("one_day_ahead", timedelta(days=1), 25, "未知"),
+            ("small_skew", timedelta(seconds=20), 26, "可用"),
         ):
             with self.subTest(future_case=label):
                 self._install_default_stubs(remote_quota=[{
@@ -1665,8 +1523,9 @@ sys.stdout.write(open({str(agy_file)!r}, encoding="utf-8").read())
                     ],
                 }])
                 self._write_capacity_json(self._base_config(timeout_s=ts))
-                res = self._run_capacity("select", "--require", "codex")
-                self.assertEqual(res.returncode, want, res.stderr)
+                res = self._run_capacity("summary")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertRegex(res.stdout, rf"(?m)^codex\s+[a-f0-9]{{6}}\s+.*{want_zh}")
 
     def test_cache_dir_created_concurrently_is_checked_and_used_or_refused(self) -> None:
         mod = _load_capacity_module()

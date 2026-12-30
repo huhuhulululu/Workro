@@ -127,8 +127,77 @@ except OSError:
 if not os.path.isdir(dest) or info.st_uid != os.getuid() or info.st_mode & 0o022:
     sys.exit(3)
 PY
-mkdir "$dest_root/.deploy-lock" || refuse "部署目录被锁定"
-trap 'rmdir "$dest_root/.deploy-lock"' EXIT
+deploy_lock_held=0
+release_deploy_lock() {
+  if [ "${deploy_lock_held:-0}" = 1 ]; then
+    rm -f "$dest_root/.deploy-lock/pid" 2>/dev/null || true
+    rmdir "$dest_root/.deploy-lock" 2>/dev/null || true
+    deploy_lock_held=0
+  fi
+  exec 9<&- 2>/dev/null || true
+}
+exec 9<"$dest_root" || refuse "部署目录被锁定"
+python3 -I -B -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)
+' || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+if ! mkdir "$dest_root/.deploy-lock" 2>/dev/null; then
+  python3 -I -B - "$dest_root" <<'PY' || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+import os, re, stat, subprocess, sys
+
+dest = sys.argv[1]
+lock_dir = os.path.join(dest, ".deploy-lock")
+pid_path = os.path.join(lock_dir, "pid")
+try:
+    lst = os.lstat(lock_dir)
+    if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
+        sys.exit(1)
+    if os.listdir(lock_dir) != ["pid"]:
+        sys.exit(1)
+    pst = os.lstat(pid_path)
+    if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid():
+        sys.exit(1)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(pid_path, flags)
+    try:
+        raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
+    finally:
+        os.close(fd)
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+if not re.fullmatch(r"[1-9][0-9]*", raw):
+    sys.exit(1)
+pid = int(raw)
+try:
+    os.kill(pid, 0)
+except ProcessLookupError:
+    pass
+except OSError:
+    sys.exit(1)
+else:
+    cp = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    if cp.returncode == 0 and cp.stdout.strip() and not cp.stdout.strip().startswith("Z"):
+        sys.exit(1)
+for entry in os.listdir(dest):
+    if entry.startswith(".stage.") and os.path.lexists(os.path.join(dest, entry, "previous")):
+        sys.exit(1)
+try:
+    os.unlink(pid_path)
+    os.rmdir(lock_dir)
+except OSError:
+    sys.exit(1)
+PY
+  mkdir "$dest_root/.deploy-lock" 2>/dev/null || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+fi
+deploy_lock_held=1
+trap release_deploy_lock EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf '%s\n' "$$" > "$dest_root/.deploy-lock/pid" || refuse "写入部署锁失败"
 if [ -z "$pr" ]; then
   g fetch -q --no-tags origin "refs/heads/main" || refuse "git fetch origin main 失败"
   want="$(g rev-parse --verify -q 'FETCH_HEAD^{commit}')" || refuse "读不到抓取到的提交"
@@ -374,19 +443,27 @@ published=0
 complete=0
 previous_pointer=""
 cleanup() {
+  local exit_rc=$?
+  local cleanup_rc=0
   if [ "$complete" = 0 ]; then
     if [ "$published" = 1 ]; then
-      mv "$release" "$stage/failed" || exit 2
+      mv "$release" "$stage/failed" || cleanup_rc=2
     fi
-    if [ -d "$stage/previous" ]; then
-      mv "$stage/previous" "$release" || exit 2
+    if [ "$cleanup_rc" = 0 ] && [ -d "$stage/previous" ]; then
+      mv "$stage/previous" "$release" || cleanup_rc=2
     fi
   fi
   if [ -n "$previous_pointer" ]; then
-    rm -f "$previous_pointer" 2>/dev/null
+    rm -f "$previous_pointer" 2>/dev/null || true
   fi
-  rm -rf "$stage"
-  rmdir "$dest_root/.deploy-lock"
+  if [ "$cleanup_rc" = 0 ]; then
+    rm -rf "$stage" 2>/dev/null || true
+  fi
+  release_deploy_lock
+  if [ "$cleanup_rc" != 0 ]; then
+    exit "$cleanup_rc"
+  fi
+  return "$exit_rc"
 }
 trap cleanup EXIT
 [ ! -L "$release" ] && { [ ! -e "$release" ] || [ -d "$release" ]; } || refuse "release 目录异常"
