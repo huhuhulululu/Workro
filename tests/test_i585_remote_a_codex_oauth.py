@@ -1,6 +1,7 @@
 """Card 585C (Item 585 Part 2): remote-a Codex OAuth routing, config validation, and remote account selection."""
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
@@ -244,10 +245,9 @@ class TestOrcaRemoteOAuthConfigAndArgv(unittest.TestCase):
         cfg_default, err_default = orca_remote.parse_orca_remote_config(_valid_orca_dict())
         self.assertIsNone(err_default)
         assert cfg_default is not None
-        self.assertEqual(dict(cfg_default.oauth_remote_accounts), {})
+        self.assertEqual(cfg_default.oauth_remote_accounts, {})
+        self.assertIs(type(cfg_default.oauth_remote_accounts), dict)
         self.assertIsNone(cfg_default.oauth_select_ssh_host)
-        with self.assertRaises(TypeError):
-            cfg_default.oauth_remote_accounts["acct-aaa111"] = "remote-acct-1"  # type: ignore[index]
 
         cfg, err = orca_remote.parse_orca_remote_config(
             _valid_orca_dict(
@@ -257,8 +257,51 @@ class TestOrcaRemoteOAuthConfigAndArgv(unittest.TestCase):
         )
         self.assertIsNone(err)
         assert cfg is not None
-        self.assertEqual(dict(cfg.oauth_remote_accounts), {"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"})
+        self.assertEqual(cfg.oauth_remote_accounts, {"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"})
+        self.assertIs(type(cfg.oauth_remote_accounts), dict)
         self.assertEqual(cfg.oauth_select_ssh_host, "remote-host-1")
+
+    def test_deepcopy_orca_remote_config_default_and_populated(self) -> None:
+        cfg_empty_direct = orca_remote.OrcaRemoteConfig(
+            command="orca",
+            environment="remote-a-env",
+            repo_selector=None,
+            repo_selectors={REPO_KEY: "id:proj-remote-1"},
+            agents=frozenset({"codex"}),
+            worker_identity=orca_remote.WorkerIdentity(
+                name="Workro Bot",
+                email=mail_address("workro-bot", "example.invalid"),
+            ),
+            enabled=True,
+        )
+        cfg_empty_parsed, err_empty = orca_remote.parse_orca_remote_config(_valid_orca_dict())
+        self.assertIsNone(err_empty)
+        assert cfg_empty_parsed is not None
+        for cfg_empty in (cfg_empty_direct, cfg_empty_parsed):
+            copied_empty = copy.deepcopy(cfg_empty)
+            self.assertEqual(copied_empty, cfg_empty)
+            self.assertEqual(copied_empty.oauth_remote_accounts, {})
+            self.assertIsNot(copied_empty.oauth_remote_accounts, cfg_empty.oauth_remote_accounts)
+            wrapped_empty = copy.deepcopy({"orca_remote": cfg_empty})
+            self.assertEqual(wrapped_empty["orca_remote"], cfg_empty)
+
+        cfg_pop, err_pop = orca_remote.parse_orca_remote_config(
+            _valid_orca_dict(
+                oauth_remote_accounts={"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+                oauth_select_ssh_host="remote-host-1",
+            )
+        )
+        self.assertIsNone(err_pop)
+        assert cfg_pop is not None
+        copied_pop = copy.deepcopy(cfg_pop)
+        self.assertEqual(copied_pop, cfg_pop)
+        self.assertEqual(
+            copied_pop.oauth_remote_accounts,
+            {"acct-aaa111": "remote-acct-1", "acct-bbb222": "remote-acct-2"},
+        )
+        self.assertIsNot(copied_pop.oauth_remote_accounts, cfg_pop.oauth_remote_accounts)
+        wrapped_pop = copy.deepcopy({"orca_remote": cfg_pop})
+        self.assertEqual(wrapped_pop["orca_remote"], cfg_pop)
 
     def test_rejects_invalid_oauth_remote_accounts_and_ssh_host(self) -> None:
         bad_cases = (

@@ -1,7 +1,7 @@
 """Orca supervised-worker adapter helpers for remote-a Codex and Grok execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -10,7 +10,6 @@ import re
 import shlex
 import shutil
 import subprocess
-from types import MappingProxyType
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import exec_local, exec_local_support, orca_probe, policy, remote_adapter
@@ -34,7 +33,6 @@ _CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _OAUTH_ACCOUNT_HANDLE_RE = re.compile(r"^acct-[0-9a-f]{6}$")
 _REMOTE_OAUTH_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_EMPTY_OAUTH_REMOTE_ACCOUNTS: Mapping[str, str] = MappingProxyType({})
 _REPO_NAME_SELECTOR_RE = re.compile(r"^name:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _EMAIL_RE = re.compile(
     r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -96,7 +94,7 @@ class OrcaRemoteConfig:
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
     timeouts: OrcaTimeouts = OrcaTimeouts()
     base: Optional[str] = None
-    oauth_remote_accounts: Mapping[str, str] = _EMPTY_OAUTH_REMOTE_ACCOUNTS
+    oauth_remote_accounts: Mapping[str, str] = field(default_factory=dict)
     oauth_select_ssh_host: Optional[str] = None
 
     def resolve_repo_selector(self, repo_key: Optional[str]) -> Optional[str]:
@@ -336,9 +334,9 @@ def is_valid_ssh_host(raw: Any) -> bool:
     return _is_valid_token(raw) and "/" not in raw and bool(_REMOTE_OAUTH_TOKEN_RE.fullmatch(raw))
 
 
-def _oauth_remote_accounts(raw_map: Any) -> Mapping[str, str]:
+def _oauth_remote_accounts(raw_map: Any) -> Dict[str, str]:
     if raw_map is None:
-        return _EMPTY_OAUTH_REMOTE_ACCOUNTS
+        return {}
     if type(raw_map) is not dict:
         raise _ConfigRejected("invalid_orca_config")
     out: Dict[str, str] = {}
@@ -346,7 +344,7 @@ def _oauth_remote_accounts(raw_map: Any) -> Mapping[str, str]:
         if not is_valid_oauth_account_handle(local_handle) or not is_valid_remote_oauth_account_id(remote_id):
             raise _ConfigRejected("invalid_orca_config")
         out[local_handle] = remote_id
-    return MappingProxyType(out)
+    return dict(out)
 
 
 def _oauth_select_ssh_host(raw_host: Any) -> Optional[str]:
