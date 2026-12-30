@@ -207,6 +207,135 @@ class MultiStackSuggestTargetedVerifyTests(unittest.TestCase):
         self.assertEqual(ts_cmds, ["npx tsc --noEmit"])
         _assert_plain_verify_commands(self, ts_cmds)
 
+    def test_python_pytest_config_precedence_and_multiline_pyproject_toml(self) -> None:
+        # pytest.ini takes precedence over pyproject.toml, so an empty [pytest]
+        # section in pytest.ini masks pythonpath = ["src"] in pyproject.toml.
+        co = self._new_checkout("py-pytest-precedence-ini")
+        self._write(co, "pytest.ini", "[pytest]\n")
+        self._write(
+            co,
+            "pyproject.toml",
+            '[tool.pytest.ini_options]\npythonpath = [\n  "src",\n]\n',
+        )
+        self._write(co, "src/mylib/core.py", "VALUE = 1\n")
+        self._write(co, "tests/test_core.py", "import mylib.core\n")
+
+        cmds = plan_check.suggest_targeted_verify(["src/mylib/core.py"], co)
+        self.assertEqual(cmds, ["PYTHONPATH=src python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, cmds)
+
+        # Without pytest.ini, multiline pythonpath in pyproject.toml IS active.
+        (co / "pytest.ini").unlink()
+        cmds_pyproject = plan_check.suggest_targeted_verify(["src/mylib/core.py"], co)
+        self.assertEqual(cmds_pyproject, ["python3 -m pytest tests/test_core.py"])
+        _assert_plain_verify_commands(self, cmds_pyproject)
+
+        # pyproject.toml without [tool.pytest.ini_options] falls through to tox.ini [pytest].
+        co_tox = self._new_checkout("py-pytest-precedence-tox")
+        self._write(co_tox, "pyproject.toml", '[project]\nname = "demo"\n')
+        self._write(co_tox, "tox.ini", "[pytest]\npythonpath = src\n")
+        self._write(co_tox, "src/mylib/core.py", "VALUE = 1\n")
+        self._write(co_tox, "tests/test_core.py", "import mylib.core\n")
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/core.py"], co_tox),
+            ["python3 -m pytest tests/test_core.py"],
+        )
+
+        # Adding [tool.pytest.ini_options] without pythonpath overrides tox.ini.
+        self._write(
+            co_tox,
+            "pyproject.toml",
+            '[project]\nname = "demo"\n\n[tool.pytest.ini_options]\naddopts = "-q"\n',
+        )
+        self.assertEqual(
+            plan_check.suggest_targeted_verify(["src/mylib/core.py"], co_tox),
+            ["PYTHONPATH=src python3 -m pytest tests/test_core.py"],
+        )
+
+    def test_node_preserves_configured_test_script_runtime_setup(self) -> None:
+        # node --test with --require setup must NOT be downgraded to bare `node --test <target>`.
+        co_node_setup = self._new_checkout("node-test-require-setup")
+        self._write(
+            co_node_setup,
+            "package.json",
+            json.dumps({
+                "name": "node-setup-demo",
+                "scripts": {"test": "node --test --require ./setup.cjs"},
+            }),
+        )
+        self._write(co_node_setup, "setup.cjs", "globalThis.SETUP = true;\n")
+        self._write(co_node_setup, "src/app.js", "module.exports = { ok: true };\n")
+        self._write(co_node_setup, "src/app.test.js", "const test = require('node:test');\n")
+
+        node_setup_cmds = plan_check.suggest_targeted_verify(["src/app.js"], co_node_setup)
+        self.assertEqual(node_setup_cmds, ["npm test"])
+        _assert_plain_verify_commands(self, node_setup_cmds)
+
+        # Bare unadorned `node --test` can still target companion test files directly.
+        self._write(
+            co_node_setup,
+            "package.json",
+            json.dumps({
+                "name": "node-plain-demo",
+                "scripts": {"test": "node --test"},
+            }),
+        )
+        node_plain_cmds = plan_check.suggest_targeted_verify(["src/app.js"], co_node_setup)
+        self.assertEqual(node_plain_cmds, ["node --test src/app.test.js"])
+        _assert_plain_verify_commands(self, node_plain_cmds)
+
+        # Vitest script with custom config/flags preserves configured script via npm test.
+        co_vitest_cfg = self._new_checkout("node-vitest-custom-config")
+        self._write(
+            co_vitest_cfg,
+            "package.json",
+            json.dumps({
+                "name": "vitest-custom",
+                "scripts": {"test": "vitest run --config vitest.unit.config.ts"},
+                "devDependencies": {"vitest": "^2.0.0"},
+            }),
+        )
+        self._write(co_vitest_cfg, "src/math.ts", "export const x = 1;\n")
+        self._write(co_vitest_cfg, "src/math.test.ts", "export {};\n")
+        vitest_cfg_cmds = plan_check.suggest_targeted_verify(["src/math.ts"], co_vitest_cfg)
+        self.assertEqual(vitest_cfg_cmds, ["npm test"])
+        _assert_plain_verify_commands(self, vitest_cfg_cmds)
+
+        # Jest script with env/flags under pnpm preserves configured script via pnpm test.
+        co_jest_env = self._new_checkout("node-jest-custom-env")
+        self._write(
+            co_jest_env,
+            "package.json",
+            json.dumps({
+                "name": "jest-custom",
+                "scripts": {"test": "NODE_OPTIONS=--experimental-vm-modules jest --runInBand"},
+                "devDependencies": {"jest": "^29.0.0"},
+            }),
+        )
+        self._write(co_jest_env, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+        self._write(co_jest_env, "src/api.js", "module.exports = {};\n")
+        self._write(co_jest_env, "tests/api.test.js", "test('ok', () => {});\n")
+        jest_env_cmds = plan_check.suggest_targeted_verify(["src/api.js"], co_jest_env)
+        self.assertEqual(jest_env_cmds, ["pnpm test"])
+        _assert_plain_verify_commands(self, jest_env_cmds)
+
+        # Lifecycle pretest hook must not be bypassed by direct runner invocation.
+        co_pretest = self._new_checkout("node-pretest-hook")
+        self._write(
+            co_pretest,
+            "package.json",
+            json.dumps({
+                "name": "pretest-demo",
+                "scripts": {"pretest": "npm run build", "test": "vitest run"},
+                "devDependencies": {"vitest": "^2.0.0"},
+            }),
+        )
+        self._write(co_pretest, "src/util.ts", "export const y = 2;\n")
+        self._write(co_pretest, "src/util.test.ts", "export {};\n")
+        pretest_cmds = plan_check.suggest_targeted_verify(["src/util.ts"], co_pretest)
+        self.assertEqual(pretest_cmds, ["npm test"])
+        _assert_plain_verify_commands(self, pretest_cmds)
+
     def test_swift_package_and_xcode_project_suggestions(self) -> None:
         co = self._new_checkout("swift-spm")
         self._write(co, "Package.swift", "// swift-tools-version: 5.9\n")
@@ -479,6 +608,66 @@ class CheckVerifyCommandsMultiStackTests(unittest.TestCase):
             },
         )
         self._check(["pytest tests/test_pkg.py", "python3 -m pytest"], repo_ini, sha_ini)
+
+    def test_honors_pytest_config_precedence_before_exempting_pythonpath(self) -> None:
+        # pytest.ini with empty [pytest] overrides pyproject.toml's pythonpath = ["src"].
+        repo_masked, sha_masked = self._make_git_repo(
+            "py-src-ini-masks-pyproject",
+            {
+                "pytest.ini": "[pytest]\n",
+                "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+                "src/pkg/__init__.py": "",
+                "tests/test_pkg.py": "import pkg\n",
+            },
+        )
+        self._assert_refused(["pytest tests/test_pkg.py"], repo_masked, sha_masked)
+        self._assert_refused(["python3 -m pytest tests/test_pkg.py"], repo_masked, sha_masked)
+        self._check(["PYTHONPATH=src pytest tests/test_pkg.py"], repo_masked, sha_masked)
+        self._check(["PYTHONPATH=src python3 -m pytest tests/test_pkg.py"], repo_masked, sha_masked)
+
+        # pyproject.toml with [tool.pytest.ini_options] (no pythonpath) overrides tox.ini [pytest].
+        repo_toml_masks_tox, sha_toml_masks_tox = self._make_git_repo(
+            "py-src-toml-masks-tox",
+            {
+                "pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-q"\n',
+                "tox.ini": "[pytest]\npythonpath = src\n",
+                "src/pkg/__init__.py": "",
+            },
+        )
+        self._assert_refused(["pytest -q"], repo_toml_masks_tox, sha_toml_masks_tox)
+
+        # pyproject.toml without [tool.pytest.ini_options] falls through to tox.ini [pytest].
+        repo_fallthrough_tox, sha_fallthrough_tox = self._make_git_repo(
+            "py-src-fallthrough-tox",
+            {
+                "pyproject.toml": '[project]\nname = "demo"\n',
+                "tox.ini": "[pytest]\npythonpath = src\n",
+                "src/pkg/__init__.py": "",
+            },
+        )
+        self._check(["pytest -q"], repo_fallthrough_tox, sha_fallthrough_tox)
+
+        # tox.ini with [pytest] (no pythonpath) overrides setup.cfg [tool:pytest].
+        repo_tox_masks_cfg, sha_tox_masks_cfg = self._make_git_repo(
+            "py-src-tox-masks-setupcfg",
+            {
+                "tox.ini": "[pytest]\naddopts = -q\n",
+                "setup.cfg": "[tool:pytest]\npythonpath = src\n",
+                "src/pkg/__init__.py": "",
+            },
+        )
+        self._assert_refused(["pytest -q"], repo_tox_masks_cfg, sha_tox_masks_cfg)
+
+        # tox.ini without [pytest] falls through to setup.cfg [tool:pytest].
+        repo_fallthrough_cfg, sha_fallthrough_cfg = self._make_git_repo(
+            "py-src-fallthrough-setupcfg",
+            {
+                "tox.ini": "[tox]\nenvlist = py311\n",
+                "setup.cfg": "[tool:pytest]\npythonpath = src\n",
+                "src/pkg/__init__.py": "",
+            },
+        )
+        self._check(["pytest -q"], repo_fallthrough_cfg, sha_fallthrough_cfg)
 
     def test_parameterization_and_checkoutless_fallback(self) -> None:
         py_src, py_sha = self._make_git_repo("py-param", {"src/pkg/__init__.py": ""})

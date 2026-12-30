@@ -37,11 +37,6 @@ import time
 import tokenize
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-try:
-    import tomllib  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - Python < 3.11 fallback
-    tomllib = None  # type: ignore[assignment]
-
 from workro import schema
 from workro.scheduler_graph import GraphError, _shared_overlap, extract_shared_resources
 
@@ -1669,7 +1664,7 @@ _VERIFY_ENV_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 _VERIFY_PYTHON_RE = re.compile(r"python(?:3(?:\.[0-9]+)?)?")
 _VERIFY_PYTEST_RE = re.compile(r"pytest(?:-[0-9]+(?:\.[0-9]+)?)?")
 _WORKRO_TEST_MOD_RE = re.compile(r"^tests\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*test_[A-Za-z0-9_]+$")
-_PYTEST_CONFIG_FILES = ("pyproject.toml", "pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini")
+_PYTEST_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 _MAX_CONFIG_READ_BYTES = 262_144
 
 
@@ -1733,67 +1728,357 @@ def _verify_lacks_pythonpath_src(command: Any, *, pythonpath_dir: str = "src") -
     return parsed is not None and parsed[1]
 
 
-def _pyproject_pytest_options(text: str) -> Optional[Mapping[str, Any]]:
-    if tomllib is not None:
-        try:
-            doc = tomllib.loads(text)
-        except ValueError:
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+_TOML_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _ensure_toml_table(root: Dict[str, Any], keys: Sequence[str]) -> Dict[str, Any]:
+    cur: Dict[str, Any] = root
+    for key in keys:
+        nxt = cur.get(key)
+        if nxt is None:
+            nxt = {}
+            cur[key] = nxt
+        elif isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+            nxt = nxt[-1]
+        elif not isinstance(nxt, dict):
+            raise ValueError("cannot traverse non-table TOML entry")
+        cur = nxt
+    return cur
+
+
+def _set_toml_path(target: Dict[str, Any], keys: Sequence[str], value: Any) -> None:
+    parent = _ensure_toml_table(target, keys[:-1])
+    parent[keys[-1]] = value
+
+
+def _parse_toml_subset(text: str) -> Optional[Dict[str, Any]]:
+    """Parse a TOML document into nested dicts/lists/strings using only Python 3.9 stdlib."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    n = len(text)
+    pos = 0
+
+    def skip_ws_inline() -> None:
+        nonlocal pos
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+
+    def skip_ws_and_comments() -> None:
+        nonlocal pos
+        while pos < n:
+            ch = text[pos]
+            if ch in (" ", "\t", "\r", "\n"):
+                pos += 1
+            elif ch == "#":
+                while pos < n and text[pos] != "\n":
+                    pos += 1
+            else:
+                break
+
+    def parse_basic_string(multiline: bool) -> str:
+        nonlocal pos
+        pos += 3 if multiline else 1
+        if multiline:
+            if text.startswith("\r\n", pos):
+                pos += 2
+            elif pos < n and text[pos] == "\n":
+                pos += 1
+        out: List[str] = []
+        while pos < n:
+            if multiline and text.startswith('"""', pos):
+                q_end = pos
+                while q_end < n and text[q_end] == '"':
+                    q_end += 1
+                count = q_end - pos
+                if count > 5:
+                    raise ValueError("invalid multiline basic string delimiter")
+                out.append('"' * (count - 3))
+                pos = q_end
+                return "".join(out)
+            ch = text[pos]
+            if not multiline and ch == '"':
+                pos += 1
+                return "".join(out)
+            if not multiline and ch in ("\n", "\r"):
+                raise ValueError("unterminated basic string")
+            if ch == "\\":
+                pos += 1
+                if pos >= n:
+                    raise ValueError("unterminated escape sequence")
+                esc = text[pos]
+                if multiline and esc in (" ", "\t", "\r", "\n"):
+                    while pos < n and text[pos] in (" ", "\t"):
+                        pos += 1
+                    if pos >= n or text[pos] not in ("\r", "\n"):
+                        raise ValueError("invalid line-ending backslash")
+                    while pos < n and text[pos] in (" ", "\t", "\r", "\n"):
+                        pos += 1
+                elif esc in _TOML_ESCAPES:
+                    out.append(_TOML_ESCAPES[esc])
+                    pos += 1
+                elif esc in ("u", "U"):
+                    width = 4 if esc == "u" else 8
+                    hex_part = text[pos + 1:pos + 1 + width]
+                    if len(hex_part) != width:
+                        raise ValueError("short unicode escape")
+                    out.append(chr(int(hex_part, 16)))
+                    pos += 1 + width
+                else:
+                    raise ValueError(f"invalid TOML escape: \\{esc}")
+            else:
+                out.append(ch)
+                pos += 1
+        raise ValueError("unterminated basic string")
+
+    def parse_literal_string(multiline: bool) -> str:
+        nonlocal pos
+        pos += 3 if multiline else 1
+        if multiline:
+            if text.startswith("\r\n", pos):
+                pos += 2
+            elif pos < n and text[pos] == "\n":
+                pos += 1
+        out: List[str] = []
+        while pos < n:
+            if multiline and text.startswith("'''", pos):
+                q_end = pos
+                while q_end < n and text[q_end] == "'":
+                    q_end += 1
+                count = q_end - pos
+                if count > 5:
+                    raise ValueError("invalid multiline literal string delimiter")
+                out.append("'" * (count - 3))
+                pos = q_end
+                return "".join(out)
+            ch = text[pos]
+            if not multiline and ch == "'":
+                pos += 1
+                return "".join(out)
+            if not multiline and ch in ("\n", "\r"):
+                raise ValueError("unterminated literal string")
+            out.append(ch)
+            pos += 1
+        raise ValueError("unterminated literal string")
+
+    def parse_key_segment() -> str:
+        nonlocal pos
+        skip_ws_inline()
+        if pos >= n:
+            raise ValueError("expected TOML key")
+        if text[pos] == '"':
+            return parse_basic_string(False)
+        if text[pos] == "'":
+            return parse_literal_string(False)
+        hit = _TOML_BARE_KEY_RE.match(text, pos)
+        if hit is None:
+            raise ValueError("invalid TOML key")
+        pos = hit.end()
+        return hit.group(0)
+
+    def parse_dotted_key() -> List[str]:
+        nonlocal pos
+        parts = [parse_key_segment()]
+        while True:
+            skip_ws_inline()
+            if pos < n and text[pos] == ".":
+                pos += 1
+                parts.append(parse_key_segment())
+            else:
+                break
+        return parts
+
+    def parse_value(depth: int) -> Any:
+        nonlocal pos
+        if depth > 32:
+            raise ValueError("TOML nesting too deep")
+        if pos >= n:
+            raise ValueError("expected TOML value")
+        if text.startswith('"""', pos):
+            return parse_basic_string(True)
+        if text.startswith("'''", pos):
+            return parse_literal_string(True)
+        ch = text[pos]
+        if ch == '"':
+            return parse_basic_string(False)
+        if ch == "'":
+            return parse_literal_string(False)
+        if ch == "[":
+            pos += 1
+            items: List[Any] = []
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError("unterminated TOML array")
+                if text[pos] == "]":
+                    pos += 1
+                    return items
+                items.append(parse_value(depth + 1))
+                skip_ws_and_comments()
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < n and text[pos] == "]":
+                    pos += 1
+                    return items
+                raise ValueError("expected ',' or ']' in TOML array")
+        if ch == "{":
+            pos += 1
+            tbl: Dict[str, Any] = {}
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError("unterminated TOML inline table")
+                if text[pos] == "}":
+                    pos += 1
+                    return tbl
+                keys = parse_dotted_key()
+                skip_ws_inline()
+                if pos >= n or text[pos] != "=":
+                    raise ValueError("expected '=' in TOML inline table")
+                pos += 1
+                skip_ws_inline()
+                val = parse_value(depth + 1)
+                _set_toml_path(tbl, keys, val)
+                skip_ws_and_comments()
+                if pos < n and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < n and text[pos] == "}":
+                    pos += 1
+                    return tbl
+                raise ValueError("expected ',' or '}' in TOML inline table")
+        start = pos
+        while pos < n and text[pos] not in ",]}#\r\n":
+            pos += 1
+        token = text[start:pos].strip()
+        if not token:
+            raise ValueError("empty TOML value")
+        return token
+
+    root: Dict[str, Any] = {}
+    current: Dict[str, Any] = root
+    try:
+        while True:
+            skip_ws_and_comments()
+            if pos >= n:
+                break
+            if text.startswith("[[", pos):
+                pos += 2
+                keys = parse_dotted_key()
+                skip_ws_inline()
+                if not text.startswith("]]", pos):
+                    raise ValueError("expected ']]' closing array table header")
+                pos += 2
+                parent = _ensure_toml_table(root, keys[:-1])
+                arr = parent.get(keys[-1])
+                if arr is None:
+                    arr = []
+                    parent[keys[-1]] = arr
+                elif not isinstance(arr, list):
+                    raise ValueError("cannot redefine non-array as array table")
+                entry: Dict[str, Any] = {}
+                arr.append(entry)
+                current = entry
+            elif text[pos] == "[":
+                pos += 1
+                keys = parse_dotted_key()
+                skip_ws_inline()
+                if pos >= n or text[pos] != "]":
+                    raise ValueError("expected ']' closing table header")
+                pos += 1
+                current = _ensure_toml_table(root, keys)
+            else:
+                keys = parse_dotted_key()
+                skip_ws_inline()
+                if pos >= n or text[pos] != "=":
+                    raise ValueError("expected '=' in TOML assignment")
+                pos += 1
+                skip_ws_inline()
+                val = parse_value(0)
+                _set_toml_path(current, keys, val)
+            skip_ws_inline()
+            if pos < n and text[pos] == "#":
+                while pos < n and text[pos] != "\n":
+                    pos += 1
+            if pos < n and text[pos] not in ("\r", "\n"):
+                raise ValueError("unexpected trailing content in TOML line")
+    except ValueError:
+        return None
+    return root
+
+
+def _pyproject_pytest_ini_options(doc: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    tool = doc.get("tool")
+    if not isinstance(tool, Mapping):
+        return None
+    pytest_tbl = tool.get("pytest")
+    if not isinstance(pytest_tbl, Mapping):
+        return None
+    ini_opts = pytest_tbl.get("ini_options")
+    return ini_opts if isinstance(ini_opts, Mapping) else None
+
+
+def _pythonpath_entries_include(raw_pp: Any, norm_dir: str) -> bool:
+    entries: List[str] = []
+    if isinstance(raw_pp, str):
+        entries = raw_pp.split()
+    elif isinstance(raw_pp, list):
+        for item in raw_pp:
+            if isinstance(item, str):
+                entries.append(item)
+    return any(posixpath.normpath(entry.strip()) == norm_dir for entry in entries if entry.strip())
+
+
+def _inspect_pytest_config(text: str, filename: str, norm_dir: str) -> Optional[bool]:
+    """Evaluate a candidate pytest config file under pytest's precedence rules.
+
+    Returns ``None`` when ``filename`` does not contain the pytest section that
+    activates it (so pytest continues searching lower-precedence files),
+    ``True`` when it is the active config and its ``pythonpath`` includes
+    ``norm_dir``, and ``False`` when it is the active config without ``norm_dir``.
+    """
+    if filename == "pyproject.toml":
+        doc = _parse_toml_subset(text)
+        if doc is None:
+            return False
+        ini_opts = _pyproject_pytest_ini_options(doc)
+        if ini_opts is None:
             return None
-        tool = doc.get("tool")
-        if not isinstance(tool, Mapping):
-            return None
-        pytest_tbl = tool.get("pytest")
-        if not isinstance(pytest_tbl, Mapping):
-            return None
-        ini_opts = pytest_tbl.get("ini_options")
-        return ini_opts if isinstance(ini_opts, Mapping) else pytest_tbl
-    return None
+        return _pythonpath_entries_include(ini_opts.get("pythonpath"), norm_dir)
+
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    parser = configparser.ConfigParser(interpolation=None, allow_no_value=True, strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return False if filename in ("pytest.ini", ".pytest.ini") else None
+
+    if filename in ("pytest.ini", ".pytest.ini"):
+        if not parser.has_section("pytest"):
+            return False
+        raw = parser.get("pytest", "pythonpath", fallback=None) or ""
+        return _pythonpath_entries_include(raw, norm_dir)
+
+    section = "pytest" if filename == "tox.ini" else "tool:pytest"
+    if not parser.has_section(section):
+        return None
+    raw = parser.get(section, "pythonpath", fallback=None) or ""
+    return _pythonpath_entries_include(raw, norm_dir)
 
 
 def _pytest_config_includes_pythonpath(text: str, filename: str, norm_dir: str) -> bool:
     """Return True when a pytest config file configures ``pythonpath`` containing ``norm_dir``."""
-    if not text:
-        return False
-    if filename == "pyproject.toml":
-        opts = _pyproject_pytest_options(text)
-        if opts is not None:
-            raw_pp = opts.get("pythonpath")
-            entries: List[str] = []
-            if isinstance(raw_pp, str):
-                entries = raw_pp.split()
-            elif isinstance(raw_pp, list):
-                entries = [item for item in raw_pp if isinstance(item, str)]
-            return any(posixpath.normpath(entry.strip()) == norm_dir for entry in entries if entry.strip())
-        # Fallback for Python < 3.11 without tomllib.
-        in_pytest_section = False
-        for raw_line in text.splitlines():
-            line = raw_line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                sec = line[1:-1].strip()
-                in_pytest_section = sec in ("tool.pytest.ini_options", "tool.pytest")
-                continue
-            if in_pytest_section and re.match(r"^pythonpath\s*=", line):
-                rhs = line.split("=", 1)[1]
-                quoted = re.findall(r"""['"]([^'"]+)['"]""", rhs)
-                for entry in quoted:
-                    if entry.strip() and posixpath.normpath(entry.strip()) == norm_dir:
-                        return True
-        return False
-
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read_string(text)
-    except configparser.Error:
-        return False
-    sections = ("pytest", "tool:pytest") if filename in ("tox.ini", "pytest.ini", ".pytest.ini") else ("tool:pytest", "pytest")
-    for section in sections:
-        if parser.has_option(section, "pythonpath"):
-            raw = parser.get(section, "pythonpath", fallback="")
-            if any(posixpath.normpath(entry) == norm_dir for entry in raw.split()):
-                return True
-    return False
+    return _inspect_pytest_config(text, filename, norm_dir) is True
 
 
 def _git_base_has_python_src(
@@ -1824,7 +2109,7 @@ def _git_base_has_python_src(
 def _git_base_pytest_has_pythonpath(
     git_cmd: str, repo_path: Any, base_sha: str, norm_dir: str, env: Any,
 ) -> bool:
-    """Return True if a root pytest config in ``base_sha`` already configures ``pythonpath`` with ``norm_dir``."""
+    """Return True if the effective root pytest config in ``base_sha`` configures ``pythonpath`` with ``norm_dir``."""
     try:
         top = subprocess.run(
             [git_cmd, "-C", str(repo_path), "ls-tree", "--name-only", str(base_sha)],
@@ -1844,15 +2129,16 @@ def _git_base_pytest_has_pythonpath(
                 env=env, capture_output=True, timeout=15, check=False,
             )
         except (OSError, ValueError, subprocess.SubprocessError):
-            continue
+            return False
         if blob.returncode != 0 or len(blob.stdout) > _MAX_CONFIG_READ_BYTES:
-            continue
+            return False
         try:
             text = blob.stdout.decode("utf-8")
         except UnicodeDecodeError:
-            continue
-        if _pytest_config_includes_pythonpath(text, name, norm_dir):
-            return True
+            return False
+        verdict = _inspect_pytest_config(text, name, norm_dir)
+        if verdict is not None:
+            return verdict
     return False
 
 
@@ -2217,48 +2503,40 @@ def _req_names_pytest(req: Any) -> bool:
 
 
 def _pyproject_declares_pytest(text: str) -> bool:
-    if tomllib is not None:
-        try:
-            doc = tomllib.loads(text)
-        except ValueError:
-            return False
-        tool = doc.get("tool")
-        if isinstance(tool, Mapping):
-            if isinstance(tool.get("pytest"), Mapping):
-                return True
-            poetry = tool.get("poetry")
-            if isinstance(poetry, Mapping):
-                for key in ("dependencies", "dev-dependencies"):
-                    tbl = poetry.get(key)
-                    if isinstance(tbl, Mapping) and any(str(k).lower() == "pytest" for k in tbl):
+    doc = _parse_toml_subset(text)
+    if doc is None:
+        return False
+    tool = doc.get("tool")
+    if isinstance(tool, Mapping):
+        if isinstance(tool.get("pytest"), Mapping):
+            return True
+        poetry = tool.get("poetry")
+        if isinstance(poetry, Mapping):
+            for key in ("dependencies", "dev-dependencies"):
+                tbl = poetry.get(key)
+                if isinstance(tbl, Mapping) and any(str(k).lower() == "pytest" for k in tbl):
+                    return True
+            groups = poetry.get("group")
+            if isinstance(groups, Mapping):
+                for grp in groups.values():
+                    deps = grp.get("dependencies") if isinstance(grp, Mapping) else None
+                    if isinstance(deps, Mapping) and any(str(k).lower() == "pytest" for k in deps):
                         return True
-                groups = poetry.get("group")
-                if isinstance(groups, Mapping):
-                    for grp in groups.values():
-                        deps = grp.get("dependencies") if isinstance(grp, Mapping) else None
-                        if isinstance(deps, Mapping) and any(str(k).lower() == "pytest" for k in deps):
-                            return True
-        project = doc.get("project")
-        if isinstance(project, Mapping):
-            deps = project.get("dependencies")
-            if isinstance(deps, list) and any(_req_names_pytest(item) for item in deps):
-                return True
-            opt = project.get("optional-dependencies")
-            if isinstance(opt, Mapping):
-                for items in opt.values():
-                    if isinstance(items, list) and any(_req_names_pytest(item) for item in items):
-                        return True
-        dep_groups = doc.get("dependency-groups")
-        if isinstance(dep_groups, Mapping):
-            for items in dep_groups.values():
+    project = doc.get("project")
+    if isinstance(project, Mapping):
+        deps = project.get("dependencies")
+        if isinstance(deps, list) and any(_req_names_pytest(item) for item in deps):
+            return True
+        opt = project.get("optional-dependencies")
+        if isinstance(opt, Mapping):
+            for items in opt.values():
                 if isinstance(items, list) and any(_req_names_pytest(item) for item in items):
                     return True
-        return False
-    # Fallback for Python < 3.11 without tomllib.
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if line in ("[tool.pytest]", "[tool.pytest.ini_options]"):
-            return True
+    dep_groups = doc.get("dependency-groups")
+    if isinstance(dep_groups, Mapping):
+        for items in dep_groups.values():
+            if isinstance(items, list) and any(_req_names_pytest(item) for item in items):
+                return True
     return False
 
 
@@ -2271,26 +2549,40 @@ def _checkout_pytest_info(root: Path, test_imports: Mapping[str, Set[str]]) -> T
             uses_pytest = True
             break
 
-    pyproject_text = _read_safe_checkout_text(root, "pyproject.toml")
-    if pyproject_text is not None:
-        if _pyproject_declares_pytest(pyproject_text):
-            uses_pytest = True
-        if _pytest_config_includes_pythonpath(pyproject_text, "pyproject.toml", "src"):
-            has_src_pp = True
+    config_texts: Dict[str, Optional[str]] = {}
+    for name in _PYTEST_CONFIG_FILES:
+        if _safe_checkout_file(root, name) is not None:
+            config_texts[name] = _read_safe_checkout_text(root, name)
 
-    for ini_name in ("pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini"):
-        ini_text = _read_safe_checkout_text(root, ini_name)
+    pyproject_text = config_texts.get("pyproject.toml")
+    if pyproject_text is not None and _pyproject_declares_pytest(pyproject_text):
+        uses_pytest = True
+
+    for ini_name, section in (("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
+        ini_text = config_texts.get(ini_name)
         if ini_text is None:
             continue
-        parser = configparser.ConfigParser(interpolation=None)
+        if ini_text.startswith("\ufeff"):
+            ini_text = ini_text[1:]
+        parser = configparser.ConfigParser(interpolation=None, allow_no_value=True, strict=False)
         try:
             parser.read_string(ini_text)
         except configparser.Error:
             continue
-        if parser.has_section("pytest") or parser.has_section("tool:pytest"):
+        if parser.has_section(section):
             uses_pytest = True
-        if _pytest_config_includes_pythonpath(ini_text, ini_name, "src"):
-            has_src_pp = True
+
+    for name in _PYTEST_CONFIG_FILES:
+        if name not in config_texts:
+            continue
+        text = config_texts[name]
+        if text is None:
+            has_src_pp = False
+            break
+        verdict = _inspect_pytest_config(text, name, "src")
+        if verdict is not None:
+            has_src_pp = verdict
+            break
 
     if not uses_pytest and any("pytest.py" in sources for sources in test_imports.values()):
         uses_pytest = True
@@ -2406,6 +2698,56 @@ def _find_node_companion_tests(root: Path, norm: str) -> Set[str]:
     return found
 
 
+_NODE_SCRIPT_SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r*?{}~]")
+_PLAIN_VITEST_SCRIPTS = frozenset({
+    ("vitest",),
+    ("vitest", "run"),
+    ("npx", "vitest"),
+    ("npx", "vitest", "run"),
+    ("pnpm", "vitest"),
+    ("pnpm", "vitest", "run"),
+    ("pnpm", "exec", "vitest"),
+    ("pnpm", "exec", "vitest", "run"),
+    ("yarn", "vitest"),
+    ("yarn", "vitest", "run"),
+    ("bunx", "vitest"),
+    ("bunx", "vitest", "run"),
+})
+_PLAIN_JEST_SCRIPTS = frozenset({
+    ("jest",),
+    ("npx", "jest"),
+    ("pnpm", "jest"),
+    ("pnpm", "exec", "jest"),
+    ("yarn", "jest"),
+    ("bunx", "jest"),
+})
+
+
+def _plain_node_test_script_runner(test_script: str) -> Optional[str]:
+    """Classify an unadorned Node test script that can safely accept targeted test paths.
+
+    Returns ``None`` when the script configures runtime setup, extra flags,
+    environment variables, shell operators, or custom arguments so callers fall
+    back to the package-manager test command intact.
+    """
+    stripped = test_script.strip()
+    if not stripped or _NODE_SCRIPT_SHELL_META_RE.search(stripped):
+        return None
+    try:
+        tokens = tuple(shlex.split(stripped, posix=True))
+    except ValueError:
+        return None
+    if tokens in _PLAIN_VITEST_SCRIPTS:
+        return "vitest"
+    if tokens in _PLAIN_JEST_SCRIPTS:
+        return "jest"
+    if tokens == ("node", "--test"):
+        return "node_test"
+    if tokens == ("bun", "test"):
+        return "bun_test"
+    return None
+
+
 def _suggest_node_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
     pkg_text = _read_safe_checkout_text(root, "package.json")
     if pkg_text is None:
@@ -2432,6 +2774,13 @@ def _suggest_node_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
     scripts = raw_scripts if isinstance(raw_scripts, Mapping) else {}
     test_script = scripts.get("test") if isinstance(scripts.get("test"), str) else ""
     has_real_test = bool(test_script.strip()) and "no test specified" not in test_script.lower()
+    has_test_hooks = any(
+        isinstance(scripts.get(hook), str) and scripts[hook].strip()
+        for hook in ("pretest", "posttest")
+    )
+    pm_test_cmd = "bun run test" if pm == "bun" else f"{pm} test"
+    vitest_runner = {"pnpm": "pnpm exec vitest run", "yarn": "yarn vitest run", "bun": "bunx vitest run", "npm": "npx vitest run"}[pm]
+    jest_runner = {"pnpm": "pnpm exec jest", "yarn": "yarn jest", "bun": "bunx jest", "npm": "npx jest"}[pm]
 
     deps: Set[str] = set()
     for key in ("dependencies", "devDependencies"):
@@ -2449,7 +2798,6 @@ def _suggest_node_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
         or "jest" in test_script
         or any(_safe_checkout_file(root, f"jest.config.{ext}") is not None for ext in ("ts", "js", "mts", "mjs", "cts", "cjs", "json"))
     )
-    is_node_test = (not is_vitest and not is_jest) and ("node --test" in test_script)
 
     targets: Set[str] = set()
     for path in allowed_paths:
@@ -2458,29 +2806,33 @@ def _suggest_node_verify(allowed_paths: Sequence[str], root: Path) -> List[str]:
         else:
             targets.update(_find_node_companion_tests(root, path))
 
+    if has_real_test:
+        if targets and not has_test_hooks:
+            target_args = " ".join(sorted(targets))
+            plain_runner = _plain_node_test_script_runner(test_script)
+            if plain_runner == "bun_test":
+                return [f"bun test {target_args}"]
+            if plain_runner == "vitest":
+                return [f"{vitest_runner} {target_args}"]
+            if plain_runner == "jest":
+                return [f"{jest_runner} {target_args}"]
+            if plain_runner == "node_test":
+                return [f"node --test {target_args}"]
+        return [pm_test_cmd]
+
     if targets:
         target_args = " ".join(sorted(targets))
         if pm == "bun" and not is_vitest and not is_jest:
             return [f"bun test {target_args}"]
         if is_vitest:
-            runner = {"pnpm": "pnpm exec vitest run", "yarn": "yarn vitest run", "bun": "bunx vitest run", "npm": "npx vitest run"}[pm]
-            return [f"{runner} {target_args}"]
+            return [f"{vitest_runner} {target_args}"]
         if is_jest:
-            runner = {"pnpm": "pnpm exec jest", "yarn": "yarn jest", "bun": "bunx jest", "npm": "npx jest"}[pm]
-            return [f"{runner} {target_args}"]
-        if is_node_test:
-            return [f"node --test {target_args}"]
-        if has_real_test:
-            return [f"{pm} test"]
+            return [f"{jest_runner} {target_args}"]
 
-    if has_real_test:
-        return [f"{pm} test"]
     if is_vitest:
-        runner = {"pnpm": "pnpm exec vitest run", "yarn": "yarn vitest run", "bun": "bunx vitest run", "npm": "npx vitest run"}[pm]
-        return [runner]
+        return [vitest_runner]
     if is_jest:
-        runner = {"pnpm": "pnpm exec jest", "yarn": "yarn jest", "bun": "bunx jest", "npm": "npx jest"}[pm]
-        return [runner]
+        return [jest_runner]
     if isinstance(scripts.get("typecheck"), str) and scripts["typecheck"].strip():
         return [f"{pm} run typecheck"]
     if isinstance(scripts.get("build"), str) and scripts["build"].strip():
