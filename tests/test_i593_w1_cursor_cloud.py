@@ -360,6 +360,138 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
                 self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, expected_reason))
                 self.assertEqual(runner_calls, [], "runner must never be invoked when repo policy rejects")
 
+    def test_dispatch_without_explicit_config_dir_enforces_configured_policy_and_real_runner_fail_closed(self) -> None:
+        runner_calls: List[List[str]] = []
+
+        def spy_runner(argv: Any, cwd=None, env=None, timeout=None) -> exec_local.CommandResult:
+            runner_calls.append(list(argv))
+            return exec_local.CommandResult(64, "", "")
+
+        # 1. With config_dir=None and runner provided, a configured WORKRO_CONFIG_DIR/repo-policy.json still fails closed.
+        configured_cases: List[Tuple[str, Callable[[], None], str]] = [
+            (
+                "env_bad_digest",
+                lambda: (self.config_dir / "repo-policy.json").write_text(
+                    json.dumps({
+                        "version": 1,
+                        "repos": {self.REPO: {"local_only": False, "repo_class": "normal"}},
+                        "legacy_policy": {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}},
+                        "sha256": "0" * 64,
+                    }),
+                    encoding="utf-8",
+                ),
+                policy.POLICY_DIGEST_INVALID_REASON,
+            ),
+            (
+                "env_phi_repo",
+                lambda: (self.config_dir / "repo-policy.json").write_text(
+                    json.dumps(_signed_policy(
+                        {self.REPO: {"local_only": False, "repo_class": "phi"}},
+                        {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}},
+                    )),
+                    encoding="utf-8",
+                ),
+                policy.DATA_LEVEL_NO_MODEL_REASON,
+            ),
+            (
+                "env_denied_cursor_cloud",
+                lambda: (self.config_dir / "repo-policy.json").write_text(
+                    json.dumps(_signed_policy(
+                        {self.REPO: {"local_only": False, "repo_class": "normal", "denied_placements": ["cursor_cloud"]}},
+                        {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}},
+                    )),
+                    encoding="utf-8",
+                ),
+                policy.PLACEMENT_DENIED_BY_POLICY_REASON,
+            ),
+            (
+                "env_local_only",
+                lambda: (self.config_dir / "repo-policy.json").write_text(
+                    json.dumps(_signed_policy(
+                        {self.REPO: {"local_only": True, "repo_class": "normal"}},
+                        {"repos": {self.REPO: {"local_only": False, "repo_class": "normal"}}},
+                    )),
+                    encoding="utf-8",
+                ),
+                "repo_policy_local_only",
+            ),
+            (
+                "env_missing_legacy",
+                lambda: (self.config_dir / "legacy-policy.json").unlink(),
+                policy.POLICY_MISSING_REASON,
+            ),
+        ]
+        for label, mutate, expected_reason in configured_cases:
+            with self.subTest(case=label):
+                runner_calls.clear()
+                self._configure_cursor_env(include_repos=False)
+                mutate()
+                ledger = Ledger(str(self.root / f"state_{label}"))
+                rec = self._make_record(node_id=f"n-{label}", task_id=f"n-{label}", branch=f"workro/n-{label}")
+                res = cursor_cloud.execute_cursor_cloud(
+                    rec,
+                    placement="cursor_cloud",
+                    ledger=ledger,
+                    runner=spy_runner,
+                    now=1700000000.0,
+                )
+                self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, expected_reason))
+                self.assertEqual(runner_calls, [])
+
+        # 2. Missing WORKRO_CONFIG_DIR/repo-policy.json still fails closed for real runner=None and for pre_submit_check callers.
+        self._configure_cursor_env(include_repos=False)
+        (self.config_dir / "repo-policy.json").unlink()
+        rec_real = self._make_record(node_id="n-real-miss", task_id="n-real-miss", branch="workro/n-real-miss")
+        with patch.object(cursor_cloud, "_run_script", side_effect=AssertionError("must not exec script")):
+            res_real = cursor_cloud.execute_cursor_cloud(
+                rec_real,
+                placement="cursor_cloud",
+                ledger=Ledger(str(self.root / "state_real_miss")),
+                runner=None,
+                now=1700000000.0,
+            )
+        self.assertEqual((res_real.status, res_real.submitted, res_real.reason), ("rejected", False, policy.POLICY_MISSING_REASON))
+
+        runner_calls.clear()
+        rec_psc = self._make_record(node_id="n-psc-miss", task_id="n-psc-miss", branch="workro/n-psc-miss")
+        res_psc = cursor_cloud.execute_cursor_cloud(
+            rec_psc,
+            placement="cursor_cloud",
+            ledger=Ledger(str(self.root / "state_psc_miss")),
+            runner=spy_runner,
+            pre_submit_check=lambda: None,
+            now=1700000000.0,
+        )
+        self.assertEqual((res_psc.status, res_psc.submitted, res_psc.reason), ("rejected", False, policy.POLICY_MISSING_REASON))
+        self.assertEqual(runner_calls, [])
+
+        # 3. Direct synthetic runner without config_dir or repo-policy.json reaches confirmed-rejection path,
+        #    while explicit PHI in handover still fails closed before invoking runner.
+        runner_calls.clear()
+        rec_phi_ho = self._make_record(node_id="n-phi-ho", task_id="n-phi-ho", branch="workro/n-phi-ho")
+        res_phi_ho = cursor_cloud.execute_cursor_cloud(
+            rec_phi_ho,
+            placement="cursor_cloud",
+            ledger=Ledger(str(self.root / "state_phi_ho")),
+            handover={"node": "n-phi-ho", "data_level": "normal", "data": {"repo_class": "phi"}},
+            runner=spy_runner,
+            now=1700000000.0,
+        )
+        self.assertEqual((res_phi_ho.status, res_phi_ho.submitted, res_phi_ho.reason), ("rejected", False, policy.DATA_LEVEL_NO_MODEL_REASON))
+        self.assertEqual(runner_calls, [])
+
+        runner_calls.clear()
+        rec_compat = self._make_record(node_id="n-compat", task_id="n-compat", branch="workro/n-compat")
+        res_compat = cursor_cloud.execute_cursor_cloud(
+            rec_compat,
+            placement="cursor_cloud",
+            ledger=Ledger(str(self.root / "state_compat")),
+            runner=spy_runner,
+            now=1700000000.0,
+        )
+        self.assertEqual((res_compat.status, res_compat.submitted, res_compat.reason, res_compat.exit_code), ("rejected", False, "cursor_cloud_usage", 64))
+        self.assertEqual(len(runner_calls), 1)
+
     def test_extract_cursor_api_base_requires_https_for_non_loopback_hosts(self) -> None:
         def _script_with(base: str) -> str:
             p = self.root / f"api_base_{abs(hash(base))}.sh"

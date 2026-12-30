@@ -1862,6 +1862,8 @@ def _cloud_repo_policy_error(
     handover: Optional[Mapping[str, Any]],
     node: Optional[Mapping[str, Any]],
     config_dir: Any,
+    *,
+    allow_missing_policy: bool = False,
 ) -> Optional[str]:
     """Fail-closed repo-policy.json, PHI, denied_placements, and egress check for cloud dispatch."""
     for src in (handover, node):
@@ -1873,6 +1875,13 @@ def _cloud_repo_policy_error(
         return policy.DATA_LEVEL_NO_MODEL_REASON
     merged_policy, policy_err, _ = policy.load_repo_policy_checked(config_dir=config_dir)
     if policy_err is not None or merged_policy is None:
+        if allow_missing_policy and policy_err == policy.POLICY_MISSING_REASON:
+            try:
+                local_policy_path = policy.resolve_config_dir(config_dir) / "repo-policy.json"
+            except (OSError, ValueError, TypeError, RuntimeError):
+                return policy_err or policy.POLICY_UNREADABLE_REASON
+            if not os.path.lexists(local_policy_path):
+                return None
         return policy_err or policy.POLICY_UNREADABLE_REASON
     if policy.policy_repo_is_phi(dispatch.target_repo_key, merged_policy):
         return policy.DATA_LEVEL_NO_MODEL_REASON
@@ -2004,7 +2013,8 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else ("invalid_claude_base" if claude else "invalid_cursor_base") if not _valid_review_base(eff_b) else ("review_tip_mismatch" if (claude and dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_spec["receipt_sha"]) else None))
     raw_envs = cfg.get("environments") if (placement == PLACEMENT and isinstance(cfg, Mapping)) else None
     cursor_env = raw_envs.get(dispatch.lane) if isinstance(raw_envs, Mapping) else None
-    err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else "invalid_cursor_environment" if (cursor_env is not None and (review_spec is not None or type(cursor_env) is not str or not cursor_env)) else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir) or (f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, cursor_env or "", *extra_sec)) else None)))
+    allow_missing_policy = config_dir is None and runner is not None and pre_submit_check is None
+    err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else "invalid_cursor_environment" if (cursor_env is not None and (review_spec is not None or type(cursor_env) is not str or not cursor_env)) else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir, allow_missing_policy=allow_missing_policy) or (f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, cursor_env or "", *extra_sec)) else None)))
     # An earlier start may still be open behind another error; a Cursor review must not leave the lane then.
     maybe_started = review_spec is not None and not claude and bool(block or claim_err)
     if err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=((maybe_started or err in (block, claude_fence_err, "prior_attempt_pending_claim")) and err != "ledger_unreadable"), reason=err), out_info
@@ -2102,7 +2112,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         p1_err = (
             "ledger_unreadable" if block == "ledger_unreadable"
             else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id)
-            else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir)
+            else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir, allow_missing_policy=allow_missing_policy)
             or (f"{reason_prefix}_retry_cap" if prior_n_cur >= MAX_RETRIES_PER_NODE else None)
             or ("prior_attempt_pending_claim" if (review_spec is None and prior_n_cur != prior_n) else None)
             or claude_fence_err
