@@ -326,7 +326,7 @@ class CodexCloudRoutingAndConcurrencyTests(unittest.TestCase):
             bad = make_lane(f"{bad_agent}-oauth", agent=bad_agent, placement="codex_cloud", key="oauth")
             self.assertTrue(route._is_invalid_oauth_lane(bad), bad_agent)
             self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_agent)
-        for bad_pl in ("remote-a", "vm_free", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud"):
+        for bad_pl in ("vm_pro", "vm_free", "claude_cloud", "cursor_cloud", "agy_cloud", "agy_native_cloud"):
             bad = make_lane(f"codex-oauth-{bad_pl}", agent="codex", placement=bad_pl, key="oauth")
             self.assertTrue(route._is_invalid_oauth_lane(bad), bad_pl)
             self.assertIsNone(keyallow.extract_lane_keys({"lanes": [bad]}), bad_pl)

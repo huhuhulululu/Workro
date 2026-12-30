@@ -1994,7 +1994,7 @@ _ORCA_OAUTH_ACCOUNT_SOURCE = "orca_oauth"
 
 def _is_trusted_local_oauth_lane(lane):
     return (isinstance(lane, Mapping) and lane.get("agent") == "codex"
-            and lane.get("key") == "oauth" and lane.get("placement") in ("local", "codex_cloud"))
+            and lane.get("key") == "oauth" and lane.get("placement") in ("local", "codex_cloud", "remote-a"))
 
 def _is_invalid_oauth_lane(lane):
     return isinstance(lane, Mapping) and lane.get("key") == "oauth" and not _is_trusted_local_oauth_lane(lane)
