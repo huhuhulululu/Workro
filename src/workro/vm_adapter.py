@@ -301,6 +301,12 @@ def _reap_process_group(proc, *, reap_timeout_s=2.0):
                 os.killpg(pgid, signal.SIGKILL)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
             except OSError:
                 try:
                     proc.kill()
@@ -330,7 +336,12 @@ def _reap_process_group(proc, *, reap_timeout_s=2.0):
             pass
     if proc.poll() is None:
         try:
-            proc.wait()
+            if os.name == "posix":
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            else:
+                proc.wait()
+        except subprocess.TimeoutExpired:
+            pass
         except OSError:
             pass
 

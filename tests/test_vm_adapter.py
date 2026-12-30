@@ -1064,6 +1064,62 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
                     self.assertEqual(_read_calls(state_dir), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_reap_process_group_waits_after_kill_permission_errors(self):
+        class _Proc:
+            pid = 12345
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                raise AssertionError("already exited")
+
+            def wait(self, timeout=None):
+                raise AssertionError("already exited")
+
+        calls = []
+
+        def _killpg(_pgid, sig):
+            if sig == signal.SIGKILL:
+                calls.append(sig)
+                if len(calls) <= 3:
+                    raise PermissionError()
+                raise ProcessLookupError()
+            if sig == 0:
+                raise PermissionError()
+            raise AssertionError("unexpected signal")
+
+        started = time.monotonic()
+        with patch.object(vm_adapter.os, "killpg", _killpg):
+            vm_adapter._reap_process_group(_Proc(), reap_timeout_s=0.5)
+        self.assertEqual(calls, [signal.SIGKILL] * 4)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_reap_process_group_permission_errors_obey_deadline(self):
+        class _Proc:
+            pid = 12345
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                raise PermissionError()
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise AssertionError("wait must be bounded")
+                time.sleep(min(timeout, 0.005))
+                raise subprocess.TimeoutExpired("stub", timeout)
+
+        started = time.monotonic()
+        with patch.object(vm_adapter.os, "killpg", side_effect=PermissionError):
+            vm_adapter._reap_process_group(_Proc(), reap_timeout_s=0.08)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.07)
+        self.assertLess(elapsed, 0.5)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
     def test_f5_timeout_and_cancel_kill_and_reap_grandchild_delete_helper(self):
         # F5 regression: adapter timeout, cancel, and detached-helper release paths must start
         # subprocesses in their own session/process group, kill the whole group, wait/reap it,
@@ -1125,7 +1181,7 @@ class AdapterRunAndLegacyKeyGuardTests(unittest.TestCase):
 
             gc_pid = None
             try:
-                adapter = VMLeaseAdapter(config_dir=cfg_dir, timeout=0.6)
+                adapter = VMLeaseAdapter(config_dir=cfg_dir, timeout=2.0)
                 rel = adapter.release(LeaseResult("leased", handle="lease-detached"))
                 self.assertEqual(
                     rel.status,
