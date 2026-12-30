@@ -170,10 +170,27 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
             commits={},
         )
         cres, _, clock = self._collect(ledger, ex, fake_git)
-        self.assertEqual((cres.outcome, cres.reason), ("timeout", "cursor_cloud_collect_timeout"))
+        self.assertEqual(
+            (cres.outcome, cres.reason, cres.exit_code, cres.commit),
+            ("failed", "cursor_finished_without_branch", 1, None),
+        )
         # 15s first poll + 60s grace = 75s, NOT 1800s.
         self.assertEqual(clock["now"], 175.0)
         self.assertEqual(len(reqs), 1)
+        events = ledger.read_events()
+        for ev in events:
+            self.assertEqual(validate_event(ev), ev)
+        post = [ev for ev in events if ev.get("type") in ("receipt", "worker_release", "release")]
+        self.assertEqual([ev["type"] for ev in post], ["receipt", "worker_release", "release"])
+        self.assertEqual(
+            (post[0]["state"], post[0]["status"], post[0]["reason"], post[0]["exit_code"]),
+            ("failed", "failed", "cursor_finished_without_branch", 1),
+        )
+        self.assertEqual((post[1]["status"], post[1]["reason"]), ("released", "cursor_finished_without_branch"))
+        self.assertEqual((post[2]["status"], post[2]["reason"]), ("attempt_failed", "cursor_finished_without_branch"))
+        self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)
+        self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events, host_seats=True)), 0)
+        self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events)), 0)
 
     def test_dispatch_cursor_releases_ledger_lock_during_git_and_script_execution(self) -> None:
         self._configure_cursor_env(include_repos=False)
@@ -273,11 +290,112 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
             runner=racing_runner,
             now=1700000000.0,
         )
-        self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ag_external_1"))
+        self.assertEqual((res.status, res.submitted, res.slot_kept, res.dispatch_id), ("submitted", True, True, "ag_external_1"))
         submits = [ev for ev in ledger.read_events() if ev.get("type") == "submit" and ev.get("node") == "idem-1"]
         self.assertEqual(len(submits), 1, submits)
         self.assertEqual(submits[0]["sample_ref"], "ag_external_1")
         self.assertFalse(cursor_cloud.has_inflight_claim(ledger.state_dir, "idem-1", "idem-1"))
+
+    def test_dispatch_phase3_returns_settled_state_when_terminal_receipt_follows_submit(self) -> None:
+        self._configure_cursor_env(include_repos=False)
+        cases = [
+            (
+                "completed_receipt",
+                "idem-done",
+                "ag_ext_done",
+                lambda rec: [
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000001.0, "submit",
+                        state="submitted", status="submitted", sample_ref="ag_ext_done",
+                        branch="workro/idem-done", exit_code=0,
+                    ),
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000002.0, "receipt",
+                        state="completed", status="completed", sample_ref="ag_ext_done",
+                        branch="workro/idem-done", reason="pushed", exit_code=0,
+                    ),
+                ],
+                ("completed", True, False, "ag_ext_done", "pushed", 0),
+            ),
+            (
+                "failed_receipt_and_release",
+                "idem-fail",
+                "ag_ext_fail",
+                lambda rec: [
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000001.0, "submit",
+                        state="submitted", status="submitted", sample_ref="ag_ext_fail",
+                        branch="workro/idem-fail", exit_code=0,
+                    ),
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000002.0, "receipt",
+                        state="failed", status="failed", sample_ref="ag_ext_fail",
+                        reason="cursor_cloud_agent_expired", exit_code=1,
+                    ),
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000002.0, "worker_release",
+                        status="released", sample_ref="ag_ext_fail",
+                        reason="cursor_cloud_agent_expired",
+                    ),
+                ],
+                ("failed", True, False, "ag_ext_fail", "cursor_cloud_agent_expired", 1),
+            ),
+            (
+                "operator_worker_release_after_unknown",
+                "idem-rel",
+                "ag_ext_rel",
+                lambda rec: [
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000001.0, "submit",
+                        state="submitted", status="submitted", sample_ref="ag_ext_rel",
+                        branch="workro/idem-rel", exit_code=0,
+                    ),
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000001.5, "unknown_submitted",
+                        state="unknown_submitted", status="needs_you", sample_ref="ag_ext_rel",
+                        reason="cursor_cloud_timeout",
+                    ),
+                    remote_dispatch._event(
+                        rec, "cursor_cloud", 1700000002.0, "worker_release",
+                        status="operator_override", sample_ref="ag_ext_rel",
+                        reason="operator_stopped",
+                    ),
+                ],
+                ("operator_override", True, False, "ag_ext_rel", "operator_stopped", None),
+            ),
+        ]
+        for label, nid, expected_aid, make_rows, expected_tuple in cases:
+            with self.subTest(case=label):
+                ledger = Ledger(str(self.root / f"state_phase3_{label}"))
+                rec = self._make_record(node_id=nid, task_id=nid, branch=f"workro/{nid}")
+
+                def racing_runner(argv: Any, cwd=None, env=None, timeout=None, _rec=rec, _ledger=ledger, _make_rows=make_rows, _nid=nid) -> exec_local.CommandResult:
+                    with _ledger.exclusive_lock():
+                        _ledger.append_many(_make_rows(_rec))
+                    return exec_local.CommandResult(0, f"agent=ag_phase2_{_nid} branch=workro/{_nid} url=https://example.invalid/p2\n", "")
+
+                res = cursor_cloud.execute_cursor_cloud(
+                    rec,
+                    placement="cursor_cloud",
+                    ledger=ledger,
+                    handover={"node": nid, "data_level": "normal"},
+                    config_dir=self.config_dir,
+                    runner=racing_runner,
+                    now=1700000000.0,
+                )
+                self.assertEqual(
+                    (res.status, res.submitted, res.slot_kept, res.dispatch_id, res.reason, res.exit_code),
+                    expected_tuple,
+                )
+                events = ledger.read_events()
+                submits = [ev for ev in events if ev.get("type") == "submit" and ev.get("node") == nid]
+                self.assertEqual(len(submits), 1, submits)
+                self.assertEqual(submits[0]["sample_ref"], expected_aid)
+                if label != "operator_worker_release_after_unknown":
+                    self.assertEqual(exec_local._count_ledger_submitted_unsettled(ledger), 0)
+                self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events)), 0)
+                self.assertEqual(len(host_reservations._extract_unsettled_ledger_attempts(events, host_seats=True)), 0)
+                self.assertFalse(cursor_cloud.has_inflight_claim(ledger.state_dir, nid, nid))
 
     def test_dispatch_enforces_repo_policy_phi_denied_placements_and_local_only(self) -> None:
         self._configure_cursor_env(include_repos=False)
@@ -465,8 +583,8 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
         self.assertEqual((res_psc.status, res_psc.submitted, res_psc.reason), ("rejected", False, policy.POLICY_MISSING_REASON))
         self.assertEqual(runner_calls, [])
 
-        # 3. Direct synthetic runner without config_dir or repo-policy.json reaches confirmed-rejection path,
-        #    while explicit PHI in handover still fails closed before invoking runner.
+        # 3. Missing repo-policy.json MUST fail closed unconditionally even when config_dir=None and runner is provided,
+        #    and explicit PHI in handover still fails closed before invoking runner.
         runner_calls.clear()
         rec_phi_ho = self._make_record(node_id="n-phi-ho", task_id="n-phi-ho", branch="workro/n-phi-ho")
         res_phi_ho = cursor_cloud.execute_cursor_cloud(
@@ -481,16 +599,16 @@ class CursorCloudW1DeadWriterAndSecurityTests(tsd.CursorDoneMarkerTests):
         self.assertEqual(runner_calls, [])
 
         runner_calls.clear()
-        rec_compat = self._make_record(node_id="n-compat", task_id="n-compat", branch="workro/n-compat")
-        res_compat = cursor_cloud.execute_cursor_cloud(
-            rec_compat,
+        rec_runner_miss = self._make_record(node_id="n-runner-miss", task_id="n-runner-miss", branch="workro/n-runner-miss")
+        res_runner_miss = cursor_cloud.execute_cursor_cloud(
+            rec_runner_miss,
             placement="cursor_cloud",
-            ledger=Ledger(str(self.root / "state_compat")),
+            ledger=Ledger(str(self.root / "state_runner_miss")),
             runner=spy_runner,
             now=1700000000.0,
         )
-        self.assertEqual((res_compat.status, res_compat.submitted, res_compat.reason, res_compat.exit_code), ("rejected", False, "cursor_cloud_usage", 64))
-        self.assertEqual(len(runner_calls), 1)
+        self.assertEqual((res_runner_miss.status, res_runner_miss.submitted, res_runner_miss.reason), ("rejected", False, policy.POLICY_MISSING_REASON))
+        self.assertEqual(runner_calls, [])
 
     def test_extract_cursor_api_base_requires_https_for_non_loopback_hosts(self) -> None:
         def _script_with(base: str) -> str:

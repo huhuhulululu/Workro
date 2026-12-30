@@ -7,7 +7,7 @@ import shlex
 import unittest
 from unittest.mock import patch
 
-from tests.cli_harness import CliFlowMixin
+from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_s9_stop_identity import conflicting_activity, conflicting_row_fields, unmaterialized_row, unmaterialized_show
 from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import (
@@ -338,6 +338,7 @@ class CursorConfirmedRejectionTests(CliFlowMixin, unittest.TestCase):
                 "repo_policy": str(repo_policy), "cloud_lane_file": str(cloud_lane),
             },
         })
+        write_synthetic_repo_policy(self.config_dir, self.REPO)
         self.ledger = Ledger(self.state)
         self.record = exec_local.DispatchRecord(
             node_id=self.NODE, task_id=self.NODE, attempt_id=1, fence=1,

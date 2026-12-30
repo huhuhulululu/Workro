@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from . import accept, accept_policy, exec_local, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from . import accept, accept_policy, exec_local, host_reservations, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
 from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -867,6 +867,7 @@ _CURSOR_ENDED_STATUSES = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED"}
 _CURSOR_TERMINAL_FAILURE_STATUSES = _CURSOR_ENDED_STATUSES - {"FINISHED"}
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _CURSOR_FINISHED_WITHOUT_MARKER_REASON = "cursor_finished_without_marker"
+_CURSOR_FINISHED_WITHOUT_BRANCH_REASON = "cursor_finished_without_branch"
 
 
 def _cursor_terminal_failure_reason(status: str) -> str:
@@ -1370,6 +1371,7 @@ def _poll_cursor_branch(
     orig_deadline = mono() + timeout_s
     finished_deadline: Optional[float] = None
     absent_finished_deadline: Optional[float] = None
+    absent_finished_grace_end: Optional[float] = None
     prev_sha: Optional[str] = None
     stale_set = set(stale_shas)
     pending_shas: Dict[str, Optional[str]] = {}
@@ -1419,13 +1421,14 @@ def _poll_cursor_branch(
                         return "failed", None, _cursor_terminal_failure_reason(agent_status)
                     sha = fresh_sha
                 elif agent_status == "FINISHED":
-                    absent_finished_deadline = min(orig_deadline, mono() + _CURSOR_FINISHED_GRACE_S)
+                    absent_finished_grace_end = mono() + _CURSOR_FINISHED_GRACE_S
+                    absent_finished_deadline = min(orig_deadline, absent_finished_grace_end)
             seen_absent = sha is None
         else:
             seen_absent = False
         # During the grace period the final poll can be the first to see the
         # delivery. The inspection itself verifies the fetched tip against sha.
-        if sha is not None and (sha == prev_sha or finished_deadline is not None):
+        if sha is not None and (sha == prev_sha or finished_deadline is not None or absent_finished_deadline is not None):
             # Publishing the base can be the first step of a new dispatch.
             if sha in stale_set and sha != base_sha:
                 return "failed", sha, "cursor_stale_head"
@@ -1485,6 +1488,13 @@ def _poll_cursor_branch(
                         sha = fresh_sha
         cur_deadline = active_deadline()
         if (rem := cur_deadline - mono()) <= 0:
+            if (
+                sha is None
+                and finished_deadline is None
+                and absent_finished_grace_end is not None
+                and mono() >= absent_finished_grace_end - 1e-9
+            ):
+                return "failed", None, _CURSOR_FINISHED_WITHOUT_BRANCH_REASON
             return timed_out()
         prev_sha = sha
         slp(min(poll_s, rem))
@@ -1862,8 +1872,6 @@ def _cloud_repo_policy_error(
     handover: Optional[Mapping[str, Any]],
     node: Optional[Mapping[str, Any]],
     config_dir: Any,
-    *,
-    allow_missing_policy: bool = False,
 ) -> Optional[str]:
     """Fail-closed repo-policy.json, PHI, denied_placements, and egress check for cloud dispatch."""
     for src in (handover, node):
@@ -1875,13 +1883,6 @@ def _cloud_repo_policy_error(
         return policy.DATA_LEVEL_NO_MODEL_REASON
     merged_policy, policy_err, _ = policy.load_repo_policy_checked(config_dir=config_dir)
     if policy_err is not None or merged_policy is None:
-        if allow_missing_policy and policy_err == policy.POLICY_MISSING_REASON:
-            try:
-                local_policy_path = policy.resolve_config_dir(config_dir) / "repo-policy.json"
-            except (OSError, ValueError, TypeError, RuntimeError):
-                return policy_err or policy.POLICY_UNREADABLE_REASON
-            if not os.path.lexists(local_policy_path):
-                return None
         return policy_err or policy.POLICY_UNREADABLE_REASON
     if policy.policy_repo_is_phi(dispatch.target_repo_key, merged_policy):
         return policy.DATA_LEVEL_NO_MODEL_REASON
@@ -1914,15 +1915,74 @@ def _cursor_phase3_existing_outcome(
         for ev in new_events
         if ev.get("node") == dispatch.node_id
         and ev.get("attempt") == dispatch.attempt_id
-        and ev.get("fence") == dispatch.fence
-        and ev.get("placement") == placement
-        and ev.get("type") in ("submit", "unknown_submitted", "receipt")
+        and (
+            ev.get("fence") == dispatch.fence
+            or (ev.get("fence") is None and ev.get("type") == "receipt" and ev.get("state") == "before_submit_point")
+        )
+        and (
+            ev.get("placement") == placement
+            or (ev.get("placement") is None and ev.get("type") in ("receipt", "worker_release"))
+        )
+        and ev.get("type") in ("submit", "unknown_submitted", "receipt", "worker_release")
     ]
     if not matched:
         return None
-    unk_ev = next((ev for ev in reversed(matched) if ev.get("type") == "unknown_submitted"), None)
     sub_ev = next((ev for ev in reversed(matched) if ev.get("type") == "submit"), None)
+    unk_ev = next((ev for ev in reversed(matched) if ev.get("type") == "unknown_submitted"), None)
     rec_ev = next((ev for ev in reversed(matched) if ev.get("type") == "receipt"), None)
+    rel_ev = next(
+        (
+            ev
+            for ev in reversed(matched)
+            if ev.get("type") == "worker_release"
+            and ev.get("status") in host_reservations._CONFIRMED_RELEASES
+        ),
+        None,
+    )
+    is_pre_submit_rec = rec_ev is not None and (
+        rec_ev.get("state") == "before_submit_point"
+        or rec_ev.get("status") in ("submit_not_started", "before_submit_point")
+    )
+    is_terminal_rec = rec_ev is not None and (
+        is_pre_submit_rec
+        or (
+            rec_ev.get("status") != "backpressure"
+            and rec_ev.get("state") != "retryable_failed"
+            and (
+                host_reservations._is_explicit_terminal_receipt(rec_ev, sub_ev)
+                or rec_ev.get("status") in ("completed", "failed", "needs_human", "rejected")
+            )
+        )
+    )
+    if is_terminal_rec or rel_ev is not None:
+        ref_ev = rec_ev if is_terminal_rec else rel_ev
+        assert ref_ev is not None
+        br = (
+            (ref_ev.get("branch") if isinstance(ref_ev.get("branch"), str) else None)
+            or (sub_ev.get("branch") if sub_ev is not None and isinstance(sub_ev.get("branch"), str) else None)
+            or default_branch
+        )
+        disp = dataclasses.replace(dispatch, branch=br) if br else dispatch
+        did = ref_ev.get("sample_ref") or (sub_ev.get("sample_ref") if sub_ev is not None else None)
+        st = ref_ev.get("status") if isinstance(ref_ev.get("status"), str) else ("released" if ref_ev is rel_ev else "rejected")
+        was_submitted = sub_ev is not None and not is_pre_submit_rec
+        still_unconfirmed = (
+            is_terminal_rec
+            and rec_ev is not None
+            and rec_ev.get("state") == "writer_unconfirmed"
+            and rel_ev is None
+        )
+        return exec_local._result_from_dispatch(
+            disp,
+            status=st,
+            submitted=was_submitted,
+            retryable=False,
+            slot_kept=still_unconfirmed,
+            dispatch_id=did,
+            submit_point=submit_point,
+            reason=ref_ev.get("reason") or (rel_ev.get("reason") if rel_ev is not None else None) or "already_settled",
+            exit_code=ref_ev.get("exit_code") if ref_ev is rec_ev else None,
+        )
     if unk_ev is not None:
         br = unk_ev.get("branch") if isinstance(unk_ev.get("branch"), str) else default_branch
         disp = dataclasses.replace(dispatch, branch=br) if br else dispatch
@@ -1950,18 +2010,19 @@ def _cursor_phase3_existing_outcome(
             submit_point=submit_point,
             exit_code=sub_ev.get("exit_code") if type(sub_ev.get("exit_code")) is int else 0,
         )
-    assert rec_ev is not None
-    st = rec_ev.get("status") if isinstance(rec_ev.get("status"), str) else "rejected"
-    return exec_local._result_from_dispatch(
-        dispatch,
-        status=st,
-        submitted=False,
-        retryable=False,
-        slot_kept=False,
-        submit_point=submit_point,
-        reason=rec_ev.get("reason") or "already_settled",
-        exit_code=rec_ev.get("exit_code"),
-    )
+    if rec_ev is not None:
+        st = rec_ev.get("status") if isinstance(rec_ev.get("status"), str) else "rejected"
+        return exec_local._result_from_dispatch(
+            dispatch,
+            status=st,
+            submitted=False,
+            retryable=False,
+            slot_kept=False,
+            submit_point=submit_point,
+            reason=rec_ev.get("reason") or "already_settled",
+            exit_code=rec_ev.get("exit_code"),
+        )
+    return None
 
 
 def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str, ledger: _ledger.Ledger, handover=None, node=None, eff_p: str, config_dir=None, runner=None, git_runner=None, now=None, clock: Optional[Callable[[], float]] = None, timeout_s=None, pre_submit_check=None, review_spec: Optional[Dict[str, Any]] = None, cursor_config: Optional[_CursorDispatchConfig] = None, sleep_fn: Optional[Callable[[float], None]] = None, monotonic_fn: Optional[Callable[[], float]] = None) -> Tuple[exec_local.ExecutionResult, Dict[str, Any]]:
@@ -2013,8 +2074,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         rv_err = ("invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t) else "invalid_review_node_type" if dispatch.node_type != "review" else "missing_repo" if not _valid_review_repo(dispatch.target_repo_key) else "invalid_receipt_sha" if not _valid_canonical_sha(review_spec["receipt_sha"]) else "invalid_branch_to_review" if not _valid_review_branch_arg(review_spec["branch_to_review"]) else "invalid_verdict_file" if not _valid_verdict_filename(review_spec["verdict_file"]) else ("invalid_claude_base" if claude else "invalid_cursor_base") if not _valid_review_base(eff_b) else ("review_tip_mismatch" if (claude and dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_spec["receipt_sha"]) else None))
     raw_envs = cfg.get("environments") if (placement == PLACEMENT and isinstance(cfg, Mapping)) else None
     cursor_env = raw_envs.get(dispatch.lane) if isinstance(raw_envs, Mapping) else None
-    allow_missing_policy = config_dir is None and runner is not None and pre_submit_check is None
-    err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else "invalid_cursor_environment" if (cursor_env is not None and (review_spec is not None or type(cursor_env) is not str or not cursor_env)) else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir, allow_missing_policy=allow_missing_policy) or (f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, cursor_env or "", *extra_sec)) else None)))
+    err = ("invalid_timeout" if not vm_adapter._valid_timeout(eff_t) else "invalid_cursor_placement" if placement not in _CLOUD_ROWS else "invalid_cursor_agent" if (placement == PLACEMENT and dispatch.agent != "cursor") else "invalid_claude_agent" if (claude and dispatch.agent != "claude") else "invalid_cursor_model" if (placement == PLACEMENT and not _valid_cursor_model(dispatch.model)) else "invalid_claude_model" if (claude and not _valid_claude_model(dispatch.model, config_dir)) else "ledger_unreadable" if block == "ledger_unreadable" else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id) else (cfg_err or lcfg_err or "invalid_exec_config") if (cfg_err or lcfg_err or not cfg or not lcfg) else rv_err if rv_err else "missing_repo" if not dispatch.target_repo_key else "missing_base_sha" if not _valid_sha(dispatch.base_sha) else "missing_push_url" if not accept._is_valid_push_url(url) else "invalid_cursor_base" if (not claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_claude_base" if (claude and eff_b is not None and not remote_dispatch._valid_tok(eff_b)) else "invalid_purpose" if (not exec_local._is_canonical_str(eff_p) or "\n" in eff_p or "\r" in eff_p or exec_local._contains_secret_shape(eff_p)) else "invalid_cursor_environment" if (cursor_env is not None and (review_spec is not None or type(cursor_env) is not str or not cursor_env)) else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir) or (f"{reason_prefix}_retry_cap" if prior_n >= MAX_RETRIES_PER_NODE else claude_fence_err or block or claim_err or ("secret_in_argv" if any("\x00" in a or exec_local._contains_secret_shape(a) for a in (cfg["dispatch_script"], dispatch.target_repo_key, dispatch.task_id, dispatch.model, eff_b or "", eff_p, cursor_env or "", *extra_sec)) else None)))
     # An earlier start may still be open behind another error; a Cursor review must not leave the lane then.
     maybe_started = review_spec is not None and not claude and bool(block or claim_err)
     if err: return exec_local._result_from_dispatch(dispatch, status="rejected", submitted=False, retryable=False, slot_kept=((maybe_started or err in (block, claude_fence_err, "prior_attempt_pending_claim")) and err != "ledger_unreadable"), reason=err), out_info
@@ -2112,7 +2172,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         p1_err = (
             "ledger_unreadable" if block == "ledger_unreadable"
             else "data_level_local_only" if remote_dispatch._is_restricted(handover, node, events, dispatch.node_id)
-            else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir, allow_missing_policy=allow_missing_policy)
+            else _cloud_repo_policy_error(dispatch, placement, handover, node, config_dir)
             or (f"{reason_prefix}_retry_cap" if prior_n_cur >= MAX_RETRIES_PER_NODE else None)
             or ("prior_attempt_pending_claim" if (review_spec is None and prior_n_cur != prior_n) else None)
             or claude_fence_err
@@ -2506,6 +2566,17 @@ def collect_cursor_cloud(execution: exec_local.ExecutionResult, *, ledger: _ledg
                 if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=terminal)):
                     return refuse(re_err)
                 return remote_dispatch.CollectResult("failed", aid, tid, br, 1, terminal, None)
+        elif (
+            terminal_status == "FINISHED"
+            and verdict == "failed"
+            and fail_reason == _CURSOR_FINISHED_WITHOUT_BRANCH_REASON
+            and commit_sha is None
+        ):
+            rec_ts = ts if now is not None else time.time()
+            ev_kw = dict(state="failed", status="failed", reason=fail_reason, exit_code=1)
+            if (re_err := _record_collect_receipt(ledger, execution, eff_pl, submit_ts, rec_ts, start_m, mono, ev_kw, sub_ev=sub_ev, release_reason=fail_reason)):
+                return refuse(re_err)
+            return remote_dispatch.CollectResult("failed", aid, tid, br, 1, fail_reason, None)
         elif terminal_status in _CURSOR_TERMINAL_FAILURE_STATUSES and not needs_proof:
             terminal = _cursor_terminal_failure_reason(terminal_status)
             confirmed_dead = verdict == "failed" and fail_reason == terminal
