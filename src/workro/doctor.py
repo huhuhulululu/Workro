@@ -1068,7 +1068,7 @@ def run_doctor(
     skip_gateway_exec = (
         bool(no_gateway_exec)
         if no_gateway_exec is not None
-        else _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV)
+        else (not check_gateway and _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV))
     )
 
     if effective_role == "secondary":

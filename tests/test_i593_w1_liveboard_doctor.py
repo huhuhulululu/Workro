@@ -269,6 +269,26 @@ class DoctorNoGatewayExecAndSecondaryRoleTests(unittest.TestCase):
         self.assertTrue(report_env["ok"], report_env)
         self.assertFalse(marker.exists())
 
+        # Explicit check_gateway=True overrides ambient WORKRO_DOCTOR_NO_GATEWAY_EXEC=1,
+        # whereas explicit no_gateway_exec=True still wins over check_gateway=True.
+        report_gw = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env_flag,
+            check_gateway=True,
+            gateway_runner=lambda *a, **k: (0, ""),
+        )
+        self.assertFalse(report_gw["ok"], report_gw)
+        self.assertIn("catalog_parse_failed", [f["check"] for f in report_gw["findings"]])
+        report_gw_skip = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env_flag,
+            check_gateway=True,
+            no_gateway_exec=True,
+            gateway_runner=lambda *a, **k: (0, ""),
+        )
+        self.assertTrue(report_gw_skip["ok"], report_gw_skip)
+        self.assertFalse(marker.exists())
+
         # Standalone CLI `python3 -m workro.doctor --no-gateway-exec` works cleanly.
         proc = subprocess.run(
             [sys.executable, "-m", "workro.doctor", "--config-dir", str(self.cfg_dir), "--no-gateway-exec"],
