@@ -1189,6 +1189,35 @@ def _prior_accept_outcome(res: Any) -> Any:
     return _decision_keeping(res, "already_accepted")
 
 
+def _resolve_remote_verify_groups(
+    accept_pol: Optional[Mapping[str, Any]],
+    repo_key: str,
+    verify_commands: Sequence[Any],
+    explicit_verify_groups: Optional[Sequence[Sequence[Any]]],
+) -> Optional[Sequence[Sequence[Any]]]:
+    """Resolve trusted verify_groups for guard_remote_snapshot without weakening flat verify_commands."""
+    if explicit_verify_groups is not None:
+        return explicit_verify_groups
+    if accept_pol is None:
+        return None
+    from workro import accept as _accept
+    entry, sel_err, _ = _accept._select_verify_policy_entry(accept_pol, repo_key, allow_missing_repo=True)
+    if sel_err is not None or not isinstance(entry, Mapping):
+        return None
+    raw_groups = entry.get("verify_groups")
+    if raw_groups is None:
+        return None
+    if isinstance(raw_groups, (str, bytes)) or not isinstance(raw_groups, Sequence):
+        return raw_groups
+    if not raw_groups or any(isinstance(g, (str, bytes)) or not isinstance(g, Sequence) or not g for g in raw_groups):
+        return raw_groups
+    norm = lambda cmd: list(cmd) if isinstance(cmd, tuple) else cmd
+    flattened = [norm(cmd) for grp in raw_groups for cmd in grp]
+    if not verify_commands or flattened == [norm(cmd) for cmd in verify_commands]:
+        return raw_groups
+    return None
+
+
 def accept_remote_writer(
     *,
     state_dir: str,
@@ -1198,7 +1227,7 @@ def accept_remote_writer(
     expected_base: Any,
     tip_sha: Any,
     allowed_files: Sequence[str],
-    verify_commands: Sequence[Any],
+    verify_commands: Sequence[Any] = (),
     timeout_s: float,
     ledger: Ledger,
     node: str,
@@ -1206,6 +1235,7 @@ def accept_remote_writer(
     now: Optional[float] = None,
     decision_path: Optional[Union[str, Path]] = None,
     ci_check: Optional[Callable[[Any], Any]] = None,
+    verify_groups: Optional[Sequence[Sequence[Any]]] = None,
 ) -> Any:
     """Run the accept guard for a remote writer on a fresh scratch fetch of its receipt SHA.
 
@@ -1290,6 +1320,8 @@ def accept_remote_writer(
         return _no("missing_allowed_files")
     if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
         return _no("verify_command_invalid")
+    if verify_groups is not None and (isinstance(verify_groups, (str, bytes)) or not isinstance(verify_groups, Sequence)):
+        return _no("verify_command_invalid")
     overall_timeout_s = _accept._finite_float_or_none(timeout_s)
     if overall_timeout_s is None or overall_timeout_s <= 0:
         return _no("invalid_timeout")
@@ -1313,6 +1345,7 @@ def accept_remote_writer(
         # Below tier high the guard itself refuses a malformed repository entry, as high_risk_paths_invalid.
         if to_reason is not None and (high_risk or to_reason != "missing_repo_policy"):
             return _no("invalid_timeout")
+    effective_verify_groups = _resolve_remote_verify_groups(accept_pol, repo_key, verify_commands, verify_groups)
     repo_path = cfg.repos.get(repo_key)
     if not repo_path or not _is_valid_branch_name(branch):
         return _no("scratch_unavailable")
@@ -1340,7 +1373,8 @@ def accept_remote_writer(
                                             verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
                                             recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
                                             git_runner=_adapt_accept_runner(runner) if runner is not None else None,
-                                            high_risk_check=None if high_risk else partial(_accept.high_risk_path_refusal, accept_pol, repo_key))
+                                            high_risk_check=None if high_risk else partial(_accept.high_risk_path_refusal, accept_pol, repo_key),
+                                            verify_groups=effective_verify_groups)
     finally:
         if scratch_root is not None:
             _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)

@@ -16,8 +16,11 @@ import unittest
 from unittest.mock import patch
 
 from tests.synthetic_shapes import mail_address
+from tests.test_accept_remote_guard import _passing_review, _remote_repo
+from tests.test_review_cloud_branch import _CloudReviewHarness
 from tests.test_s9_vm_writer_shared import VMWriterSharedTestBase
-from workro import accept, vm_adapter
+from workro import accept, exec_local, vm_adapter
+from workro.ledger import Ledger
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -168,7 +171,7 @@ class RemoteVerifyGroupsHomeIsolationTests(unittest.TestCase):
             (
                 "import json, os, pathlib; "
                 "home = os.environ['HOME']; "
-                "pathlib.Path(home, 'marker').write_text('from-g1', encoding='utf-8'); "
+                "pathlib.Path(home, 'group1.marker').write_text('from-g1', encoding='utf-8'); "
                 f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['g1a', home]) + '\\n')"
             ),
         ]
@@ -176,9 +179,9 @@ class RemoteVerifyGroupsHomeIsolationTests(unittest.TestCase):
             sys.executable,
             "-c",
             (
-                "import json, os, pathlib, sys; "
+                "import json, os, pathlib; "
                 "home = os.environ['HOME']; "
-                "marker = pathlib.Path(home, 'marker'); "
+                "marker = pathlib.Path(home, 'group1.marker'); "
                 "assert marker.is_file() and marker.read_text(encoding='utf-8') == 'from-g1'; "
                 f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['g1b', home]) + '\\n')"
             ),
@@ -189,8 +192,10 @@ class RemoteVerifyGroupsHomeIsolationTests(unittest.TestCase):
             (
                 "import json, os, pathlib; "
                 "home = os.environ['HOME']; "
-                "assert not pathlib.Path(home, 'marker').exists(), 'group 1 marker leaked into group 2 HOME'; "
-                "assert os.listdir(home) == [], f'expected fresh empty HOME, got {os.listdir(home)!r}'; "
+                f"prior = [json.loads(line) for line in pathlib.Path({str(trace_file)!r}).read_text(encoding='utf-8').splitlines()]; "
+                "g1_home = prior[0][1]; "
+                "assert home != g1_home, f'group 2 reused group 1 HOME: {home!r}'; "
+                "assert not pathlib.Path(home, 'group1.marker').exists(), 'group 1 marker leaked into group 2 HOME'; "
                 "ro = pathlib.Path(home, 'ro_dotfile'); "
                 "ro.write_text('secret-free-ro', encoding='utf-8'); "
                 "os.chmod(ro, 0o400); "
@@ -413,6 +418,231 @@ class RemoteVerifyGroupsHomeIsolationTests(unittest.TestCase):
         self.assertFalse(res_masked.accepted)
         self.assertEqual(res_masked.reason, "verify_failed")
         self.assertEqual(res_masked.decision["verify_exit_code"], 4)
+
+
+class ExecLocalRemoteVerifyGroupsTests(unittest.TestCase):
+    """exec_local.accept_remote_writer forwards verify_groups into guard_remote_snapshot."""
+
+    REPO = "owner/demo-repo"
+
+    def _fixture(self, policy_doc=None):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-i578-el-")))
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        info = _remote_repo(root)
+        harness = _CloudReviewHarness(root / "env", push_url=info["bare_url"], reg_repo=info["reg_repo"])
+        ledger = Ledger(str(harness.env.state_dir))
+        _passing_review(ledger, "run-impl", info)
+        if policy_doc is not None:
+            (harness.env.config_dir / "accept-policy.json").write_text(json.dumps(policy_doc), encoding="utf-8")
+        return root, info, harness, ledger
+
+    def test_accept_remote_writer_forwards_policy_verify_groups_with_isolated_homes(self) -> None:
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-i578-el-pol-")))
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        trace_file = root / "homes.jsonl"
+        group1_write = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = os.environ['HOME']; "
+                "pathlib.Path(home, 'group1.marker').write_text('from-g1', encoding='utf-8'); "
+                f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['g1a', home]) + '\\n')"
+            ),
+        ]
+        group1_check = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = os.environ['HOME']; "
+                "marker = pathlib.Path(home, 'group1.marker'); "
+                "assert marker.is_file() and marker.read_text(encoding='utf-8') == 'from-g1'; "
+                f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['g1b', home]) + '\\n')"
+            ),
+        ]
+        group2_check = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = os.environ['HOME']; "
+                f"prior = [json.loads(line) for line in pathlib.Path({str(trace_file)!r}).read_text(encoding='utf-8').splitlines()]; "
+                "assert home != prior[0][1]; "
+                "assert not pathlib.Path(home, 'group1.marker').exists(); "
+                f"open({str(trace_file)!r}, 'a', encoding='utf-8').write(json.dumps(['g2a', home]) + '\\n')"
+            ),
+        ]
+        groups = [[group1_write, group1_check], [group2_check]]
+        policy_doc = {
+            "verify_groups": [[[sys.executable, "-c", "raise SystemExit(9)"]]],
+            "repos": {
+                self.REPO: {
+                    "repo": self.REPO,
+                    "verify_groups": groups,
+                }
+            },
+        }
+        fx_root, info, harness, ledger = self._fixture(policy_doc=policy_doc)
+        seen_verify_groups = []
+        orig_guard = accept.guard_remote_snapshot
+
+        def spy_guard(*args, **kwargs):
+            seen_verify_groups.append(kwargs.get("verify_groups"))
+            return orig_guard(*args, **kwargs)
+
+        with patch.object(accept, "guard_remote_snapshot", side_effect=spy_guard):
+            res = exec_local.accept_remote_writer(
+                state_dir=str(harness.env.state_dir),
+                config_dir=str(harness.env.config_dir),
+                repo_key=self.REPO,
+                branch=info["branch"],
+                expected_base=info["base"],
+                tip_sha=info["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=[group1_write, group1_check, group2_check],
+                timeout_s=30.0,
+                ledger=ledger,
+                node="run-impl",
+                decision_path=fx_root / "decision.json",
+            )
+
+        self.assertTrue(res.accepted, res.decision)
+        self.assertEqual(res.reason, "ok")
+        self.assertEqual(res.decision["verify_commands_run"], 3)
+        self.assertEqual(seen_verify_groups, [groups])
+
+        rows = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([tag for tag, _ in rows], ["g1a", "g1b", "g2a"])
+        home_g1a, home_g1b, home_g2a = rows[0][1], rows[1][1], rows[2][1]
+        self.assertEqual(home_g1a, home_g1b)
+        self.assertNotEqual(home_g1a, home_g2a)
+        self.assertFalse(os.path.exists(home_g1a))
+        self.assertFalse(os.path.exists(home_g2a))
+
+    def test_accept_remote_writer_explicit_verify_groups_flat_compat_and_fail_closed(self) -> None:
+        # Flat verify_commands without verify_groups keeps verify_groups=None and shared verify-home.
+        fx_flat, info_flat, harness_flat, ledger_flat = self._fixture(
+            policy_doc={"repos": {self.REPO: {"repo": self.REPO, "verify_commands": [[sys.executable, "-c", "pass"]]}}}
+        )
+        cmd1 = [
+            sys.executable,
+            "-c",
+            "import os, pathlib; pathlib.Path(os.environ['HOME'], 'flat.marker').write_text('ok', encoding='utf-8')",
+        ]
+        cmd2 = [
+            sys.executable,
+            "-c",
+            "import os, pathlib; assert pathlib.Path(os.environ['HOME'], 'flat.marker').read_text(encoding='utf-8') == 'ok'",
+        ]
+        seen_flat = []
+        orig_guard = accept.guard_remote_snapshot
+
+        def spy_flat(*args, **kwargs):
+            seen_flat.append(kwargs.get("verify_groups"))
+            return orig_guard(*args, **kwargs)
+
+        with patch.object(accept, "guard_remote_snapshot", side_effect=spy_flat):
+            res_flat = exec_local.accept_remote_writer(
+                state_dir=str(harness_flat.env.state_dir),
+                config_dir=str(harness_flat.env.config_dir),
+                repo_key=self.REPO,
+                branch=info_flat["branch"],
+                expected_base=info_flat["base"],
+                tip_sha=info_flat["tip"],
+                allowed_files=["app.txt"],
+                verify_commands=[cmd1, cmd2],
+                timeout_s=30.0,
+                ledger=ledger_flat,
+                node="run-impl",
+                decision_path=fx_flat / "decision.json",
+            )
+        self.assertTrue(res_flat.accepted, res_flat.decision)
+        self.assertEqual(seen_flat, [None])
+
+        # Explicit verify_groups kwarg is forwarded even when accept-policy.json has no verify_groups.
+        fx_exp, info_exp, harness_exp, ledger_exp = self._fixture()
+        exp_trace = fx_exp / "explicit-homes.jsonl"
+        g1 = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = os.environ['HOME']; "
+                "pathlib.Path(home, 'group1.marker').write_text('g1', encoding='utf-8'); "
+                f"open({str(exp_trace)!r}, 'a', encoding='utf-8').write(json.dumps(home) + '\\n')"
+            ),
+        ]
+        g2 = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, pathlib; "
+                "home = os.environ['HOME']; "
+                "assert not pathlib.Path(home, 'group1.marker').exists(); "
+                f"open({str(exp_trace)!r}, 'a', encoding='utf-8').write(json.dumps(home) + '\\n')"
+            ),
+        ]
+        res_exp = exec_local.accept_remote_writer(
+            state_dir=str(harness_exp.env.state_dir),
+            config_dir=str(harness_exp.env.config_dir),
+            repo_key=self.REPO,
+            branch=info_exp["branch"],
+            expected_base=info_exp["base"],
+            tip_sha=info_exp["tip"],
+            allowed_files=["app.txt"],
+            verify_groups=[[g1], [g2]],
+            timeout_s=30.0,
+            ledger=ledger_exp,
+            node="run-impl",
+            decision_path=fx_exp / "decision.json",
+        )
+        self.assertTrue(res_exp.accepted, res_exp.decision)
+        exp_homes = [json.loads(line) for line in exp_trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(exp_homes), 2)
+        self.assertNotEqual(exp_homes[0], exp_homes[1])
+        self.assertFalse(os.path.exists(exp_homes[0]))
+        self.assertFalse(os.path.exists(exp_homes[1]))
+
+        # Malformed explicit or policy verify_groups fails closed.
+        fx_bad_exp, info_bad_exp, harness_bad_exp, ledger_bad_exp = self._fixture()
+        res_bad_exp = exec_local.accept_remote_writer(
+            state_dir=str(harness_bad_exp.env.state_dir),
+            config_dir=str(harness_bad_exp.env.config_dir),
+            repo_key=self.REPO,
+            branch=info_bad_exp["branch"],
+            expected_base=info_bad_exp["base"],
+            tip_sha=info_bad_exp["tip"],
+            allowed_files=["app.txt"],
+            verify_commands=[[sys.executable, "-c", "pass"]],
+            verify_groups="not-a-sequence",  # type: ignore[arg-type]
+            timeout_s=30.0,
+            ledger=ledger_bad_exp,
+            node="run-impl",
+            decision_path=fx_bad_exp / "decision.json",
+        )
+        self.assertFalse(res_bad_exp.accepted)
+        self.assertEqual(res_bad_exp.reason, "verify_command_invalid")
+
+        fx_bad_pol, info_bad_pol, harness_bad_pol, ledger_bad_pol = self._fixture(
+            policy_doc={"repos": {self.REPO: {"repo": self.REPO, "verify_groups": [[]]}}}
+        )
+        res_bad_pol = exec_local.accept_remote_writer(
+            state_dir=str(harness_bad_pol.env.state_dir),
+            config_dir=str(harness_bad_pol.env.config_dir),
+            repo_key=self.REPO,
+            branch=info_bad_pol["branch"],
+            expected_base=info_bad_pol["base"],
+            tip_sha=info_bad_pol["tip"],
+            allowed_files=["app.txt"],
+            verify_commands=[[sys.executable, "-c", "pass"]],
+            timeout_s=30.0,
+            ledger=ledger_bad_pol,
+            node="run-impl",
+            decision_path=fx_bad_pol / "decision.json",
+        )
+        self.assertFalse(res_bad_pol.accepted)
+        self.assertEqual(res_bad_pol.reason, "verify_command_invalid")
 
 
 if __name__ == "__main__":
