@@ -231,7 +231,13 @@ def _concatenated_tailnet_suffixes(line: str):
                 yield match.group()
 
 
-def _file_patterns_for(name: str) -> List[Tuple[str, re.Pattern]]:
+def _file_patterns_for(name: str, *, secrets_only: bool = False) -> List[Tuple[str, re.Pattern]]:
+    if secrets_only:
+        return [
+            (kind, pattern)
+            for kind, pattern in _LEAK_PATTERNS.items()
+            if kind.startswith("secret-")
+        ]
     return [
         (kind, pattern)
         for kind, pattern in _LEAK_PATTERNS.items()
@@ -267,9 +273,15 @@ def _line_has_leak(
     return False
 
 
-def _blob_has_leak(name: str, data: bytes, allowed: Mapping[str, Sequence[re.Pattern]]) -> bool:
+def _blob_has_leak(
+    name: str,
+    data: bytes,
+    allowed: Mapping[str, Sequence[re.Pattern]],
+    *,
+    secrets_only: bool = False,
+) -> bool:
     encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
-    file_patterns = _file_patterns_for(name)
+    file_patterns = _file_patterns_for(name, secrets_only=secrets_only)
     allow_rules = allowed.get(name, ())
     for encoding in encodings:
         text = data.decode(encoding, errors="replace")
@@ -393,6 +405,8 @@ def _parse_numstat_z_binary_paths(stdout: str) -> Optional[List[str]]:
 def _diff_has_leak(
     diff_text: str,
     allowed: Mapping[str, Sequence[re.Pattern]],
+    *,
+    secrets_only: bool = True,
 ) -> Tuple[bool, List[str]]:
     """Scan added lines of a unified diff for leaks; also return any changed binary paths."""
     current_path: Optional[str] = None
@@ -416,7 +430,7 @@ def _diff_has_leak(
             else:
                 parsed = _strip_diff_b_prefix(target)
                 current_path = parsed if parsed is not None else (target[2:] if target.startswith("b/") else target)
-                file_patterns = _file_patterns_for(current_path)
+                file_patterns = _file_patterns_for(current_path, secrets_only=secrets_only)
                 allow_rules = allowed.get(current_path, ())
             continue
         if not in_hunk and line.startswith("Binary files "):
@@ -718,8 +732,8 @@ def _check_repo_revision(
         except Exception:  # includes RecursionError and MemoryError
             _refuse(impl_id, "syntax_error", on_reject)
 
-    # 8. leak_detected: full-blob scan when scripts/leak_scan.py exists at <wbase>,
-    # else built-in stdlib diff scan on added lines (plus any binary changed blobs).
+    # 8. leak_detected: full-blob scan (all rules) when scripts/leak_scan.py exists at <wbase>,
+    # else built-in stdlib secret-* diff scan on added lines (plus any binary changed blobs).
     res, err = _run_git_text(
         git_cmd,
         repo_dir,
@@ -777,7 +791,7 @@ def _check_repo_revision(
         )
         if diff_err or diff_res is None or diff_res.returncode != 0:
             _refuse(impl_id, "leak_detected", on_reject)
-        found_leak, binary_paths = _diff_has_leak(diff_res.stdout, allowed_rules)
+        found_leak, binary_paths = _diff_has_leak(diff_res.stdout, allowed_rules, secrets_only=True)
         if found_leak:
             _refuse(impl_id, "leak_detected", on_reject)
         numstat_res, numstat_err = _run_git_text(
@@ -824,7 +838,7 @@ def _check_repo_revision(
             )
             if berr or rc != 0:
                 _refuse(impl_id, "leak_detected", on_reject)
-        if _blob_has_leak(path, blob, allowed_rules):
+        if _blob_has_leak(path, blob, allowed_rules, secrets_only=not has_repo_scanner):
             _refuse(impl_id, "leak_detected", on_reject)
 
 

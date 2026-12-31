@@ -171,24 +171,25 @@ class TestBuiltInLeakScanFallback(unittest.TestCase):
             state_dir=str(self.state_dir),
         )
 
-    def test_builtin_diff_fallback_blocks_secrets_pii_and_emails_without_repo_scanner(self) -> None:
+    def test_builtin_diff_fallback_enforces_secret_rules_only_without_repo_scanner(self) -> None:
         wt, bare, base_sha = self._init_repo_without_scanner()
         # Construct all synthetic secret shapes programmatically so leak_scan stays exit 0.
         sk_token = "sk" + "-" + "a1b2" * 8
         aws_key = "AK" + "IA" + "0123456789ABCDEF"
         gh_token = "gh" + "p_" + "a1b2c3d4" * 4
+        gh_pat = "github_" + "pat_" + "a1b2c3d4" * 4
         slack_token = "xox" + "b-" + "1234" * 5
         pem_hdr = "-" * 5 + "BE" + "GIN RSA PRI" + "VATE KE" + "Y" + "-" * 5
+        hex40 = "a1b2c3d4e5" * 4
+        bearer_hex = "Authorization: " + "Bearer " + hex40
         cases = (
             ("sk_key", f"TOKEN = {sk_token!r}\n", sk_token),
             ("aws_key", f"AWS = {aws_key!r}\n", aws_key),
             ("gh_token", f"GH = {gh_token!r}\n", gh_token),
+            ("gh_pat", f"PAT = {gh_pat!r}\n", gh_pat),
             ("slack_token", f"SLACK = {slack_token!r}\n", slack_token),
             ("pem_key", f"KEY = {pem_hdr!r}\n", "PRIVATE KEY"),
-            ("email", f"MAIL = {mail_address('dev', 'example.org')!r}\n", "example.org"),
-            ("home_path", f"DIR = {macos_home_path('dev', 'proj')!r}\n", "dev"),
-            ("private_ip", f"HOST = {private_ipv4(10, 20, 30, 40)!r}\n", "10.20"),
-            ("tailnet", f"TAIL = {tailnet_host('box', 'tail9')!r}\n", "tail9"),
+            ("bearer_hex", f"HDR = {bearer_hex!r}\n", hex40),
         )
         for label, payload, secret_fragment in cases:
             for remote in (False, True):
@@ -212,26 +213,82 @@ class TestBuiltInLeakScanFallback(unittest.TestCase):
                     self.assertIn("leak_detected", str(ctx.exception))
                     self.assertNotIn(secret_fragment, str(ctx.exception))
 
+    def test_builtin_diff_fallback_allows_public_hygiene_shapes_and_blocks_secrets_in_text_and_quoted_binary(self) -> None:
+        wt, bare, base_sha = self._init_repo_without_scanner()
+        # Construct non-secret hygiene shapes programmatically so scripts/leak_scan.py stays exit 0.
+        sample_email = mail_address("user", "example.org")
+        mac_home = macos_home_path("dev", "proj")
+        linux_home = "/" + "ho" + "me/dev/proj"
+        priv_ip = private_ipv4(10, 20, 30, 40)
+        priv_host = tailnet_host("box", "tail9")
+        generic_entropy = "".join(("Ab3d", "Ef7h", "Ij2k", "Lm9n", "Op4q", "Rs6t", "Uv8w", "Xy5z"))
+        self.assertTrue(preflight_gate._high_entropy(generic_entropy))
+
+        hygiene_tip = self._commit_and_push(
+            wt,
+            bare,
+            "workro/private-repo-hygiene-pass",
+            {
+                "src/app.py": (
+                    f"MAIL = {sample_email!r}\n"
+                    f"MAC_DIR = {mac_home!r}\n"
+                    f"LINUX_DIR = {linux_home!r}\n"
+                    f"PRIVATE_IP = {priv_ip!r}\n"
+                    f"TAILNET = {priv_host!r}\n"
+                    f"TEST_ID = {generic_entropy!r}\n"
+                ),
+                'src/foo"bar.bin': b"\x00\x01" + f"{sample_email} {priv_ip} {generic_entropy}\n".encode("utf-8"),
+            },
+        )
+        self._run_both_modes(wt, bare, "workro/private-repo-hygiene-pass", base_sha, hygiene_tip, ["src/**"])
+
+        # Real secret-* credentials in text OR in a C-quoted binary path are still refused.
+        sk_token = "sk" + "-" + "f1e2" * 8
+        for label, updates in (
+            ("text_secret", {"src/app.py": f"API_KEY = {sk_token!r}\n"}),
+            ("quoted_binary_secret", {'src/foo"bar.bin': b"\x00\x01payload " + f"key={sk_token}\n".encode("utf-8")}),
+        ):
+            tip = self._commit_and_push(wt, bare, f"workro/fallback-{label}", updates)
+            for remote in (False, True):
+                with self.subTest(case=label, remote=remote):
+                    with self.assertRaises(accept.ReviewRejected) as ctx:
+                        preflight_gate.check_writer_revision(
+                            "run1-impl",
+                            repo=REPO_KEY,
+                            base_sha=base_sha,
+                            tip_sha=tip,
+                            allowed_files=["src/**"],
+                            risk="small",
+                            accept_policy=self._policy(),
+                            remote_writer=remote,
+                            writer_worktree=str(wt),
+                            branch=f"workro/fallback-{label}",
+                            push_url=bare.as_uri(),
+                            state_dir=str(self.state_dir),
+                        )
+                    self.assertIn("leak_detected", str(ctx.exception))
+                    self.assertNotIn(sk_token, str(ctx.exception))
+
     def test_builtin_diff_fallback_has_zero_false_positives_on_clean_diff_and_untouched_legacy_lines(self) -> None:
-        # Target repo has no scripts/leak_scan.py and an untouched pre-existing email on line 1.
-        legacy_addr = mail_address("legacy", "example.org")
+        # Target repo has no scripts/leak_scan.py and an untouched pre-existing secret on line 1.
+        legacy_secret = "sk" + "-" + "9988" * 8
         wt, bare, base_sha = self._init_repo_without_scanner(
-            base_files={"src/app.py": f"# author: {legacy_addr}\ndef value():\n    return 1\n"}
+            base_files={"src/app.py": f"# legacy: {legacy_secret}\ndef value():\n    return 1\n"}
         )
         clean_tip = self._commit_and_push(
             wt,
             bare,
             "workro/clean-diff",
-            {"src/app.py": f"# author: {legacy_addr}\ndef value():\n    return 2\n"},
+            {"src/app.py": f"# legacy: {legacy_secret}\ndef value():\n    return 2\n"},
         )
         self._run_both_modes(wt, bare, "workro/clean-diff", base_sha, clean_tip, ["src/app.py"])
 
     def test_builtin_diff_fallback_honors_base_allowlist_blocks_tip_allowlist_and_scans_utf16_binary(self) -> None:
-        addr = mail_address("allow", "example.org")
+        allow_secret = "sk" + "-" + "b2c3" * 8
         wt, bare, base_sha = self._init_repo_without_scanner(
-            base_files={".leakscan-allow": f"src/app.py:{addr.replace('.', '[.]')}\n"}
+            base_files={".leakscan-allow": f"src/app.py:{allow_secret}\n"}
         )
-        ok_tip = self._commit_and_push(wt, bare, "workro/base-allow", {"src/app.py": f"val = {addr!r}\n"})
+        ok_tip = self._commit_and_push(wt, bare, "workro/base-allow", {"src/app.py": f"val = {allow_secret!r}\n"})
         self._run_both_modes(wt, bare, "workro/base-allow", base_sha, ok_tip, ["src/app.py"])
 
         # Adding .leakscan-allow on tip cannot bypass built-in diff fallback.
@@ -241,8 +298,8 @@ class TestBuiltInLeakScanFallback(unittest.TestCase):
             bare2,
             "workro/tip-allow",
             {
-                ".leakscan-allow": f"src/app.py:{addr.replace('.', '[.]')}\n",
-                "src/app.py": f"val = {addr!r}\n",
+                ".leakscan-allow": f"src/app.py:{allow_secret}\n",
+                "src/app.py": f"val = {allow_secret!r}\n",
             },
         )
         with self.assertRaises(accept.ReviewRejected) as ctx:
@@ -286,7 +343,7 @@ class TestBuiltInLeakScanFallback(unittest.TestCase):
             wt2,
             bare2,
             "workro/diff-spoof",
-            {"note.txt": f"++ /dev/null\n++ {addr}\n"},
+            {"note.txt": f"++ /dev/null\n++ {allow_secret}\n"},
         )
         with self.assertRaises(accept.ReviewRejected) as ctx3:
             preflight_gate.check_writer_revision(
