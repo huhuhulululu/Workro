@@ -220,7 +220,7 @@ class ReadingsMonkeypatchParityTests(unittest.TestCase):
         self.assertEqual(FakeSubprocess.calls, [(["true"], 2.0)])
 
         with tempfile.TemporaryDirectory(prefix="workro-w7-3-") as tmp:
-            cfg = Path(tmp)
+            cfg = Path(os.path.realpath(tmp))
             script = cfg / "remote-dispatch.sh"
             script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             script.chmod(0o700)
