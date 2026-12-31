@@ -17,8 +17,54 @@ case "${LIVE_BOARD_ENABLE_ROUTING_WRITE:-}" in 1|true|yes) ROUTING_WRITE=1 ;; es
 EPHEMERAL=0
 LOCK_HELD=0
 LOCK_STALE_SECONDS=60
+POLL_S=0.2
+FAST_POLL_S=0.1
+WAIT_TRIES=50
+SHORT_WAIT_TRIES=25
+SETTLE_TRIES=20
 EPH_DIR=""
 EPH_PID=""
+
+init_timing_overrides() {
+  local raw clamped
+  raw=${LIVE_BOARD_CTL_POLL_S:-}
+  if [ -n "$raw" ] && [[ "$raw" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+    clamped=$(LC_ALL=C awk -v v="$raw" 'BEGIN {
+      if (v + 0 <= 0) { exit 1 }
+      if (v < 0.01) v = 0.01
+      if (v > 1.0) v = 1.0
+      printf "%.4f\n", v
+    }' 2>/dev/null || true)
+    if [ -n "$clamped" ]; then
+      POLL_S=$clamped
+      FAST_POLL_S=$clamped
+    fi
+  fi
+
+  raw=${LIVE_BOARD_CTL_WAIT_TRIES:-}
+  case "$raw" in
+    ''|*[!0-9]*) ;;
+    *)
+      raw=${raw#"${raw%%[!0]*}"}
+      if [ -n "$raw" ]; then
+        if [ "${#raw}" -gt 9 ]; then
+          clamped=200
+        else
+          clamped=$raw
+          if [ "$clamped" -lt 2 ]; then clamped=2; fi
+          if [ "$clamped" -gt 200 ]; then clamped=200; fi
+        fi
+        WAIT_TRIES=$clamped
+        SHORT_WAIT_TRIES=$((WAIT_TRIES / 2))
+        if [ "$SHORT_WAIT_TRIES" -lt 2 ]; then SHORT_WAIT_TRIES=2; fi
+        SETTLE_TRIES=$((WAIT_TRIES * 2 / 5))
+        if [ "$SETTLE_TRIES" -lt 2 ]; then SETTLE_TRIES=2; fi
+        if [ "$SETTLE_TRIES" -gt 20 ]; then SETTLE_TRIES=20; fi
+      fi
+      ;;
+  esac
+}
+init_timing_overrides
 
 usage() {
   cat <<'USAGE'
@@ -142,13 +188,13 @@ PY
 
 wait_healthy() {
   local pid=$1 host=$2 port=$3 tries=0
-  while [ "$tries" -lt 50 ]; do
+  while [ "$tries" -lt "$WAIT_TRIES" ]; do
     if [ -n "$pid" ]; then
       pid_alive "$pid" || return 1
     fi
     if healthy "$host" "$port"; then return 0; fi
     tries=$((tries + 1))
-    sleep 0.2
+    sleep "$POLL_S"
   done
   return 1
 }
@@ -162,6 +208,10 @@ ensure_state_dir() {
   chmod 700 "$STATE_DIR"
 }
 
+# Return 0 if $1 is a live non-zombie process, 1 if invalid, dead, or zombie.
+# Returning 0 (treating the PID as alive) when kill -0 succeeds but `ps` fails
+# is intentional fail-closed retention so callers never steal ctl.lock, drop
+# server.pid, or report a still-running job as stopped.
 pid_alive() {
   local pid=$1 stat_out
   case "$pid" in
@@ -169,7 +219,8 @@ pid_alive() {
   esac
   kill -0 "$pid" 2>/dev/null || return 1
   if ! stat_out=$(ps -o stat= -p "$pid" 2>/dev/null); then
-    # Process responded to kill -0; fail closed if ps cannot inspect it.
+    # Process responded to kill -0; intentionally return 0 (treat as alive) so
+    # callers fail closed and never steal ctl.lock or drop server.pid.
     return 0
   fi
   stat_out=$(printf '%s\n' "$stat_out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
@@ -282,8 +333,8 @@ fcntl.flock(9, fcntl.LOCK_EX)
       fi
     fi
     tries=$((tries + 1))
-    [ "$tries" -gt 50 ] && die "another live-board-ctl holds the lock"
-    sleep 0.2
+    [ "$tries" -gt "$WAIT_TRIES" ] && die "another live-board-ctl holds the lock"
+    sleep "$POLL_S"
   done
   LOCK_HELD=1
   echo "$$" >"$lock/pid"
@@ -304,7 +355,8 @@ pid_command() {
 
 # Exit codes:
 #   0 -> argv read succeeded and matches live_board_server.py with --port "$2"
-#   2 -> argv read succeeded and does NOT match live_board_server.py with --port "$2"
+#   2 -> argv read succeeded and executable script is NOT live_board_server.py
+#   3 -> argv read succeeded and executable script IS live_board_server.py, but --port differs/missing
 #   1 -> argv could not be read or arguments invalid
 pid_matches_live_board_argv() {
   local pid=$1 port=$2
@@ -350,11 +402,13 @@ except Exception:
 args = argv[1:]
 while args and args[0] in (b"-I", b"-B"):
     args.pop(0)
-if not args or os.path.basename(args[0]) != b"live_board_server.py" or args.count(b"--port") != 1:
+if not args or os.path.basename(args[0]) != b"live_board_server.py":
     sys.exit(2)
+if args.count(b"--port") != 1:
+    sys.exit(3)
 i = args.index(b"--port") + 1
 if i >= len(args) or args[i] != str(port).encode():
-    sys.exit(2)
+    sys.exit(3)
 sys.exit(0)
 PY
 }
@@ -374,7 +428,8 @@ verified_pid() {
 # Exit codes:
 #   0 -> verified as our live-board server; prints PID on stdout
 #   2 -> confirmed stale, dead, or genuinely unrelated process; safe to remove $PID_FILE
-#   1 -> process is alive and identity is indeterminate (e.g. ps failed/empty); prints raw PID, keep $PID_FILE
+#   1 -> process is alive and identity is indeterminate (e.g. ps failed/empty or corrupt/mismatched port);
+#        prints raw PID, keep $PID_FILE
 inspect_pid_file() {
   local pid="" raw_pid="" raw_port="" stored_lstart=""
   local observed_lstart="" observed_cmd="" lstart_rc=0 cmd_rc=0 argv_rc=0
@@ -410,6 +465,20 @@ inspect_pid_file() {
   if [ -n "$stored_lstart" ] && [ "$observed_lstart" != "$stored_lstart" ]; then
     return 2
   fi
+  # A live live_board_server.py whose server.pid has a corrupt/mismatched port
+  # line (argv_rc=3) must fail closed as indeterminate (rc=1) rather than being
+  # treated as unrelated (rc=2), while unrelated scripts with similar substrings
+  # (argv_rc=2) remain safe to clear.
+  if [ "$argv_rc" -eq 3 ]; then
+    case "$observed_cmd" in
+      *live_board_server.py*)
+        echo "$raw_pid"
+        return 1
+        ;;
+    esac
+    echo "$raw_pid"
+    return 1
+  fi
   if [ "$argv_rc" -eq 2 ]; then
     return 2
   fi
@@ -429,17 +498,17 @@ terminate_verified_pid() {
   if pid_alive "$target_pid" && [ "$(verified_pid || true)" = "$target_pid" ]; then
     kill -TERM "$target_pid" 2>/dev/null || true
     tries=0
-    while pid_alive "$target_pid" && [ "$tries" -lt 50 ]; do
+    while pid_alive "$target_pid" && [ "$tries" -lt "$WAIT_TRIES" ]; do
       tries=$((tries + 1))
-      sleep 0.2
+      sleep "$POLL_S"
     done
   fi
   if pid_alive "$target_pid" && [ "$(verified_pid || true)" = "$target_pid" ]; then
     kill -KILL "$target_pid" 2>/dev/null || true
     tries=0
-    while pid_alive "$target_pid" && [ "$tries" -lt 25 ]; do
+    while pid_alive "$target_pid" && [ "$tries" -lt "$SHORT_WAIT_TRIES" ]; do
       tries=$((tries + 1))
-      sleep 0.1
+      sleep "$FAST_POLL_S"
     done
   fi
   if pid_alive "$target_pid"; then
@@ -517,9 +586,9 @@ cmd_stop() {
     target="gui/${uid}/${LABEL}"
     launchctl bootout "$target" 9<&- || die "launchctl bootout failed for ${target}"
     tries=0
-    while launchd_loaded && [ "$tries" -lt 50 ]; do
+    while launchd_loaded && [ "$tries" -lt "$WAIT_TRIES" ]; do
       tries=$((tries + 1))
-      sleep 0.2
+      sleep "$POLL_S"
     done
     if launchd_loaded; then
       die "launchd job ${LABEL} is still loaded after bootout"
@@ -537,25 +606,25 @@ cmd_stop() {
       pid_mismatch=1
       file_pid=""
     else
-      die "live pid=${file_pid:-unknown} in server.pid could not be verified (ps failed or returned empty output)"
+      die "live pid=${file_pid:-unknown} in server.pid could not be verified (ps failed or server.pid metadata did not match)"
     fi
   fi
 
   if [ "$launchd_was_loaded" = 1 ]; then
     if [ -n "$launchd_pid" ]; then
       tries=0
-      while pid_alive "$launchd_pid" && [ "$tries" -lt 50 ]; do
+      while pid_alive "$launchd_pid" && [ "$tries" -lt "$WAIT_TRIES" ]; do
         tries=$((tries + 1))
-        sleep 0.2
+        sleep "$POLL_S"
       done
       if pid_alive "$launchd_pid"; then
         die "launchd job pid=$launchd_pid is still alive after bootout"
       fi
     fi
     tries=0
-    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt "$SHORT_WAIT_TRIES" ]; do
       tries=$((tries + 1))
-      sleep 0.2
+      sleep "$POLL_S"
     done
     if stop_listener_alive "$HOST" "$PORT"; then
       die "live board is still responding on /api/health after launchctl bootout"
@@ -566,9 +635,9 @@ cmd_stop() {
 
   if [ -n "$file_pid" ]; then
     tries=0
-    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt "$SHORT_WAIT_TRIES" ]; do
       tries=$((tries + 1))
-      sleep 0.2
+      sleep "$POLL_S"
     done
     if stop_listener_alive "$HOST" "$PORT"; then
       die "live board is still responding on /api/health after stop"
@@ -605,7 +674,7 @@ cmd_restart() {
       elif [ "$pid_rc" -eq 2 ]; then
         rm -f "$PID_FILE"
       else
-        die "live pid=${detached_pid:-unknown} in server.pid could not be verified (ps failed or returned empty output)"
+        die "live pid=${detached_pid:-unknown} in server.pid could not be verified (ps failed or server.pid metadata did not match)"
       fi
     fi
     uid=$(id -u)
@@ -613,9 +682,9 @@ cmd_restart() {
     launchctl kickstart -k "$target" 9<&- || die "launchctl kickstart -k failed for ${target}"
     rm -f "$PID_FILE"
     new_pid=$(detect_launchd_pid || true)
-    while [ "$tries" -lt 20 ] && { [ -z "$new_pid" ] || { [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; }; }; do
+    while [ "$tries" -lt "$SETTLE_TRIES" ] && { [ -z "$new_pid" ] || { [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; }; }; do
       tries=$((tries + 1))
-      sleep 0.1
+      sleep "$FAST_POLL_S"
       new_pid=$(detect_launchd_pid || true)
     done
     if [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; then

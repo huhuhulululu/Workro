@@ -4,9 +4,11 @@ Verifies:
 1. Runtime execution under a symlinked TMPDIR: raw un-realpathed TemporaryDirectory()
    paths trigger O_NOFOLLOW rejection in workro.policy.read_config_object, while
    os.path.realpath / Path.resolve() paths pass cleanly with policy.resolve_config_dir.
-2. Fast (<0.2s) AST guard across tests/test_i593_w[5-9]_*.py and tests/test_i593_w10_*.py
-   requiring every TemporaryDirectory() usage to resolve via realpath/resolve()
-   (or carry an explicit `# allow-symlink-tmp` opt-out comment).
+2. Fast (<0.2s) AST guard across all wave test files (`tests/test_i593_w*.py`,
+   `tests/test_i598_w*.py`, and any future `tests/test_i5[0-9][0-9]_w*.py` /
+   `tests/test_i6[0-9][0-9]_w*.py`) requiring every TemporaryDirectory() usage to
+   resolve via realpath/resolve() (or carry an explicit `# allow-symlink-tmp`
+   opt-out comment).
 3. .github/workflows/ci.yml wires up the symlink-TMPDIR guard step.
 
 Zero cross-test imports; Python 3.9+ stdlib only.
@@ -183,9 +185,30 @@ def scan_tempdir_realpath_violations(source: str, filename: str = "<snippet>") -
     return violations
 
 
-def _iter_guarded_wave_test_files() -> list[Path]:
-    matched = set(TESTS_DIR.glob("test_i593_w[5-9]_*.py")) | set(TESTS_DIR.glob("test_i593_w10_*.py"))
-    return sorted(p for p in matched if p.is_file())
+# Frozen pre-W5 legacy wave tests written before the Wave 5 symlink-TMPDIR rule.
+# Never add new entries here; all Wave 5+ and all future i5xx/i6xx wave tests are guarded.
+_LEGACY_PRE_W5_ALLOWLIST = frozenset({
+    "test_i593_w2_deploy_ops.py",
+    "test_i593_w4_accept_swift_split.py",
+    "test_i593_w4_live_board_ux.py",
+    "test_i593_w4_secret_parity.py",
+})
+
+_GUARDED_WAVE_GLOBS = (
+    "test_i593_w*.py",
+    "test_i598_w*.py",
+    "test_i5[0-9][0-9]_w*.py",
+    "test_i6[0-9][0-9]_w*.py",
+)
+
+
+def _iter_guarded_wave_test_files(tests_dir: Path = TESTS_DIR) -> list[Path]:
+    matched: set[Path] = set()
+    for pattern in _GUARDED_WAVE_GLOBS:
+        matched.update(tests_dir.glob(pattern))
+    return sorted(
+        p for p in matched if p.is_file() and p.name not in _LEGACY_PRE_W5_ALLOWLIST
+    )
 
 
 class SymlinkTmpdirRuntimeGuardTests(unittest.TestCase):
@@ -240,20 +263,48 @@ class SymlinkTmpdirRuntimeGuardTests(unittest.TestCase):
 
 
 class SymlinkTmpdirAstGuardTests(unittest.TestCase):
-    """Fast AST guard across all Wave 5-10 split/new test files."""
+    """Fast AST guard across all wave test files (i593, i598, and future i5xx/i6xx waves)."""
 
-    def test_all_wave5_to_wave10_tests_resolve_temporary_directory_symlinks(self) -> None:
+    def test_all_wave_tests_resolve_temporary_directory_symlinks(self) -> None:
         files = _iter_guarded_wave_test_files()
+        names = {p.name for p in files}
         self.assertGreaterEqual(
             len(files),
-            5,
-            f"expected >= 5 guarded wave 5-10 test files, found: {[p.name for p in files]}",
+            20,
+            f"expected >= 20 guarded wave test files, found: {[p.name for p in files]}",
+        )
+        self.assertTrue(
+            any(name.startswith("test_i593_w10_") for name in names),
+            f"expected i593 w10 wave tests in guarded set: {sorted(names)}",
+        )
+        self.assertTrue(
+            any(name.startswith("test_i598_w11_") for name in names),
+            f"expected i598 w11 wave tests in guarded set: {sorted(names)}",
         )
         all_violations: list[str] = []
         for path in files:
             source = path.read_text(encoding="utf-8")
             all_violations.extend(scan_tempdir_realpath_violations(source, path.relative_to(REPO_ROOT).as_posix()))
         self.assertEqual(all_violations, [], "\n".join(all_violations))
+
+    def test_wave_glob_automatically_guards_future_i5xx_and_i6xx_wave_tests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w12-wave-glob-") as raw_tmp:
+            tmp = Path(os.path.realpath(raw_tmp))
+            expected = [
+                "test_i593_w12_future.py",
+                "test_i598_w12_future.py",
+                "test_i599_w1_future.py",
+                "test_i601_w3_future.py",
+            ]
+            ignored = [
+                "test_i593_w2_deploy_ops.py",
+                "test_other.py",
+                "test_i700_w1_other.py",
+            ]
+            for name in expected + ignored:
+                (tmp / name).write_text("pass\n", encoding="utf-8")
+            matched = [p.name for p in _iter_guarded_wave_test_files(tmp)]
+            self.assertEqual(matched, sorted(expected))
 
     def test_ast_guard_accepts_realpath_resolve_and_opt_out_and_rejects_raw_usage(self) -> None:
         good_snippets = (
