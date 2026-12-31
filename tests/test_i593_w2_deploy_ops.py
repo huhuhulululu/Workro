@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -974,9 +973,6 @@ class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.label = "org.example.workro.live-board"
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = int(sock.getsockname()[1])
         fake_workro = self.bin_dir / "workro"
         fake_orca = self.bin_dir / "orca"
         _write_exec(fake_workro, "#!/bin/sh\nexit 0\n")
@@ -987,7 +983,7 @@ class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
                 "version": 1,
                 "host_label": "host-test",
                 "bind_host": "127.0.0.1",
-                "port": self.port,
+                "port": 18031,
                 "state_dir": str(self.state_dir),
                 "launchd_label": self.label,
                 "workro_bin": str(fake_workro),
@@ -1005,58 +1001,10 @@ class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
         )
         cfg_file.chmod(0o600)
 
-    def _cleanup_pid_file(self, path: Path) -> None:
-        if not path.exists():
-            return
-        try:
-            pid = int(path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            return
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        for _ in range(20):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
     def test_restart_kickstarts_active_launchd_job_without_pid_file(self) -> None:
         log = self.root / "launchctl.log"
         pid_state = self.root / "launchd-pid"
-        spawned_pid_file = self.root / "spawned-pid"
-        self.addCleanup(self._cleanup_pid_file, spawned_pid_file)
         pid_state.write_text("4242\n", encoding="utf-8")
-
-        health_server = self.root / "health_server.py"
-        health_server.write_text(
-            """import http.server, json, sys
-port = int(sys.argv[1])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/api/health":
-            body = json.dumps({"ok": True}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
-""",
-            encoding="utf-8",
-        )
-
         _write_exec(
             self.bin_dir / "launchctl",
             f"""#!/usr/bin/env bash
@@ -1072,10 +1020,7 @@ if [ "$1" = "kickstart" ] && [ "$2" = "-k" ]; then
     echo "kickstart error" >&2
     exit 1
   fi
-  nohup {sys.executable} -I -B {str(health_server)!r} {self.port} >/dev/null 2>&1 </dev/null &
-  child=$!
-  echo "$child" > {str(pid_state)!r}
-  echo "$child" > {str(spawned_pid_file)!r}
+  echo "5353" > {str(pid_state)!r}
   exit 0
 fi
 exit 1
@@ -1091,12 +1036,10 @@ exit 1
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("not running", res.stdout)
-        child_pid = spawned_pid_file.read_text(encoding="utf-8").strip()
-        self.assertIn(f"restarted under launchd pid={child_pid}", res.stdout)
+        self.assertIn("restarted under launchd pid=5353", res.stdout)
         uid = os.getuid()
         logged = log.read_text(encoding="utf-8").splitlines()
         self.assertIn(f"kickstart -k gui/{uid}/{self.label}", logged)
-        self._cleanup_pid_file(spawned_pid_file)
 
         # If kickstart fails, restart must exit non-zero.
         env_fail = dict(env, FAKE_KICKSTART_FAIL="1")

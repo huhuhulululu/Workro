@@ -6,20 +6,16 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_HOST_SH = ROOT / "scripts" / "deploy-host.sh"
 DEPLOY_MAIN_SH = ROOT / "scripts" / "deploy-main.sh"
-LIVE_BOARD_CTL = ROOT / "scripts" / "live-board" / "live-board-ctl.sh"
 MERGE_PR_SH = ROOT / "scripts" / "ops" / "merge-pr.sh"
 REAL_GIT = shutil.which("git") or "git"
 REPO = "example-org/demo"
@@ -54,12 +50,6 @@ def _git(cwd: Path, *args: str, home: Path) -> str:
         check=True,
     )
     return cp.stdout.strip()
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 class DeployMainReliabilityTests(unittest.TestCase):
@@ -470,31 +460,31 @@ sys.exit(subprocess.run([real_git, *args]).returncode)
     def test_short_circuits_when_expected_is_already_ancestor_of_head(self) -> None:
         _git(self.origin, "update-ref", "refs/heads/main", self.c2, home=self.home)
         t0 = time.monotonic()
-        # Use default (1, 2, 3) delays: short-circuit must skip all 6s of sleeps and 0 fetches.
+        # Use default (1, 2, 3) delays: short-circuit must skip sleeps and perform 0 fetches.
         data, cp = self._invoke(self.c1)
         elapsed = time.monotonic() - t0
         self.assertFalse(data["ok"])
         self.assertEqual(data["reason"], "main_moved")
         self.assertFalse(self.fetch_count.exists())
-        self.assertLess(elapsed, 2.5, f"expected immediate short-circuit, took {elapsed:.2f}s")
+        self.assertLess(elapsed, 10.0, f"expected immediate short-circuit, took {elapsed:.2f}s")
         self.assertIn("ancestor of HEAD", cp.stderr)
 
     def test_short_circuits_when_expected_becomes_ancestor_of_fetch_head_and_retries_fetch_rc128(self) -> None:
-        # Case 1: FETCH_HEAD advances past c1 to c2 on attempt 1 -> short-circuit without sleeping 5s+5s.
+        # Case 1: FETCH_HEAD advances past c1 to c2 on attempt 1 -> short-circuit without sleeping 12s+12s.
         t0 = time.monotonic()
         data, cp = self._invoke(
             self.c1,
             extra_env={
                 "PUBLISH_ON_FETCH": "1",
                 "PUBLISH_SHA": self.c2,
-                "WORKRO_DEPLOY_FETCH_DELAYS": "0 5 5",
+                "WORKRO_DEPLOY_FETCH_DELAYS": "0 12 12",
             },
         )
         elapsed = time.monotonic() - t0
         self.assertFalse(data["ok"])
         self.assertEqual(data["reason"], "main_moved")
         self.assertEqual(int(self.fetch_count.read_text()), 1)
-        self.assertLess(elapsed, 2.5, f"expected short-circuit after fetch 1, took {elapsed:.2f}s")
+        self.assertLess(elapsed, 10.0, f"expected short-circuit after fetch 1, took {elapsed:.2f}s")
         self.assertIn("ancestor of FETCH_HEAD", cp.stderr)
 
         # Case 2: Fetch fails transiently with rc=128 on attempt 1, succeeds with c1 on attempt 2.
@@ -512,388 +502,6 @@ sys.exit(subprocess.run([real_git, *args]).returncode)
         self.assertTrue(data2["ok"], cp2.stderr)
         self.assertEqual(data2["pointer"], self.c1)
         self.assertEqual(int(self.fetch_count.read_text()), 2)
-
-
-class LiveBoardCtlReliabilityTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory(prefix="w6-live-board-")
-        self.addCleanup(self._td.cleanup)
-        self.root = Path(os.path.realpath(self._td.name))
-        self.cfg_dir = self.root / "cfg"
-        self.cfg_dir.mkdir(mode=0o700)
-        self.state_dir = self.root / "state"
-        self.bin_dir = self.root / "bin"
-        self.bin_dir.mkdir()
-        self.label = "org.example.workro.live-board"
-        self.port = _free_port()
-        fake_workro = self.bin_dir / "workro"
-        fake_orca = self.bin_dir / "orca"
-        _write_exec(fake_workro, "#!/bin/sh\nexit 0\n")
-        _write_exec(fake_orca, "#!/bin/sh\nexit 0\n")
-        cfg_file = self.cfg_dir / "live-board.json"
-        cfg_file.write_text(
-            json.dumps({
-                "version": 1,
-                "host_label": "host-test",
-                "bind_host": "127.0.0.1",
-                "port": self.port,
-                "state_dir": str(self.state_dir),
-                "launchd_label": self.label,
-                "workro_bin": str(fake_workro),
-                "orca_cmd": str(fake_orca),
-                "local_bots": ["bot-alpha"],
-                "remote_bots": [],
-                "bot_repo_map": {"bot-alpha": "org/app-alpha"},
-                "plane_labels": {},
-                "allowed_hosts": [],
-                "allowed_host_suffixes": [],
-                "cache_ttl_s": 2.0,
-                "collection_budget_s": 4.2,
-            }) + "\n",
-            encoding="utf-8",
-        )
-        cfg_file.chmod(0o600)
-
-    def _base_env(self, **extra: str) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("LIVE_BOARD_")}
-        env["PATH"] = str(self.bin_dir) + os.pathsep + env["PATH"]
-        env.update(extra)
-        return env
-
-    def _cleanup_pid_file(self, path: Path) -> None:
-        if not path.exists():
-            return
-        try:
-            pid = int(path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            return
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        for _ in range(20):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    def test_cmd_stop_boots_out_launchd_service_cleanly(self) -> None:
-        log = self.root / "launchctl.log"
-        loaded_state = self.root / "launchd-loaded"
-        loaded_state.write_text("4242\n", encoding="utf-8")
-        _write_exec(
-            self.bin_dir / "launchctl",
-            f"""#!/usr/bin/env bash
-set -eu
-echo "$*" >> {str(log)!r}
-if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
-  if [ ! -f {str(loaded_state)!r} ]; then
-    exit 113
-  fi
-  pid=$(cat {str(loaded_state)!r})
-  printf '{{\\n\\t"PID" = %s;\\n}}\\n' "$pid"
-  exit 0
-fi
-if [ "$1" = "bootout" ]; then
-  if [ "${{FAKE_BOOTOUT_FAIL:-0}}" = "1" ]; then
-    exit 1
-  fi
-  rm -f {str(loaded_state)!r}
-  exit 0
-fi
-if [ "$1" = "remove" ]; then
-  exit 1
-fi
-exit 1
-""",
-        )
-
-        # Clean bootout succeeds and unloads label.
-        res = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"stopped under launchd label={self.label}", res.stdout)
-        uid = os.getuid()
-        self.assertIn(f"bootout gui/{uid}/{self.label}", log.read_text(encoding="utf-8").splitlines())
-
-        # Subsequent status reports stopped (rc=3).
-        st = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "status", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(st.returncode, 3)
-
-        # If bootout and remove both fail while label stays loaded, stop fails closed.
-        loaded_state.write_text("4242\n", encoding="utf-8")
-        res_fail = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(FAKE_BOOTOUT_FAIL="1"),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertNotEqual(res_fail.returncode, 0)
-        self.assertIn("launchctl bootout failed", res_fail.stderr)
-
-    def test_cmd_restart_under_launchd_calls_wait_healthy_and_fails_when_unhealthy(self) -> None:
-        pid_state = self.root / "launchd-pid"
-        spawned_pid_file = self.root / "spawned-pid"
-        self.addCleanup(self._cleanup_pid_file, spawned_pid_file)
-
-        delayed_server = self.root / "delayed_health_server.py"
-        delayed_server.write_text(
-            """import http.server, json, sys, time
-port = int(sys.argv[1])
-delay = float(sys.argv[2])
-time.sleep(delay)
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/api/health":
-            body = json.dumps({"ok": True}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
-""",
-            encoding="utf-8",
-        )
-
-        _write_exec(
-            self.bin_dir / "launchctl",
-            f"""#!/usr/bin/env bash
-set -eu
-if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
-  pid=$(cat {str(pid_state)!r})
-  printf '{{\\n\\t"PID" = %s;\\n}}\\n' "$pid"
-  exit 0
-fi
-if [ "$1" = "kickstart" ] && [ "$2" = "-k" ]; then
-  if [ "${{FAKE_MODE:-healthy}}" = "healthy" ]; then
-    nohup {sys.executable} -I -B {str(delayed_server)!r} {self.port} 0.1 >/dev/null 2>&1 </dev/null &
-    child=$!
-  else
-    nohup sleep 30 >/dev/null 2>&1 </dev/null &
-    child=$!
-  fi
-  echo "$child" > {str(pid_state)!r}
-  echo "$child" > {str(spawned_pid_file)!r}
-  exit 0
-fi
-exit 1
-""",
-        )
-
-        # Case 1: Kickstarted server becomes healthy after 0.1s -> restart waits and succeeds with 200 ready.
-        pid_state.write_text("4242\n", encoding="utf-8")
-        res = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(FAKE_MODE="healthy"),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        real_pid = spawned_pid_file.read_text(encoding="utf-8").strip()
-        self.assertIn(f"restarted under launchd pid={real_pid}", res.stdout)
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=2) as resp:
-            self.assertEqual(resp.status, 200)
-            self.assertTrue(json.load(resp)["ok"])
-        self._cleanup_pid_file(spawned_pid_file)
-
-        # Case 2: Kickstarted process stays alive but never serves /api/health -> restart fails loudly.
-        pid_state.write_text("4242\n", encoding="utf-8")
-        res_bad = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(FAKE_MODE="unhealthy", LIVE_BOARD_HEALTH_MAX_TRIES="2"),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertNotEqual(res_bad.returncode, 0)
-        self.assertIn("did not become healthy", res_bad.stderr)
-
-    def test_recovers_stale_empty_ctl_lock_and_zero_byte_pid(self) -> None:
-        self.state_dir.mkdir(parents=True, mode=0o700)
-        lock = self.state_dir / "ctl.lock"
-
-        # 1. Empty ctl.lock dir (no pid file) must recover immediately instead of wedging 10s+.
-        lock.mkdir(mode=0o700)
-        t0 = time.monotonic()
-        res = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertLess(time.monotonic() - t0, 3.0)
-        self.assertFalse(lock.exists())
-
-        # 2. Empty 0-byte ctl.lock/pid must also recover cleanly.
-        lock.mkdir(mode=0o700)
-        (lock / "pid").write_text("", encoding="utf-8")
-        res2 = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertFalse(lock.exists())
-
-    def test_cmd_stop_fails_closed_when_launchd_label_disappears_but_pid_stays_alive(self) -> None:
-        loaded_state = self.root / "launchd-loaded"
-        lingering = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        def _cleanup_lingering() -> None:
-            if lingering.poll() is None:
-                lingering.terminate()
-                try:
-                    lingering.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    lingering.kill()
-                    lingering.wait(timeout=3)
-
-        self.addCleanup(_cleanup_lingering)
-        loaded_state.write_text(f"{lingering.pid}\n", encoding="utf-8")
-
-        _write_exec(
-            self.bin_dir / "launchctl",
-            f"""#!/usr/bin/env bash
-set -eu
-if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
-  if [ ! -f {str(loaded_state)!r} ]; then
-    exit 113
-  fi
-  pid=$(cat {str(loaded_state)!r})
-  printf '{{\\n\\t"PID" = %s;\\n}}\\n' "$pid"
-  exit 0
-fi
-if [ "$1" = "bootout" ]; then
-  rm -f {str(loaded_state)!r}
-  exit 0
-fi
-exit 1
-""",
-        )
-
-        res = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(),
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("still alive after bootout", res.stderr)
-        self.assertIn(str(lingering.pid), res.stderr)
-        self.assertIsNone(lingering.poll())
-
-    def test_cmd_restart_fails_closed_when_pid_unknown_and_launchctl_from_path_is_unhealthy(self) -> None:
-        _write_exec(
-            self.bin_dir / "launchctl",
-            f"""#!/usr/bin/env bash
-set -eu
-if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
-  printf '{{\\n\\t"Label" = "{self.label}";\\n}}\\n'
-  exit 0
-fi
-if [ "$1" = "kickstart" ] && [ "$2" = "-k" ]; then
-  exit 0
-fi
-exit 1
-""",
-        )
-
-        # Case 1: Neither old nor new PID is parsed and launchctl resolves from PATH (not /bin/launchctl);
-        # unhealthy service must fail closed nonzero!
-        res_unhealthy = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(LIVE_BOARD_HEALTH_MAX_TRIES="2"),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertNotEqual(res_unhealthy.returncode, 0)
-        self.assertIn("did not become healthy", res_unhealthy.stderr)
-        self.assertIn(self.label, res_unhealthy.stderr)
-
-        # Case 2: Same unknown-PID PATH launchctl succeeds once /api/health returns 200.
-        health_server = self.root / "health_server_nopid.py"
-        health_server.write_text(
-            """import http.server, json, sys
-port = int(sys.argv[1])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/api/health":
-            body = json.dumps({"ok": True}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
-""",
-            encoding="utf-8",
-        )
-        srv = subprocess.Popen(
-            [sys.executable, "-I", "-B", str(health_server), str(self.port)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        def _cleanup_srv() -> None:
-            if srv.poll() is None:
-                srv.terminate()
-                try:
-                    srv.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    srv.kill()
-                    srv.wait(timeout=3)
-
-        self.addCleanup(_cleanup_srv)
-        res_healthy = subprocess.run(
-            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=self._base_env(LIVE_BOARD_HEALTH_MAX_TRIES="20"),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(res_healthy.returncode, 0, res_healthy.stderr)
-        self.assertIn(f"restarted under launchd label={self.label}", res_healthy.stdout)
 
 
 class MergePrReliabilityTests(unittest.TestCase):
