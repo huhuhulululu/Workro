@@ -996,6 +996,168 @@ def _load_arguments() -> Dict[str, Dict[str, int]]:
     return {"load_by_lane": by_lane, "load_by_plane": by_plane} if by_lane or by_plane else {}
 
 
+def _caps_snapshot_from_scan(
+    load_snap: slots.SlotSnapshot,
+    held_metas: Sequence[Mapping[str, str]],
+) -> slots.SlotSnapshot:
+    """Derive the ``for_caps=True`` snapshot from one ``for_caps=False`` scan without re-reading disk."""
+    if not any(meta.get("scope") == "placement" for meta in held_metas):
+        return load_snap
+    by_lane: Dict[str, int] = {}
+    by_plane: Dict[str, int] = {}
+    for meta in held_metas:
+        if meta.get("scope") == "placement":
+            continue
+        ln = meta["lane"]
+        pn = route._plane_of(meta["placement"])
+        by_lane[ln] = by_lane.get(ln, 0) + 1
+        by_plane[pn] = by_plane.get(pn, 0) + 1
+    return slots.SlotSnapshot(
+        total=sum(by_plane.values()),
+        placement=load_snap.placement,
+        lane=dict(sorted(by_lane.items())),
+        plane=dict(sorted(by_plane.items())),
+        keys=load_snap.keys,
+        heavy_placement=load_snap.heavy_placement,
+    )
+
+
+def _snapshot_seats_and_loads(
+    key: str,
+    lanes: Mapping[str, str],
+    kind: str,
+    caps: slots.SlotCaps,
+) -> Tuple[Dict[str, Dict[str, int]], Callable[[Mapping[str, str]], Dict[str, str]]]:
+    """Read host-wide inflight loads and seat occupancy under a single ``_host_lock`` acquisition.
+
+    Returns ``(load_args, probe_fn)`` where ``probe_fn(check_lanes)`` checks cap refusals
+    against the captured snapshot without re-acquiring ``_host_lock`` or re-scanning slots/ledgers.
+    """
+    validated_key = slots._validate_token(key, "key")
+    validated_kind = slots._validate_kind(kind)
+    eff_caps = slots._normalize_caps(caps)
+    seats = {
+        lane: placement for lane, placement in lanes.items()
+        if slots._is_canonical_token(lane) and slots._is_canonical_token(placement)
+        and route._plane_of(placement) in slots.PLANES
+        and (placement == "local" or slots._counts_ledgers(eff_caps, placement))
+    }
+    mapped = any(slots.host_of(eff_caps, placement) is not None for placement in seats.values())
+    need_ledgers = any(slots._counts_ledgers(eff_caps, placement) for placement in seats.values())
+
+    empty_snap = slots.SlotSnapshot(total=0, placement={}, lane={}, plane={})
+    caps_snap = empty_snap
+    holds: Tuple[Dict[str, Any], ...] = ()
+    ledger_seats: Tuple[Tuple[str, str], ...] = ()
+    load_args: Dict[str, Dict[str, int]] = {}
+    ledger_err: Optional[BaseException] = None
+    snapshot_err: Optional[BaseException] = None
+    cfg_present = False
+    holds_loaded = False
+
+    try:
+        with slots._open_config_dir(None, create=False) as cfg_fd:
+            if cfg_fd is not None:
+                cfg_present = True
+                has_state = slots._has_reservation_state(cfg_fd)
+                if seats or has_state:
+                    with slots._host_lock(cfg_fd, slots.DEFAULT_LOCK_TIMEOUT_S, create=bool(seats)), \
+                            slots._open_capacity_dir(cfg_fd, create=False) as cap_fd:
+                        if cap_fd is not None:
+                            scanned = slots._scan_slots_locked(cap_fd, prune_stale=False, collect_held=True)
+                            assert isinstance(scanned, tuple)
+                            load_snap, held_metas = scanned
+                            caps_snap = _caps_snapshot_from_scan(load_snap, held_metas)
+                            if mapped:
+                                holds = tuple(slots._live_holds_locked(cap_fd, time.time(), prune=False))
+                                holds_loaded = True
+                        else:
+                            load_snap = empty_snap
+                            holds_loaded = mapped
+                        if has_state or need_ledgers:
+                            try:
+                                packed = slots._ledger_seats_locked(cfg_fd, load_snap, detail=True)
+                                assert isinstance(packed, tuple) and len(packed) == 3
+                                ledger_seats, rows, _by_key = packed
+                            except (slots.SlotError, OSError) as exc:
+                                ledger_err = exc
+                                if need_ledgers:
+                                    raise
+                            else:
+                                by_lane, by_plane = dict(load_snap.lane), dict(load_snap.plane)
+                                for row in rows:
+                                    ln, pn = row["lane"], route._plane_of(row["placement"])
+                                    if slots._is_canonical_token(ln):
+                                        by_lane[ln] = by_lane.get(ln, 0) + 1
+                                    by_plane[pn] = by_plane.get(pn, 0) + 1
+                                if by_lane or by_plane:
+                                    load_args = {"load_by_lane": by_lane, "load_by_plane": by_plane}
+    except (slots.SlotError, OSError) as exc:
+        if seats:
+            if isinstance(exc, OSError):
+                raise slots.SlotError(f"cannot read seats: {exc}", code="seats_unreadable") from exc
+            raise
+        snapshot_err = exc
+
+    def _probe_from_snapshot(check_lanes: Mapping[str, str]) -> Dict[str, str]:
+        check_seats = {
+            lane: placement for lane, placement in check_lanes.items()
+            if slots._is_canonical_token(lane) and slots._is_canonical_token(placement)
+            and route._plane_of(placement) in slots.PLANES
+            and (placement == "local" or slots._counts_ledgers(eff_caps, placement))
+        }
+        if not cfg_present or not check_seats:
+            return {}
+        if snapshot_err is not None:
+            if isinstance(snapshot_err, OSError):
+                raise slots.SlotError(f"cannot read seats: {snapshot_err}", code="seats_unreadable") from snapshot_err
+            raise snapshot_err
+        refused: Dict[str, str] = {}
+        missing_holds: Dict[str, str] = {}
+        for lane, placement in check_seats.items():
+            if slots._counts_ledgers(eff_caps, placement) and ledger_err is not None:
+                if isinstance(ledger_err, OSError):
+                    raise slots.SlotError(f"cannot read seats: {ledger_err}", code="seats_unreadable") from ledger_err
+                raise ledger_err
+            if slots.host_of(eff_caps, placement) is not None and not holds_loaded:
+                missing_holds[lane] = placement
+                continue
+            try:
+                slots._check_duplicate_and_caps(
+                    caps_snap,
+                    key=validated_key,
+                    placement=placement,
+                    lane=lane,
+                    plane=route._plane_of(placement),
+                    caps=eff_caps,
+                    require_plane_cap=False,
+                    kind=validated_kind,
+                    holds=holds,
+                    ledger_seats=ledger_seats,
+                    placement_only=slots._placement_seat_only(eff_caps, placement),
+                )
+            except slots.SlotRefused as exc:
+                if exc.cap_kind is not None:
+                    refused[lane] = (
+                        "plane_inflight_cap"
+                        if exc.cap_kind == "plane" and exc.cap_target != "local"
+                        else "lane_inflight_cap"
+                    )
+        if missing_holds:
+            refused.update(_full_lane_reasons(key, missing_holds, kind, caps))
+        return refused
+
+    return load_args, _probe_from_snapshot
+
+
+_ORIG_SLOTS_INFLIGHT_LOADS = slots.inflight_loads
+_ORIG_SLOTS_PROBE = slots.probe
+_ORIG_FULL_LANE_REASONS = _full_lane_reasons
+_ORIG_LOAD_ARGUMENTS = _load_arguments
+_ORIG_COUNT_BY_LANE = count_inflight_dispatches_by_lane
+_ORIG_COUNT_BY_PLANE = count_inflight_dispatches_by_plane
+
+
 def _present_full_lanes(config, lanes, full, by_lane, by_plane):
     """Return a config and counts for one router call whose cap comparisons exclude the full lanes."""
     limits = config.get("limits")
@@ -1250,7 +1412,14 @@ def route_after_dispatch_failures(
     extra: Dict[str, Any] = {"placement_constraint": placement_constraint} if placement_constraint is not None else {}
     if trusted_local_only is not None:
         extra["trusted_local_only"] = trusted_local_only
-    by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
+    if count_inflight_dispatches_by_lane is _ORIG_COUNT_BY_LANE and count_inflight_dispatches_by_plane is _ORIG_COUNT_BY_PLANE:
+        _, by_placement, by_lane = _inflight_totals(events)
+        by_plane: Dict[str, int] = {}
+        for placement, count in by_placement.items():
+            plane = route._plane_of(placement)
+            by_plane[plane] = by_plane.get(plane, 0) + count
+    else:
+        by_lane, by_plane = count_inflight_dispatches_by_lane(events), count_inflight_dispatches_by_plane(events)
     full: Dict[str, str] = {}
     refused_again: set[str] = set()
     now_dt = remote_dispatch.parse_quota_time(now)
@@ -1273,10 +1442,10 @@ def route_after_dispatch_failures(
         # The router and dispatch already name invalid limits.
         caps = None
         if exc.code == "config_dir_invalid": return blocked("seats_unreadable", task_id=target_id)
-    extra.update(_load_arguments())
     state_dir = _held_ledger_dir(events)
     free_seat_proof: Optional[Tuple[str, Any]] = None
     if caps is None:
+        extra.update(_load_arguments())
         result = ask(config, by_lane, by_plane, required_reviewer_families)
     else:
         claim_idx = latest_scheduler_claim_index(events, target_id, fence)
@@ -1284,14 +1453,20 @@ def route_after_dispatch_failures(
         key = slot_key(state_dir or "", held.task, held.node, held.number, held.fence)
         kind = "light" if node.get("type") == "review" else "heavy"
         lanes = _live_lanes(config)
+        use_unified_seats = (
+            slots.inflight_loads is _ORIG_SLOTS_INFLIGHT_LOADS
+            and slots.probe is _ORIG_SLOTS_PROBE
+            and _full_lane_reasons is _ORIG_FULL_LANE_REASONS
+            and _load_arguments is _ORIG_LOAD_ARGUMENTS
+        )
 
-        def ask_free(required):
+        def ask_free(required, probe_lanes):
             """Ask until the router names a lane with a free seat, or none."""
             while True:
                 answer = ask(*_present_full_lanes(config, lanes, full, by_lane, by_plane), required)
                 lane, placement = answer.get("lane_id"), answer.get("placement")
                 if not placement or not isinstance(lane, str): return answer
-                now_full = _full_lane_reasons(key, {lane: placement}, kind, caps)
+                now_full = probe_lanes({lane: placement})
                 if not now_full: return answer
                 if lane in refused_again:
                     rows = [*(answer.get("excluded") or ()), {"cand": lane, "reason": now_full[lane]}]
@@ -1301,15 +1476,21 @@ def route_after_dispatch_failures(
                 refused_again.add(lane)
 
         try:
-            full.update(_full_lane_reasons(key, lanes, kind, caps))
-            result = ask_free(required_reviewer_families)
+            if use_unified_seats:
+                load_args, probe_lanes = _snapshot_seats_and_loads(key, lanes, kind, caps)
+                extra.update(load_args)
+            else:
+                extra.update(_load_arguments())
+                probe_lanes = lambda check_lanes: _full_lane_reasons(key, check_lanes, kind, caps)
+            full.update(probe_lanes(lanes))
+            result = ask_free(required_reviewer_families, probe_lanes)
             if full and not result.get("placement"):
                 refused_again.clear()
                 without_shared_caps = ask(config, by_lane, by_plane, required_reviewer_families)
                 if without_shared_caps.get("placement"):
                     if result.get("reason") == "two_reviewer_families_unavailable":
                         # Both families are legal. Seat this reviewer in a free family if possible.
-                        result = ask_free(1)
+                        result = ask_free(1, probe_lanes)
                     lane = without_shared_caps.get("lane_id")
                     if not result.get("placement") and isinstance(lane, str) and lane in full:
                         rows = list(result.get("excluded") or ())

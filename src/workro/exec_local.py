@@ -1063,6 +1063,29 @@ def _parse_count_objects(stdout: str) -> Optional[Tuple[int, int]]:
     if "count" not in vals or "in-pack" not in vals: return None
     return vals["count"] + vals["in-pack"], (vals.get("size", 0) + vals.get("size-pack", 0) + vals.get("size-garbage", 0)) * 1024
 
+def _can_seed_from_local_repo(repo_path: str) -> bool:
+    """Return True when ``repo_path`` looks like a local git repository suitable for delta-fetch seeding."""
+    if not isinstance(repo_path, str) or not repo_path or not os.path.isdir(repo_path):
+        return False
+    return os.path.lexists(os.path.join(repo_path, ".git")) or os.path.isfile(os.path.join(repo_path, "HEAD"))
+
+
+def _reset_scratch_repo_dir(scratch_repo: str, scratch_root: str) -> bool:
+    """Cleanly recreate an empty private 0700 scratch repo directory inside ``scratch_root``."""
+    if os.path.lexists(scratch_repo):
+        if _lstat_real_scratch_dir(scratch_repo, scratch_root) is None:
+            return False
+        try:
+            shutil.rmtree(scratch_repo)
+        except OSError:
+            return False
+    try:
+        os.mkdir(scratch_repo, 0o700)
+    except OSError:
+        return False
+    return _lstat_real_scratch_dir(scratch_repo, scratch_root, require_private=True) is not None
+
+
 def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: str, repo_path: str, branch: str, tip: str, runner: RunnerFn, timeout_s: float, *, for_accept: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Materialise a remote writer's single pushed ref into a private 0700 scratch clone outside state_dir and repos.
 
@@ -1109,7 +1132,53 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
         except subprocess.TimeoutExpired: return None, "review_scratch_timeout"
         except (OSError, ExecLocalError): return None, "review_scratch_fetch_failed"
         return (res, None) if res.returncode == 0 else (res if return_res_on_fail else None, "review_scratch_fetch_failed")
-    if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None: return scratch_root, None, err
+
+    def _seed_from_local() -> bool:
+        if not _can_seed_from_local_repo(repo_path):
+            return False
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        clone_argv = [
+            cfg.git_cmd, "-C", scratch_home,
+            "-c", f"core.hooksPath={os.devnull}",
+            "-c", "core.symlinks=false",
+            "-c", "protocol.ext.allow=never",
+            "clone", "--no-hardlinks", "--no-checkout", "--no-tags", "--quiet",
+            "--template=", "--", repo_path, scratch_repo,
+        ]
+        try:
+            res = _invoke_runner(runner, clone_argv, cwd=scratch_home, env=local_env, timeout=min(rem, 120.0))
+        except (subprocess.TimeoutExpired, OSError, ExecLocalError):
+            return False
+        if res.returncode != 0:
+            return False
+        # Never allow shared/alternates object stores or any pre-existing workro target ref.
+        if os.path.lexists(os.path.join(scratch_repo, ".git", "objects", "info", "alternates")):
+            return False
+        if os.path.lexists(os.path.join(scratch_repo, ".git", "refs", "remotes", "workro")):
+            return False
+        for remote_args in (["remote", "remove", "origin"], ["remote", "add", "origin", push_url]):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            argv = [cfg.git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *remote_args]
+            try:
+                r = _invoke_runner(runner, argv, cwd=scratch_home, env=local_env, timeout=min(rem, 120.0))
+            except (subprocess.TimeoutExpired, OSError, ExecLocalError):
+                return False
+            if r.returncode != 0:
+                return False
+        return True
+
+    seeded = _seed_from_local()
+    if not seeded:
+        if (deadline - time.monotonic()) <= 0 and not for_accept:
+            return scratch_root, None, "review_scratch_timeout"
+        if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
+            return scratch_root, None, "review_scratch_fetch_failed"
+        if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
+            return scratch_root, None, err
     fetch_args = ["-c", "protocol.ext.allow=never", "-c", "fetch.unpackLimit=1", *cred_args, "fetch", "-q", "--no-tags", "--no-auto-gc", "--", push_url, f"+refs/heads/{branch}:refs/remotes/workro/target"]
     tok = _FETCH_RLIMIT_FSIZE.set(REVIEW_SCRATCH_MAX_FETCH_BYTES)
     try:
@@ -1144,6 +1213,15 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
             tree_bytes += int(parts[3])
             if tree_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES: return scratch_root, None, "review_scratch_fetch_too_large"
     if (err := _git(["-c", "core.symlinks=false", "checkout", "-q", "--detach", actual], local_env)[1]) is not None: return scratch_root, None, err
+    if seeded:
+        refs_res, refs_err = _git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"], local_env)
+        if refs_err is not None or refs_res is None:
+            return scratch_root, None, refs_err or "review_scratch_fetch_failed"
+        for ref_name in refs_res.stdout.splitlines():
+            ref_name = ref_name.strip()
+            if ref_name:
+                if (del_err := _git(["update-ref", "-d", ref_name], local_env)[1]) is not None:
+                    return scratch_root, None, del_err
     if _lstat_real_scratch_dir(scratch_repo, scratch_root) is None: return scratch_root, None, "review_scratch_symlink_rejected"
     for root, dirs, files in os.walk(scratch_repo, topdown=True, followlinks=False):
         for p in (os.path.join(root, n) for n in (*dirs, *files)):
@@ -1202,6 +1280,126 @@ def _resolve_remote_verify_groups(
     return None
 
 
+def _validate_remote_verify_inputs(
+    *,
+    base: Optional[str],
+    expected_base: Any,
+    tip: Optional[str],
+    repo_key: str,
+    branch: Any,
+    allowed_files: Any,
+    verify_commands: Any,
+    verify_groups: Any,
+    timeout_s: Any,
+    require_branch: bool = True,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Validate common inputs for remote verify/accept paths; return ``(overall_timeout_s, err_reason)``."""
+    from workro import accept as _accept
+
+    if base is None or _accept._normalize_git_sha(expected_base) != base:
+        return None, "base_mismatch"
+    if tip is None:
+        return None, "invalid_sha"
+    if not _accept._is_valid_repo_name(repo_key):
+        return None, "invalid_repo"
+    if require_branch and not _is_valid_branch_name(branch):
+        return None, "invalid_branch"
+    if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Sequence):
+        return None, "missing_allowed_files"
+    if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
+        return None, "verify_command_invalid"
+    if verify_groups is not None and (isinstance(verify_groups, (str, bytes)) or not isinstance(verify_groups, Sequence)):
+        return None, "verify_command_invalid"
+    overall_timeout_s = _accept._finite_float_or_none(timeout_s)
+    if overall_timeout_s is None or overall_timeout_s <= 0:
+        return None, "invalid_timeout"
+    return overall_timeout_s, None
+
+
+def _load_remote_verify_policy(
+    config_dir: Optional[Union[str, Path]],
+    repo_key: str,
+    verify_commands: Sequence[Any],
+    explicit_verify_groups: Optional[Sequence[Sequence[Any]]],
+    *,
+    high_risk: bool,
+) -> Tuple[Optional[Dict[str, Any]], Optional[float], Optional[Sequence[Sequence[Any]]], Optional[str]]:
+    """Load accept-policy.json timeout and verify_groups for remote verify/accept paths."""
+    from workro import accept as _accept
+
+    eff_config_dir = resolve_config_dir(config_dir)
+    verify_timeout_s: Optional[float] = None
+    try:
+        accept_pol = read_config_object(eff_config_dir / "accept-policy.json")
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            return None, None, None, "invalid_timeout"
+        accept_pol = None
+    if accept_pol is not None:
+        verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
+        # Below tier high the guard itself refuses a malformed repository entry, as high_risk_paths_invalid.
+        if to_reason is not None and (high_risk or to_reason != "missing_repo_policy"):
+            return None, None, None, "invalid_timeout"
+    effective_verify_groups = _resolve_remote_verify_groups(
+        accept_pol, repo_key, verify_commands, explicit_verify_groups
+    )
+    return accept_pol, verify_timeout_s, effective_verify_groups, None
+
+
+@contextmanager
+def _open_remote_verify_scratch(
+    *,
+    state_dir: str,
+    cfg: LocalExecConfig,
+    repo_key: str,
+    branch: str,
+    tip: str,
+    runner: Optional[RunnerFn],
+    overall_timeout_s: float,
+    deadline: float,
+) -> Iterator[Tuple[Optional[str], Optional[Dict[str, str]], float, Optional[str]]]:
+    """Materialize a remote scratch checkout with isolated HOME and TMPDIR and always remove it on exit."""
+    from workro import accept as _accept
+
+    repo_path = cfg.repos.get(repo_key)
+    if not repo_path or not _is_valid_branch_name(branch):
+        yield None, None, 0.0, "scratch_unavailable"
+        return
+    forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
+    scratch_root: Optional[str] = None
+    try:
+        scratch_root, cwd, err = _materialize_review_scratch(
+            state_dir, cfg, repo_key, repo_path, branch, tip,
+            runner or default_runner, overall_timeout_s, for_accept=True,
+        )
+        if err in _accept.GIT_NO_ANSWER_REASONS:
+            yield None, None, 0.0, err
+            return
+        if err is not None or cwd is None or scratch_root is None:
+            yield None, None, 0.0, ("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
+            return
+        verify_home = os.path.join(scratch_root, "verify-home")
+        verify_tmp = os.path.join(scratch_root, "verify-tmp")
+        try:
+            os.mkdir(verify_home, 0o700)
+            os.mkdir(verify_tmp, 0o700)
+            fetch_head = os.path.join(cwd, ".git", "FETCH_HEAD")
+            if os.path.lexists(fetch_head):
+                os.unlink(fetch_head)
+        except OSError:
+            yield None, None, 0.0, "scratch_unavailable"
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            yield None, None, 0.0, "verify_timeout"
+            return
+        verify_env = {**_scratch_isolation_env(scratch_root, verify_home), "TMPDIR": verify_tmp}
+        yield cwd, verify_env, remaining, None
+    finally:
+        if scratch_root is not None:
+            _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)
+
+
 def accept_remote_writer(
     *,
     state_dir: str,
@@ -1228,7 +1426,7 @@ def accept_remote_writer(
     there is no exit-0 fallback, and a failed ledger or decision write is a refusal. A git call without an answer
     ends as not accepted without any row. An accept already bound to
     the same (base, tip) is reused without appending a second one. ``timeout_s`` bounds fetch, git and verify
-    together; verify runs with its own HOME, separate from the fetch HOME (as on the local verify path).
+    together; verify runs with its own HOME and TMPDIR, separate from the fetch HOME (as on the local verify path).
     ``ci_check`` maps an accepted decision to the one to record. It may wait long: ``timeout_s`` does not bound it,
     the ledger lock is not held, and no accept row exists yet.
     """
@@ -1292,23 +1490,15 @@ def accept_remote_writer(
     def _no(reason: str) -> Any:
         return _done(_accept._remote_decision(reason, base_sha=base, tip_sha=tip))
 
-    if base is None or _accept._normalize_git_sha(expected_base) != base:
-        return _no("base_mismatch")
-    if tip is None:
+    overall_timeout_s, val_err = _validate_remote_verify_inputs(
+        base=base, expected_base=expected_base, tip=tip, repo_key=repo_key, branch=branch,
+        allowed_files=allowed_files, verify_commands=verify_commands, verify_groups=verify_groups,
+        timeout_s=timeout_s, require_branch=True,
+    )
+    if val_err == "invalid_sha":
         return _done(_accept._remote_decision("invalid_sha", base_sha=base))
-    if not _accept._is_valid_repo_name(repo_key):
-        return _no("invalid_repo")
-    if not _is_valid_branch_name(branch):
-        return _no("invalid_branch")
-    if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Sequence):
-        return _no("missing_allowed_files")
-    if isinstance(verify_commands, (str, bytes)) or not isinstance(verify_commands, Sequence):
-        return _no("verify_command_invalid")
-    if verify_groups is not None and (isinstance(verify_groups, (str, bytes)) or not isinstance(verify_groups, Sequence)):
-        return _no("verify_command_invalid")
-    overall_timeout_s = _accept._finite_float_or_none(timeout_s)
-    if overall_timeout_s is None or overall_timeout_s <= 0:
-        return _no("invalid_timeout")
+    if val_err is not None or overall_timeout_s is None or base is None or tip is None:
+        return _no(val_err or "invalid_timeout")
     # Reviews that disagree yield None here and are refused by the review proof under the ledger lock.
     review_diff, _, high_risk = _accept._remote_review_context(ledger, evs, node=node, repo=repo_key, base=base, tip=tip)
     deadline = time.monotonic() + overall_timeout_s
@@ -1316,52 +1506,26 @@ def accept_remote_writer(
         cfg = load_local_exec_config(config_dir=config_dir)
     except ExecLocalError:
         return _no("scratch_unavailable")
-    eff_config_dir = resolve_config_dir(config_dir)
-    verify_timeout_s: Optional[float] = None
-    try:
-        accept_pol = read_config_object(eff_config_dir / "accept-policy.json")
-    except ConfigFileError as exc:
-        if exc.kind != "missing":
-            return _no("invalid_timeout")
-        accept_pol = None
-    if accept_pol is not None:
-        verify_timeout_s, to_reason, _ = _accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
-        # Below tier high the guard itself refuses a malformed repository entry, as high_risk_paths_invalid.
-        if to_reason is not None and (high_risk or to_reason != "missing_repo_policy"):
-            return _no("invalid_timeout")
-    effective_verify_groups = _resolve_remote_verify_groups(accept_pol, repo_key, verify_commands, verify_groups)
-    repo_path = cfg.repos.get(repo_key)
-    if not repo_path or not _is_valid_branch_name(branch):
-        return _no("scratch_unavailable")
-    forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
-    scratch_root: Optional[str] = None
-    try:
-        scratch_root, cwd, err = _materialize_review_scratch(state_dir, cfg, repo_key, repo_path, branch, tip, runner or default_runner, overall_timeout_s, for_accept=True)
-        if err in _accept.GIT_NO_ANSWER_REASONS:
-            return _no(err)
-        if err is not None or cwd is None or scratch_root is None:
-            return _no("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
-        verify_home = os.path.join(scratch_root, "verify-home")
-        try:
-            os.mkdir(verify_home, 0o700)
-            if os.path.lexists(fetch_head := os.path.join(cwd, ".git", "FETCH_HEAD")):
-                os.unlink(fetch_head)
-        except OSError:
-            return _no("scratch_unavailable")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return _no("verify_timeout")
+    accept_pol, verify_timeout_s, effective_verify_groups, pol_err = _load_remote_verify_policy(
+        config_dir, repo_key, verify_commands, verify_groups, high_risk=high_risk,
+    )
+    if pol_err is not None:
+        return _no(pol_err)
+    with _open_remote_verify_scratch(
+        state_dir=state_dir, cfg=cfg, repo_key=repo_key, branch=branch, tip=tip,
+        runner=runner, overall_timeout_s=overall_timeout_s, deadline=deadline,
+    ) as (cwd, verify_env, remaining, scratch_err):
+        if scratch_err is not None or cwd is None or verify_env is None:
+            return _no(scratch_err or "scratch_unavailable")
         # The verified review report digest (any risk tier) is compared exactly with the snapshot's own diff.
-        res = _accept.guard_remote_snapshot(cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
-                                            env=_scratch_isolation_env(scratch_root, verify_home), timeout_s=remaining,
-                                            verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
-                                            recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
-                                            git_runner=_adapt_accept_runner(runner) if runner is not None else None,
-                                            high_risk_check=None if high_risk else partial(_accept.high_risk_path_refusal, accept_pol, repo_key),
-                                            verify_groups=effective_verify_groups)
-    finally:
-        if scratch_root is not None:
-            _rmtree_scratch(scratch_root, state_dir, forbidden_roots=forbidden)
+        res = _accept.guard_remote_snapshot(
+            cwd, base_sha=base, tip_sha=tip, allowed_files=allowed_files, verify_commands=verify_commands,
+            env=verify_env, timeout_s=remaining, verify_timeout_s=verify_timeout_s, git_cmd=cfg.git_cmd,
+            recorded_diff_sha256=review_diff, recorded_by_driver=review_diff is not None,
+            git_runner=_adapt_accept_runner(runner) if runner is not None else None,
+            high_risk_check=None if high_risk else partial(_accept.high_risk_path_refusal, accept_pol, repo_key),
+            verify_groups=effective_verify_groups,
+        )
     if ci_check is not None and res.accepted:
         res = ci_check(res)
     return _done(res)

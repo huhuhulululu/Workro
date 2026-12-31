@@ -585,9 +585,6 @@ def _weekly_band(account, readings_map=None):
         return True, True
     return weekly < 20, False
 
-def _weekly_behind(account):
-    return _weekly_band(account)[0]
-
 def _expiring_first_key(account, now_dt, readings_map, weekly_low_or_unk):
     """Order healthy subscription pools by expiry cadence, then nearest future reset_at.
 
