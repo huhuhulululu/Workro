@@ -115,7 +115,10 @@ def capture_review_audit(
             timeout=timeout_s,
         )
         if err is not None or res is None or res.returncode != 0:
-            return _cap_fail("audit_entry_failed", err or (res.stderr.strip() if res else "local audit entry failed"))
+            return _cap_fail(
+                "audit_entry_failed",
+                _redact_error_text(err or (res.stderr.strip() if res else "local audit entry failed")),
+            )
 
         raw_doc, json_err = _loads_json_strict(res.stdout)
         if json_err is not None or raw_doc is None:

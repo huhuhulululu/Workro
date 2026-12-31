@@ -437,7 +437,7 @@ def _read_created_pr(
         cwd=cwd,
     )
     if error is not None or result is None or result.returncode != 0:
-        detail = error or (result.stderr.strip() if result else "gh pr view failed")
+        detail = _redact_error_text(error or (result.stderr.strip() if result else "gh pr view failed"))
         return None, None, "pr_view_failed", detail, result.returncode if result else -1
     return (*_validate_gh_pr_view_json(
         result.stdout, expected_repo=repo, expected_branch=branch, expected_base=base_branch, expected_tip=tip_sha,
@@ -602,7 +602,7 @@ def open_pr(
             if not head_ok:
                 reason, detail = head_reason or "head_changed_after_accept", head_detail or "worktree HEAD changed after accept"
                 if pre_push_check is not None:
-                    return OpenPRResult(ok=False, reason=reason, detail=detail, branch=branch, base_branch=base_branch, tip_sha=norm_tip)
+                    return OpenPRResult(ok=False, reason=reason, detail=_redact_error_text(detail), branch=branch, base_branch=base_branch, tip_sha=norm_tip)
                 return _fail_pr(reason, detail)
 
         push_repo, clean_roots, push_home = Path(repo_path), [], None
@@ -864,7 +864,7 @@ def _open_remote_pr_locked(
         return OpenPRResult(ok=False, reason="invalid_push_url", detail="invalid git push_url")
     events, l_reason, l_detail = _safe_read_ledger_events(ledger)
     if l_reason is not None or events is None:
-        return OpenPRResult(ok=False, reason=l_reason or "corrupt_ledger", detail=l_detail or "corrupt ledger")
+        return OpenPRResult(ok=False, reason=l_reason or "corrupt_ledger", detail=_redact_error_text(l_detail or "corrupt ledger"))
     acc = find_remote_accept(events, node=node, repo=repo, base_sha=norm_base, tip_sha=norm_tip)
     if acc is None:
         return OpenPRResult(ok=False, reason="missing_accept_record", detail="no remote guard accept bound to this node, repo and tip")
@@ -901,7 +901,7 @@ def _open_remote_pr_locked(
         os.mkdir(gh_cwd, 0o700)
         git_env, env_err = _push_git_env(home, cred)
         if env_err is not None or git_env is None:
-            return OpenPRResult(ok=False, reason="invalid_push_credential", detail=env_err or "invalid push_credential environment")
+            return OpenPRResult(ok=False, reason="invalid_push_credential", detail=_redact_error_text(env_err or "invalid push_credential environment"))
         git_env["GIT_CEILING_DIRECTORIES"] = tmp
 
         def _remote_sha() -> Tuple[Optional[str], Optional[str], str]:

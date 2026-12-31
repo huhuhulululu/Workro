@@ -33,7 +33,7 @@ def _read_head_commit(
         for root in roots:
             shutil.rmtree(root, ignore_errors=True)
     if err is not None or res is None or res.returncode != 0:
-        return None, err or (res.stderr.strip() if res else "cannot resolve HEAD commit")
+        return None, _redact_error_text(err or (res.stderr.strip() if res else "cannot resolve HEAD commit"))
     sha = _normalize_git_sha(res.stdout.strip())
     return (sha, None) if sha is not None else (None, "HEAD did not resolve to a valid commit SHA")
 
@@ -440,7 +440,7 @@ def _ensure_and_fetch_clean_repo(
                     shutil.rmtree(clean_dir, ignore_errors=True)  # Half a repo with a HEAD file would skip the next init.
                     raise
                 if ierr is not None or ires is None or ires.returncode != 0:
-                    return None, None, "git_error", ierr or (ires.stderr.strip() if ires else "git init --bare failed")
+                    return None, None, "git_error", _redact_error_text(ierr or (ires.stderr.strip() if ires else "git init --bare failed"))
                 shutil.rmtree(clean_dir / "hooks", ignore_errors=True)
             refspecs = ["+refs/heads/*:refs/heads/src/heads/*", "+refs/tags/*:refs/tags/src/*"]  # Git takes only commits below refs/heads.
             if include_source_head:
@@ -448,14 +448,14 @@ def _ensure_and_fetch_clean_repo(
             elif (clean_dir / "refs" / "heads" / "src" / "HEAD").is_file() or (clean_dir / "packed-refs").is_file():
                 ures, uerr = _invoke_runner(runner, [git_cmd, "-C", str(clean_dir), "update-ref", "-d", "refs/heads/src/HEAD"], env=git_env)
                 if uerr is not None or ures is None or ures.returncode != 0:
-                    return None, None, "git_error", uerr or (ures.stderr.strip() if ures else "git update-ref -d failed")
+                    return None, None, "git_error", _redact_error_text(uerr or (ures.stderr.strip() if ures else "git update-ref -d failed"))
             fres, ferr = _invoke_runner(
                 runner,
                 [git_cmd, "-C", str(clean_dir), "-c", "protocol.ext.allow=never", "fetch", "--no-tags", "--prune", "--", source_real, *refspecs],
                 env=git_env,
             )
             if ferr is not None or fres is None or fres.returncode != 0:
-                return None, None, "fetch_failed", ferr or (fres.stderr.strip() if fres else "git fetch failed")
+                return None, None, "fetch_failed", _redact_error_text(ferr or (fres.stderr.strip() if fres else "git fetch failed"))
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return clean_dir, clean_home, None, None

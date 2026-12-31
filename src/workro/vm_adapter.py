@@ -33,6 +33,7 @@ import time
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from .accept_core import _redact_error_text
 from .keyallow import _is_strict_command
 from .lane_contract import (
     Attempt,
@@ -1735,7 +1736,7 @@ def _precheck_commit_in_repo(
             try:
                 compile(blob.decode("utf-8", errors="strict"), rel, "exec")
             except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
-                details.append(f"py_compile {rel}: {exc}")
+                details.append(_redact_error_text(f"py_compile {rel}: {exc}"))
         elif rel.endswith(".sh"):
             with tempfile.NamedTemporaryFile(mode="wb", suffix=".sh", delete=False) as tf:
                 tf.write(blob)
@@ -1751,12 +1752,14 @@ def _precheck_commit_in_repo(
                     pass
             if s_fail or src_rc != 0:
                 msg = src_err.decode("utf-8", errors="replace").strip().splitlines()[:1]
-                details.append(f"bash -n {rel}: {msg[0] if msg else (s_fail or src_rc)}")
+                details.append(_redact_error_text(f"bash -n {rel}: {msg[0] if msg else (s_fail or src_rc)}"))
             else:
                 details.extend(_check_shell_portability_lines(rel, blob.decode("utf-8", errors="replace")))
 
     if details:
-        return VMPrecheckResult(False, "static_check_failed", tuple(details), changed_paths)
+        return VMPrecheckResult(
+            False, "static_check_failed", tuple(_redact_error_text(d) for d in details), changed_paths
+        )
 
     # Legacy T06 fix: clean patches touching normal source files with no matching
     # legacy smoke-*.sh scripts MUST pass rather than failing with "no smoke selected".
@@ -1781,7 +1784,7 @@ def _stage_base_repo(
     ):
         rc, _, _, err = _run_git(cmd, cwd=home, env=env, timeout=rem_fn())
         if err or rc != 0:
-            return err or f"git setup failed: {cmd[-1]}"
+            return _redact_error_text(err) if err else f"git setup failed: {cmd[-1]}"
     return None
 
 
@@ -1826,13 +1829,13 @@ def _apply_patch_to_stage(
         )
         if err or rc != 0:
             msg = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else (err or "git apply failed")
-            return None, "patch_apply_failed", msg
+            return None, "patch_apply_failed", _redact_error_text(msg)
     rc, _, _, err = _run_git(
         [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "commit", "-q", "-m", commit_message],
         cwd=home, env=env, timeout=rem_fn(),
     )
     if err or rc != 0:
-        return None, "empty_patch", err or "patch produced no staged changes"
+        return None, "empty_patch", _redact_error_text(err) if err else "patch produced no staged changes"
     rc, rev_b, _, err = _run_git(
         [git_cmd, "-C", stage, "rev-parse", "--verify", "HEAD^{commit}"],
         cwd=home, env=env, timeout=rem_fn(),
