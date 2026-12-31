@@ -5,12 +5,44 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 
-from tests.test_live_board_ui import INDEX_HTML, extract_non_json_scripts
+INDEX_HTML = Path(__file__).resolve().parents[1] / "scripts" / "live-board" / "index.html"
+
+
+class _NonJsonScriptExtractor(HTMLParser):
+    """Extract inline non-JSON <script> blocks without importing other test modules."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._buf: list[str] | None = None
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            if attr_map.get("type", "").strip().lower() != "application/json":
+                self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._buf is not None:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._buf is not None:
+            self.scripts.append("".join(self._buf))
+            self._buf = None
+
+
+def extract_non_json_scripts(html_text: str) -> list[str]:
+    parser = _NonJsonScriptExtractor()
+    parser.feed(html_text)
+    parser.close()
+    return parser.scripts
 
 
 class _PanelPlugTagCollector(HTMLParser):
@@ -188,7 +220,8 @@ global.fetch = async (url, init = {}) => {
   if (url === '/api/routing-config/save' || url === '/api/routing-config/rollback') {
     const body = JSON.parse(init.body || '{}');
     const t = body.target;
-    server.posts.push({ url, body, ifMatch: init.headers['If-Match'] });
+    const headers = init.headers || {};
+    server.posts.push({ url, body, ifMatch: headers['If-Match'], csrf: headers['X-Live-Board-CSRF'] });
     if (server.failNextTarget === t) {
       server.failNextTarget = null;
       return reply(server.failNextStatus, { code: server.failNextCode, error: server.failNextCode, message: 'rejected by test' });
@@ -252,6 +285,26 @@ class Tab3PlugTapFirstUxTest(unittest.TestCase):
         num_inputs = [attrs for tag, attrs in collector.tags if tag == "input" and attrs.get("type") == "number"]
         self.assertEqual(selects, [], f"found forbidden <select> in #panel-plug: {selects}")
         self.assertEqual(num_inputs, [], f"found forbidden <input type=number> in #panel-plug: {num_inputs}")
+
+    def test_static_hover_excludes_pressed_pills_and_sticky_clip_enabled(self) -> None:
+        style_match = re.search(r"<style>(.*?)</style>", self.html, re.DOTALL)
+        self.assertIsNotNone(style_match, "missing <style> block in index.html")
+        css = style_match.group(1)
+
+        html_body = re.search(r"html,\s*body\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(html_body, "missing html, body rule")
+        self.assertIn("overflow-x: clip", html_body.group(1))
+        self.assertNotIn("overflow-x: hidden", html_body.group(1))
+
+        models_grid = re.search(r"\.models-grid\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(models_grid, "missing .models-grid rule")
+        self.assertIn("minmax(280px, 1fr)", models_grid.group(1))
+
+        for cls in (".effort-pill", ".pill-tab", ".backup-chip", ".subview-btn"):
+            # Every non-pressed :hover selector on these pill buttons must exclude [aria-pressed="true"].
+            bare_hovers = re.findall(rf"{re.escape(cls)}:hover(?![^{{,]*:not\(\[aria-pressed=\"true\"\]\))", css)
+            self.assertEqual(bare_hovers, [], f"found unguarded :hover rule on {cls}: {bare_hovers}")
+            self.assertIn(f'{cls}[aria-pressed="true"]:hover:not(:disabled)', css)
 
     def test_default_models_subview_hides_extra_models_and_drawer_until_expanded(self) -> None:
         self._run_node(r"""
@@ -364,6 +417,21 @@ class Tab3PlugTapFirstUxTest(unittest.TestCase):
   await settle();
   assert.strictEqual(byFocusKey('rating:r-imp-1:prio-pick').textContent, 'P1');
 
+  // Step P1 -> P0 via prio-up: prio-up becomes disabled, focus falls back seamlessly to prio-down!
+  const upBtn = byFocusKey('rating:r-imp-1:prio-up');
+  assert.strictEqual(upBtn.disabled, false);
+  upBtn.focus();
+  upBtn.fire('click');
+  await settle();
+  assert.strictEqual(byFocusKey('rating:r-imp-1:prio-pick').textContent, 'P0');
+  assert.strictEqual(byFocusKey('rating:r-imp-1:prio-up').disabled, true);
+  assert.strictEqual(document.activeElement, byFocusKey('rating:r-imp-1:prio-down'));
+
+  // Step back P0 -> P1 via prio-down so subsequent assertions keep original ordering.
+  byFocusKey('rating:r-imp-1:prio-down').fire('click');
+  await settle();
+  assert.strictEqual(byFocusKey('rating:r-imp-1:prio-pick').textContent, 'P1');
+
   // String effort tap pill (high -> xhigh) preserves focus.
   const xhighBtn = byFocusKey('rating:r-imp-1:effort:xhigh');
   xhighBtn.focus();
@@ -416,24 +484,49 @@ class Tab3PlugTapFirstUxTest(unittest.TestCase):
   await settle();
   assert.strictEqual(server.posts.length, 1);
   assert.strictEqual(server.posts[0].body.target, 'routing');
+  assert.strictEqual(server.posts[0].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[0].ifMatch, '"routing-sha-1"');
   assert.strictEqual(byId('plug-save-bar').hidden, false);
   assert.strictEqual(byId('plug-save-summary').textContent, '2 项改动待生效');
   assert.ok(byId('plug-feedback-title').textContent.includes('422'));
 
-  // Case 2: routing succeeds (200) -> lanes fails (409) -> routing saved, lanes draft preserved!
+  // Case 1b: routing fails with 409 -> stops immediately, lanes NOT posted, BOTH drafts preserved!
+  server.failNextTarget = 'routing';
+  server.failNextStatus = 409;
+  server.failNextCode = 'version_conflict';
+  byId('btn-plug-save-all').fire('click');
+  await settle();
+  assert.strictEqual(server.posts.length, 2);
+  assert.strictEqual(server.posts[1].body.target, 'routing');
+  assert.strictEqual(server.posts[1].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[1].ifMatch, '"routing-sha-1"');
+  assert.strictEqual(server.routing.revision, 1);
+  assert.strictEqual(server.lanes.revision, 1);
+  assert.strictEqual(byId('plug-save-bar').hidden, false);
+  assert.strictEqual(byId('plug-save-summary').textContent, '2 项改动待生效');
+  assert.ok(byId('plug-feedback-title').textContent.includes('409'));
+
+  // Case 2: routing succeeds (200) -> lanes fails (409) -> routing saved, partial-failure feedback shown, lanes draft preserved!
   server.failNextTarget = 'lanes';
   server.failNextStatus = 409;
   server.failNextCode = 'version_conflict';
   byId('btn-plug-save-all').fire('click');
   await settle();
-  assert.strictEqual(server.posts.length, 3);
-  assert.strictEqual(server.posts[1].body.target, 'routing');
-  assert.strictEqual(server.posts[2].body.target, 'lanes');
+  assert.strictEqual(server.posts.length, 4);
+  assert.strictEqual(server.posts[2].body.target, 'routing');
+  assert.strictEqual(server.posts[2].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[2].ifMatch, '"routing-sha-1"');
+  assert.strictEqual(server.posts[3].body.target, 'lanes');
+  assert.strictEqual(server.posts[3].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[3].ifMatch, '"lanes-sha-1"');
   assert.strictEqual(server.routing.revision, 2);
   assert.strictEqual(server.lanes.revision, 1);
   assert.strictEqual(byId('plug-save-bar').hidden, false);
   assert.strictEqual(byId('plug-save-summary').textContent, '1 项改动待生效');
   assert.ok(byId('plug-feedback-title').textContent.includes('409'));
+  assert.ok(byId('plug-feedback-detail').textContent.includes('routing 已保存生效'), byId('plug-feedback-detail').textContent);
+  assert.ok(byId('plug-feedback-detail').textContent.includes('lanes 未保存'), byId('plug-feedback-detail').textContent);
+  assert.strictEqual(byId('btn-plug-feedback-reload').hidden, false);
 
   // Case 3: dirty routing again too, then save-all succeeds sequentially for both targets!
   byFocusKey('subview:models').fire('click');
@@ -443,13 +536,41 @@ class Tab3PlugTapFirstUxTest(unittest.TestCase):
   assert.strictEqual(byId('plug-save-summary').textContent, '2 项改动待生效');
   byId('btn-plug-save-all').fire('click');
   await settle();
-  assert.strictEqual(server.posts.length, 5);
-  assert.strictEqual(server.posts[3].body.target, 'routing');
-  assert.strictEqual(server.posts[4].body.target, 'lanes');
+  assert.strictEqual(server.posts.length, 6);
+  assert.strictEqual(server.posts[4].body.target, 'routing');
+  assert.strictEqual(server.posts[4].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[4].ifMatch, '"routing-sha-2"');
+  assert.strictEqual(server.posts[5].body.target, 'lanes');
+  assert.strictEqual(server.posts[5].csrf, 'csrf-603');
+  assert.strictEqual(server.posts[5].ifMatch, '"lanes-sha-1"');
   assert.strictEqual(server.routing.revision, 3);
   assert.strictEqual(server.lanes.revision, 2);
   assert.strictEqual(byId('plug-save-bar').hidden, true);
   assert.ok(byId('plug-feedback-title').textContent.includes('routing (rev 3) 与 lanes (rev 2)'));
+""")
+
+    def test_duplicate_model_agent_ratings_render_concise_disambiguator_tag(self) -> None:
+        self._run_node(r"""
+  // Inject duplicate (model, agent) entries in the same task_type ('implement') and reload config.
+  server.routing.ratings = [
+    { id: 'implement-codex-astra-high', source: 's1', task_type: 'implement', agent: 'codex', family: 'openai', group: 'g1', model: 'gpt-5', priority: 1, effort: 'xhigh' },
+    { id: 'implement-codex-astra', source: 's1', task_type: 'implement', agent: 'codex', family: 'openai', group: 'g1', model: 'gpt-5', priority: 2, effort: 'high' },
+    { id: 'implement-codex-bob', source: 's1', task_type: 'implement', agent: 'codex', family: 'openai', group: 'g1', model: 'gpt-5', priority: 6, effort: 'medium' },
+    { id: 'implement-agy-unique', source: 's2', task_type: 'implement', agent: 'agy', family: 'google', group: 'g2', model: 'gemini-pro', priority: 0, effort: 'high' }
+  ];
+  byId('btn-plug-reload').fire('click');
+  await settle();
+  byFocusKey('subview:ratings').fire('click');
+  await settle();
+
+  const cards = byId('plug-ratings-list').children;
+  assert.strictEqual(cards.length, 4);
+  const disambigs = cards.map((card) => {
+    const tags = walkAll(card, (n) => (n.className || '').includes('rating-disambig'));
+    return tags.map((t) => t.textContent);
+  });
+  // P0 (unique agy/gemini-pro) has no disambiguator; P1/P2/P6 (duplicate codex/gpt-5) show stripped suffixes.
+  assert.deepStrictEqual(disambigs, [[], ['astra-high'], ['astra'], ['bob']]);
 """)
 
     def test_tap_first_history_drawer_backup_selection_and_rollback(self) -> None:
@@ -477,6 +598,8 @@ class Tab3PlugTapFirstUxTest(unittest.TestCase):
   assert.strictEqual(rbPost.url, '/api/routing-config/rollback');
   assert.strictEqual(rbPost.body.target, 'routing');
   assert.strictEqual(rbPost.body.backup_name, 'routing-bak-1');
+  assert.strictEqual(rbPost.csrf, 'csrf-603');
+  assert.strictEqual(rbPost.ifMatch, '"routing-sha-1"');
   assert.strictEqual(server.routing.revision, 2);
 """)
 

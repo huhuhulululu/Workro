@@ -96,7 +96,7 @@
    2. Base Layout (100dvh, max-width 1440px, 390px overflow-safe)
    ========================================================================== */
 *, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; min-height: 100dvh; background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+html, body { margin: 0; padding: 0; min-height: 100dvh; background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; overflow-x: clip; }
 .board-shell { min-height: 100dvh; max-width: 1440px; margin: 0 auto; padding: var(--space-4) var(--space-5) var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); }
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 button, input, select { font: inherit; color: inherit; }
@@ -166,7 +166,7 @@ a:hover { text-decoration: underline; }
 .needs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
 .groups-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: var(--space-3); }
 .runs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--space-3); }
-.models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-3); }
+.models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
 .models-wrap { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .lanes-groups { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .lane-group { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
@@ -221,14 +221,15 @@ a:hover { text-decoration: underline; }
 .plug-subview-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--border); }
 .subview-btn, .pill-tab, .chip-toggle, .effort-pill, .backup-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast); }
 .subview-btn { padding: 6px 14px; border-radius: var(--radius-sm); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: 13px; font-weight: 700; }
-.subview-btn:hover { color: var(--text-primary); background: var(--bg-surface-alt); }
+.subview-btn:hover:not([aria-pressed="true"]) { color: var(--text-primary); background: var(--bg-surface-alt); }
 .subview-btn[aria-pressed="true"], .pill-tab[aria-pressed="true"], .effort-pill[aria-pressed="true"], .backup-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.subview-btn[aria-pressed="true"]:hover:not(:disabled), .pill-tab[aria-pressed="true"]:hover:not(:disabled), .effort-pill[aria-pressed="true"]:hover:not(:disabled), .backup-chip[aria-pressed="true"]:hover:not(:disabled) { background: var(--accent); color: var(--accent-text); border-color: var(--accent); opacity: 0.92; }
 .subview-count { font-family: var(--font-mono); font-size: 11.5px; padding: 1px 7px; border-radius: var(--radius-pill); background: var(--bg-elevated); color: var(--text-secondary); }
 .subview-btn[aria-pressed="true"] .subview-count { background: var(--bg-inset); color: var(--text-primary); }
 .plug-drawer { border-color: var(--border-strong); background: var(--bg-surface-alt); }
 .plug-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; }
-.pill-tab:hover:not(:disabled), .backup-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); }
+.pill-tab:hover:not(:disabled):not([aria-pressed="true"]), .backup-chip:hover:not(:disabled):not([aria-pressed="true"]) { border-color: var(--accent); color: var(--text-primary); }
 .chip-toggle { padding: 4px 11px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: transparent; color: var(--text-muted); font-size: 12px; }
 .chip-toggle:hover { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
 .chip-toggle[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
@@ -246,9 +247,10 @@ a:hover { text-decoration: underline; }
 .step-btn:disabled, .backup-chip:disabled { background: var(--bg-disabled); color: var(--text-disabled); border-color: var(--border-disabled); border-style: dashed; cursor: not-allowed; }
 .rating-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; flex: 1 1 180px; }
 .rating-model-name { font-family: var(--font-mono); font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.rating-disambig { background: transparent; border: 1px solid var(--border); color: var(--text-muted); }
 .effort-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: var(--radius-pill); background: var(--bg-inset); border: 1px solid var(--border); }
 .effort-pill { min-width: 40px; padding: 0 11px; border-radius: var(--radius-pill); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 700; }
-.effort-pill:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.effort-pill:hover:not([aria-pressed="true"]) { background: var(--bg-elevated); color: var(--text-primary); }
 .effort-risk-rows { display: flex; flex-direction: column; gap: 5px; }
 .effort-risk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .risk-tier-label { font-size: 11.5px; font-weight: 700; color: var(--text-muted); min-width: 20px; }
@@ -1700,7 +1702,13 @@ a:hover { text-decoration: underline; }
   }
   function restorePlugFocus(root, saved) {
     if (!saved || !root) return;
-    const target = (saved.focusKey ? findByFocusKey(root, saved.focusKey) : null) || (saved.id ? byId(saved.id) : null);
+    let target = (saved.focusKey ? findByFocusKey(root, saved.focusKey) : null) || (saved.id ? byId(saved.id) : null);
+    if (target && target.disabled && saved.focusKey && saved.focusKey.endsWith(':prio-up')) {
+      for (const suffix of [':prio-down', ':prio-pick']) {
+        const fb = findByFocusKey(root, saved.focusKey.replace(/:prio-up$/, suffix));
+        if (fb && !fb.disabled && !fb.hidden) { target = fb; break; }
+      }
+    }
     if (!target || target.disabled || target.hidden || typeof target.focus !== 'function') return;
     try { target.focus({ preventScroll: true }); } catch (_err) { try { target.focus(); } catch (_e2) {} }
     if (saved.selStart !== null && typeof target.setSelectionRange === 'function') try { target.setSelectionRange(saved.selStart, saved.selEnd === null ? saved.selStart : saved.selEnd); } catch (_err) {}
@@ -1753,15 +1761,28 @@ a:hover { text-decoration: underline; }
     byId('plug-ratings-meta').textContent = `显示 ${filtered.length} / ${plugState.draftRatings.length} 条 · 按优先级升序`;
     if (filtered.length === 0) { listWrap.appendChild(el('div', { className: 'empty-state', text: '没有匹配的评级条目。' })); return; }
 
+    const dupCounts = new Map();
+    for (const item of plugState.draftRatings) {
+      const k = `${item.task_type || ''}\0${item.model || ''}\0${item.agent || ''}`;
+      dupCounts.set(k, (dupCounts.get(k) || 0) + 1);
+    }
+
     for (const r of filtered) {
       const dirty = isRatingDirty(r), modelOff = isModelDisabledInList(plugState.draftDisabledModels, r.model);
       const cat = plugState.catalogByModel[r.model] || null, isRiskMap = Boolean(r.effort && typeof r.effort === 'object');
       const isExpanded = Boolean(plugState.expandedRatings[r.id]), isPrioOpen = plugState.prioPickerId === r.id;
+      const dupKey = `${r.task_type || ''}\0${r.model || ''}\0${r.agent || ''}`;
+      let disambig = '';
+      if ((dupCounts.get(dupKey) || 0) > 1 && r.id) {
+        const prefix = `${r.task_type || ''}-${r.agent || ''}-`;
+        const rid = String(r.id);
+        disambig = (prefix !== '--' && rid.startsWith(prefix) && rid.length > prefix.length) ? rid.slice(prefix.length) : rid;
+      }
 
       const prioStepper = el('div', { className: 'prio-stepper' },
         tapBtn('prio-badge', `P${r.priority}`, `${r.id} 快速选择优先级`, `rating:${r.id}:prio-pick`, () => { plugState.prioPickerId = isPrioOpen ? null : r.id; renderPlugWorkspace(); }, { attrs: { 'aria-expanded': isPrioOpen ? 'true' : 'false' } }),
-        tapBtn('step-btn', '↑', `${r.id} 提高优先级`, `rating:${r.id}:prio-up`, () => { r.priority = Math.max(0, r.priority - 1); renderPlugWorkspace(); }, { disabled: r.priority <= 0 }),
-        tapBtn('step-btn', '↓', `${r.id} 降低优先级`, `rating:${r.id}:prio-down`, () => { r.priority = (Number(r.priority) || 0) + 1; renderPlugWorkspace(); })
+        tapBtn('step-btn', '↑', `${r.id} 提高优先级`, `rating:${r.id}:prio-up`, () => { r.priority = Math.max(0, Math.floor(Number(r.priority) || 0) - 1); renderPlugWorkspace(); }, { disabled: Math.floor(Number(r.priority) || 0) <= 0 }),
+        tapBtn('step-btn', '↓', `${r.id} 降低优先级`, `rating:${r.id}:prio-down`, () => { r.priority = Math.max(0, Math.floor(Number(r.priority) || 0) + 1); renderPlugWorkspace(); })
       );
 
       const effortNode = isRiskMap
@@ -1788,7 +1809,7 @@ a:hover { text-decoration: underline; }
 
       listWrap.appendChild(el('article', { className: `rating-card${dirty ? ' is-dirty' : ''}${modelOff ? ' is-model-off' : ''}` },
         el('div', { className: 'rating-row-main' }, prioStepper,
-          el('div', { className: 'rating-identity' }, el('span', { className: 'rating-model-name', text: r.model }), el('span', { className: 'tag', text: r.agent }), plugState.selectedTaskType === 'all' ? createPill(TASK_TYPE_LABELS[r.task_type] || r.task_type, 'info') : null, modelOff ? createPill('模型已停用', 'err') : null),
+          el('div', { className: 'rating-identity' }, el('span', { className: 'rating-model-name', text: r.model }), el('span', { className: 'tag', text: r.agent }), disambig ? el('span', { className: 'tag rating-disambig', text: disambig, attrs: { title: r.id } }) : null, plugState.selectedTaskType === 'all' ? createPill(TASK_TYPE_LABELS[r.task_type] || r.task_type, 'info') : null, modelOff ? createPill('模型已停用', 'err') : null),
           effortNode, detailBtn
         ),
         isPrioOpen ? buildQuickPrioBar(r) : null, detailDrawer
@@ -2021,7 +2042,13 @@ a:hover { text-decoration: underline; }
     let routingRev = null;
     if (needRouting) { if (!(await submitSave('routing'))) return; routingRev = plugState.targets.routing ? plugState.targets.routing.revision : null; }
     if (needLanes && hasChanges(computeLanesDiff())) {
-      if (!(await submitSave('lanes'))) return;
+      if (!(await submitSave('lanes'))) {
+        if (needRouting && plugState.feedback) {
+          const prev = plugState.feedback, note = 'routing 已保存生效；lanes 未保存，草稿已保留';
+          setPlugFeedback(prev.kind, prev.title, prev.detail ? `${note} · ${prev.detail}` : note, prev.showReload);
+        }
+        return;
+      }
       if (needRouting) {
         const lanesRev = plugState.targets.lanes ? plugState.targets.lanes.revision : null, prev = plugState.feedback;
         setPlugFeedback(prev ? prev.kind : 'ok', `保存 routing (rev ${routingRev ?? '--'}) 与 lanes (rev ${lanesRev ?? '--'}) 成功`, prev ? prev.detail : '全部改动已校验并生效。', false);
