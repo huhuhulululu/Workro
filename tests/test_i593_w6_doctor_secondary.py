@@ -1,0 +1,685 @@
+"""Regression tests for Item 593 Wave 6 Card W6-3: doctor secondary-host, orca-remote/ssh_bin, multi-plane cloud table & ops_config."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from tests import config_test_dir
+from tests.synthetic_shapes import private_host
+from tests.test_doctor import (
+    DoctorTestBase,
+    _clean_limits,
+    _clean_routing,
+    _lane,
+    _live_local_lanes,
+)
+from tests.test_live_board_store import _stub, _write_private
+from workro import doctor, ops_config, policy
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sealed_repo_policy(repos: dict, *, legacy_policy_path: str | None = None) -> dict:
+    doc: dict = {"version": 1, "repos": repos}
+    if legacy_policy_path is not None:
+        doc["legacy_policy_path"] = legacy_policy_path
+    doc["sha256"] = policy.policy_digest(doc)
+    return doc
+
+
+class OrcaRemoteAndSshBinDoctorTests(DoctorTestBase):
+    """Verify doctor surfaces orca-remote.json / local-exec orca errors and checks configured ssh_bin."""
+
+    def test_orca_remote_json_malformed_unreadable_symlink_and_surrogate_fail_closed(self) -> None:
+        self._write_clean_base()
+
+        # 1. Corrupt JSON
+        (self.cfg_dir / "orca-remote.json").write_text("{broken", encoding="utf-8")
+        res_bad = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_bad["ok"], res_bad)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_bad["findings"]),
+            res_bad,
+        )
+
+        # 2. Non-object JSON
+        (self.cfg_dir / "orca-remote.json").write_text("[]", encoding="utf-8")
+        res_arr = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_arr["ok"], res_arr)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_arr["findings"]),
+            res_arr,
+        )
+
+        # 3. Symlinked orca-remote.json fails closed without leaking target path
+        secret_target = self.cap_dir / "secret-orca-remote-target.json"
+        secret_target.write_text("{}", encoding="utf-8")
+        (self.cfg_dir / "orca-remote.json").unlink()
+        (self.cfg_dir / "orca-remote.json").symlink_to(secret_target)
+        res_link = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_link["ok"], res_link)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_link["findings"]),
+            res_link,
+        )
+        self.assertNotIn("secret-orca-remote-target.json", json.dumps(res_link))
+        (self.cfg_dir / "orca-remote.json").unlink()
+
+        # 4. Invalid UTF-8 bytes
+        (self.cfg_dir / "orca-remote.json").write_bytes(b'{"ssh_bin": "\xff\xfe"}')
+        res_utf8 = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_utf8["ok"], res_utf8)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_utf8["findings"]),
+            res_utf8,
+        )
+
+        # 5. Unpaired UTF-16 surrogate
+        self._write_json("orca-remote.json", {"ssh_bin": "/opt/bin/s\ud800h"})
+        res_surr = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_surr["ok"], res_surr)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_surr["findings"]),
+            res_surr,
+        )
+
+        # 6. Non-object remote block
+        self._write_json("orca-remote.json", {"remote": "not-an-object"})
+        res_rem = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_rem["ok"], res_rem)
+        self.assertTrue(
+            any(f["check"] == "orca_remote_config_invalid" and f["severity"] == "error" for f in res_rem["findings"]),
+            res_rem,
+        )
+
+        # 7. Valid empty object passes cleanly
+        self._write_json("orca-remote.json", {})
+        res_ok = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertEqual(res_ok, {"ok": True, "findings": []})
+
+    def test_local_exec_orca_block_validation_errors_are_surfaced(self) -> None:
+        self._write_clean_base()
+        self._install_commands("codex", "claude", "orca")
+
+        # Malformed orca block in local-exec.json must not be silently discarded.
+        self._write_json(
+            "local-exec.json",
+            {
+                "orca": {
+                    "enabled": True,
+                    "command": "bad command with spaces",
+                    "environment": "remote-env",
+                    "repo_selectors": {"example/app": "id:proj-1"},
+                    "agents": ["codex"],
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                }
+            },
+        )
+        res = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res["ok"], res)
+        self.assertTrue(
+            any(
+                f["check"] == "orca_remote_config_invalid"
+                and f["severity"] == "error"
+                and "invalid_orca_command" in f["detail"]
+                for f in res["findings"]
+            ),
+            res,
+        )
+
+        # Valid disabled orca block remains non-error for orca_remote_config_invalid.
+        self._write_json(
+            "local-exec.json",
+            {
+                "orca": {
+                    "enabled": False,
+                    "command": "orca",
+                    "environment": "remote-env",
+                    "repo_selectors": {"example/app": "id:proj-1"},
+                    "agents": ["codex"],
+                    "worker_identity": {"name": "Workro", "email": "workro@localhost"},
+                }
+            },
+        )
+        res_disabled = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertEqual(res_disabled, {"ok": True, "findings": []})
+
+    def test_ssh_bin_executability_and_invalid_values(self) -> None:
+        self._write_clean_base()
+        ssh_exec = _stub(self.cap_dir / "custom-ssh", "exit 0\n", mode=0o755)
+        ssh_nonexec = _stub(self.cap_dir / "plain-ssh", "exit 0\n", mode=0o644)
+        ssh_shell_link = self.cap_dir / "linked-ssh"
+        ssh_shell_link.symlink_to("/bin/sh")
+
+        # Valid executable absolute ssh_bin in orca-remote.json passes.
+        self._write_json("orca-remote.json", {"ssh_bin": str(ssh_exec)})
+        self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir), {"ok": True, "findings": []})
+
+        # Non-executable file fails closed with basename only (no directory leak).
+        self._write_json("orca-remote.json", {"ssh_bin": str(ssh_nonexec)})
+        res_nonexec = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_nonexec["ok"], res_nonexec)
+        self.assertEqual(
+            res_nonexec["findings"],
+            [
+                {
+                    "check": "ssh_bin_not_executable",
+                    "severity": "error",
+                    "detail": "orca-remote.json ssh_bin is not executable (plain-ssh)",
+                }
+            ],
+        )
+        self.assertNotIn(str(self.cap_dir), json.dumps(res_nonexec))
+
+        # Missing absolute ssh_bin fails closed without leaking parent dir.
+        missing_ssh = self.cap_dir / "secret-folder" / "absent-ssh"
+        self._write_json("orca-remote.json", {"remote": {"ssh_bin": str(missing_ssh)}})
+        res_missing = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_missing["ok"], res_missing)
+        self.assertEqual(
+            res_missing["findings"],
+            [
+                {
+                    "check": "ssh_bin_not_executable",
+                    "severity": "error",
+                    "detail": "orca-remote.json remote ssh_bin is not executable (absent-ssh)",
+                }
+            ],
+        )
+        self.assertNotIn("secret-folder", json.dumps(res_missing))
+
+        # Bare command name honors explicit env PATH.
+        empty_dir = self.cap_dir / "empty-bin"
+        empty_dir.mkdir()
+        self._write_json("orca-remote.json", {"ssh_bin": "ssh"})
+        res_path_miss = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(PATH=str(empty_dir)),
+        )
+        self.assertFalse(res_path_miss["ok"], res_path_miss)
+        self.assertEqual(res_path_miss["findings"][0]["check"], "ssh_bin_not_executable")
+
+        ssh_dir = self._install_commands("ssh")
+        res_path_ok = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(PATH=str(ssh_dir)),
+        )
+        self.assertEqual(res_path_ok, {"ok": True, "findings": []})
+
+        # Invalid/forbidden ssh_bin values fail closed with ssh_bin_invalid.
+        for bad_ssh in ("", " relative/ssh", "bin/ssh", "/opt/../bin/ssh", "/bin/sh", str(ssh_shell_link), 42):
+            with self.subTest(bad_ssh=bad_ssh):
+                self._write_json("orca-remote.json", {"ssh_bin": bad_ssh})
+                res_inv = doctor.run_doctor(config_dir=self.cfg_dir)
+                self.assertFalse(res_inv["ok"], res_inv)
+                self.assertEqual(res_inv["findings"][0]["check"], "ssh_bin_invalid")
+                self.assertEqual(res_inv["findings"][0]["severity"], "error")
+
+        # capacity.json remote.ssh_bin is also checked when present.
+        (self.cfg_dir / "orca-remote.json").unlink()
+        self._write_json("capacity.json", {"version": 1, "remote": {"ssh_bin": str(ssh_nonexec)}})
+        res_cap = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertFalse(res_cap["ok"], res_cap)
+        self.assertEqual(res_cap["findings"][0]["check"], "ssh_bin_not_executable")
+
+
+class SecondaryRoleDoctorTests(unittest.TestCase):
+    """Verify --role secondary checks orca without local-exec.json, reports --probe skip, and skips gateway by default."""
+
+    def setUp(self) -> None:
+        self._tmp = config_test_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(os.path.realpath(self._tmp.name))
+        self.cfg_dir = self.root / "cfg"
+        self.cfg_dir.mkdir(mode=0o700)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.empty_bin = self.root / "empty-bin"
+        self.empty_bin.mkdir()
+        self.orca_stub = _stub(self.bin_dir / "orca", "exit 0\n")
+
+    def test_secondary_checks_orca_without_local_exec_json_and_does_not_crash(self) -> None:
+        # No routing.json, no lanes.json, no limits.json, no local-exec.json.
+        env_with_orca = {"PATH": str(self.bin_dir), "HOME": str(self.root)}
+        rep_ok = doctor.run_doctor(config_dir=self.cfg_dir, env=env_with_orca, role="secondary")
+        self.assertTrue(rep_ok["ok"], rep_ok)
+        self.assertEqual(rep_ok["role"], "secondary")
+        self.assertEqual(rep_ok["findings"], [])
+
+        # Without orca on PATH and without local-exec.json, doctor flags missing orca cleanly.
+        env_no_orca = {"PATH": str(self.empty_bin), "HOME": str(self.root)}
+        rep_missing = doctor.run_doctor(config_dir=self.cfg_dir, env=env_no_orca, role="secondary")
+        self.assertFalse(rep_missing["ok"], rep_missing)
+        self.assertEqual(
+            rep_missing["findings"],
+            [{"check": "agent_command_missing", "severity": "error", "detail": "orca missing orca"}],
+        )
+
+        # ORCA_CLI_COMMAND works even when local-exec.json is absent, and never leaks directory paths.
+        env_custom_ok = {**env_no_orca, "ORCA_CLI_COMMAND": str(self.orca_stub)}
+        rep_custom_ok = doctor.run_doctor(config_dir=self.cfg_dir, env=env_custom_ok, role="secondary")
+        self.assertTrue(rep_custom_ok["ok"], rep_custom_ok)
+        self.assertEqual(rep_custom_ok["findings"], [])
+
+        env_custom_bad = {**env_no_orca, "ORCA_CLI_COMMAND": "/secret-dir/missing-orca"}
+        rep_custom_bad = doctor.run_doctor(config_dir=self.cfg_dir, env=env_custom_bad, role="secondary")
+        self.assertFalse(rep_custom_bad["ok"], rep_custom_bad)
+        self.assertEqual(
+            rep_custom_bad["findings"],
+            [{"check": "agent_command_missing", "severity": "error", "detail": "orca missing missing-orca"}],
+        )
+        self.assertNotIn("secret-dir", json.dumps(rep_custom_bad))
+
+        # Secondary with lanes.json present but local-exec.json still absent also checks orca.
+        _write_private(self.cfg_dir / "lanes.json", {"lanes": [_lane("codex-remote", "codex", "remote-a")]})
+        rep_lanes_no_exec = doctor.run_doctor(config_dir=self.cfg_dir, env=env_no_orca, role="secondary")
+        self.assertFalse(rep_lanes_no_exec["ok"], rep_lanes_no_exec)
+        self.assertEqual(
+            rep_lanes_no_exec["findings"],
+            [{"check": "agent_command_missing", "severity": "error", "detail": "orca missing orca"}],
+        )
+
+    def test_secondary_probe_without_lanes_json_emits_clear_diagnostic(self) -> None:
+        env = {"PATH": str(self.bin_dir), "HOME": str(self.root)}
+        probe_calls = []
+
+        def forbid_probe(*args, **kwargs):
+            probe_calls.append((args, kwargs))
+            return 0, "", ""
+
+        rep = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            probe=True,
+            probe_runner=forbid_probe,
+        )
+        self.assertEqual(probe_calls, [])
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(
+            rep["findings"],
+            [
+                {
+                    "check": "lane_probe_skipped",
+                    "severity": "warn",
+                    "detail": "lane probes skipped: lanes.json is absent",
+                }
+            ],
+        )
+        self.assertEqual(
+            rep["probe"],
+            {
+                "ok": True,
+                "applied": False,
+                "skipped": True,
+                "reason": "lanes_config_missing",
+                "results": [],
+            },
+        )
+
+        # CLI invocation also emits the diagnostic cleanly and exits 0.
+        proc = subprocess.run(
+            [sys.executable, "-m", "workro.doctor", "--config-dir", str(self.cfg_dir), "--role", "secondary", "--probe"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**env, "PYTHONPATH": str(REPO_ROOT / "src")},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        cli_rep = json.loads(proc.stdout)
+        self.assertTrue(cli_rep["ok"])
+        self.assertIn("lane_probe_skipped", [f["check"] for f in cli_rep["findings"]])
+        self.assertTrue(cli_rep["probe"]["skipped"])
+
+    def test_secondary_disables_gateway_exec_by_default_unless_explicitly_requested(self) -> None:
+        marker = self.root / "secondary-gw-ran.marker"
+        slow_gw = _stub(self.bin_dir / "slow-gw", f'touch "{marker}"\nsleep 60\n')
+        _write_private(self.cfg_dir / "config.json", {"gateway_cmd": str(slow_gw), "gateway_prefix": "gw"})
+        env = {"PATH": str(self.bin_dir), "HOME": str(self.root)}
+
+        # Default secondary run MUST NOT execute gateway_cmd.
+        t0 = time.monotonic()
+        rep_default = doctor.run_doctor(config_dir=self.cfg_dir, env=env, role="secondary")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(rep_default["ok"], rep_default)
+        self.assertEqual(rep_default["findings"], [])
+        self.assertFalse(marker.exists(), "secondary mode must disable gateway execution by default")
+
+        # CLI default secondary run also skips gateway_cmd.
+        proc = subprocess.run(
+            [sys.executable, "-m", "workro.doctor", "--config-dir", str(self.cfg_dir), "--role", "secondary"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**env, "PYTHONPATH": str(REPO_ROOT / "src")},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertFalse(marker.exists())
+
+        # Explicit check_gateway=True runs gateway check on secondary.
+        rep_explicit_gw = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            check_gateway=True,
+            gateway_runner=lambda *a, **k: (0, ""),
+        )
+        self.assertFalse(rep_explicit_gw["ok"], rep_explicit_gw)
+        self.assertIn("catalog_parse_failed", [f["check"] for f in rep_explicit_gw["findings"]])
+
+        # Explicit no_gateway_exec=False also enables gateway check on secondary.
+        rep_explicit_exec = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            no_gateway_exec=False,
+            gateway_runner=lambda *a, **k: (0, ""),
+        )
+        self.assertFalse(rep_explicit_exec["ok"], rep_explicit_exec)
+        self.assertIn("catalog_parse_failed", [f["check"] for f in rep_explicit_exec["findings"]])
+
+        # Explicit no_gateway_exec=True still overrides check_gateway=True.
+        rep_override_skip = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            check_gateway=True,
+            no_gateway_exec=True,
+            gateway_runner=lambda *a, **k: (0, ""),
+        )
+        self.assertTrue(rep_override_skip["ok"], rep_override_skip)
+        self.assertEqual(rep_override_skip["findings"], [])
+
+
+class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
+    """Verify _check_cloud_table covers all five cloud planes, partial denials, env fallback, and per-plane tables."""
+
+    def _setup_policy_and_table(self, *, repos: dict, table_text: str, local_exec: dict | None = None) -> Path:
+        self._install_commands("codex", "claude", "orca")
+        self._write_clean_base()
+        self._write_json("repo-policy.json", _sealed_repo_policy(repos, legacy_policy_path="legacy-policy.json"))
+        self._write_json("legacy-policy.json", {"repos": repos})
+        table = self.cap_dir / "cloud-table.md"
+        table.write_text(table_text, encoding="utf-8")
+        if local_exec is None:
+            self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(table)}})
+        else:
+            self._write_json("local-exec.json", local_exec)
+        return table
+
+    def test_cloud_table_checks_each_of_the_five_cloud_planes(self) -> None:
+        cases = (
+            ("cursor-cloud", "cursor", "cursor_cloud"),
+            ("claude-cloud", "claude", "claude_cloud"),
+            ("agy-cloud", "agy", "agy_cloud"),
+            ("agy-native", "agy", "agy_native_cloud"),
+            ("codex-cloud", "codex", "codex_cloud"),
+        )
+        for lane_id, agent, placement in cases:
+            with self.subTest(placement=placement):
+                repos = {
+                    "example/missing": {"local_only": False, "source": "operator"},
+                    "example/listed": {"local_only": False, "source": "operator"},
+                    "example/denied": {
+                        "local_only": False,
+                        "source": "operator",
+                        "denied_placements": [placement],
+                    },
+                    "example/local": {"local_only": True, "source": "operator"},
+                }
+                table = self._setup_policy_and_table(
+                    repos=repos,
+                    table_text="| example/listed | row |\n",
+                )
+                lanes = _live_local_lanes()
+                lanes["lanes"].append(_lane(lane_id, agent, placement, status="live"))
+                self._write_json("lanes.json", lanes)
+
+                res = doctor.run_doctor(config_dir=self.cfg_dir)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(
+                    res["findings"],
+                    [
+                        {
+                            "check": "cloud_table_repo_missing",
+                            "severity": "warn",
+                            "detail": f"repo example/missing may run on {placement} but has no row in the table that "
+                            "local-exec.json cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
+                        }
+                    ],
+                )
+                self.assertNotIn(str(table), json.dumps(res))
+
+                # Adding the missing row clears the warning.
+                with table.open("a", encoding="utf-8") as stream:
+                    stream.write("| example/missing | row |\n")
+                self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir), {"ok": True, "findings": []})
+
+    def test_cloud_table_multiple_live_planes_and_partial_denials(self) -> None:
+        all_planes = ["agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud", "cursor_cloud"]
+        repos = {
+            "example/all-open": {"local_only": False, "source": "operator"},
+            "example/no-cursor": {
+                "local_only": False,
+                "source": "operator",
+                "denied_placements": ["cursor_cloud"],
+            },
+            "example/all-denied": {
+                "local_only": False,
+                "source": "operator",
+                "denied_placements": all_planes,
+            },
+        }
+        self._setup_policy_and_table(repos=repos, table_text="| example/other | row |\n")
+        lanes = _live_local_lanes()
+        lanes["lanes"].extend([
+            _lane("cursor-cloud", "cursor", "cursor_cloud", status="live"),
+            _lane("claude-cloud", "claude", "claude_cloud", status="live"),
+            _lane("agy-cloud", "agy", "agy_cloud", status="live"),
+            _lane("agy-native", "agy", "agy_native_cloud", status="live"),
+            _lane("codex-cloud", "codex", "codex_cloud", status="live"),
+        ])
+        self._write_json("lanes.json", lanes)
+
+        res = doctor.run_doctor(config_dir=self.cfg_dir)
+        self.assertTrue(res["ok"], res)
+        details = [f["detail"] for f in res["findings"] if f["check"] == "cloud_table_repo_missing"]
+        self.assertEqual(len(details), 2, res)
+        self.assertIn(
+            "repo example/all-open may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud, cursor_cloud ",
+            details[0],
+        )
+        self.assertIn(
+            "repo example/no-cursor may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud ",
+            details[1],
+        )
+
+    def test_cloud_table_env_fallback_and_per_plane_table(self) -> None:
+        repos = {"example/absent": {"local_only": False, "source": "operator"}}
+        table = self._setup_policy_and_table(
+            repos=repos,
+            table_text="| example/listed | row |\n",
+            local_exec={},
+        )
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("codex-cloud", "codex", "codex_cloud", status="live"))
+        self._write_json("lanes.json", lanes)
+
+        bindir = self._install_commands("codex", "claude", "orca")
+        env = self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(table))
+        res_env = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+        self.assertTrue(res_env["ok"], res_env)
+        self.assertEqual(
+            res_env["findings"],
+            [
+                {
+                    "check": "cloud_table_repo_missing",
+                    "severity": "warn",
+                    "detail": "repo example/absent may run on codex_cloud but has no row in the table that "
+                    "WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+                }
+            ],
+        )
+        self.assertNotIn(str(table), json.dumps(res_env))
+
+        # Per-plane cloud_lane_file in local-exec.json is honored independently.
+        claude_table = self.cap_dir / "claude-table.md"
+        claude_table.write_text("| example/other | row |\n", encoding="utf-8")
+        lanes["lanes"] = [
+            *_live_local_lanes()["lanes"],
+            _lane("claude-cloud", "claude", "claude_cloud", status="live"),
+        ]
+        self._write_json("lanes.json", lanes)
+        self._write_json("local-exec.json", {"claude_cloud": {"cloud_lane_file": str(claude_table)}})
+        res_plane = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertTrue(res_plane["ok"], res_plane)
+        self.assertEqual(
+            res_plane["findings"],
+            [
+                {
+                    "check": "cloud_table_repo_missing",
+                    "severity": "warn",
+                    "detail": "repo example/absent may run on claude_cloud but has no row in the table that "
+                    "local-exec.json claude_cloud.cloud_lane_file names; the dispatch gate refuses it",
+                }
+            ],
+        )
+
+
+class OpsConfigLaunchdLinuxSecondaryTests(unittest.TestCase):
+    """Verify ops_config allows Linux/secondary hosts without macOS launchd_label while keeping primary/macOS strict."""
+
+    def setUp(self) -> None:
+        self._tmp = config_test_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(os.path.realpath(self._tmp.name))
+        self.cfg_dir = self.root / "cfg"
+        self.cfg_dir.mkdir(mode=0o700)
+        self.cfg_dir.chmod(0o700)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir(mode=0o755)
+        self.workro_bin = _stub(self.bin_dir / "workro", "exit 0\n")
+        self.orca_cmd = _stub(self.bin_dir / "orca", "exit 0\n")
+
+    def _base_doc(self, **changes):
+        doc = {
+            "version": 1,
+            "host_label": "host-secondary",
+            "bind_host": "127.0.0.1",
+            "port": 18030,
+            "state_dir": str(self.root / "state" / "live-board"),
+            "launchd_label": "org.example.aro.live-board",
+            "workro_bin": str(self.workro_bin),
+            "orca_cmd": str(self.orca_cmd),
+            "local_bots": ["bot-alpha"],
+            "remote_bots": [],
+            "bot_repo_map": {"bot-alpha": "org/app-alpha"},
+            "plane_labels": {"local": "local"},
+            "allowed_hosts": [],
+            "allowed_host_suffixes": [],
+            "cache_ttl_s": 2.0,
+            "collection_budget_s": 4.2,
+        }
+        doc.update(changes)
+        return doc
+
+    def test_linux_and_secondary_allow_missing_or_null_launchd_label(self) -> None:
+        doc_no_launchd = self._base_doc()
+        del doc_no_launchd["launchd_label"]
+        _write_private(self.cfg_dir / "live-board.json", doc_no_launchd)
+
+        # 1. Linux host loads config without launchd_label cleanly.
+        loaded_linux = ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="linux")
+        self.assertIsNone(loaded_linux["launchd_label"])
+        self.assertRegex(loaded_linux["config_digest"], r"^[0-9a-f]{16}$")
+        self.assertEqual(set(loaded_linux) - {"config_digest"}, set(ops_config.ALLOWED_LIVE_BOARD_KEYS))
+
+        # 2. Explicit null launchd_label on Linux also loads with identical digest.
+        _write_private(self.cfg_dir / "live-board.json", self._base_doc(launchd_label=None))
+        loaded_null = ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="linux")
+        self.assertEqual(loaded_null, loaded_linux)
+
+        # 3. Secondary host (via deploy.json) on macOS also allows omitted launchd_label.
+        _write_private(self.cfg_dir / "live-board.json", doc_no_launchd)
+        _write_private(self.cfg_dir / "deploy.json", {"role": "secondary"})
+        loaded_sec = ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="darwin")
+        self.assertIsNone(loaded_sec["launchd_label"])
+
+        # 4. Secondary host via WORKRO_DOCTOR_ROLE env also allows omitted launchd_label.
+        (self.cfg_dir / "deploy.json").unlink()
+        loaded_env_sec = ops_config.load_live_board_config(
+            config_dir=self.cfg_dir,
+            env={"WORKRO_DOCTOR_ROLE": "secondary"},
+            platform="darwin",
+        )
+        self.assertIsNone(loaded_env_sec["launchd_label"])
+
+        # 5. Direct validate_live_board_config helpers work with host_role/platform/require_launchd_label.
+        val_sec = ops_config.validate_live_board_config(doc_no_launchd, host_role="secondary")
+        val_linux = ops_config.validate_live_board_config(doc_no_launchd, platform="linux")
+        val_opt = ops_config.validate_live_board_config(doc_no_launchd, require_launchd_label=False)
+        self.assertEqual(val_sec, loaded_linux)
+        self.assertEqual(val_linux, loaded_linux)
+        self.assertEqual(val_opt, loaded_linux)
+
+    def test_primary_macos_and_invalid_launchd_label_stay_fail_closed(self) -> None:
+        doc_no_launchd = self._base_doc()
+        del doc_no_launchd["launchd_label"]
+        _write_private(self.cfg_dir / "live-board.json", doc_no_launchd)
+
+        # Primary macOS rejects missing launchd_label.
+        with self.assertRaises(ops_config.OpsConfigError) as missing_ctx:
+            ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="darwin")
+        self.assertEqual((missing_ctx.exception.reason, missing_ctx.exception.field), ("missing_key", "launchd_label"))
+
+        # Bogus deploy.json role fails closed to primary on macOS.
+        _write_private(self.cfg_dir / "deploy.json", {"role": "bogus"})
+        with self.assertRaises(ops_config.OpsConfigError) as bogus_ctx:
+            ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="darwin")
+        self.assertEqual((bogus_ctx.exception.reason, bogus_ctx.exception.field), ("missing_key", "launchd_label"))
+        (self.cfg_dir / "deploy.json").unlink()
+
+        # Primary macOS rejects null launchd_label.
+        _write_private(self.cfg_dir / "live-board.json", self._base_doc(launchd_label=None))
+        with self.assertRaises(ops_config.OpsConfigError) as null_ctx:
+            ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="darwin")
+        self.assertEqual((null_ctx.exception.reason, null_ctx.exception.field), ("expected_string", "launchd_label"))
+
+        # Even on Linux / secondary, invalid non-null launchd_label values are still rejected fail-closed.
+        for bad, reason in (
+            ("", "empty_string"),
+            ("org/bad", "invalid_launchd_label"),
+            ("org.example;id", "invalid_launchd_label"),
+            (private_host("svc"), "private_host_rejected"),
+            (123, "expected_string"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ops_config.OpsConfigError) as caught:
+                    ops_config.validate_live_board_config(
+                        self._base_doc(launchd_label=bad),
+                        host_role="secondary",
+                        platform="linux",
+                    )
+                self.assertEqual((caught.exception.reason, caught.exception.field), (reason, "launchd_label"))
+
+        # Invalid host_role fails closed.
+        with self.assertRaises(ops_config.OpsConfigError) as role_ctx:
+            ops_config.validate_live_board_config(self._base_doc(), host_role="bogus")
+        self.assertEqual((role_ctx.exception.reason, role_ctx.exception.field), ("invalid_host_role", "host_role"))
+
+        # Primary macOS with valid launchd_label succeeds with deterministic digest.
+        _write_private(self.cfg_dir / "live-board.json", self._base_doc())
+        loaded_mac = ops_config.load_live_board_config(config_dir=self.cfg_dir, platform="darwin")
+        self.assertEqual(loaded_mac["launchd_label"], "org.example.aro.live-board")
+        self.assertRegex(loaded_mac["config_digest"], r"^[0-9a-f]{16}$")
+
+
+if __name__ == "__main__":
+    unittest.main()
