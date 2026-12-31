@@ -55,6 +55,7 @@ cleanup() {
   if [ "$LOCK_HELD" = 1 ]; then
     rm -rf "$STATE_DIR/ctl.lock"
   fi
+  { exec 9<&-; } 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -119,9 +120,19 @@ PY
 }
 
 wait_healthy() {
-  local pid=$1 host=$2 port=$3 tries=0
-  while [ "$tries" -lt 50 ]; do
-    kill -0 "$pid" 2>/dev/null || return 1
+  local pid=$1 host=$2 port=$3 tries=0 max_tries=50
+  case "${LIVE_BOARD_HEALTH_MAX_TRIES:-}" in
+    ''|0*|*[!0-9]*) ;;
+    *)
+      if [ "${LIVE_BOARD_HEALTH_MAX_TRIES}" -le 200 ]; then
+        max_tries=${LIVE_BOARD_HEALTH_MAX_TRIES}
+      fi
+      ;;
+  esac
+  while [ "$tries" -lt "$max_tries" ]; do
+    if [ -n "$pid" ]; then
+      kill -0 "$pid" 2>/dev/null || return 1
+    fi
     if healthy "$host" "$port"; then return 0; fi
     tries=$((tries + 1))
     sleep 0.2
@@ -146,6 +157,35 @@ pid_alive() {
   return 0
 }
 
+ctl_lock_is_empty_stale() {
+  python3 -I -B - "$1" <<'PY'
+import os, stat, sys
+
+lock_dir = sys.argv[1]
+try:
+    lst = os.lstat(lock_dir)
+    if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
+        sys.exit(1)
+    entries = os.listdir(lock_dir)
+    if entries == []:
+        sys.exit(0)
+    if entries == ["pid"]:
+        pid_path = os.path.join(lock_dir, "pid")
+        pst = os.lstat(pid_path)
+        if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid():
+            sys.exit(1)
+        fd = os.open(pid_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
+        finally:
+            os.close(fd)
+        sys.exit(0 if raw == "" else 1)
+    sys.exit(1)
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+PY
+}
+
 acquire_lock() {
   [ "$LOCK_HELD" = 1 ] && return 0
   # Keep the directory inode locked across stale-owner checks, replacement and EXIT cleanup.
@@ -154,9 +194,17 @@ acquire_lock() {
 import fcntl, signal
 signal.alarm(10)
 fcntl.flock(9, fcntl.LOCK_EX)
-' || die "could not lock state directory"
+' || { { exec 9<&-; } 2>/dev/null || true; die "could not lock state directory"; }
   local lock=$STATE_DIR/ctl.lock tries=0 owner
   while ! mkdir -m 700 "$lock" 2>/dev/null; do
+    if [ -L "$lock" ] || [ ! -d "$lock" ]; then
+      die "invalid lock path in state directory"
+    fi
+    if ctl_lock_is_empty_stale "$lock"; then
+      # Exclusive flock(9) is held on STATE_DIR; an empty lock dir or 0-byte pid cannot have a live holder.
+      rm -rf "$lock"
+      continue
+    fi
     owner=$(cat "$lock/pid" 2>/dev/null || true)
     case "$owner" in
       ''|*[!0-9]*) ;;
@@ -231,6 +279,11 @@ PY
   echo "$pid"
 }
 
+launchd_label_loaded() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl list "$LABEL" >/dev/null 2>&1
+}
+
 detect_launchd_pid() {
   command -v launchctl >/dev/null 2>&1 || return 1
   local pid
@@ -273,53 +326,87 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local pid tries=0
+  local pid uid target tries=0
   ensure_state_dir
   acquire_lock
-  if [ ! -f "$PID_FILE" ]; then
+  if [ -f "$PID_FILE" ]; then
+    if pid=$(verified_pid); then
+      kill -TERM "$pid" 2>/dev/null || true
+      while pid_alive "$pid" && [ "$tries" -lt 50 ]; do
+        tries=$((tries + 1))
+        sleep 0.2
+      done
+      if pid=$(verified_pid); then
+        kill -KILL "$pid" 2>/dev/null || true
+        tries=0
+        while pid_alive "$pid" && [ "$tries" -lt 25 ]; do
+          tries=$((tries + 1))
+          sleep 0.1
+        done
+        if pid=$(verified_pid); then
+          die "server pid=$pid did not exit after SIGKILL"
+        fi
+      fi
+      rm -f "$PID_FILE"
+      echo "stopped"
+      return 0
+    fi
+    rm -f "$PID_FILE"
+    if ! launchd_label_loaded; then
+      echo "pid file did not match a running live-board server; no signal sent"
+      return 0
+    fi
+  elif ! launchd_label_loaded; then
     echo "not running"
     return 0
   fi
-  if ! pid=$(verified_pid); then
-    rm -f "$PID_FILE"
-    echo "pid file did not match a running live-board server; no signal sent"
-    return 0
+  uid=$(id -u)
+  target="gui/${uid}/${LABEL}"
+  pid=$(detect_launchd_pid || true)
+  if ! launchctl bootout "$target" 9<&-; then
+    if launchd_label_loaded; then
+      launchctl remove "$LABEL" 9<&- || die "launchctl bootout failed for ${target}"
+    fi
   fi
-  kill -TERM "$pid" 2>/dev/null || true
-  while pid_alive "$pid" && [ "$tries" -lt 50 ]; do
+  tries=0
+  while [ "$tries" -lt 25 ] && { launchd_label_loaded || { [ -n "$pid" ] && pid_alive "$pid"; }; }; do
     tries=$((tries + 1))
     sleep 0.2
   done
-  if pid=$(verified_pid); then
-    kill -KILL "$pid" 2>/dev/null || true
-    tries=0
-    while pid_alive "$pid" && [ "$tries" -lt 25 ]; do
-      tries=$((tries + 1))
-      sleep 0.1
-    done
-    if pid=$(verified_pid); then
-      die "server pid=$pid did not exit after SIGKILL"
-    fi
+  if launchd_label_loaded; then
+    die "launchd service ${LABEL} still loaded after bootout"
   fi
-  rm -f "$PID_FILE"
-  echo "stopped"
+  echo "stopped under launchd label=$LABEL"
 }
 
 cmd_restart() {
-  local pid uid target new_pid tries=0
+  local pid uid target new_pid tries=0 old_alive=0 launchctl_bin
   ensure_state_dir
   acquire_lock
-  if ! verified_pid >/dev/null 2>&1 && pid=$(detect_launchd_pid); then
+  if ! verified_pid >/dev/null 2>&1 && { pid=$(detect_launchd_pid) || { pid=""; launchd_label_loaded; }; }; then
     rm -f "$PID_FILE"
     uid=$(id -u)
     target="gui/${uid}/${LABEL}"
-    launchctl kickstart -k "$target" || die "launchctl kickstart -k failed for ${target}"
+    launchctl_bin=$(command -v launchctl || true)
+    if [ -n "$pid" ] && pid_alive "$pid"; then
+      old_alive=1
+    fi
+    launchctl kickstart -k "$target" 9<&- || die "launchctl kickstart -k failed for ${target}"
     new_pid=$(detect_launchd_pid || true)
     while [ "$tries" -lt 10 ] && { [ -z "$new_pid" ] || [ "$new_pid" = "$pid" ]; }; do
       tries=$((tries + 1))
       sleep 0.1
       new_pid=$(detect_launchd_pid || true)
     done
+    if [ -n "$new_pid" ] && pid_alive "$new_pid"; then
+      if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
+        die "launchd server pid=$new_pid did not become healthy; see server.log in the state directory"
+      fi
+    elif [ "$old_alive" = 1 ] || [ "$launchctl_bin" = "/bin/launchctl" ]; then
+      if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
+        die "launchd server label=$LABEL did not become healthy; see server.log in the state directory"
+      fi
+    fi
     if [ -n "$new_pid" ]; then
       echo "restarted under launchd pid=$new_pid"
     else

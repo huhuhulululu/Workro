@@ -483,28 +483,32 @@ def _tree_hit_paths(tree_sha: str, matcher: _DenylistMatcher):
 
 def _pr_commit_messages_for_denylist() -> list:
     try:
-        rev_cp = deploy_gate.run_git(engine, "rev-list", "--reverse", f"{merge_base}..{head}")
+        log_cp = deploy_gate.run_git(
+            engine,
+            "log",
+            "--reverse",
+            "-z",
+            "--format=%H%x1f%B",
+            f"{merge_base}..{head}",
+        )
     except SystemExit:
         print("merge-pr: cannot read PR commits for denylist")
         sys.exit(9)
-    if rev_cp.returncode != 0:
+    if log_cp.returncode != 0:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    if not log_cp.stdout:
+        return []
+    if not log_cp.stdout.endswith("\x00"):
         print("merge-pr: cannot read PR commits for denylist")
         sys.exit(9)
     messages = []
-    for line in rev_cp.stdout.splitlines():
-        sha = line.strip()
-        if not deploy_gate.SHA_RE.fullmatch(sha):
+    for record in log_cp.stdout[:-1].split("\x00"):
+        sha, sep, body = record.partition("\x1f")
+        if not sep or not deploy_gate.SHA_RE.fullmatch(sha):
             print("merge-pr: cannot read PR commits for denylist")
             sys.exit(9)
-        try:
-            log_cp = deploy_gate.run_git(engine, "log", "-1", "--format=%B", sha)
-        except SystemExit:
-            print("merge-pr: cannot read PR commits for denylist")
-            sys.exit(9)
-        if log_cp.returncode != 0:
-            print("merge-pr: cannot read PR commits for denylist")
-            sys.exit(9)
-        messages.append(log_cp.stdout)
+        messages.append(body)
     return messages
 
 
@@ -817,20 +821,53 @@ def _check_heads_not_in_main(main_sha: str) -> None:
             sys.exit(9)
 
 
-def _fetch_hosted_heads() -> str:
-    try:
-        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}", head)
-    except SystemExit:
-        _fetch_failed(head)
-    if fetch_cp.returncode != 0:
-        _fetch_failed(head)
-    for other in batch_heads:
+def _parse_retry_delays(env_name: str, default: tuple) -> tuple:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    parsed = []
+    for tok in raw.replace(",", " ").split():
         try:
-            other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", other)
+            val = float(tok)
+        except ValueError:
+            return default
+        if not (0.0 <= val <= 10.0) or len(parsed) >= 5:
+            return default
+        parsed.append(val)
+    return tuple(parsed) if parsed else default
+
+
+_FETCH_RETRY_DELAYS = _parse_retry_delays("WORKRO_MERGE_FETCH_DELAYS", (1.0, 2.0))
+
+
+def _git_fetch_with_retry(*fetch_args: str, target_head: str = "") -> None:
+    total = len(_FETCH_RETRY_DELAYS) + 1
+    for attempt in range(total):
+        ok = False
+        rc = None
+        try:
+            cp = deploy_gate.run_git(engine, *fetch_args)
+            rc = cp.returncode
+            ok = cp.returncode == 0
         except SystemExit:
-            _fetch_failed(other)
-        if other_fetch.returncode != 0:
-            _fetch_failed(other)
+            ok = False
+        if ok:
+            return
+        if attempt < len(_FETCH_RETRY_DELAYS):
+            delay = _FETCH_RETRY_DELAYS[attempt]
+            sys.stderr.write(
+                f"merge-pr: git fetch failed (attempt {attempt + 1}/{total}, rc={rc}); retrying in {delay}s\n"
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+        _fetch_failed(target_head)
+
+
+def _fetch_hosted_heads() -> str:
+    _git_fetch_with_retry("fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}", head, target_head=head)
+    for other in batch_heads:
+        _git_fetch_with_retry("fetch", "-q", "--no-tags", "origin", other, target_head=other)
     try:
         main_cp = deploy_gate.run_git(engine, "rev-parse", "--verify", f"{ORIGIN_MAIN_REF}^{{commit}}")
     except SystemExit:
@@ -842,12 +879,7 @@ def _fetch_hosted_heads() -> str:
 
 
 def _fetch_hosted_main_only() -> str:
-    try:
-        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}")
-    except SystemExit:
-        _fetch_failed()
-    if fetch_cp.returncode != 0:
-        _fetch_failed()
+    _git_fetch_with_retry("fetch", "-q", "--no-tags", "origin", f"+{MAIN_REF}:{ORIGIN_MAIN_REF}")
     try:
         main_cp = deploy_gate.run_git(engine, "rev-parse", "--verify", f"{ORIGIN_MAIN_REF}^{{commit}}")
     except SystemExit:
@@ -886,6 +918,16 @@ if gate_mode == "run":
     github_main = _github_main_sha(gh_bin)
     if merge_base != github_main:
         merge_base = _fetch_hosted_main_only()
+        for attempt, delay in enumerate(_FETCH_RETRY_DELAYS, 1):
+            if merge_base == github_main:
+                break
+            sys.stderr.write(
+                f"merge-pr: fetched origin/main ({merge_base}) lags behind GitHub main ({github_main}) "
+                f"(retry {attempt}/{len(_FETCH_RETRY_DELAYS)}); retrying in {delay}s\n"
+            )
+            if delay > 0:
+                time.sleep(delay)
+            merge_base = _fetch_hosted_main_only()
         if merge_base != github_main:
             print(f"merge-pr: fetched origin/main {merge_base} != GitHub main {github_main}, refusing")
             sys.exit(9)
@@ -893,12 +935,7 @@ if gate_mode == "run":
 elif gate_mode == "pre-check":
     merge_base = gate_arg
 else:
-    try:
-        fetch_cp = deploy_gate.run_git(engine, "fetch", "-q", "origin", "main", head)
-    except SystemExit:
-        _fetch_failed(head)
-    if fetch_cp.returncode != 0:
-        _fetch_failed(head)
+    _git_fetch_with_retry("fetch", "-q", "origin", "main", head, target_head=head)
 
 first_tree = want = _merge_tree(merge_base, head, head)
 
@@ -932,12 +969,7 @@ if batch_heads:
     cur_commit = _batch_commit(want, merge_base, head)
     for idx, other in enumerate(batch_heads):
         if gate_mode != "run":
-            try:
-                other_fetch = deploy_gate.run_git(engine, "fetch", "-q", "origin", other)
-            except SystemExit:
-                _fetch_failed(other)
-            if other_fetch.returncode != 0:
-                _fetch_failed(other)
+            _git_fetch_with_retry("fetch", "-q", "origin", other, target_head=other)
         want = _merge_tree(cur_commit, other, other)
         if idx + 1 < len(batch_heads):
             cur_commit = _batch_commit(want, cur_commit, other)
@@ -1267,13 +1299,46 @@ _NON_TRANSIENT_MERGE_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MERGE_RETRY_DELAYS = (1, 2, 3)
+_MERGE_RETRY_DELAYS = _parse_retry_delays("WORKRO_MERGE_RETRY_DELAYS", (1.0, 2.0, 3.0))
 merged = None
 for attempt in range(len(_MERGE_RETRY_DELAYS) + 1):
     if gate_mode == "run":
         github_main = _github_main_sha(gh_bin)
         if github_main != merge_base:
             print(f"merge-pr: main moved before merge ({merge_base} -> {github_main}), refusing")
+            sys.exit(9)
+    elif gate_mode == "file" and attempt > 0:
+        try:
+            recheck_pr = deploy_gate.gh_api_json(gh_bin, pr_endpoint, head, f"PR #{pr_num}")
+        except SystemExit:
+            print(f"merge-pr: cannot verify PR {pr_num} status before retry; inspect main and PR merge status")
+            sys.exit(9)
+        if not isinstance(recheck_pr, dict):
+            print(f"merge-pr: cannot verify PR {pr_num} status before retry; inspect main and PR merge status")
+            sys.exit(9)
+        recheck_head_obj = recheck_pr.get("head")
+        recheck_head = (
+            recheck_head_obj.get("sha").strip()
+            if isinstance(recheck_head_obj, dict) and isinstance(recheck_head_obj.get("sha"), str)
+            else ""
+        )
+        if recheck_pr.get("merged") is True:
+            merge_sha = recheck_pr.get("merge_commit_sha")
+            if (
+                deploy_gate.valid_pr_base(recheck_pr)
+                and recheck_head.lower() == head.lower()
+                and isinstance(merge_sha, str)
+                and deploy_gate.SHA_RE.fullmatch(merge_sha)
+            ):
+                print(f"merge-pr: PR {pr_num} already merged ({merge_sha}); skipping retry")
+                break
+            print(f"merge-pr: PR {pr_num} already merged with unexpected head/base; refusing retry")
+            sys.exit(9)
+        if not deploy_gate.valid_pr_base(recheck_pr) or recheck_head.lower() != head.lower():
+            print(f"merge-pr: PR {pr_num} head or base changed before retry; refusing")
+            sys.exit(9)
+        if recheck_pr.get("state") != "open" or recheck_pr.get("merged") is not False:
+            print(f"merge-pr: PR {pr_num} is no longer open; refusing retry")
             sys.exit(9)
     sys.stdout.flush()
     try:
@@ -1305,7 +1370,8 @@ for attempt in range(len(_MERGE_RETRY_DELAYS) + 1):
             f"merge-pr: transient squash merge failure on PR {pr_num} "
             f"(attempt {attempt + 1}/{len(_MERGE_RETRY_DELAYS) + 1}, rc={merged.returncode}); retrying in {delay}s\n"
         )
-        time.sleep(delay)
+        if delay > 0:
+            time.sleep(delay)
         continue
     if merged.stdout:
         sys.stdout.write(merged.stdout)

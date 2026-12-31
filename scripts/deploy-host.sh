@@ -22,11 +22,13 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY G
 export GIT_NO_REPLACE_OBJECTS=1
 umask 077
 exec python3 -I -B - "$0" "$commit" <<'PY'
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -36,8 +38,81 @@ import time
 
 script, commit = sys.argv[1:]
 files = ("deploy-main.sh", "lib/deploy-gate.sh", "lib/deploy_gate.py", "drift-check.sh", "deploy-host.sh")
+EMPTY_LOCK_STALE_SECONDS = 60.0
 report = dict(ok=False, reason="host_error", commit=commit, pointer=None, drift=True,
               start_check_enforced=False, release_sha256=None)
+
+
+def retry_delays(env_name, default):
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    parsed = []
+    for tok in raw.replace(",", " ").split():
+        try:
+            val = float(tok)
+        except ValueError:
+            return default
+        if not (0.0 <= val <= 10.0) or len(parsed) >= 4:
+            return default
+        parsed.append(val)
+    return tuple(parsed) if parsed else default
+
+
+def deploy_lock_is_active(root):
+    lock_dir = root / ".deploy-lock"
+    if not os.path.lexists(lock_dir):
+        return False
+    # If another deploy currently holds the exclusive flock on root, do not proceed.
+    try:
+        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            lst = os.lstat(lock_dir)
+            if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
+                return True
+            for entry in os.listdir(root):
+                if entry.startswith(".stage.") and os.path.lexists(root / entry / "previous"):
+                    return True
+            entries = os.listdir(lock_dir)
+            now = time.time()
+            if entries == []:
+                return (now - lst.st_mtime) < EMPTY_LOCK_STALE_SECONDS
+            if entries != ["pid"]:
+                return True
+            pid_path = lock_dir / "pid"
+            pst = os.lstat(pid_path)
+            if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid():
+                return True
+            fd = os.open(pid_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
+            finally:
+                os.close(fd)
+            if raw == "":
+                return (now - pst.st_mtime) < EMPTY_LOCK_STALE_SECONDS
+            if not re.fullmatch(r"[1-9][0-9]*", raw):
+                return True
+            pid = int(raw)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return True
+            cp = run(["ps", "-o", "stat=", "-p", str(pid)], capture=True)
+            status = (cp.stdout or b"").decode("ascii", errors="replace").strip()
+            return cp.returncode == 0 and bool(status) and not status.startswith("Z")
+        except (OSError, UnicodeDecodeError):
+            return True
+    finally:
+        os.close(root_fd)
 
 
 def run(args, capture=False, check=False, **kwargs):
@@ -140,7 +215,7 @@ def deploy():
     scripts = Path(script).absolute().parent.resolve()
     root = scripts.parent
     os.environ["DEST_ROOT"] = str(root)
-    if os.path.lexists(root / ".deploy-lock"):
+    if deploy_lock_is_active(root):
         return "host_busy"
     repo = (scripts / "repository").read_bytes().removesuffix(b"\n").decode("ascii")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_][a-z0-9._-]{0,99}", repo) or ".." in repo:
@@ -148,21 +223,49 @@ def deploy():
     with tempfile.TemporaryDirectory() as private:
         source = Path(private).resolve() / "source"
         url = f"https://github.com/{repo}.git"
-        clone = run(["git", "clone", "--single-branch", "--branch", "main", "--no-tags", "--", url, source])
-        if clone.returncode == 2 and not source.exists():
-            clone = run(["git", "clone", "--branch", "main", "--", url, source])
+        clone_delays = retry_delays("WORKRO_DEPLOY_CLONE_DELAYS", (1, 2))
+        clone = None
+        for attempt in range(len(clone_delays) + 1):
+            if source.exists():
+                shutil.rmtree(source, ignore_errors=True)
+            clone = run(["git", "clone", "--single-branch", "--branch", "main", "--no-tags", "--", url, source])
+            if clone.returncode == 2 and not source.exists():
+                clone = run(["git", "clone", "--branch", "main", "--", url, source])
+            if clone.returncode == 0:
+                break
+            if clone.returncode == 128 and attempt < len(clone_delays):
+                delay = clone_delays[attempt]
+                print(
+                    f"deploy-host: retry {attempt + 1}/{len(clone_delays)} clone origin main failed rc={clone.returncode}; retrying in {delay}s",
+                    file=sys.stderr,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            break
         clone.check_returncode()
         git = ["git", "-C", source]
         expected = commit.encode()
         head = run([*git, "rev-parse", "--verify", "HEAD^{commit}"], capture=True, check=True)
         head_sha = head.stdout.rstrip(b"\n")
         if head_sha != expected:
-            for attempt, delay in enumerate((1, 2, 3), 1):
-                time.sleep(delay)
+            anc = run([*git, "merge-base", "--is-ancestor", commit, "HEAD"])
+            if anc.returncode == 0:
+                actual = head_sha.decode("ascii", errors="replace")
+                print(
+                    f"deploy-host: main_moved expected={commit} actual={actual} (expected already ancestor of HEAD)",
+                    file=sys.stderr,
+                )
+                return "main_moved"
+            fetch_delays = retry_delays("WORKRO_DEPLOY_FETCH_DELAYS", (1, 2, 3))
+            short_circuited = False
+            for attempt, delay in enumerate(fetch_delays, 1):
+                if delay > 0:
+                    time.sleep(delay)
                 fetched = run([*git, "fetch", "--no-tags", "origin", "main"])
                 if fetched.returncode != 0:
                     print(
-                        f"deploy-host: retry {attempt}/3 fetch origin main failed rc={fetched.returncode}",
+                        f"deploy-host: retry {attempt}/{len(fetch_delays)} fetch origin main failed rc={fetched.returncode}",
                         file=sys.stderr,
                     )
                     continue
@@ -182,10 +285,15 @@ def deploy():
                                 break
                     else:
                         head_sha = fetched_sha
+                        anc = run([*git, "merge-base", "--is-ancestor", commit, "FETCH_HEAD"])
+                        if anc.returncode == 0:
+                            short_circuited = True
+                            break
             if head_sha != expected:
                 actual = head_sha.decode("ascii", errors="replace")
+                suffix = " (expected already ancestor of FETCH_HEAD)" if short_circuited else f" after {len(fetch_delays)} fetch retries"
                 print(
-                    f"deploy-host: main_moved expected={commit} actual={actual} after 3 fetch retries",
+                    f"deploy-host: main_moved expected={commit} actual={actual}{suffix}",
                     file=sys.stderr,
                 )
                 return "main_moved"
@@ -202,7 +310,7 @@ def deploy():
             print("gate_reinstall_needed", *different, file=sys.stderr)
             return "gate_reinstall_needed"
         report["pointer"] = pointer(root)
-        if report["pointer"] != commit:
+        if report["pointer"] != commit or os.path.lexists(root / ".deploy-lock"):
             deployed = run(["bash", scripts / "deploy-main.sh", "--repo", repo, source])
             if deployed.returncode:
                 reason = "host_busy" if os.path.lexists(root / ".deploy-lock") else "deploy_refused"
