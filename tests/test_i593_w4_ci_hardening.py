@@ -10,38 +10,295 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 from scripts.ci import changed_paths, select_pr_tests
-from tests.test_boundary import _prepare_yaml_lines, check_ci_workflow
-from tests.test_merge_gate import (
-    _HostedGateFixture,
-    job_lines,
-    yaml_children,
-    yaml_mapping,
-)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 MERGE_GATE_WORKFLOW = ROOT / ".github/workflows/merge-gate.yml"
+MERGE_GATE_SCRIPT = ROOT / "scripts/ci/merge_gate.sh"
+SERIAL_FILE = "tests/test_workro_run.py"
+IDENTITY = ("-c", "user.name=Fixture", "-c", "user.email=fixture")
 ACTIVE_PY = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+_YAML_KV_RE = re.compile(
+    r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:(?:\s+(.*)|\s*)$"""
+)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*[+-]?$")
+
+_HOSTED_PYTHON_STUB = """\
+import ast
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+count = 0
+if args == ["-c", "import xdist"]:
+    sys.exit(0)
+if args[:2] == ["-m", "pytest"]:
+    assert "PYTHONDONTWRITEBYTECODE" not in os.environ and not sys.dont_write_bytecode
+
+
+def node_ids(path):
+    if path == "tests/test_workro_run.py" and "def test" not in Path(path).read_text(encoding="utf-8"):
+        return [f"{path}::Serial::test_one", f"{path}::Serial::test_two"]
+
+    def collect(body, parent):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                yield f"{parent}::{node.name}"
+            elif isinstance(node, ast.ClassDef):
+                bases = {base.id if isinstance(base, ast.Name) else getattr(base, "attr", None) for base in node.bases}
+                if node.name.startswith("Test") or bases.intersection({"TestCase", "IsolatedAsyncioTestCase"}):
+                    yield from collect(node.body, f"{parent}::{node.name}")
+
+    return list(collect(ast.parse(Path(path).read_text(encoding="utf-8")).body, path))
+
+
+if args[:2] == ["-m", "pytest"] and "--collect-only" in args:
+    phase = "collect"
+    if "tests" in args:
+        paths = sorted(str(path) for path in Path("tests").rglob("test_*.py"))
+        paths = [path for path in paths if path != "tests/test_workro_run.py"]
+        for path in paths:
+            print("\\n".join(node_ids(path)))
+    else:
+        for target in (arg for arg in args if arg.startswith("tests/")):
+            print("\\n".join(node_ids(target)))
+elif args[:2] == ["-m", "pytest"]:
+    share = [arg for arg in args if arg.startswith("tests/")]
+    phase = "serial" if share[0].startswith("tests/test_workro_run.py::") else "suite"
+    (report,) = [arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")]
+    cases = ""
+    count = 0
+    for arg in share:
+        items = [arg] if "::" in arg else node_ids(arg)
+        for item in items:
+            path, *middle, name = item.split("::")
+            classname = ".".join([path[:-3].replace("/", "."), *middle])
+            cases += f'<testcase classname="{classname}" name="{name}"></testcase>'
+            count += 1
+    Path(report).write_text(f"<testsuite>{cases}</testsuite>")
+elif args[-1:] == ["scripts/leak_scan.py"]:
+    phase = "leak"
+else:
+    os.execv(os.environ["REAL_PYTHON"], [os.environ["REAL_PYTHON"], *args])
+
+parents = subprocess.check_output(["git", "show", "-s", "--format=%P"], text=True).strip()
+with Path(os.environ["PHASE_LOG"]).open("a") as log:
+    print(phase, parents, file=log)
+failed = os.environ.get("FAIL_PHASE") == phase
+if phase not in ("leak", "collect"):
+    summary = "1 failed" if failed else f"{count} passed"
+    print(f"{summary} in 0.01s")
+sys.exit(1 if failed else 0)
+"""
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx]
+    return line
+
+
+def _split_yaml_key_value(text: str) -> tuple[str, str] | None:
+    match = _YAML_KV_RE.match(text)
+    if match is None:
+        return None
+    key = match.group(1) if match.group(1) is not None else (match.group(2) if match.group(2) is not None else match.group(3))
+    return key, (match.group(4) or "").strip()
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    return val
+
+
+def _prepare_yaml_lines(text: str) -> list[tuple[int, str]]:
+    result: list[tuple[int, str]] = []
+    block_scalar_indent: int | None = None
+    for raw_line in text.splitlines():
+        if block_scalar_indent is not None:
+            if not raw_line.strip():
+                continue
+            raw_indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if raw_indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.lstrip(" ")
+        result.append((indent, stripped))
+
+        kv_part = stripped[2:].lstrip(" ") if stripped.startswith("- ") else stripped
+        kv = _split_yaml_key_value(kv_part)
+        if kv is not None and _YAML_BLOCK_SCALAR_RE.match(kv[1].strip()):
+            block_scalar_indent = indent
+    return result
+
+
+def _yaml_children(block: list[tuple[int, str]], key: str) -> list[tuple[int, str]]:
+    (start,) = [
+        index for index, (indent, value) in enumerate(block)
+        if indent == block[0][0] and _split_yaml_key_value(value) == (key, "")
+    ]
+    end = next(
+        (index for index in range(start + 1, len(block)) if block[index][0] <= block[start][0]),
+        len(block),
+    )
+    return block[start + 1:end]
+
+
+def _yaml_mapping(block: list[tuple[int, str]]) -> dict[str, str]:
+    entries = [_split_yaml_key_value(value) for indent, value in block if indent == block[0][0]]
+    parsed = [entry for entry in entries if entry is not None]
+    result = {key: _strip_yaml_scalar(value) for key, value in parsed}
+    if len(result) != len(entries):
+        raise AssertionError("repeated or unparsed YAML key")
+    return result
+
+
+def _job_lines(workflow: Path, name: str) -> list[str]:
+    jobs = _yaml_children(_prepare_yaml_lines(workflow.read_text(encoding="utf-8")), "jobs")
+    return [value for _, value in _yaml_children(jobs, name)]
+
+
+class _HostedGateFixture(unittest.TestCase):
+    """Self-contained hosted plan/part/join fixture without cross-test imports."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(os.path.realpath(temporary.name))
+        self.directory = directory
+        self.repo = directory / "repo"
+        self.repo.mkdir()
+        self.record = directory / "record"
+        self.phase_log = directory / "phases"
+        self.plan_path = directory / "plan.json"
+        self.results = directory / "results"
+        self.started_at = int(time.time()) - 7
+        tools = directory / "bin"
+        tools.mkdir()
+        stub = tools / "python"
+        stub.write_text(f"#!{sys.executable}\n{_HOSTED_PYTHON_STUB}", encoding="utf-8")
+        stub.chmod(0o755)
+        (tools / "python3").symlink_to(stub.name)
+        self.env = {
+            "PATH": f"{tools}{os.pathsep}{os.defpath}",
+            "HOME": str(directory),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+            "REAL_PYTHON": sys.executable,
+            "PHASE_LOG": str(self.phase_log),
+            "WORKRO_GATE_RECORD": str(self.record),
+        }
+        self.git("init", "-q", "--template=")
+        self.base = self.commit("base.txt", "base")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.repo,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+
+    def commit(self, name: str, content: str, parent: str | None = None) -> str:
+        if parent is not None:
+            self.git("checkout", "-q", "--detach", parent)
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / name).write_text(content + "\n", encoding="utf-8")
+        self.git("add", "--", name)
+        self.git(*IDENTITY, "commit", "-qm", content)
+        return self.git("rev-parse", "HEAD")
+
+    def suite(self, *names: str) -> str:
+        self.git("checkout", "-q", "--detach", self.base)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        for name in names:
+            (self.repo / f"tests/test_{name}.py").write_text(f"def test_{name}():\n    pass\n", encoding="utf-8")
+        (self.repo / SERIAL_FILE).write_text("# two synthetic cases\n", encoding="utf-8")
+        self.git("add", "--", "tests")
+        self.git(*IDENTITY, "commit", "-qm", "suite")
+        return self.git("rev-parse", "HEAD")
+
+    def hosted(self, mode: str, *heads: str, script: Path = MERGE_GATE_SCRIPT, **extra_env: str) -> subprocess.CompletedProcess:
+        env = {
+            **self.env,
+            "WORKRO_GATE_MODE": mode,
+            "WORKRO_GATE_PLAN": str(self.plan_path),
+            "WORKRO_GATE_RUN_ID": "41",
+            "WORKRO_GATE_RUN_ATTEMPT": "2",
+            "WORKRO_GATE_STARTED_AT": str(self.started_at),
+            "WORKRO_GATE_RESULTS": str(self.results),
+            **extra_env,
+        }
+        if mode != "join":
+            del env["WORKRO_GATE_RECORD"]
+        return subprocess.run(
+            ["bash", str(script), self.base, *heads],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def plan(self, *heads: str, **options: str) -> dict:
+        result = self.hosted("plan", *heads, **options)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return json.loads(self.plan_path.read_text(encoding="utf-8"))
 
 
 class CIHardeningWorkflowTests(unittest.TestCase):
     def test_ci_yml_decouples_py312_from_py39_and_preserves_required_check_names(self) -> None:
-        self.assertEqual([], check_ci_workflow(ROOT))
         text = CI_WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(text)
-        jobs = yaml_children(lines, "jobs")
+        jobs = _yaml_children(lines, "jobs")
 
-        py39 = yaml_mapping(yaml_children(jobs, "test-py39"))
-        py312 = yaml_mapping(yaml_children(jobs, "test-py312"))
+        py39 = _yaml_mapping(_yaml_children(jobs, "test-py39"))
+        py312 = _yaml_mapping(_yaml_children(jobs, "test-py312"))
 
         self.assertEqual(py39["name"], "test (ubuntu-latest, py3.9)")
         self.assertEqual(py312["name"], "test (ubuntu-latest, py3.12)")
@@ -53,19 +310,19 @@ class CIHardeningWorkflowTests(unittest.TestCase):
 
         # Both plan jobs emit plan_attempt and part/join jobs download from plan_attempt.
         for suffix in ("py39", "py312"):
-            plan_outputs = yaml_mapping(yaml_children(yaml_children(jobs, f"plan-{suffix}"), "outputs"))
+            plan_outputs = _yaml_mapping(_yaml_children(_yaml_children(jobs, f"plan-{suffix}"), "outputs"))
             self.assertEqual(plan_outputs.get("plan_attempt"), "${{ steps.started.outputs.plan_attempt }}")
-            part_env = yaml_mapping(yaml_children(yaml_children(jobs, f"part-{suffix}"), "env"))
+            part_env = _yaml_mapping(_yaml_children(_yaml_children(jobs, f"part-{suffix}"), "env"))
             self.assertEqual(part_env.get("CI_PLAN_ATTEMPT"), f"${{{{ needs.plan-{suffix}.outputs.plan_attempt }}}}")
-            join_env = yaml_mapping(yaml_children(yaml_children(jobs, f"test-{suffix}"), "env"))
+            join_env = _yaml_mapping(_yaml_children(_yaml_children(jobs, f"test-{suffix}"), "env"))
             self.assertEqual(join_env.get("CI_PLAN_ATTEMPT"), f"${{{{ needs.plan-{suffix}.outputs.plan_attempt }}}}")
 
-        part_lines = job_lines(CI_WORKFLOW, "part-py39")
+        part_lines = _job_lines(CI_WORKFLOW, "part-py39")
         self.assertIn("name: ci-plan-py${{ env.CI_PYTHON_VERSION }}-${{ env.CI_PLAN_ATTEMPT }}", part_lines)
         self.assertIn("WORKRO_GATE_PLAN_ATTEMPT: ${{ env.CI_PLAN_ATTEMPT }}", part_lines)
         self.assertIn("if-no-files-found: warn", part_lines)
 
-        join_lines = job_lines(CI_WORKFLOW, "test-py39")
+        join_lines = _job_lines(CI_WORKFLOW, "test-py39")
         self.assertIn("name: ci-plan-py${{ env.CI_PYTHON_VERSION }}-${{ env.CI_PLAN_ATTEMPT }}", join_lines)
         self.assertIn("pattern: ci-part-py${{ env.CI_PYTHON_VERSION }}-*", join_lines)
         self.assertNotIn("merge-multiple: true", join_lines)
@@ -74,17 +331,17 @@ class CIHardeningWorkflowTests(unittest.TestCase):
     def test_merge_gate_yml_is_rerun_safe_and_overwrites_merge_gate_record(self) -> None:
         text = MERGE_GATE_WORKFLOW.read_text(encoding="utf-8")
         lines = _prepare_yaml_lines(text)
-        jobs = yaml_children(lines, "jobs")
+        jobs = _yaml_children(lines, "jobs")
 
-        plan_outputs = yaml_mapping(yaml_children(yaml_children(jobs, "plan"), "outputs"))
+        plan_outputs = _yaml_mapping(_yaml_children(_yaml_children(jobs, "plan"), "outputs"))
         self.assertEqual(plan_outputs.get("plan_attempt"), "${{ steps.started.outputs.plan_attempt }}")
 
-        part_lines = job_lines(MERGE_GATE_WORKFLOW, "part")
+        part_lines = _job_lines(MERGE_GATE_WORKFLOW, "part")
         self.assertIn("name: merge-gate-plan-${{ needs.plan.outputs.plan_attempt }}", part_lines)
         self.assertIn("WORKRO_GATE_PLAN_ATTEMPT: ${{ needs.plan.outputs.plan_attempt }}", part_lines)
         self.assertIn("if-no-files-found: warn", part_lines)
 
-        join_lines = job_lines(MERGE_GATE_WORKFLOW, "join")
+        join_lines = _job_lines(MERGE_GATE_WORKFLOW, "join")
         self.assertIn("name: merge-gate-plan-${{ needs.plan.outputs.plan_attempt }}", join_lines)
         self.assertIn("pattern: merge-gate-part-*", join_lines)
         self.assertNotIn("merge-multiple: true", join_lines)
