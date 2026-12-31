@@ -10,11 +10,14 @@ fixtures cannot silently drift apart.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import time
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 WORKER_START_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-start")
@@ -114,6 +117,8 @@ _KV_START_RE = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=")
 _MAX_WORKTREE_CREATE_JSON_BYTES = 1024 * 1024
 _PRECREATED_WORKTREE_DIR = "orca-worktrees"
 _PRECREATED_WORKTREE_MAX_BYTES = 8192
+_OPEN_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_OPEN_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _UNSET: Any = object()
 
 
@@ -365,12 +370,64 @@ def register_precreated_worktree(
         )
         + "\n"
     ).encode("utf-8")
-    from . import sys_io
-
+    parent = os.path.dirname(dest)
+    base = os.path.basename(dest)
+    fd = -1
+    tmp_path = ""
     try:
-        sys_io.atomic_write_bytes(dest, payload, mode=0o600, dir_mode=0o700, mkdir=True)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        parent_st = os.lstat(parent)
+        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            return False
+        try:
+            dest_st = os.lstat(dest)
+        except FileNotFoundError:
+            dest_st = None
+        if dest_st is not None and stat.S_ISLNK(dest_st.st_mode):
+            return False
+
+        pid = os.getpid()
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_NOFOLLOW
+        for attempt in range(16):
+            suffix = f"{pid}.{time.time_ns()}" if attempt == 0 else f"{pid}.{time.time_ns()}.{attempt}"
+            candidate = os.path.join(parent, f".{base}.tmp.{suffix}")
+            try:
+                fd = os.open(candidate, open_flags, 0o600)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            return False
+
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o600)
+            os.fsync(fh.fileno())
+
+        try:
+            dest_st = os.lstat(dest)
+        except FileNotFoundError:
+            dest_st = None
+        if dest_st is not None and stat.S_ISLNK(dest_st.st_mode):
+            raise OSError(errno.ELOOP, "symlink destination rejected", dest)
+        os.replace(tmp_path, dest)
+        tmp_path = ""
     except OSError:
         return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return True
 
 
@@ -379,13 +436,29 @@ def load_precreated_worktree(state_dir: str, environment: str, dispatch_id: str)
     dest = _precreated_worktree_record_path(state_dir, environment, dispatch_id)
     if dest is None:
         return None
-    from . import sys_io
-
+    fd = -1
     try:
-        raw = sys_io.read_regular_nofollow(dest, max_bytes=_PRECREATED_WORKTREE_MAX_BYTES)
+        parent_st = os.lstat(os.path.dirname(dest))
+        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            return None
+        fd = os.open(dest, os.O_RDONLY | _OPEN_NOFOLLOW | _OPEN_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _PRECREATED_WORKTREE_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_PRECREATED_WORKTREE_MAX_BYTES + 1)
+        if len(raw) > _PRECREATED_WORKTREE_MAX_BYTES:
+            return None
         doc = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if type(doc) is not dict:
         return None
     if doc.get("environment") != environment or doc.get("dispatch_id") != dispatch_id:
@@ -454,17 +527,28 @@ def worker_start_effort_args(model: str, effort: Optional[str]) -> List[str]:
 def build_worker_start_argv(
     orca_cmd: str,
     *,
-    repo_selector: Optional[str] = None,
+    repo_selector: Any = _UNSET,
     agent: str,
     model: str,
     spec_file: str,
-    base_sha: Optional[str] = None,
+    base_sha: Any = _UNSET,
     worktree_mode: Any = _UNSET,
     existing_worktree: Optional[str] = None,
     item: Optional[int] = None,
     effort: Optional[str] = None,
 ) -> List[str]:
     """Build exact contract argv for `orca orchestration worker-start`."""
+    if existing_worktree is None:
+        missing = [
+            name
+            for name, val in (("repo_selector", repo_selector), ("base_sha", base_sha))
+            if val is _UNSET
+        ]
+        if missing:
+            quoted = ", ".join(repr(m) for m in missing)
+            raise TypeError(
+                f"build_worker_start_argv() missing required keyword-only argument: {quoted}"
+            )
     if not _is_canonical_str(orca_cmd):
         raise ValueError("orca_cmd must be a canonical non-empty string")
     if not is_valid_orca_agent(agent):
@@ -477,8 +561,8 @@ def build_worker_start_argv(
     if existing_worktree is not None:
         if (
             (worktree_mode is not _UNSET and worktree_mode is not None)
-            or repo_selector is not None
-            or base_sha is not None
+            or (repo_selector is not _UNSET and repo_selector is not None)
+            or (base_sha is not _UNSET and base_sha is not None)
         ):
             raise ValueError(
                 "existing_worktree is mutually exclusive with worktree_mode, repo_selector, and base_sha"
@@ -510,7 +594,7 @@ def build_worker_start_argv(
             raise ValueError(f"base_sha must be a lowercase 40-hex commit SHA: {base_sha!r}")
         if not is_valid_repo_selector(repo_selector):
             raise ValueError(f"repo_selector must use id:<project_id> format: {repo_selector!r}")
-        assert base_sha is not None and repo_selector is not None
+        assert isinstance(base_sha, str) and isinstance(repo_selector, str)
         argv = [
             orca_cmd,
             *WORKER_START_SUBCOMMAND,
