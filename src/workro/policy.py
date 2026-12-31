@@ -222,7 +222,7 @@ def _unsafe_or_missing_path(root, candidate):
 
 
 def _source_checkout_root(resolved):
-    """Return checkout root iff resolved sits at <root>/src/<pkg>/<mod> with a regular pyproject.toml."""
+    """Return checkout root iff resolved sits at <root>/src/<pkg>/<mod> without installed dist-info."""
     if len(resolved.parents) <= 2:
         return None
     src_dir = resolved.parents[1]
@@ -234,9 +234,12 @@ def _source_checkout_root(resolved):
             return None
         if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
             return None
+        with os.scandir(src_dir) as entries:
+            for entry in entries:
+                lower = entry.name.lower()
+                if lower.startswith("workro-") and lower.endswith(".dist-info"):
+                    return None
     except OSError:
-        return None
-    if not _is_safe_regular_under(checkout_root, checkout_root / "pyproject.toml"):
         return None
     return checkout_root
 
