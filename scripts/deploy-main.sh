@@ -439,12 +439,39 @@ checker="$installed_scripts_dir/drift-check.sh"
 [ -f "$checker" ] && [ ! -L "$checker" ] || refuse "已安装漂移检查异常"
 stage="$(mktemp -d "$dest_root/.stage.XXXXXXXX")" || exit 2
 release="$dest_root/release"
+pointer="$dest_root/state/deploy-main/last-deployed"
 published=0
 complete=0
+had_pointer=0
+pointer_recording=0
+pointer_updated=0
 previous_pointer=""
 cleanup() {
   local exit_rc=$?
   local cleanup_rc=0
+  local backup_pointer=""
+  trap '' HUP INT TERM
+  if [ "$complete" = 0 ] && [ "$pointer_recording" = 1 ]; then
+    # 游标回退成功后继续恢复上一版 release；无法回退时保留配套的新版本。
+    if [ -n "$previous_pointer" ]; then
+      if ! [ "$previous_pointer" -ef "$pointer" ]; then
+        # 回退失败时保留备份供操作员恢复。
+        backup_pointer="$previous_pointer"
+        previous_pointer=""
+        mv -f "$backup_pointer" "$pointer" 2>/dev/null || complete=1
+      fi
+    elif [ "$had_pointer" = 1 ]; then
+      if [ "$pointer_updated" = 1 ]; then
+        complete=1
+      elif [ -f "$pointer" ] && [ ! -L "$pointer" ] && [ -r "$pointer" ] && [ "$(cat "$pointer" 2>/dev/null)" = "$head" ]; then
+        complete=1
+      fi
+    else
+      if ! rm -f "$pointer" 2>/dev/null || [ -e "$pointer" ] || [ -L "$pointer" ]; then
+        complete=1
+      fi
+    fi
+  fi
   if [ "$complete" = 0 ]; then
     if [ "$published" = 1 ]; then
       mv "$release" "$stage/failed" || cleanup_rc=2
@@ -481,31 +508,20 @@ bash "$checker"
 rc=$?
 echo "deploy-main: drift rc=${rc}"
 if [ "$rc" -eq 0 ]; then
-  pointer="$dest_root/state/deploy-main/last-deployed"
-  had_pointer=0
   if [ -f "$pointer" ] && [ ! -L "$pointer" ] && [ -O "$pointer" ]; then
     had_pointer=1
     # 同目录硬链接保留旧游标的内容和权限，无需读取文件。
     # 备份不可用也继续记录游标，以保留原有的部署结果。
     backup="${pointer%/*}/${stage##*/}.previous-pointer"
-    if ln "$pointer" "$backup" 2>/dev/null; then
-      previous_pointer="$backup"
-    fi
-  fi
-  deploy_gate_record_last_deployed "$dest_root" "$head" || exit 2
-  if ! record_deploy_root; then
-    # 游标回退成功后由 EXIT 恢复上一版 release。无法回退时保留配套的新版本。
-    if [ -n "$previous_pointer" ]; then
-      # 回退失败时保留备份供操作员恢复。
+    previous_pointer="$backup"
+    if ! ln "$pointer" "$backup" 2>/dev/null; then
       previous_pointer=""
-      mv -f "$backup" "$pointer" 2>/dev/null || complete=1
-    elif [ "$had_pointer" = 1 ]; then
-      complete=1
-    else
-      rm -f "$pointer" 2>/dev/null || complete=1
     fi
-    exit 2
   fi
+  pointer_recording=1
+  deploy_gate_record_last_deployed "$dest_root" "$head" || exit 2
+  pointer_updated=1
+  record_deploy_root || exit 2
   complete=1
 fi
 exit "$rc"

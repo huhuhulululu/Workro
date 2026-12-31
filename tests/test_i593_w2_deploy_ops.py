@@ -1,11 +1,13 @@
 """Tests for W2-1 ops & deploy reliability improvements (synthetic fixtures only)."""
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -262,6 +264,116 @@ class DeployMainLockTests(unittest.TestCase):
         )
         self.gate.deploy(expected=2)
         self.assertFalse((self.gate.dest / ".deploy-lock").exists())
+
+    def _run_sigterm_after_pointer_update(
+        self, gate, target_sha: str, *, signal_group: bool
+    ) -> int:
+        state_dir = Path(gate.env["HOME"]) / ".local" / "state" / "workro"
+        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        entry = gate.dest / "scripts" / "deploy-main.sh"
+        dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+        proc = None
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                ["bash", str(entry), str(gate.src)],
+                env=gate.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if gate.cursor.exists():
+                    try:
+                        if gate.cursor.read_text(encoding="utf-8").strip() == target_sha:
+                            break
+                    except OSError:
+                        pass
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=5)
+                    self.fail(f"deploy exited before updating last-deployed: rc={proc.returncode}\n{out}{err}")
+                time.sleep(0.01)
+            else:
+                self.fail("timed out waiting for last-deployed to advance to target_sha")
+
+            if signal_group:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=15)
+            else:
+                proc.terminate()
+                time.sleep(0.05)
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                proc.wait(timeout=15)
+            return proc.returncode
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if proc is not None:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            os.close(dir_fd)
+
+    def test_sigterm_after_pointer_update_keeps_release_and_pointer_consistent(self) -> None:
+        from tests import test_deploy_gate
+
+        # 1. Re-deploy interrupted by SIGTERM (process group) while blocked on state dir lock:
+        #    both last-deployed and release/ must atomically roll back to the previous release.
+        self.gate.deploy(expected=0)
+        first_sha = self.gate.env["TARGET"]
+        (self.gate.src / "bin" / "sample").write_text("two", encoding="utf-8")
+        self.gate.commit()
+        second_sha = self.gate.env["TARGET"]
+
+        rc_pg = self._run_sigterm_after_pointer_update(self.gate, second_sha, signal_group=True)
+        self.assertEqual(rc_pg, 143)
+        self.assertEqual(self.gate.cursor.read_text(encoding="utf-8").strip(), first_sha)
+        self.assertEqual((self.gate.dest / "release" / "bin" / "sample").read_text(encoding="utf-8"), "one")
+        self.assertFalse((self.gate.dest / ".deploy-lock").exists())
+        self.assertEqual([p.name for p in self.gate.dest.glob(".stage.*")], [])
+        self.assertEqual(
+            [p.name for p in (self.gate.dest / "state" / "deploy-main").glob("*.previous-pointer")],
+            [],
+        )
+
+        # 2. Re-deploy interrupted by SIGTERM to deploy-main.sh PID only, then lock released:
+        #    bash runs the TERM trap before complete=1 and rolls back both pointer and release/.
+        rc_pid = self._run_sigterm_after_pointer_update(self.gate, second_sha, signal_group=False)
+        self.assertEqual(rc_pid, 143)
+        self.assertEqual(self.gate.cursor.read_text(encoding="utf-8").strip(), first_sha)
+        self.assertEqual((self.gate.dest / "release" / "bin" / "sample").read_text(encoding="utf-8"), "one")
+        self.assertFalse((self.gate.dest / ".deploy-lock").exists())
+
+        # 3. Re-deploy where hardlink backup is unavailable: cannot restore old pointer,
+        #    so cleanup keeps both pointer and release/ at the new release (never split-brain).
+        ln_stub = self.gate.root / "ln"
+        _write_exec(ln_stub, "#!/bin/sh\nexit 1\n")
+        rc_nobak = self._run_sigterm_after_pointer_update(self.gate, second_sha, signal_group=True)
+        ln_stub.unlink()
+        self.assertEqual(rc_nobak, 143)
+        self.assertEqual(self.gate.cursor.read_text(encoding="utf-8").strip(), second_sha)
+        self.assertEqual((self.gate.dest / "release" / "bin" / "sample").read_text(encoding="utf-8"), "two")
+        self.assertFalse((self.gate.dest / ".deploy-lock").exists())
+
+        # 4. First deploy (no prior pointer) interrupted by SIGTERM after pointer creation:
+        #    both last-deployed and release/ are removed cleanly.
+        fresh = test_deploy_gate.DeployGateTest()
+        self.addCleanup(fresh.doCleanups)
+        fresh.setUp()
+        fresh.install()
+        fresh_sha = fresh.env["TARGET"]
+        rc_first = self._run_sigterm_after_pointer_update(fresh, fresh_sha, signal_group=True)
+        self.assertEqual(rc_first, 143)
+        self.assertFalse(fresh.cursor.exists())
+        self.assertFalse((fresh.dest / "release").exists())
+        self.assertFalse((fresh.dest / ".deploy-lock").exists())
 
 
 class MergePrEnhancementTests(unittest.TestCase):
