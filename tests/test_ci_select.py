@@ -117,16 +117,20 @@ class TestPRSelection(unittest.TestCase):
             self.assertNotIn(text, macos)
         self.assertIn(name, macos)
 
-        ubuntu = jobs["test"]
-        self.assertIn(name, ubuntu)
-        self.assertIn("    needs: [plan, plan-py39, plan-py312, part-py39, part-py312]\n", ubuntu)
-        self.assertIn(
-            "    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)\n",
-            ubuntu,
-        )
-        self.assertNotIn("macos", ubuntu.split("    steps:", 1)[0])
-        labels = re.findall(r"(?m)^\s+label: (\S+)\n\s+python-version: \"([0-9.]+)\"$", ubuntu)
-        self.assertEqual(labels, [("ubuntu-latest", "3.9"), ("ubuntu-latest", "3.12")])
+        ubuntu_py39 = jobs["test-py39"]
+        ubuntu_py312 = jobs["test-py312"]
+        self.assertIn("    name: test (ubuntu-latest, py3.9)\n", ubuntu_py39)
+        self.assertIn("    needs: [plan, plan-py39, part-py39]\n", ubuntu_py39)
+        self.assertIn("    runs-on: ubuntu-24.04\n", ubuntu_py39)
+        self.assertIn("    name: test (ubuntu-latest, py3.12)\n", ubuntu_py312)
+        self.assertIn("    needs: [plan, plan-py312, part-py312]\n", ubuntu_py312)
+        self.assertIn("    runs-on: ubuntu-latest\n", ubuntu_py312)
+        for ubuntu in (ubuntu_py39, ubuntu_py312):
+            self.assertIn(
+                "    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)\n",
+                ubuntu,
+            )
+            self.assertNotIn("macos", ubuntu.split("    steps:", 1)[0])
         self.assertIn("    needs: plan\n", jobs["plan-py39"])
         self.assertIn("    needs: plan\n", jobs["plan-py312"])
         self.assertIn("    needs: [plan, plan-py39]\n", jobs["part-py39"])

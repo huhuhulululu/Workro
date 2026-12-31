@@ -498,13 +498,20 @@ class VendorLegacySmokeTests(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("fixture\n", encoding="utf-8")
 
+        workflow_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        marker = "      - name: Check for documentation-only changes\n"
+        self.assertIn(marker, workflow_text)
+        docs_only_script = workflow_text.split(marker, 1)[1].split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        import textwrap
+        docs_only_script = textwrap.dedent(docs_only_script)
+
         def assert_scope(expected):
             git("add", "-A")
             git("commit", "-qm", "PR head")
             merge = git("commit-tree", "HEAD^{tree}", "-p", base, "-p", "HEAD", "-m", "PR merge")
             git("reset", "--hard", "-q", merge)
             scope_output.write_text("", encoding="utf-8")
-            run(self.bash_bin, str(VENDOR_ROOT / "scripts/ci/decide-scope.sh"), "--docs-only")
+            run(self.bash_bin, "-c", docs_only_script)
             self.assertEqual(scope_output.read_text(encoding="utf-8"), f"docs_only={expected}\n")
 
         git("init", "-q")

@@ -190,13 +190,16 @@ def select_tests_for_paths(paths, repo_root):
     selected = set()
     dependent_seeds = set()
     missing_py_seeds = set()
-    files = set()
+    exact_files = set()
+    bare_basenames = set()
     modules = set()
 
     for rel in normalized:
         rel_posix = rel.as_posix()
         parts = rel.parts
         exists = (root / rel).is_file()
+
+        selected.update(select_pr_tests.non_py_guard_tests(rel, root))
 
         if parts[0] == "tests" and select_pr_tests.is_test(rel):
             if exists:
@@ -210,7 +213,9 @@ def select_tests_for_paths(paths, repo_root):
                 missing_py_seeds.add(rel_posix)
 
         if parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin", "vendor"}:
-            files.update((rel_posix, rel.name))
+            exact_files.add(rel_posix)
+            if select_pr_tests._bare_basename_eligible(rel):
+                bare_basenames.add(rel.name)
             if rel.suffix == ".py":
                 module = rel.with_suffix("")
                 if module.name == "__init__":
@@ -233,9 +238,15 @@ def select_tests_for_paths(paths, repo_root):
                     dependent_seeds.add(rel_posix)
 
     tests_dir = root / "tests"
-    if files and tests_dir.is_dir():
+    if (exact_files or bare_basenames) and tests_dir.is_dir():
         module_refs = re.compile(rf"(?<![\w.])(?:{select_pr_tests.alternatives(modules)})(?![\w-])")
-        file_refs = re.compile(rf"(?<![\w.-])(?:{select_pr_tests.alternatives(files)})(?![\w.-])")
+        exact_file_refs = re.compile(rf"(?<![\w.-])(?:{select_pr_tests.alternatives(exact_files)})(?![\w.-])")
+        bare_refs = (
+            re.compile(rf"(?<![\w.-])(?:{select_pr_tests.alternatives(bare_basenames)})(?![\w.-])")
+            if bare_basenames
+            else None
+        )
+        bare_hits = {name: [] for name in bare_basenames}
         for py_file in sorted(tests_dir.rglob("*.py")):
             if not py_file.is_file():
                 continue
@@ -243,11 +254,33 @@ def select_tests_for_paths(paths, repo_root):
             rel_posix = rel.as_posix()
             if rel_posix in selected or rel_posix in dependent_seeds:
                 continue
-            if _references_text_or_ast(rel, root, module_refs, file_refs):
+            text, tree = _read_python_text_and_ast(root / rel, root)
+            package = select_pr_tests._module_package(rel)
+            direct_match = (
+                any(module_refs.search(name) for name in select_pr_tests.import_names(tree, package))
+                or bool(module_refs.search(text))
+                or any(
+                    exact_file_refs.search(node.value)
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                )
+            )
+            if direct_match:
                 if select_pr_tests.is_test(rel):
                     selected.add(rel_posix)
                 elif select_pr_tests._is_dependency_seed(rel):
                     dependent_seeds.add(rel_posix)
+            elif bare_refs is not None:
+                for hit in select_pr_tests._matched_bare_basenames(tree, bare_refs):
+                    if hit in bare_hits:
+                        bare_hits[hit].append((rel, rel_posix))
+        for hits in bare_hits.values():
+            if len(hits) <= select_pr_tests.BARE_BASENAME_MAX_TESTS:
+                for rel, rel_posix in hits:
+                    if select_pr_tests.is_test(rel):
+                        selected.add(rel_posix)
+                    elif select_pr_tests._is_dependency_seed(rel):
+                        dependent_seeds.add(rel_posix)
 
     selected.update(select_pr_tests.module_dependents(sorted(dependent_seeds), root))
     return sorted(target for target in selected if (root / target).is_file())
