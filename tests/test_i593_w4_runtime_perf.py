@@ -105,8 +105,23 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
         self.state_dir.mkdir(mode=0o700)
         self.config_dir = self.root / "config"
 
-    def test_local_seed_delta_fetch_no_alternates_no_hardlinks_and_prunes_local_refs(self) -> None:
-        info = _make_remote_and_local(self.root)
+    def test_network_remote_url_gating(self) -> None:
+        for net_url in (
+            "https://git.example.invalid/owner/demo-repo.git",
+            "http://git.example.invalid/owner/demo-repo.git",
+            "ssh://git@git.example.invalid/owner/demo-repo.git",
+            "git@git.example.invalid:owner/demo-repo.git",
+        ):
+            self.assertTrue(exec_local._is_network_remote_url(net_url), net_url)
+        for local_url in (
+            "file:///tmp/demo-repo.git",
+            "/tmp/demo-repo.git",
+            "",
+        ):
+            self.assertFalse(exec_local._is_network_remote_url(local_url), local_url)
+
+    def test_file_remote_skips_local_seed_by_default(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-file-skip")
         _write_local_exec_cfg(self.config_dir, repo_path=str(info["local_repo"]), push_url=info["bare_url"])
         cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
 
@@ -116,16 +131,69 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
             commands.append(list(argv))
             return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
 
-        scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
-            str(self.state_dir),
-            cfg,
-            REPO_KEY,
-            str(info["local_repo"]),
-            info["branch"],
-            info["tip_sha"],
-            tracking_runner,
-            30.0,
+        with mock.patch.object(
+            exec_local,
+            "_seed_scratch_objects_from_local",
+            wraps=exec_local._seed_scratch_objects_from_local,
+        ) as seed_spy:
+            scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(info["local_repo"]),
+                info["branch"],
+                info["tip_sha"],
+                tracking_runner,
+                30.0,
+            )
+        self.addCleanup(
+            lambda: scratch_root
+            and exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(str(info["local_repo"]),))
         )
+
+        self.assertIsNone(err)
+        self.assertIsNotNone(scratch_repo)
+        assert scratch_repo is not None
+        self.assertEqual(seed_spy.call_count, 0)
+        self.assertEqual([c for c in commands if "clone" in c], [])
+        self.assertEqual([c for c in commands if "for-each-ref" in c], [])
+        self.assertEqual(len([c for c in commands if "fetch" in c]), 1)
+        self.assertEqual(_git(Path(scratch_repo), "rev-parse", "HEAD"), info["tip_sha"])
+
+    def test_local_seed_delta_fetch_for_simulated_network_remote(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-net-seed")
+        # Pack local repo refs/objects too so packed-refs + packfile seeding are exercised.
+        _git(info["local_repo"], "gc", "-q")
+        net_url = "https://git.example.invalid/owner/demo-repo.git"
+        _write_local_exec_cfg(self.config_dir, repo_path=str(info["local_repo"]), push_url=net_url)
+        cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+
+        commands = []
+        fetch_fsize_limits = []
+
+        def net_sim_runner(argv, *, cwd=None, env=None, timeout=None):
+            cmd = list(argv)
+            commands.append(cmd)
+            if "fetch" in cmd:
+                fetch_fsize_limits.append(exec_local._FETCH_RLIMIT_FSIZE.get())
+                cmd = [info["bare_url"] if tok == net_url else tok for tok in cmd]
+            return exec_local.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+
+        with mock.patch.object(
+            exec_local,
+            "_seed_scratch_objects_from_local",
+            wraps=exec_local._seed_scratch_objects_from_local,
+        ) as seed_spy:
+            scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(info["local_repo"]),
+                info["branch"],
+                info["tip_sha"],
+                net_sim_runner,
+                30.0,
+            )
         self.addCleanup(
             lambda: scratch_root
             and exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(str(info["local_repo"]),))
@@ -135,17 +203,13 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
         self.assertIsNotNone(scratch_root)
         self.assertIsNotNone(scratch_repo)
         assert scratch_repo is not None
+        self.assertEqual(seed_spy.call_count, 1)
 
-        # Verify local-seed clone flags and origin remote swap ran before real fetch.
-        clone_cmds = [c for c in commands if "clone" in c]
-        self.assertEqual(len(clone_cmds), 1, commands)
-        self.assertIn("--no-hardlinks", clone_cmds[0])
-        self.assertIn("--no-checkout", clone_cmds[0])
-        self.assertIn("--quiet", clone_cmds[0])
-        self.assertNotIn("--shared", clone_cmds[0])
-        self.assertTrue(any("remote" in c and "remove" in c and "origin" in c for c in commands), commands)
-        self.assertTrue(any("remote" in c and "add" in c and "origin" in c for c in commands), commands)
-        self.assertFalse(any("init" in c for c in commands), commands)
+        # No clone, no remote swap, no for-each-ref/update-ref cleanup, and real remote fetch gets FSIZE cap.
+        self.assertEqual([c for c in commands if "clone" in c], [])
+        self.assertEqual([c for c in commands if "for-each-ref" in c], [])
+        self.assertEqual([c for c in commands if "update-ref" in c], [])
+        self.assertEqual(fetch_fsize_limits, [exec_local.REVIEW_SCRATCH_MAX_FETCH_BYTES])
 
         # SECURITY: no alternates file and no hardlinked objects.
         alternates = Path(scratch_repo) / ".git" / "objects" / "info" / "alternates"
@@ -157,11 +221,59 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
                 if stat.S_ISREG(st.st_mode):
                     self.assertEqual(st.st_nlink, 1, f"hardlinked object found: {fn}")
 
-        # Checked-out HEAD matches exact remote tip, and local branches/tags were removed.
+        # Checked-out HEAD matches exact remote tip, and ONLY refs/remotes/workro/target exists (no local branches/tags).
         self.assertEqual(_git(Path(scratch_repo), "rev-parse", "HEAD"), info["tip_sha"])
         refs = _git(Path(scratch_repo), "for-each-ref", "--format=%(refname)").splitlines()
         self.assertEqual(refs, ["refs/remotes/workro/target"])
-        self.assertEqual(_git(Path(scratch_repo), "remote", "get-url", "origin"), info["bare_url"])
+
+    def test_local_seed_delta_fetch_with_explicit_flag_reduces_remote_transfer(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-delta-flag")
+        _write_local_exec_cfg(self.config_dir, repo_path=str(info["local_repo"]), push_url=info["bare_url"])
+        cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+
+        def measure_remote_fetch(allow_seed: bool) -> str:
+            fetch_stderr: list[str] = []
+
+            def progress_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                if "fetch" in cmd:
+                    cmd = ["--progress" if tok == "-q" else tok for tok in cmd]
+                res = exec_local.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+                if "fetch" in cmd:
+                    fetch_stderr.append(res.stderr)
+                return res
+
+            scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(info["local_repo"]),
+                info["branch"],
+                info["tip_sha"],
+                progress_runner,
+                30.0,
+                allow_local_seed_for_file_remote=allow_seed,
+            )
+            try:
+                self.assertIsNone(err)
+                self.assertIsNotNone(scratch_repo)
+                assert scratch_repo is not None
+                self.assertEqual(_git(Path(scratch_repo), "rev-parse", "HEAD"), info["tip_sha"])
+                self.assertFalse(os.path.lexists(os.path.join(scratch_repo, ".git", "objects", "info", "alternates")))
+                refs = _git(Path(scratch_repo), "for-each-ref", "--format=%(refname)").splitlines()
+                self.assertEqual(refs, ["refs/remotes/workro/target"])
+            finally:
+                if scratch_root:
+                    exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(str(info["local_repo"]),))
+            self.assertEqual(len(fetch_stderr), 1)
+            return fetch_stderr[0]
+
+        cold_out = measure_remote_fetch(False)
+        seeded_out = measure_remote_fetch(True)
+        # Seeded fetch negotiates base_sha via refs/remotes/workro/target and transfers only the delta (not base commit).
+        self.assertIn("[new branch]", cold_out)
+        self.assertNotIn("[new branch]", seeded_out)
+        self.assertIn(info["base_sha"][:7], seeded_out)
 
     def test_local_seed_refuses_mismatched_local_only_commit(self) -> None:
         info = _make_remote_and_local(self.root, branch="workro/w4-7-mismatch")
@@ -185,6 +297,7 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
             local_only_sha,
             exec_local.default_runner,
             30.0,
+            allow_local_seed_for_file_remote=True,
         )
         self.addCleanup(
             lambda: scratch_root
@@ -195,7 +308,7 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
         self.assertEqual(err, "review_scratch_tip_mismatch")
         self.assertIsNone(scratch_repo)
 
-    def test_local_seed_falls_back_to_git_init_when_local_repo_absent_or_unusable(self) -> None:
+    def test_local_seed_falls_back_when_local_repo_absent_unusable_or_seed_fails(self) -> None:
         info = _make_remote_and_local(self.root, branch="workro/w4-7-fallback")
         missing_repo = self.root / "nonexistent-local-repo"
         plain_dir = self.root / "not-a-git-repo"
@@ -220,63 +333,62 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
                     info["tip_sha"],
                     tracking_runner,
                     30.0,
+                    allow_local_seed_for_file_remote=True,
                 )
                 try:
                     self.assertIsNone(err)
                     self.assertIsNotNone(scratch_repo)
                     assert scratch_repo is not None
-                    self.assertFalse(any("clone" in c for c in commands), commands)
                     self.assertTrue(any("init" in c for c in commands), commands)
                     self.assertEqual(_git(Path(scratch_repo), "rev-parse", "HEAD"), info["tip_sha"])
                 finally:
                     if scratch_root:
                         exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(repo_path,))
 
-    def test_local_seed_falls_back_cleanly_when_clone_command_fails(self) -> None:
-        info = _make_remote_and_local(self.root, branch="workro/w4-7-clone-fail")
+        # Simulated seed failure (e.g. copy error or alternates in source) must reset scratch, re-init, and succeed.
         _write_local_exec_cfg(self.config_dir, repo_path=str(info["local_repo"]), push_url=info["bare_url"])
         cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
         seen = []
 
-        def flaky_clone_runner(argv, *, cwd=None, env=None, timeout=None):
+        def tracking_runner(argv, *, cwd=None, env=None, timeout=None):
             seen.append(list(argv))
-            if "clone" in argv:
-                return exec_local.CommandResult(returncode=128, stdout="", stderr="simulated clone failure")
             return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
 
-        scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
-            str(self.state_dir),
-            cfg,
-            REPO_KEY,
-            str(info["local_repo"]),
-            info["branch"],
-            info["tip_sha"],
-            flaky_clone_runner,
-            30.0,
-        )
+        with mock.patch.object(exec_local, "_seed_scratch_objects_from_local", return_value=False) as fail_seed:
+            scratch_root, scratch_repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(info["local_repo"]),
+                info["branch"],
+                info["tip_sha"],
+                tracking_runner,
+                30.0,
+                allow_local_seed_for_file_remote=True,
+            )
         try:
             self.assertIsNone(err)
             self.assertIsNotNone(scratch_repo)
             assert scratch_repo is not None
-            self.assertTrue(any("clone" in c for c in seen), seen)
-            self.assertTrue(any("init" in c for c in seen), seen)
+            self.assertEqual(fail_seed.call_count, 1)
+            self.assertEqual(len([c for c in seen if "init" in c]), 2, seen)
             self.assertEqual(_git(Path(scratch_repo), "rev-parse", "HEAD"), info["tip_sha"])
         finally:
             if scratch_root:
                 exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(str(info["local_repo"]),))
 
 
-class RemoteVerifyTmpdirIsolationTests(unittest.TestCase):
+class RemoteVerifyEnvParityTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="workro-w4-7-tmpdir-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="workro-w4-7-env-")
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(os.path.realpath(self._tmp.name))
         self.state_dir = self.root / "state"
         self.state_dir.mkdir(mode=0o700)
         self.config_dir = self.root / "config"
 
-    def test_accept_remote_writer_sets_isolated_tmpdir_in_scratch(self) -> None:
-        info = _make_remote_and_local(self.root, branch="workro/w4-7-tmpdir")
+    def test_accept_remote_writer_preserves_verify_env_and_early_ci_isolates_tmpdir(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-env-parity")
         _write_local_exec_cfg(self.config_dir, repo_path=str(info["local_repo"]), push_url=info["bare_url"])
 
         repo_policy = {
@@ -290,13 +402,11 @@ class RemoteVerifyTmpdirIsolationTests(unittest.TestCase):
         verify_script = self.root / "capture_env.py"
         verify_script.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, stat\n"
+            "import json, os\n"
             f"out = {str(capture_file)!r}\n"
-            "tmpdir = os.environ.get('TMPDIR')\n"
-            "mode = stat.S_IMODE(os.lstat(tmpdir).st_mode) if tmpdir and os.path.isdir(tmpdir) else None\n"
             "with open(out, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump({'TMPDIR': tmpdir, 'HOME': os.environ.get('HOME'), "
-            "'GIT_CEILING_DIRECTORIES': os.environ.get('GIT_CEILING_DIRECTORIES'), 'tmpdir_mode': mode}, fh)\n",
+            "    json.dump({'TMPDIR': os.environ.get('TMPDIR'), 'HOME': os.environ.get('HOME'), "
+            "'GIT_CEILING_DIRECTORIES': os.environ.get('GIT_CEILING_DIRECTORIES')}, fh)\n",
             encoding="utf-8",
         )
         os.chmod(verify_script, 0o755)
@@ -327,9 +437,9 @@ class RemoteVerifyTmpdirIsolationTests(unittest.TestCase):
             }
         )
 
-        outer_tmpdir = self.root / "outer-tmp"
-        outer_tmpdir.mkdir(mode=0o700)
-        with mock.patch.dict(os.environ, {"TMPDIR": str(outer_tmpdir)}):
+        # 1. accept_remote_writer must NOT inject TMPDIR when caller did not set TMPDIR.
+        env_without_tmpdir = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+        with mock.patch.dict(os.environ, env_without_tmpdir, clear=True):
             res = exec_local.accept_remote_writer(
                 state_dir=str(self.state_dir),
                 config_dir=self.config_dir,
@@ -348,11 +458,34 @@ class RemoteVerifyTmpdirIsolationTests(unittest.TestCase):
         self.assertTrue(res.accepted, res.decision)
         captured = json.loads(capture_file.read_text(encoding="utf-8"))
         scratch_root = captured["GIT_CEILING_DIRECTORIES"]
-        self.assertEqual(captured["TMPDIR"], os.path.join(scratch_root, "verify-tmp"))
+        self.assertIsNone(captured["TMPDIR"])
         self.assertEqual(captured["HOME"], os.path.join(scratch_root, "verify-home"))
-        self.assertNotEqual(captured["TMPDIR"], str(outer_tmpdir))
-        self.assertNotEqual(captured["TMPDIR"], captured["HOME"])
-        self.assertEqual(captured["tmpdir_mode"], 0o700)
+
+        # 2. _open_remote_verify_scratch(isolate_tmpdir=True) (used by early_ci) isolates TMPDIR to 0700 verify-tmp.
+        cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+        outer_tmpdir = self.root / "outer-tmp"
+        outer_tmpdir.mkdir(mode=0o700)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(outer_tmpdir)}):
+            with exec_local._open_remote_verify_scratch(
+                state_dir=str(self.state_dir),
+                cfg=cfg,
+                repo_key=REPO_KEY,
+                branch=info["branch"],
+                tip=info["tip_sha"],
+                runner=None,
+                overall_timeout_s=30.0,
+                deadline=10**12,
+                isolate_tmpdir=True,
+            ) as (cwd, verify_env, _rem, scratch_err):
+                self.assertIsNone(scratch_err)
+                self.assertIsNotNone(cwd)
+                self.assertIsNotNone(verify_env)
+                assert verify_env is not None
+                sr = verify_env["GIT_CEILING_DIRECTORIES"]
+                self.assertEqual(verify_env["TMPDIR"], os.path.join(sr, "verify-tmp"))
+                self.assertNotEqual(verify_env["TMPDIR"], str(outer_tmpdir))
+                self.assertEqual(stat.S_IMODE(os.lstat(verify_env["TMPDIR"]).st_mode), 0o700)
+
 
 
 class DispatchSingleLockConsolidationTests(unittest.TestCase):

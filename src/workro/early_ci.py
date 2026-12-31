@@ -238,6 +238,7 @@ class EarlyPullRequest:
                 with exec_local._open_remote_verify_scratch(
                     state_dir=history.state_dir, cfg=cfg, repo_key=repo_key, branch=branch, tip=norm_tip,
                     runner=runner, overall_timeout_s=overall_timeout_s, deadline=deadline,
+                    isolate_tmpdir=True,
                 ) as (cwd, verify_env, remaining, scratch_err):
                     if scratch_err is not None or cwd is None or verify_env is None:
                         return _record_and_rework(accept._remote_decision(scratch_err or "scratch_unavailable", base_sha=base, tip_sha=norm_tip))

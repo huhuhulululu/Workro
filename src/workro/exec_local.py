@@ -1063,11 +1063,176 @@ def _parse_count_objects(stdout: str) -> Optional[Tuple[int, int]]:
     if "count" not in vals or "in-pack" not in vals: return None
     return vals["count"] + vals["in-pack"], (vals.get("size", 0) + vals.get("size-pack", 0) + vals.get("size-garbage", 0)) * 1024
 
+_HEX2_RE = re.compile(r"^[0-9a-f]{2}$")
+_HEX38_RE = re.compile(r"^[0-9a-f]{38}$")
+
+
+def _is_network_remote_url(url: str) -> bool:
+    """Return True only for network git remote URLs where local-seed delta fetch saves WAN transfer."""
+    if not isinstance(url, str):
+        return False
+    return url.startswith(("https://", "http://", "ssh://", "git@"))
+
+
+def _resolve_local_git_dir(repo_path: str) -> Optional[str]:
+    """Return the local repository's real .git directory (or bare repo dir) without following symlinks."""
+    if not isinstance(repo_path, str) or not repo_path:
+        return None
+    try:
+        st_repo = os.lstat(repo_path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st_repo.st_mode):
+        return None
+    dot_git = os.path.join(repo_path, ".git")
+    try:
+        st_dot = os.lstat(dot_git)
+    except OSError:
+        st_dot = None
+    if st_dot is not None:
+        return dot_git if stat.S_ISDIR(st_dot.st_mode) else None
+    head_path = os.path.join(repo_path, "HEAD")
+    obj_path = os.path.join(repo_path, "objects")
+    try:
+        if stat.S_ISREG(os.lstat(head_path).st_mode) and stat.S_ISDIR(os.lstat(obj_path).st_mode):
+            return repo_path
+    except OSError:
+        return None
+    return None
+
+
 def _can_seed_from_local_repo(repo_path: str) -> bool:
     """Return True when ``repo_path`` looks like a local git repository suitable for delta-fetch seeding."""
-    if not isinstance(repo_path, str) or not repo_path or not os.path.isdir(repo_path):
+    return _resolve_local_git_dir(repo_path) is not None
+
+
+def _resolve_local_git_head(git_dir: str) -> Optional[str]:
+    """Resolve ``HEAD`` in ``git_dir`` to a 40-hex commit SHA without spawning git or following symlinks."""
+    head_path = os.path.join(git_dir, "HEAD")
+    try:
+        if not stat.S_ISREG(os.lstat(head_path).st_mode):
+            return None
+        raw = Path(head_path).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if _HEX40_RE.match(raw.lower()):
+        return raw.lower()
+    if not raw.startswith("ref: "):
+        return None
+    ref = raw[5:].strip()
+    parts = ref.split("/")
+    if not ref.startswith("refs/") or any(not p or p in (".", "..") for p in parts):
+        return None
+    ref_path = os.path.join(git_dir, *parts)
+    try:
+        if stat.S_ISREG(os.lstat(ref_path).st_mode) and _is_within_dir(os.path.realpath(ref_path), os.path.realpath(git_dir)):
+            val = Path(ref_path).read_text(encoding="utf-8").strip().lower()
+            return val if _HEX40_RE.match(val) else None
+    except (OSError, UnicodeDecodeError):
+        pass
+    packed = os.path.join(git_dir, "packed-refs")
+    try:
+        if stat.S_ISREG(os.lstat(packed).st_mode):
+            for line in Path(packed).read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith(("#", "^")):
+                    continue
+                entry = line.split(" ", 1)
+                if len(entry) == 2 and entry[1] == ref and _HEX40_RE.match(entry[0].lower()):
+                    return entry[0].lower()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
+    """Copy local repo objects (without alternates, hardlinks, symlinks, or refs) to seed delta fetch.
+
+    Writes only ``refs/remotes/workro/target`` pointing at the local repo's ``HEAD`` so the subsequent
+    remote ``git fetch`` advertises ``have`` lines and force-updates ``refs/remotes/workro/target`` to
+    the exact remote branch tip.
+    """
+    src_git = _resolve_local_git_dir(repo_path)
+    if src_git is None:
         return False
-    return os.path.lexists(os.path.join(repo_path, ".git")) or os.path.isfile(os.path.join(repo_path, "HEAD"))
+    src_objects = os.path.join(src_git, "objects")
+    dst_objects = os.path.join(scratch_repo, ".git", "objects")
+    try:
+        if not stat.S_ISDIR(os.lstat(src_objects).st_mode):
+            return False
+        if not stat.S_ISDIR(os.lstat(dst_objects).st_mode):
+            return False
+    except OSError:
+        return False
+    # Refuse incomplete object stores (alternates / shallow / promisor partial clones).
+    if os.path.lexists(os.path.join(src_objects, "info", "alternates")):
+        return False
+    if os.path.lexists(os.path.join(src_git, "shallow")):
+        return False
+    head_sha = _resolve_local_git_head(src_git)
+    if head_sha is None:
+        return False
+    src_pack_dir = os.path.join(src_objects, "pack")
+    pack_stems: List[str] = []
+    try:
+        if os.path.lexists(src_pack_dir):
+            if not stat.S_ISDIR(os.lstat(src_pack_dir).st_mode):
+                return False
+            pack_entries = set(os.listdir(src_pack_dir))
+            if any(name.endswith(".promisor") for name in pack_entries):
+                return False
+            for name in sorted(pack_entries):
+                if name.endswith(".pack"):
+                    stem = name[:-5]
+                    if f"{stem}.idx" in pack_entries:
+                        pack_stems.append(stem)
+        copied_bytes = 0
+        # Copy loose objects before packs so concurrent git gc (which writes packs before pruning loose) cannot lose objects.
+        for entry in sorted(os.listdir(src_objects)):
+            if not _HEX2_RE.match(entry):
+                continue
+            src_fanout = os.path.join(src_objects, entry)
+            if not stat.S_ISDIR(os.lstat(src_fanout).st_mode):
+                return False
+            dst_fanout = os.path.join(dst_objects, entry)
+            os.makedirs(dst_fanout, mode=0o700, exist_ok=True)
+            for obj_name in os.listdir(src_fanout):
+                if not _HEX38_RE.match(obj_name):
+                    continue
+                src_obj = os.path.join(src_fanout, obj_name)
+                st_obj = os.lstat(src_obj)
+                if not stat.S_ISREG(st_obj.st_mode):
+                    return False
+                copied_bytes += st_obj.st_size
+                if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+                    return False
+                shutil.copyfile(src_obj, os.path.join(dst_fanout, obj_name))
+        if pack_stems:
+            dst_pack_dir = os.path.join(dst_objects, "pack")
+            os.makedirs(dst_pack_dir, mode=0o700, exist_ok=True)
+            for stem in pack_stems:
+                for ext in (".pack", ".idx", ".rev"):
+                    src_file = os.path.join(src_pack_dir, stem + ext)
+                    if not os.path.lexists(src_file):
+                        if ext == ".rev":
+                            continue
+                        return False
+                    st_file = os.lstat(src_file)
+                    if not stat.S_ISREG(st_file.st_mode):
+                        return False
+                    copied_bytes += st_file.st_size
+                    if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+                        return False
+                    shutil.copyfile(src_file, os.path.join(dst_pack_dir, stem + ext))
+        if os.path.lexists(os.path.join(dst_objects, "info", "alternates")):
+            return False
+        ref_dir = os.path.join(scratch_repo, ".git", "refs", "remotes", "workro")
+        os.makedirs(ref_dir, mode=0o700, exist_ok=True)
+        with open(os.path.join(ref_dir, "target"), "w", encoding="utf-8") as fh:
+            fh.write(head_sha + "\n")
+    except OSError:
+        return False
+    return True
 
 
 def _reset_scratch_repo_dir(scratch_repo: str, scratch_root: str) -> bool:
@@ -1086,7 +1251,7 @@ def _reset_scratch_repo_dir(scratch_repo: str, scratch_root: str) -> bool:
     return _lstat_real_scratch_dir(scratch_repo, scratch_root, require_private=True) is not None
 
 
-def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: str, repo_path: str, branch: str, tip: str, runner: RunnerFn, timeout_s: float, *, for_accept: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: str, repo_path: str, branch: str, tip: str, runner: RunnerFn, timeout_s: float, *, for_accept: bool = False, allow_local_seed_for_file_remote: bool = False) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Materialise a remote writer's single pushed ref into a private 0700 scratch clone outside state_dir and repos.
 
     ``for_accept`` repeats a git call without an answer and then returns its ``git_no_answer_*`` reason as the error.
@@ -1132,53 +1297,13 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
         except subprocess.TimeoutExpired: return None, "review_scratch_timeout"
         except (OSError, ExecLocalError): return None, "review_scratch_fetch_failed"
         return (res, None) if res.returncode == 0 else (res if return_res_on_fail else None, "review_scratch_fetch_failed")
-
-    def _seed_from_local() -> bool:
-        if not _can_seed_from_local_repo(repo_path):
-            return False
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return False
-        clone_argv = [
-            cfg.git_cmd, "-C", scratch_home,
-            "-c", f"core.hooksPath={os.devnull}",
-            "-c", "core.symlinks=false",
-            "-c", "protocol.ext.allow=never",
-            "clone", "--no-hardlinks", "--no-checkout", "--no-tags", "--quiet",
-            "--template=", "--", repo_path, scratch_repo,
-        ]
-        try:
-            res = _invoke_runner(runner, clone_argv, cwd=scratch_home, env=local_env, timeout=min(rem, 120.0))
-        except (subprocess.TimeoutExpired, OSError, ExecLocalError):
-            return False
-        if res.returncode != 0:
-            return False
-        # Never allow shared/alternates object stores or any pre-existing workro target ref.
-        if os.path.lexists(os.path.join(scratch_repo, ".git", "objects", "info", "alternates")):
-            return False
-        if os.path.lexists(os.path.join(scratch_repo, ".git", "refs", "remotes", "workro")):
-            return False
-        for remote_args in (["remote", "remove", "origin"], ["remote", "add", "origin", push_url]):
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return False
-            argv = [cfg.git_cmd, "-C", scratch_repo, "-c", f"core.hooksPath={os.devnull}", *remote_args]
-            try:
-                r = _invoke_runner(runner, argv, cwd=scratch_home, env=local_env, timeout=min(rem, 120.0))
-            except (subprocess.TimeoutExpired, OSError, ExecLocalError):
-                return False
-            if r.returncode != 0:
-                return False
-        return True
-
-    seeded = _seed_from_local()
-    if not seeded:
-        if (deadline - time.monotonic()) <= 0 and not for_accept:
-            return scratch_root, None, "review_scratch_timeout"
-        if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
-            return scratch_root, None, "review_scratch_fetch_failed"
-        if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
-            return scratch_root, None, err
+    if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None: return scratch_root, None, err
+    if (_is_network_remote_url(push_url) or allow_local_seed_for_file_remote) and _can_seed_from_local_repo(repo_path):
+        if (deadline - time.monotonic()) > 0 and not _seed_scratch_objects_from_local(repo_path, scratch_repo):
+            if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
+                return scratch_root, None, "review_scratch_fetch_failed"
+            if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
+                return scratch_root, None, err
     fetch_args = ["-c", "protocol.ext.allow=never", "-c", "fetch.unpackLimit=1", *cred_args, "fetch", "-q", "--no-tags", "--no-auto-gc", "--", push_url, f"+refs/heads/{branch}:refs/remotes/workro/target"]
     tok = _FETCH_RLIMIT_FSIZE.set(REVIEW_SCRATCH_MAX_FETCH_BYTES)
     try:
@@ -1213,15 +1338,6 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
             tree_bytes += int(parts[3])
             if tree_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES: return scratch_root, None, "review_scratch_fetch_too_large"
     if (err := _git(["-c", "core.symlinks=false", "checkout", "-q", "--detach", actual], local_env)[1]) is not None: return scratch_root, None, err
-    if seeded:
-        refs_res, refs_err = _git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"], local_env)
-        if refs_err is not None or refs_res is None:
-            return scratch_root, None, refs_err or "review_scratch_fetch_failed"
-        for ref_name in refs_res.stdout.splitlines():
-            ref_name = ref_name.strip()
-            if ref_name:
-                if (del_err := _git(["update-ref", "-d", ref_name], local_env)[1]) is not None:
-                    return scratch_root, None, del_err
     if _lstat_real_scratch_dir(scratch_repo, scratch_root) is None: return scratch_root, None, "review_scratch_symlink_rejected"
     for root, dirs, files in os.walk(scratch_repo, topdown=True, followlinks=False):
         for p in (os.path.join(root, n) for n in (*dirs, *files)):
@@ -1357,8 +1473,9 @@ def _open_remote_verify_scratch(
     runner: Optional[RunnerFn],
     overall_timeout_s: float,
     deadline: float,
+    isolate_tmpdir: bool = False,
 ) -> Iterator[Tuple[Optional[str], Optional[Dict[str, str]], float, Optional[str]]]:
-    """Materialize a remote scratch checkout with isolated HOME and TMPDIR and always remove it on exit."""
+    """Materialize a remote scratch checkout with isolated HOME (and optional TMPDIR) and always remove it on exit."""
     from workro import accept as _accept
 
     repo_path = cfg.repos.get(repo_key)
@@ -1379,10 +1496,11 @@ def _open_remote_verify_scratch(
             yield None, None, 0.0, ("tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable")
             return
         verify_home = os.path.join(scratch_root, "verify-home")
-        verify_tmp = os.path.join(scratch_root, "verify-tmp")
+        verify_tmp = os.path.join(scratch_root, "verify-tmp") if isolate_tmpdir else None
         try:
             os.mkdir(verify_home, 0o700)
-            os.mkdir(verify_tmp, 0o700)
+            if verify_tmp is not None:
+                os.mkdir(verify_tmp, 0o700)
             fetch_head = os.path.join(cwd, ".git", "FETCH_HEAD")
             if os.path.lexists(fetch_head):
                 os.unlink(fetch_head)
@@ -1393,7 +1511,9 @@ def _open_remote_verify_scratch(
         if remaining <= 0:
             yield None, None, 0.0, "verify_timeout"
             return
-        verify_env = {**_scratch_isolation_env(scratch_root, verify_home), "TMPDIR": verify_tmp}
+        verify_env = _scratch_isolation_env(scratch_root, verify_home)
+        if verify_tmp is not None:
+            verify_env = {**verify_env, "TMPDIR": verify_tmp}
         yield cwd, verify_env, remaining, None
     finally:
         if scratch_root is not None:
@@ -1426,7 +1546,7 @@ def accept_remote_writer(
     there is no exit-0 fallback, and a failed ledger or decision write is a refusal. A git call without an answer
     ends as not accepted without any row. An accept already bound to
     the same (base, tip) is reused without appending a second one. ``timeout_s`` bounds fetch, git and verify
-    together; verify runs with its own HOME and TMPDIR, separate from the fetch HOME (as on the local verify path).
+    together; verify runs with its own HOME, separate from the fetch HOME (as on the local verify path).
     ``ci_check`` maps an accepted decision to the one to record. It may wait long: ``timeout_s`` does not bound it,
     the ledger lock is not held, and no accept row exists yet.
     """
