@@ -315,14 +315,9 @@ def scan(root, paths, allowed, words, *, read_blob=None):
     ]
     for name in paths:
         path = root / name
-        if path.is_symlink():
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved_root):
             raise ValueError("tracked files must be readable regular files")
-        if read_blob is None:
-            if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
-                raise ValueError("tracked files must be readable regular files")
-            data = path.read_bytes()
-        else:
-            data = read_blob(name)
+        data = path.read_bytes() if read_blob is None else read_blob(name)
         encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
         file_patterns = exempt_patterns if name == SYNTHETIC_SHAPES_PATH else base_patterns
         file_allowed = allowed.get(name, ())

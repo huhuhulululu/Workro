@@ -94,8 +94,8 @@ class RemoteWorktreeRecordSaveFailClosedTests(RemoteDispatchAdapterBase):
     self.assertIsNone(doc)
 
 
-class LeakScanGitTimeoutAndIndexBlobTests(unittest.TestCase):
-  """leak_scan passes explicit git timeouts and scans index when worktree path is missing."""
+class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
+  """leak_scan passes explicit git timeouts and fails closed on missing tracked paths."""
 
   def setUp(self) -> None:
     self._tmp = tempfile.TemporaryDirectory()
@@ -134,7 +134,7 @@ class LeakScanGitTimeoutAndIndexBlobTests(unittest.TestCase):
       for _args, kwargs in co_mock.call_args_list:
         self.assertEqual(kwargs.get("timeout"), self.scanner._GIT_CMD_TIMEOUT_S)
 
-  def test_deleted_tracked_file_scans_from_index_blobs(self) -> None:
+  def test_missing_tracked_file_fails_closed_with_exit_2(self) -> None:
     self._write_tracked("keep.txt", "no secrets here\n")
     subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
     (self.repo / "keep.txt").unlink()
@@ -144,7 +144,23 @@ class LeakScanGitTimeoutAndIndexBlobTests(unittest.TestCase):
       capture_output=True,
       text=True,
     )
-    self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+    self.assertEqual(rc.returncode, 2, rc.stdout + rc.stderr)
+    self.assertIn("cannot load repository files", rc.stderr)
+
+  def test_cat_file_wait_timeout_kills_and_fails_closed(self) -> None:
+    self._write_tracked("probe.txt", "clean\n")
+    with patch.object(self.scanner.subprocess, "check_output", return_value=str(self.repo).encode()):
+      with patch.object(self.scanner, "_index_blobs", return_value={"probe.txt": b"deadbeef"}):
+        with patch.object(self.scanner, "scan", return_value=0):
+          with patch.object(self.scanner.subprocess, "Popen") as popen_mock:
+            proc = popen_mock.return_value.__enter__.return_value
+            proc.wait.side_effect = [
+              self.scanner.subprocess.TimeoutExpired(cmd=["git"], timeout=0.01),
+              0,
+            ]
+            rc = self.scanner.main([])
+    self.assertEqual(rc, 2)
+    proc.kill.assert_called_once()
 
   def test_symlink_index_mode_still_rejected(self) -> None:
     self._write_tracked("probe.txt", "clean\n")
@@ -165,7 +181,7 @@ class LeakScanGitTimeoutAndIndexBlobTests(unittest.TestCase):
     )
     self.assertEqual(rc.returncode, 2, rc.stdout + rc.stderr)
 
-  def test_working_tree_path_symlink_rejected_when_scanning_index(self) -> None:
+  def test_working_tree_path_symlink_rejected(self) -> None:
     outside = Path(os.path.realpath(self._tmp.name)) / "outside.txt"
     outside.write_text("clean\n", encoding="utf-8")
     self._write_tracked("link.txt", "clean\n")
