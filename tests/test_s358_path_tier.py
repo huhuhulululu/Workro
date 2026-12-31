@@ -42,7 +42,7 @@ def install(directory, entries):
 
 class PathTierTests(unittest.TestCase):
     def ship(self, tier, rows, blind, entries):
-        cli = fixtures.test_ship.ShipTest()
+        cli = fixtures.test_ship.ShipTestBase()
         self.addCleanup(cli.doCleanups)
         cli.setUp()
         if tier != cli.task["risk"]:
