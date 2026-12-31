@@ -69,6 +69,7 @@ from .route import (
     _parse_plane_caps,
     _plane_of,
 )
+from . import sys_io
 from .schema import unique_object
 
 CAPACITY_DIRNAME = "capacity"
@@ -1517,19 +1518,18 @@ def _write_holds_locked(cap_fd: int, holds: List[Dict[str, Any]]) -> None:
                 os.unlink(name, dir_fd=cap_fd)
             except FileNotFoundError:
                 pass
-    tmp_name = f"{_HOLDS_TMP_PREFIX}{os.getpid()}-{os.urandom(8).hex()}{_HOLDS_TMP_SUFFIX}"
     try:
-        with _OwnedFD(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cap_fd) as owned:
-            fd = owned.fileno()
-            os.fchmod(fd, 0o600)
-            _write_all(fd, payload)
-            os.fsync(fd)
-        os.replace(tmp_name, HOLDS_FILENAME, src_dir_fd=cap_fd, dst_dir_fd=cap_fd)
+        sys_io.atomic_write_bytes(
+            HOLDS_FILENAME,
+            payload,
+            mode=0o600,
+            mkdir=False,
+            dir_fd=cap_fd,
+            reject_symlink_dest=True,
+            tmp_prefix=_HOLDS_TMP_PREFIX,
+            tmp_suffix=_HOLDS_TMP_SUFFIX,
+        )
     except OSError as exc:
-        try:
-            os.unlink(tmp_name, dir_fd=cap_fd)
-        except OSError:
-            pass
         raise SlotError(f"cannot write host holds: {exc}", code="holds_write_failed") from exc
 
 

@@ -34,6 +34,15 @@ def _fsync_dir(dir_path: str) -> None:
         os.close(dir_fd)
 
 
+def _check_not_symlink(path: str, *, dir_fd: Optional[int] = None) -> None:
+    try:
+        st = os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "symlink destination rejected", path)
+
+
 def atomic_write_bytes(
     dest: PathLikeStr,
     payload: bytes,
@@ -42,22 +51,39 @@ def atomic_write_bytes(
     dir_mode: int = 0o700,
     mkdir: bool = True,
     dir_fsync: bool = False,
+    dir_fd: Optional[int] = None,
+    reject_symlink_dest: bool = True,
+    tmp_prefix: Optional[str] = None,
+    tmp_suffix: Optional[str] = None,
 ) -> None:
     """Atomically write bytes to ``dest`` via a sibling temp file, fsync, and ``os.replace``.
 
     Creates the temp file with ``O_CREAT | O_EXCL | O_NOFOLLOW``, enforces ``mode`` via
-    ``os.fchmod`` before closing, calls ``os.fsync`` on the file descriptor, and optionally
-    fsyncs the parent directory after ``os.replace``.
+    ``os.fchmod`` before closing, calls ``os.fsync`` on the file descriptor, rejects symlink
+    destinations when ``reject_symlink_dest`` is True, and optionally fsyncs the parent
+    directory after ``os.replace``. When ``dir_fd`` is given, ``dest`` must be a single
+    filename inside that directory descriptor.
     """
     dest_path = os.fspath(dest)
     if not isinstance(dest_path, str):
         raise TypeError("dest must be a str or str PathLike")
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError("payload must be bytes-like")
-    parent = os.path.dirname(dest_path) or "."
-    base = os.path.basename(dest_path) or "file"
-    if mkdir and parent != ".":
-        os.makedirs(parent, mode=dir_mode, exist_ok=True)
+    if dir_fd is not None:
+        if isinstance(dir_fd, bool) or not isinstance(dir_fd, int) or dir_fd < 0:
+            raise ValueError("dir_fd must be a non-negative file descriptor")
+        if not dest_path or "/" in dest_path or "\\" in dest_path or dest_path in (".", ".."):
+            raise ValueError("dest must be a single filename when dir_fd is provided")
+        parent = ""
+        base = dest_path
+    else:
+        parent = os.path.dirname(dest_path) or "."
+        base = os.path.basename(dest_path) or "file"
+        if mkdir and parent != ".":
+            os.makedirs(parent, mode=dir_mode, exist_ok=True)
+
+    if reject_symlink_dest:
+        _check_not_symlink(dest_path, dir_fd=dir_fd)
 
     pid = os.getpid()
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _OPEN_NOFOLLOW
@@ -65,9 +91,15 @@ def atomic_write_bytes(
     tmp_path = ""
     for attempt in range(16):
         suffix = f"{pid}.{time.time_ns()}" if attempt == 0 else f"{pid}.{time.time_ns()}.{attempt}"
-        tmp_path = os.path.join(parent, f".{base}.tmp.{suffix}")
+        if tmp_prefix is None and tmp_suffix is None:
+            tmp_name = f".{base}.tmp.{suffix}"
+        else:
+            pfx = f".{base}.tmp." if tmp_prefix is None else tmp_prefix
+            sfx = "" if tmp_suffix is None else tmp_suffix
+            tmp_name = f"{pfx}{suffix}{sfx}"
+        tmp_path = tmp_name if dir_fd is not None else os.path.join(parent, tmp_name)
         try:
-            fd = os.open(tmp_path, open_flags, mode)
+            fd = os.open(tmp_path, open_flags, mode) if dir_fd is None else os.open(tmp_path, open_flags, mode, dir_fd=dir_fd)
             break
         except FileExistsError:
             continue
@@ -81,7 +113,12 @@ def atomic_write_bytes(
             fh.flush()
             os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
-        os.replace(tmp_path, dest_path)
+        if reject_symlink_dest:
+            _check_not_symlink(dest_path, dir_fd=dir_fd)
+        if dir_fd is None:
+            os.replace(tmp_path, dest_path)
+        else:
+            os.replace(tmp_path, dest_path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp_path = ""
     except BaseException:
         if fd >= 0:
@@ -91,13 +128,23 @@ def atomic_write_bytes(
                 pass
         if tmp_path:
             try:
-                os.unlink(tmp_path)
+                if dir_fd is None:
+                    os.unlink(tmp_path)
+                else:
+                    os.unlink(tmp_path, dir_fd=dir_fd)
             except OSError:
                 pass
         raise
 
     if dir_fsync:
-        _fsync_dir(parent)
+        if dir_fd is None:
+            _fsync_dir(parent)
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EROFS):
+                    raise
 
 
 def atomic_write_text(
@@ -109,6 +156,10 @@ def atomic_write_text(
     dir_mode: int = 0o700,
     mkdir: bool = True,
     dir_fsync: bool = False,
+    dir_fd: Optional[int] = None,
+    reject_symlink_dest: bool = True,
+    tmp_prefix: Optional[str] = None,
+    tmp_suffix: Optional[str] = None,
 ) -> None:
     """Atomically write text to ``dest`` using ``atomic_write_bytes``."""
     if not isinstance(text, str):
@@ -120,6 +171,10 @@ def atomic_write_text(
         dir_mode=dir_mode,
         mkdir=mkdir,
         dir_fsync=dir_fsync,
+        dir_fd=dir_fd,
+        reject_symlink_dest=reject_symlink_dest,
+        tmp_prefix=tmp_prefix,
+        tmp_suffix=tmp_suffix,
     )
 
 

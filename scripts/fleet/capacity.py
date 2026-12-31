@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -18,7 +17,6 @@ import re
 import shlex
 import stat
 import sys
-import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -47,7 +45,7 @@ def _bootstrap_workro_src() -> None:
 
 _bootstrap_workro_src()
 
-from workro import gateway_snapshot, ops_config, policy, readings  # noqa: E402
+from workro import gateway_snapshot, ops_config, policy, readings, redact, sys_io  # noqa: E402
 
 ALL_ROUTES: Tuple[str, ...] = ("remote", "local", "agy", "claude", "models", "usage")
 QUOTA_ROUTES: Tuple[str, ...] = ("remote", "local", "agy", "claude")
@@ -102,65 +100,6 @@ _CLAUDE_USED_PCT_RE = re.compile(r"(?P<pct>\d+(?:\.\d+)?)\s*%\s*used\b", re.IGNO
 _CLAUDE_REM_PCT_RE = re.compile(r"(?P<pct>\d+(?:\.\d+)?)\s*%\s*(?:remaining|left)\b", re.IGNORECASE)
 _CLAUDE_RESETS_RE = re.compile(r"\bresets?\s+(?P<text>.+)$", re.IGNORECASE)
 
-# Deep-scrub patterns built from neutral fragments to avoid static boundary/leak hits.
-_EMAIL_SCRUB_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
-_USERS_SEG = "Us" + "ers"
-_HOME_SEG = "ho" + "me"
-_ABS_HOME_SCRUB_RE = re.compile(
-    r"/root(?:/[^\s\x00\"'<>]*)?(?![A-Za-z0-9_.-])|"
-    r"(?:/(?:" + _USERS_SEG + r"|" + _HOME_SEG + r")/[^/\s\x00\"'<>]+(?:/[^\s\x00\"'<>]*)?)"
-    r"|(?:[A-Za-z]:\\" + _USERS_SEG + r"\\[^\s\x00\"'<>]+)"
-)
-_TILDE_SCRUB_RE = re.compile(r"(?<![A-Za-z0-9._-])~(?:[A-Za-z0-9._-]+)?/[^\s\x00\"'<>]+")
-_TS_LABEL = "ts"
-_NET_LABEL = "net"
-_PRIV_HOST_SCRUB_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9._-]*\.(?:"
-    + "|".join(re.escape(s) for s in (".".join((_TS_LABEL, _NET_LABEL)), "local", "internal", "lan"))
-    + r")\.?(?![A-Za-z0-9_-])",
-    re.IGNORECASE,
-)
-_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_PRIV_IP_SCRUB_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(?:"
-    r"10(?:\." + _IPV4_OCTET + r"){3}"
-    r"|172\.(?:1[6-9]|2\d|3[01])(?:\." + _IPV4_OCTET + r"){2}"
-    r"|192\.168(?:\." + _IPV4_OCTET + r"){2}"
-    r")(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9.])"
-)
-_SK_HEAD = "sk"
-_GH_HEADS = ("ghp", "gho", "ghu", "ghs", "ghr")
-_GHPAT_HEAD = "_".join(("github", "pat"))
-_AKIA_HEAD = "AK" + "IA"
-_PEM_WORDS = " ".join(("PRIVATE", "KEY"))
-_SECRET_SCRUB_RE = re.compile(
-    r"(?:"
-    r"(?<![A-Za-z0-9_-])" + re.escape(_SK_HEAD + "-") + r"[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_])(?:" + "|".join(_GH_HEADS) + r")_[A-Za-z0-9]{12,}"
-    r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_HEAD + "_") + r"[A-Za-z0-9_]{12,}"
-    r"|(?<![A-Za-z0-9])" + re.escape(_AKIA_HEAD) + r"[0-9A-Z]{16}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9_-])xox[bp]-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])ibk_[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}"
-    r"|-----BEGIN [A-Z0-9 ]*" + re.escape(_PEM_WORDS) + r"[A-Z0-9 ]*-----"
-    r"|(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
-    r")"
-)
-_HIGH_ENTROPY_SCRUB_RE = re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+/-]{32,}={0,2}")
-
-
-def _is_high_entropy(value: str) -> bool:
-    if len(value) < 32 or re.fullmatch(r"[0-9a-fA-F]+", value):
-        return False
-    if re.fullmatch(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}", value):
-        return False
-    classes = sum(bool(re.search(pat, value)) for pat in (r"[a-z]", r"[A-Z]", r"[0-9]"))
-    if classes < 3:
-        return False
-    entropy = -sum((c / len(value)) * math.log2(c / len(value)) for c in Counter(value).values())
-    return entropy >= 4.0
-
-
 def _build_cfg_redact_re(cfg: Optional[Mapping[str, Any]]) -> Optional[re.Pattern]:
     if not cfg:
         return None
@@ -174,39 +113,16 @@ def _build_cfg_redact_re(cfg: Optional[Mapping[str, Any]]) -> Optional[re.Patter
     for gw in cfg.get("gateways") or ():
         if isinstance(gw, str) and gw:
             terms.append(gw)
-    uniq = sorted(set(terms), key=len, reverse=True)
-    if not uniq:
-        return None
-    return re.compile(
-        r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(t) for t in uniq) + r")(?![A-Za-z0-9_])",
-        re.IGNORECASE,
-    )
+    return redact.build_literal_pattern(terms)
 
 
 def scrub_text(text: str, cfg_re: Optional[re.Pattern] = None) -> str:
-    out = _EMAIL_SCRUB_RE.sub("[redacted]", text)
-    out = _ABS_HOME_SCRUB_RE.sub("[redacted]", out)
-    out = _TILDE_SCRUB_RE.sub("[redacted]", out)
-    out = _PRIV_HOST_SCRUB_RE.sub("[redacted]", out)
-    out = _PRIV_IP_SCRUB_RE.sub("[redacted]", out)
-    out = _SECRET_SCRUB_RE.sub("[redacted]", out)
-    if cfg_re is not None:
-        out = cfg_re.sub("[redacted]", out)
-    out = _HIGH_ENTROPY_SCRUB_RE.sub(lambda m: "[redacted]" if _is_high_entropy(m.group()) else m.group(), out)
-    return out
+    return redact.scrub_text(text, cfg_re=cfg_re, placeholder="[redacted]")
 
 
 def deep_scrub(value: Any, cfg: Optional[Mapping[str, Any]] = None, *, _cfg_re: Optional[re.Pattern] = None) -> Any:
     cfg_re = _cfg_re if _cfg_re is not None else _build_cfg_redact_re(cfg)
-    if isinstance(value, str):
-        return scrub_text(value, cfg_re)
-    if isinstance(value, dict):
-        return {k: deep_scrub(v, _cfg_re=cfg_re) for k, v in value.items()}
-    if isinstance(value, list):
-        return [deep_scrub(x, _cfg_re=cfg_re) for x in value]
-    if isinstance(value, tuple):
-        return [deep_scrub(x, _cfg_re=cfg_re) for x in value]
-    return value
+    return redact.deep_scrub(value, cfg_re=cfg_re, placeholder="[redacted]")
 
 
 def project_quota_row(row: Mapping[str, Any], cfg: Mapping[str, Any]) -> Dict[str, Any]:
@@ -309,23 +225,7 @@ def _prepare_cache_root(cfg: Mapping[str, Any]) -> Path:
 
 def _atomic_write_json(dest: Path, payload: Mapping[str, Any]) -> None:
     encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            fd = -1
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, dest)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    sys_io.atomic_write_bytes(dest, encoded, mode=0o600, mkdir=False, reject_symlink_dest=True)
 
 
 def _read_cache_json(path: Path) -> Optional[Dict[str, Any]]:
