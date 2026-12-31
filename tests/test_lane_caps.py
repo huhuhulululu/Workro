@@ -153,8 +153,66 @@ def _reasons(result):
     return [item.get("reason") for item in result.get("excluded") or []]
 
 
+_PRESERVED_ENV_KEYS = (
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SYSTEMROOT",
+    "PATHEXT",
+    "COMSPEC",
+)
+
+
+def _isolated_env(
+    home_dir: Path,
+    *,
+    config_dir: Optional[Path] = None,
+    state_dir: Optional[Path] = None,
+    base_env: Optional[dict] = None,
+) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    env: dict[str, str] = {}
+    for key in _PRESERVED_ENV_KEYS:
+        val = src.get(key)
+        if val is not None:
+            env[key] = val
+    env.setdefault("PATH", os.defpath)
+    xdg_config = home_dir / ".config"
+    env["HOME"] = str(home_dir)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
+    env["XDG_STATE_HOME"] = str(home_dir / ".local" / "state")
+    env["WORKRO_CONFIG_DIR"] = str(config_dir if config_dir is not None else (xdg_config / "workro"))
+    if state_dir is not None:
+        env["WORKRO_STATE_DIR"] = str(state_dir)
+    return env
+
+
 class LaneCapUnitTests(unittest.TestCase):
     """Unit tests for lane in-flight counting, cap parsing, skip, and load sharing."""
+
+    def setUp(self) -> None:
+        self._iso_tmp = tempfile.TemporaryDirectory(prefix="workro-lane-caps-unit-")
+        self.addCleanup(self._iso_tmp.cleanup)
+        iso_root = Path(os.path.realpath(self._iso_tmp.name))
+        iso_home = iso_root / "home"
+        iso_home.mkdir()
+        iso_state = iso_root / "state"
+        iso_state.mkdir()
+        env_patch = patch.dict(
+            os.environ,
+            _isolated_env(iso_home, config_dir=iso_home / ".config" / "workro", state_dir=iso_state),
+            clear=True,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def test_count_inflight_dispatches_by_lane_tracks_lifecycle(self) -> None:
         events = [
@@ -457,7 +515,7 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     # run_path's returned dict is not the function globals; patch the real ones.
     driver = runpy.run_path(str(_DRIVER))["main"].__globals__
     tmp = tempfile.TemporaryDirectory(prefix="workro-cap-wave-")
-    root = Path(tmp.name)
+    root = Path(os.path.realpath(tmp.name))
     home = root / "home"
     home.mkdir()
     state = root / "state"
@@ -550,7 +608,8 @@ def _run_cap_wave(mode: str, *, interleave: bool):
     preflight = Mock(return_value=("orca", "git", str(root), "https://example.invalid/repo.git", ["true"], None, None))
     err = io.StringIO()
     try:
-        with patch.dict(driver, {"sh": fake_sh, "preflight": preflight}), patch.dict(os.environ, {"HOME": str(home)}):
+        wave_env = _isolated_env(home, config_dir=home / ".config" / "workro", state_dir=state)
+        with patch.dict(driver, {"sh": fake_sh, "preflight": preflight}), patch.dict(os.environ, wave_env, clear=True):
             with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                 try:
                     driver["main"](args)
@@ -566,7 +625,22 @@ class LaneCapCliFlowTests(CliFlowMixin, unittest.TestCase):
     """End-to-end CLI tests for lane load sharing, cap fallthrough, and malformed map refusal."""
 
     def setUp(self) -> None:
+        self._iso_tmp = tempfile.TemporaryDirectory(prefix="workro-lane-caps-cli-")
+        self.addCleanup(self._iso_tmp.cleanup)
+        iso_root = Path(os.path.realpath(self._iso_tmp.name))
+        iso_home = iso_root / "home"
+        iso_home.mkdir()
+        iso_state = iso_root / "state"
+        iso_state.mkdir()
+        env_patch = patch.dict(
+            os.environ,
+            _isolated_env(iso_home, config_dir=iso_home / ".config" / "workro", state_dir=iso_state),
+            clear=True,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         super().setUp()
+        os.environ["WORKRO_STATE_DIR"] = str(self.state)
         self.spec_file.write_text("# Task\nSynthetic lane cap task.\n", encoding="utf-8")
         self._configure_two_lanes(prio_a=1, prio_b=1)
         limits = json.loads((self.config_dir / "limits.json").read_text(encoding="utf-8"))
