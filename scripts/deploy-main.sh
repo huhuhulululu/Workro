@@ -146,7 +146,9 @@ except OSError:
 ' || { { exec 9<&-; } 2>/dev/null || true; refuse "部署目录被锁定"; }
 if ! mkdir "$dest_root/.deploy-lock" 2>/dev/null; then
   python3 -I -B - "$dest_root" <<'PY' || { { exec 9<&-; } 2>/dev/null || true; refuse "部署目录被锁定"; }
-import os, re, stat, subprocess, sys
+import os, re, stat, subprocess, sys, time
+
+EMPTY_LOCK_STALE_SECONDS = 60.0
 
 dest = sys.argv[1]
 lock_dir = os.path.join(dest, ".deploy-lock")
@@ -155,37 +157,68 @@ try:
     lst = os.lstat(lock_dir)
     if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != os.getuid():
         sys.exit(1)
-    if os.listdir(lock_dir) != ["pid"]:
-        sys.exit(1)
-    pst = os.lstat(pid_path)
-    if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid():
-        sys.exit(1)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(pid_path, flags)
-    try:
-        raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
-    finally:
-        os.close(fd)
-except (OSError, UnicodeDecodeError):
-    sys.exit(1)
-if not re.fullmatch(r"[1-9][0-9]*", raw):
-    sys.exit(1)
-pid = int(raw)
-try:
-    os.kill(pid, 0)
-except ProcessLookupError:
-    pass
+    entries = os.listdir(lock_dir)
 except OSError:
     sys.exit(1)
-else:
-    cp = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    if cp.returncode == 0 and cp.stdout.strip() and not cp.stdout.strip().startswith("Z"):
+
+now = time.time()
+unlink_pid = False
+if entries == []:
+    # Recover an abandoned empty lock dir once it is older than the grace window
+    # (flock(9) is already held exclusively on dest_root).
+    if now - lst.st_mtime < EMPTY_LOCK_STALE_SECONDS:
         sys.exit(1)
+elif entries == ["pid"]:
+    try:
+        pst = os.lstat(pid_path)
+        if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid():
+            sys.exit(1)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(pid_path, flags)
+        try:
+            raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError):
+        sys.exit(1)
+    if raw == "":
+        if now - pst.st_mtime < EMPTY_LOCK_STALE_SECONDS:
+            sys.exit(1)
+        unlink_pid = True
+    elif re.fullmatch(r"[1-9][0-9]*", raw):
+        pid = int(raw)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            sys.exit(1)
+        else:
+            try:
+                cp = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            except OSError as exc:
+                sys.stderr.write(f"deploy-main: ps check failed for live lock pid={pid}: {exc}\n")
+                sys.exit(1)
+            status = (cp.stdout or "").strip()
+            if cp.returncode != 0 or not re.fullmatch(r"[A-Za-z][A-Za-z+<>=-]*", status):
+                sys.stderr.write(
+                    f"deploy-main: ps check failed for live lock pid={pid} rc={cp.returncode}; refusing to clear lock\n"
+                )
+                sys.exit(1)
+            if not status.startswith("Z"):
+                sys.exit(1)
+        unlink_pid = True
+    else:
+        sys.exit(1)
+else:
+    sys.exit(1)
+
 for entry in os.listdir(dest):
     if entry.startswith(".stage.") and os.path.lexists(os.path.join(dest, entry, "previous")):
         sys.exit(1)
 try:
-    os.unlink(pid_path)
+    if unlink_pid:
+        os.unlink(pid_path)
     os.rmdir(lock_dir)
 except OSError:
     sys.exit(1)
@@ -199,8 +232,60 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 printf '%s\n' "$$" > "$dest_root/.deploy-lock/pid" || refuse "写入部署锁失败"
 if [ -z "$pr" ]; then
-  g fetch -q --no-tags origin "refs/heads/main" || refuse "git fetch origin main 失败"
-  want="$(g rev-parse --verify -q 'FETCH_HEAD^{commit}')" || refuse "读不到抓取到的提交"
+  fetch_delays=(1 2)
+  if [ -n "${WORKRO_DEPLOY_FETCH_DELAYS:-}" ]; then
+    parsed_delays=()
+    delays_valid=1
+    delay_pat='^[0-9]+(\.[0-9]+)?$'
+    set -f
+    for tok in $WORKRO_DEPLOY_FETCH_DELAYS; do
+      if [[ "$tok" =~ $delay_pat ]] && [ "${#parsed_delays[@]}" -lt 4 ]; then
+        parsed_delays+=("$tok")
+      else
+        delays_valid=0
+        break
+      fi
+    done
+    set +f
+    if [ "$delays_valid" = 1 ] && [ "${#parsed_delays[@]}" -gt 0 ]; then
+      fetch_delays=("${parsed_delays[@]}")
+    fi
+  fi
+  fetch_max_attempts=$((${#fetch_delays[@]} + 1))
+  fetch_attempt=1
+  fetch_ok=0
+  want=""
+  head_now="$(g rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null || true)"
+  while [ "$fetch_attempt" -le "$fetch_max_attempts" ]; do
+    if g fetch -q --no-tags origin "refs/heads/main"; then
+      want="$(g rev-parse --verify -q 'FETCH_HEAD^{commit}')" || refuse "读不到抓取到的提交"
+      fetch_ok=1
+      if [ -z "$head_now" ] || [ "$want" = "$head_now" ]; then
+        break
+      fi
+      # Only retry a succeeded fetch when origin/main appears to lag behind HEAD
+      # (GitHub git-vs-REST replication lag right after gh pr merge).
+      if [ "$fetch_attempt" -lt "$fetch_max_attempts" ] && g merge-base --is-ancestor "$want" "$head_now" 2>/dev/null; then
+        delay="${fetch_delays[$((fetch_attempt - 1))]}"
+        echo "deploy-main: git fetch origin main lagging behind HEAD (attempt ${fetch_attempt}/${fetch_max_attempts}); retrying in ${delay}s" >&2
+        [ "$delay" = "0" ] || sleep "$delay"
+        fetch_attempt=$((fetch_attempt + 1))
+        continue
+      fi
+      break
+    else
+      fetch_rc=$?
+      if [ "$fetch_attempt" -lt "$fetch_max_attempts" ]; then
+        delay="${fetch_delays[$((fetch_attempt - 1))]}"
+        echo "deploy-main: git fetch origin main failed rc=${fetch_rc} (attempt ${fetch_attempt}/${fetch_max_attempts}); retrying in ${delay}s" >&2
+        [ "$delay" = "0" ] || sleep "$delay"
+        fetch_attempt=$((fetch_attempt + 1))
+        continue
+      fi
+      refuse "git fetch origin main 失败"
+    fi
+  done
+  [ "$fetch_ok" = 1 ] || refuse "git fetch origin main 失败"
   dirty="$(g status --porcelain --untracked-files=all)" || refuse "git status 失败"
   [ -z "$dirty" ] || refuse "工作树不干净"
   head="$(g rev-parse --verify -q 'HEAD^{commit}')" || refuse "读不到 HEAD"
