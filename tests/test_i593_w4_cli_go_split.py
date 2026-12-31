@@ -246,6 +246,37 @@ class CliGoParityAndPatchTests(unittest.TestCase):
             "collect_timeout (limit 60s)",
         )
 
+    def test_drive_failure_reason_honors_cli_monkeypatches(self) -> None:
+        with patch.object(cli, "_is_drive_timeout_reason", return_value=True) as fake_is_timeout, \
+                patch.object(cli, "_format_timeout_limit", return_value="custom") as fake_fmt:
+            reason = cli._drive_failure_reason("workro-run: plain_failure\n", 1, timeout_s=60)
+        self.assertEqual(reason, "plain_failure (limit custom)")
+        fake_is_timeout.assert_called_once_with("plain_failure")
+        fake_fmt.assert_called_once_with(60)
+
+        with patch.object(cli, "_SLOT_CLEANUP_SUFFIX", " custom cleanup"):
+            reason = cli._drive_failure_reason(
+                "workro-run: real_error\nworkro-run: ignored custom cleanup\n", 1
+            )
+        self.assertEqual(reason, "real_error")
+
+    def test_cli_go_functions_dispatch_reexports_via_cli_attr(self) -> None:
+        reexported = set(_REEXPORTED_SYMBOLS)
+        code = compile(CLI_GO_PATH.read_text(encoding="utf-8"), str(CLI_GO_PATH), "exec")
+        direct: set[tuple[str, str]] = set()
+
+        def walk(obj: types.CodeType) -> None:
+            for const in obj.co_consts:
+                if isinstance(const, types.CodeType):
+                    qual = getattr(const, "co_qualname", const.co_name)
+                    for ins in dis.get_instructions(const):
+                        if ins.opname == "LOAD_GLOBAL" and ins.argval in reexported:
+                            direct.add((qual, ins.argval))
+                    walk(const)
+
+        walk(code)
+        self.assertEqual(direct, set(), f"direct re-export loads bypass _cli_attr: {sorted(direct)}")
+
 
 if __name__ == "__main__":
     unittest.main()

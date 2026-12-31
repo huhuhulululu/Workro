@@ -270,23 +270,24 @@ def _format_timeout_limit(timeout_s):
 
 
 def _drive_failure_reason(stderr, rc, *, timeout_s=None):
+    slot_cleanup_suffix = _cli_attr("_SLOT_CLEANUP_SUFFIX")
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
     reason = None
     for line in reversed(lines):
         if line.startswith("workro-run: "):
             candidate = line[12:].strip() or "drive_failed"
-            if candidate.endswith(_SLOT_CLEANUP_SUFFIX):
+            if candidate.endswith(slot_cleanup_suffix):
                 continue
             reason = candidate
             break
     if reason is None:
         reason = next(
             (line for line in reversed(lines)
-             if "Next command:" not in line and not line.endswith(_SLOT_CLEANUP_SUFFIX)),
+             if "Next command:" not in line and not line.endswith(slot_cleanup_suffix)),
             f"workro_run_exit_{rc}" if rc else "missing_pr",
         )
-    if timeout_s is not None and _is_drive_timeout_reason(reason):
-        limit = _format_timeout_limit(timeout_s)
+    if timeout_s is not None and _cli_attr("_is_drive_timeout_reason")(reason):
+        limit = _cli_attr("_format_timeout_limit")(timeout_s)
         if limit not in reason:
             reason = f"{reason} (limit {limit})"
     return reason
@@ -684,6 +685,7 @@ class _GoDeps:
     def _base_sha_try(self, cfg, repo_path, remote, push_url, resume):
         from . import delivery, entry, plan_check as workro_plan_check
         sub = _cli_attr("subprocess")
+        try_failed = _cli_attr("_GoBaseShaTryFailed")
         git, local_env = [cfg.git_cmd, "-c", "protocol.ext.allow=never", "-c", f"core.hooksPath={os.devnull}"], delivery.accept._clean_git_env()
         run_g = lambda args, *, cwd=None, env=local_env, t=60: sub.run([*git, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=t)
         with tempfile.TemporaryDirectory(prefix="workro-go-base-") as tmp:
@@ -693,21 +695,21 @@ class _GoDeps:
                 raise entry.PhaseRefused("base_sha_unavailable", resume)
             r = run_g(["init", "-q", "--bare"], cwd=scratch, t=15)
             if r.returncode != 0:
-                raise _GoBaseShaTryFailed()
+                raise try_failed()
             branch = self._detect_default_branch(
                 repo_path, remote, cred_args, fetch_env, scratch, run_g, delivery.accept._is_valid_branch_name,
             )
             ref = f"refs/heads/{branch}"
             r = run_g([*cred_args, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote, f"+{ref}:{ref}"], cwd=scratch, env=fetch_env)
             if r.returncode != 0:
-                raise _GoBaseShaTryFailed()
+                raise try_failed()
             r = run_g(["-C", scratch, "rev-parse", "--verify", f"{ref}^{{commit}}"], t=15)
             sha = r.stdout.strip().lower() if r.returncode == 0 else ""
             if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
-                raise _GoBaseShaTryFailed()
+                raise try_failed()
             imp = run_g(["-C", repo_path, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--", scratch, ref])
             if imp.returncode != 0 or run_g(["-C", repo_path, "cat-file", "-e", f"{sha}^{{commit}}"], t=15).returncode != 0:
-                raise _GoBaseShaTryFailed()
+                raise try_failed()
         return sha, branch
 
     def _entry_run_dir(self, journal=None):
@@ -773,6 +775,7 @@ class _GoDeps:
         from . import delivery, dispatch as workro_dispatch, entry, plan_check as workro_plan_check
         sub = _cli_attr("subprocess")
         timeout_exc = getattr(sub, "TimeoutExpired", subprocess.TimeoutExpired)
+        try_failed = _cli_attr("_GoBaseShaTryFailed")
         tries = _cli_attr("_GO_BASE_FETCH_TRIES")
         pauses = _cli_attr("_GO_BASE_FETCH_PAUSES_S")
         resume = self.resume_command()
@@ -806,7 +809,7 @@ class _GoDeps:
                     return sha
                 except entry.PhaseRefused:
                     raise
-                except (_GoBaseShaTryFailed, timeout_exc, OSError) as exc:
+                except (try_failed, timeout_exc, OSError) as exc:
                     last_exc = exc
                 print(f"workro go: base_sha fetch try {attempt} failed", file=sys.stderr)
                 if attempt < tries:
