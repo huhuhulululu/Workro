@@ -25,14 +25,11 @@ from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
 from workro import orca_probe, plan_check  # noqa: E402
 
+from tests._helpers_fake_cli import make_stub_orca_template, make_stub_workro_template, write_exec as _write_exec  # noqa: E402
+
 REPO_KEY = "org-x/repo-y"
 PROJ_ID = "proj_risk_0001"
 TIP_SHA = "e" * 40
-
-
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _init_git_repo(repo_dir: Path) -> str:
@@ -54,143 +51,8 @@ def _init_git_repo(repo_dir: Path) -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, text=True).strip()
 
 
-STUB_ORCA_TEMPLATE = '''#!{python}
-import json, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(cfg["help_text"])
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(json.dumps({{"id": "req_1", "ok": True, "result": {{"repos": [{{"id": cfg["proj_id"], "path": cfg["repo_path"]}}], "repoIconIds": {{}}}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_risk_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    inbox_dir = Path(cfg["inbox_dir"])
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
-
-STUB_WORKRO_TEMPLATE = '''#!{python}
-import json, os, sys
-from pathlib import Path
-
-sys.path.insert(0, {src_dir!r})
-from workro import cli, exec_local, ledger, schema
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-state_dir = None
-if len(args) >= 2 and args[0] == "--state-dir":
-    state_dir = args[1]
-    args = args[2:]
-
-cmd = args[0] if args else ""
-ho_dir = Path(state_dir) / "stub-ho"
-ho_dir.mkdir(parents=True, exist_ok=True)
-inbox_dir = Path(cfg["inbox_dir"])
-inbox_dir.mkdir(parents=True, exist_ok=True)
-history = ledger.Ledger(state_dir)
-
-
-def review_family(ho):
-    role = ho.get("review_role")
-    if role == "blind_secondary":
-        return "fam-c"
-    return "fam-b"
-
-
-if cmd == "intake-handover":
-    doc = json.loads(Path(args[1]).read_text(encoding="utf-8"))
-    if not schema.validate(doc, cli.HANDOVER):
-        print(json.dumps({{"error": "invalid handover"}}))
-        raise SystemExit(2)
-    nid = doc["item_ref"]
-    exec_local._atomic_write_bytes(str(ho_dir / f"{{nid}}.json"), (json.dumps(doc) + "\\n").encode("utf-8"))
-    print(json.dumps({{"accepted": True, "handover_id": nid}}))
-elif cmd == "plan":
-    nid = args[1]
-    print(json.dumps({{"accepted": True, "nodes": [nid]}}))
-elif cmd == "next":
-    nid = os.environ.get("WORKRO_NEXT_NODE", "")
-    print(json.dumps({{"claimable": True, "node": nid, "attempt": 1, "fence": 1}}))
-elif cmd == "route":
-    nid = args[1]
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    family = review_family(ho) if ho["kind"] == "review" else "fam-a"
-    print(json.dumps({{"routed": True, "decision": {{"placement": "local", "family": family, "agent": "agy", "model": "m1", "lane_id": "l1"}}}}))
-elif cmd == "dispatch":
-    nid = args[1]
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    is_rev = ho["kind"] == "review"
-    did = f"ctx_{{nid.replace('-', '_')}}"
-    wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
-    fam = review_family(ho) if is_rev else "fam-a"
-    history.append({{
-        "type": "submit",
-        "node": nid,
-        "status": "submitted",
-        "worktree_path": wt,
-        "sha": ho["base_sha"],
-        "family": fam,
-        "risk": ho["risk_tier"],
-        "sample_ref": did,
-    }})
-    payload = {{"taskId": "task_" + did, "dispatchId": did, "outcome": "succeeded"}}
-    if is_rev:
-        vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
-        Path(vp).parent.mkdir(parents=True, exist_ok=True)
-        exec_local._atomic_write_bytes(
-            vp,
-            json.dumps({{
-                "repo": ho["repo"],
-                "base": ho["base_sha"],
-                "tip": cfg["tip_sha"],
-                "diff_sha256": "c" * 64,
-                "verdict": "approve",
-            }}).encode("utf-8"),
-        )
-        payload["reportPath"] = vp
-    exec_local._atomic_write_bytes(str(inbox_dir / f"{{did}}.json"), json.dumps(payload).encode("utf-8"))
-    print(json.dumps({{"dispatched": True, "dispatch_outcome": "dispatched", "status": "submitted", "dispatch_id": did, "worktree_path": wt}}))
-elif cmd == "report":
-    nid = args[1]
-    rep = json.loads(Path(args[args.index("--file") + 1]).read_text(encoding="utf-8"))
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    fam = review_family(ho) if ho["kind"] == "review" else "fam-a"
-    ev = {{"type": "receipt", "node": nid, "status": "completed", "sha": ho["base_sha"], "family": fam, "exit_code": 0}}
-    if ho["kind"] == "implement":
-        ev["commit"] = cfg["tip_sha"]
-    else:
-        rel_rp = "reports/" + nid + "/attempt-1.json"
-        dest_rp = Path(state_dir) / rel_rp
-        dest_rp.parent.mkdir(parents=True, exist_ok=True)
-        exec_local._atomic_write_bytes(str(dest_rp), Path(rep["reportPath"]).read_bytes())
-        ev["report_path"] = rel_rp
-    history.append(ev)
-    print(json.dumps({{"reported": True, "status": "completed", "node_id": nid}}))
-elif cmd == "accept":
-    print(json.dumps({{"accepted": True, "ok": True, "node": args[1]}}))
-elif cmd == "open-pr":
-    print(json.dumps({{"opened": True, "ok": True, "node": args[1]}}))
-else:
-    print(json.dumps({{"error": "unknown cmd " + cmd}}))
-    raise SystemExit(2)
-'''
+STUB_ORCA_TEMPLATE = make_stub_orca_template("run_risk_1")
+STUB_WORKRO_TEMPLATE = make_stub_workro_template(use_ledger_api=True, secondary_family="fam-c")
 
 
 class BatchTaskRiskTests(unittest.TestCase):

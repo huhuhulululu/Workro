@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_cli_run import impl_node, review_node, verified_writer
+from tests._helpers_fake_cli import install_fake_ssh_dir
 from tests.cli_harness import CliFlowMixin
 from tests import config_test_dir
 from tests import test_exec_local as local_tests
@@ -819,13 +820,7 @@ class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.ssh_bin = self.root / "fake_ssh_bin"
-        self.ssh_bin.mkdir(exist_ok=True)
-        fake_ssh = self.ssh_bin / "ssh"
-        fake_ssh.write_text(
-            '#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n',
-            encoding="utf-8",
-        )
-        fake_ssh.chmod(0o700)
+        install_fake_ssh_dir(self.ssh_bin, loadavg_line=None, mode=0o700)
         self._path_patch = patch.dict(
             os.environ,
             {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"},

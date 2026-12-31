@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests._helpers_fake_cli import write_fake_ssh, write_sh_script
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AGY_DISPATCH = REPO_ROOT / "vendor" / "legacy" / "scripts" / "cloud" / "agy-dispatch.sh"
@@ -85,18 +87,9 @@ class VendorWaitAskTests(unittest.TestCase):
             if src.exists() or src.is_symlink():
                 os.symlink(os.path.realpath(src) if src.exists() else src, self.fake_bin / name)
 
-        ssh_stub = self.fake_bin / "ssh"
-        ssh_stub.write_text(
-            "#!/bin/sh\n"
-            "printf 'ssh\\n' >> " + "'" + str(self.ssh_log) + "'" + "\n"
-            "exit 97\n",
-            encoding="utf-8",
-        )
-        ssh_stub.chmod(0o755)
-
-        orca = self.fake_bin / "orca"
-        orca.write_text(
-            "#!/bin/sh\n"
+        write_fake_ssh(self.fake_bin / "ssh", log_path=self.ssh_log, exit_code=97)
+        write_sh_script(
+            self.fake_bin / "orca",
             'if [ "$1" = "terminal" ] && [ "$2" = "read" ]; then\n'
             "  printf '%s\\n' "
             "'{\"ok\":true,\"result\":{\"terminal\":{\"tail\":[\"? for shortcuts\",\"AGY-SHIP-OK\"]}}}'\n"
@@ -106,9 +99,7 @@ class VendorWaitAskTests(unittest.TestCase):
             "  exit 0\n"
             "fi\n"
             "exit 1\n",
-            encoding="utf-8",
         )
-        orca.chmod(0o755)
         self.bash_bin = str(self.fake_bin / "bash")
 
     def tearDown(self):

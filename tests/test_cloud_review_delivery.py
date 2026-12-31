@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import synthetic_shapes
+from tests._helpers_fake_cli import write_fake_cursor_dispatch
 from tests.cli_harness import CliFlowMixin
 from workro import accept_policy, cursor_cloud, dispatch, exec_local
 from workro.ledger import Ledger
@@ -442,23 +443,12 @@ class CloudReviewIOTests(CliFlowMixin, unittest.TestCase):
         super().tearDown()
 
     def _write_fake_script(self) -> Path:
-        script = self.root / "fake_cursor_review_dispatch.sh"
-        pcopy_q = shlex.quote(str(self.fake_prompt_copy))
-        body = (
-            "#!/bin/sh\nset -eu\n"
-            f"FAKE_PCOPY={pcopy_q}\n"
-            'TASK=""; PROMPT_FILE=""\n'
-            'while [ "$#" -gt 0 ]; do\n'
-            '  if [ "$1" = "--task" ] && [ "$#" -ge 2 ]; then TASK="$2"; shift 2\n'
-            '  elif [ "$1" = "--prompt-file" ] && [ "$#" -ge 2 ]; then PROMPT_FILE="$2"; shift 2\n'
-            '  else shift; fi\n'
-            "done\n"
-            'if [ -n "$PROMPT_FILE" ] && [ -f "$PROMPT_FILE" ]; then cp "$PROMPT_FILE" "$FAKE_PCOPY"; fi\n'
-            'printf "agent=bc_rev_001 branch=workro/%s url=https://cursor.example/agents/bc_rev_001\\n" "$TASK"\n'
+        return write_fake_cursor_dispatch(
+            self.root / "fake_cursor_review_dispatch.sh",
+            agent_id="bc_rev_001",
+            prompt_copy=self.fake_prompt_copy,
+            mode=0o700,
         )
-        script.write_text(body, encoding="utf-8")
-        script.chmod(0o700)
-        return script
 
     def _configure_env(self, *, wait_timeout_s: float = 30.0, poll_s: float = 1.0) -> None:
         key, repo_policy, cloud_lane = (self.root / name for name in ("cursor.key", "cursor-policy.json", "cursor-lanes.md"))

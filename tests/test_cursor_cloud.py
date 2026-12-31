@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_fake_cli import make_cursor_dispatch_copy, write_exec, write_py_script
 from tests.cli_harness import CliFlowMixin
 from workro import accept, cursor_cloud, dispatch as workro_dispatch, exec_local, remote_dispatch
 from workro.ledger import Ledger, validate_event
@@ -1048,15 +1049,14 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         # Finding 3 negative test: TMPDIR inside registered repo (with poisoned core.sshCommand) or operator checkout is rejected.
         self._configure_cursor_env(push_url="ssh://example.invalid/synthetic", poll_s=1, wait_timeout_s=60)
         log_file = self.root / "synthetic-ssh.log"
-        fake_ssh = self.root / "synthetic-ssh"
-        fake_ssh.write_text(
-            f"#!{sys.executable}\nimport sys\n"
+        fake_ssh = write_py_script(
+            self.root / "synthetic-ssh",
+            "import sys\n"
             f"open({str(log_file)!r}, 'a').write('invoked\\n')\n"
             "p = ('1' * 40 + ' refs/heads/workro/impl-1\\0multi_ack\\n').encode()\n"
             "sys.stdout.buffer.write(f'{len(p)+4:04x}'.encode() + p + b'0000')\n",
-            encoding="utf-8",
+            mode=0o700,
         )
-        fake_ssh.chmod(0o700)
         self.git(self.repo_dir, "config", "core.sshCommand", str(fake_ssh))
         self.git(self.repo_dir, "config", "ssh.variant", "ssh")
 
@@ -1656,54 +1656,23 @@ class CursorCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         return httpd.server_address[1]
 
     def _make_real_cursor_dispatch_copy(self, port: int, *, synth_key: str, tag: str) -> Path:
-        repo_root = Path(__file__).resolve().parents[1]
-        vendor_root = repo_root / "vendor" / "legacy"
-        layout = self.root / f"cursor_layout_{tag}"
-        cloud = layout / "scripts" / "cloud"
-        lib = layout / "scripts" / "lib"
-        legion = layout / "scripts" / "legion"
-        for d in (cloud, lib, legion):
-            d.mkdir(parents=True, exist_ok=True)
-        key_file = layout / "cursor-api-key"
-        key_file.write_text(synth_key + "\n", encoding="utf-8")
-        key_file.chmod(0o600)
-        policy_file = layout / "policy.json"
-        lane_file = layout / "lane.md"
-        policy_file.write_text(json.dumps({self.REPO: {"local_only": False}}) + "\n", encoding="utf-8")
-        lane_file.write_text(f"|{self.REPO}|\n", encoding="utf-8")
-        fake_git = layout / "fake-git.sh"
-        fake_git.write_text(
-            "#!/bin/sh\n"
+        fake_git_body = (
             'if [ "$1" = ls-remote ]; then\n'
             "  printf 'ref: refs/heads/main\\tHEAD\\n'\n"
             f"  printf '{self.base_sha}\\trefs/heads/main\\n'\n"
             "  exit 0\n"
             "fi\n"
-            "exit 1\n",
-            encoding="utf-8",
+            "exit 1\n"
         )
-        fake_git.chmod(0o700)
-        refs_dir = layout / "refs"
-        refs_dir.mkdir(parents=True, exist_ok=True)
-        text = (vendor_root / "scripts" / "cloud" / "cursor-dispatch.sh").read_text(encoding="utf-8")
-        for old, new in (
-            ('C_API_BASE="https://api.cursor.com"', f'C_API_BASE="http://127.0.0.1:{port}"'),
-            ('C_API_SCHEME="https"', 'C_API_SCHEME="http"'),
-            ('C_API_HOST="api.cursor.com"', 'C_API_HOST="127.0.0.1"'),
-            ('C_GIT="git"', f'C_GIT="{fake_git}"'),
-            ('C_KEY_FILE="${WORKRO_CURSOR_API_KEY_FILE:-}"', f'C_KEY_FILE="{key_file}"'),
-            ('C_REPO_POLICY="${WORKRO_REPO_POLICY:-}"', f'C_REPO_POLICY="{policy_file}"'),
-            ('C_CLOUD_LANE="${WORKRO_CLOUD_LANE_FILE:-}"', f'C_CLOUD_LANE="{lane_file}"'),
-            ('REFS_DIR=".claude-state/cloud"', f'REFS_DIR="{refs_dir}"'),
-        ):
-            self.assertIn(old, text)
-            text = text.replace(old, new, 1)
-        script = cloud / "cursor-dispatch.sh"
-        script.write_text(text, encoding="utf-8")
-        script.chmod(0o700)
-        shutil.copyfile(vendor_root / "scripts" / "cloud" / "prompt-tail.md", cloud / "prompt-tail.md")
-        shutil.copyfile(vendor_root / "scripts" / "lib" / "egress-gate.sh", lib / "egress-gate.sh")
-        shutil.copyfile(vendor_root / "scripts" / "legion" / "policy.sh", legion / "policy.sh")
+        script, _, _, _ = make_cursor_dispatch_copy(
+            self.root / f"cursor_layout_{tag}",
+            port=port,
+            repo_key=self.REPO,
+            synth_key=synth_key,
+            fake_git_body=fake_git_body,
+            bind_egress_paths=True,
+            mode=0o700,
+        )
         return script
 
     def test_cursor_dispatch_http_error_emits_and_stores_status_and_validated_code_only(self) -> None:

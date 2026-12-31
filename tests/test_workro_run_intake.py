@@ -15,6 +15,13 @@ REPO_ROOT = Path(os.path.realpath(str(Path(__file__).resolve().parent.parent)))
 DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 
+from tests._helpers_fake_cli import (  # noqa: E402
+    make_real_e2e_orca_template,
+    make_stub_orca_template,
+    write_exec as _write_exec,
+    write_fake_capacity_script,
+    write_fake_gh_pr_view,
+)
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
 from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
@@ -23,11 +30,6 @@ from workro import accept, exec_local, ledger, orca_probe, policy, scopecheck  #
 REPO_KEY = "org-x/repo-y"
 PROJ_ID = "proj_intake_0001"
 TIP_SHA = "e" * 40
-
-
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _clean_git_env(home_dir: Path) -> dict[str, str]:
@@ -55,33 +57,7 @@ def _init_git_repo(repo_dir: Path, home_dir: Path, files: dict[str, str]) -> str
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, text=True).strip()
 
 
-STUB_ORCA_TEMPLATE = '''#!{python}
-import json, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(cfg["help_text"])
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(json.dumps({{"id": "req_1", "ok": True, "result": {{"repos": [{{"id": cfg["proj_id"], "path": cfg["repo_path"]}}], "repoIconIds": {{}}}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_in_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    inbox_dir = Path(cfg["inbox_dir"])
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
+STUB_ORCA_TEMPLATE = make_stub_orca_template("run_in_1")
 
 STUB_WORKRO_TEMPLATE = '''#!{python}
 import json, os, sys
@@ -218,127 +194,7 @@ else:
     raise SystemExit(2)
 '''
 
-REAL_E2E_ORCA_TEMPLATE = '''#!{python}
-import json, os, re, subprocess, sys
-from pathlib import Path
-
-sys.path.insert(0, {src_dir!r})
-from workro import accept, orca_probe
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-inbox_dir = Path(cfg["inbox_dir"])
-inbox_dir.mkdir(parents=True, exist_ok=True)
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(orca_probe.build_fake_worker_start_help())
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(orca_probe.build_fake_repo_list_json([{{"id": cfg["proj_id"], "path": cfg["repo_path"], "displayName": "repo-y"}}]))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-list"]:
-    print(json.dumps({{"ok": True, "result": {{"workers": []}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-start"]:
-    parsed, err = orca_probe.validate_worker_start_argv(["orca", *args], orca_cmd="orca")
-    if err or parsed is None:
-        print(f"error_code={{err or 'invalid_arguments'}}", file=sys.stderr)
-        raise SystemExit(1)
-    spec_text = Path(parsed["--spec-file"]).read_text(encoding="utf-8")
-    m_vp = re.search(r"verdict json to (\\S+\\.verdict\\.json)", spec_text)
-    if not m_vp:
-        wt = Path(cfg["writer_wt"])
-        subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(wt)], check=True)
-        fname = re.search(r"Allowed files: ([^,\\n]+)", spec_text).group(1).strip()
-        target = wt / fname
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("scoped_sym = 2\\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(wt), "add", fname], check=True)
-        subprocess.run(["git", "-C", str(wt), "-c", "user.name=workro-test", "-c", "user.email=workro-test.invalid", "commit", "-qm", "local change"], check=True)
-        did = "ctx_c2_impl_1"
-        (inbox_dir / f"{{did}}.json").write_text(json.dumps({{"dispatchId": did, "taskId": "task_c2_impl_1", "outcome": "succeeded"}}), encoding="utf-8")
-        print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
-        raise SystemExit(0)
-    vp = Path(m_vp.group(1))
-    writer = Path(cfg["writer_wt"])
-    tip = subprocess.check_output(["git", "-C", str(writer), "rev-parse", "HEAD"], text=True).strip()
-    diff_sha, _, derr = accept.compute_diff_sha256(writer, cfg["base_sha"], tip)
-    if derr:
-        print(f"diff error: {{derr}}", file=sys.stderr)
-        raise SystemExit(2)
-    doc = {{"repo": cfg["repo"], "base": cfg["base_sha"], "tip": tip, "diff_sha256": diff_sha, "verdict": "approve"}}
-    mode = cfg.get("verdict_mode", "write")
-    if mode in ("write", "empty"):
-        vp.parent.mkdir(parents=True, exist_ok=True)
-        vp.write_text(json.dumps(doc) if mode == "write" else "", encoding="utf-8")
-    elif mode == "symlink":
-        vp.parent.mkdir(parents=True, exist_ok=True)
-        ext = Path(cfg["external_verdict"])
-        ext.write_text(json.dumps(doc), encoding="utf-8")
-        os.symlink(str(ext), str(vp))
-    elif mode == "internal_symlink":
-        vp.parent.mkdir(parents=True, exist_ok=True)
-        internal = vp.parent / "real-verdict.json"
-        internal.write_text(json.dumps(doc), encoding="utf-8")
-        os.symlink(str(internal), str(vp))
-    # mode == "missing": do not create vp
-    wt = Path(cfg["review_wt"])
-    if not wt.exists():
-        subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(wt)], check=True)
-    did = "ctx_c2_rev_1"
-    # Real case: worker_done has ONLY outcome, taskId, dispatchId (no reportPath) unless configured.
-    wd = {{"taskId": "task_c2_rev_1", "dispatchId": did, "outcome": "succeeded"}}
-    if cfg.get("include_report_path"):
-        wd["reportPath"] = str(vp)
-    (inbox_dir / f"{{did}}.json").write_text(json.dumps(wd), encoding="utf-8")
-    print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_c2_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-release"]:
-    print("released")
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
-
-FAKE_GH_TEMPLATE = '''#!{python}
-import json, subprocess, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-args = sys.argv[1:]
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"argv": args}}) + "\\n")
-if args[:2] == ["pr", "view"]:
-    repo = args[args.index("--repo") + 1]
-    owner, name = repo.split("/")
-    tip = subprocess.check_output(["git", "-C", cfg["writer_wt"], "rev-parse", "HEAD"], text=True).strip()
-    print(json.dumps({{
-        "number": 42, "url": cfg["pr_url"], "state": "OPEN", "headRefName": args[2], "headRefOid": tip,
-        "baseRefName": "main", "isCrossRepository": False,
-        "headRepository": {{"name": name}}, "headRepositoryOwner": {{"login": owner}},
-    }}))
-    raise SystemExit(0)
-print(cfg["pr_url"])
-raise SystemExit(0)
-'''
-
-FAKE_CAPACITY_SCRIPT = '''#!/bin/sh
-now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-printf '实时余量（阈值 10%%，生成于 %s）\\n' "$now"
-printf '通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\\n'
-printf 'codex    acct-a1   5 hours 100%% · 7 days 80%%                可用     -                 实测/local\\n'
-printf 'claude   acct-d1   5 hours 90%% · 7 days 85%%                 可用     -                 实测/claude\\n'
-'''
+REAL_E2E_ORCA_TEMPLATE = make_real_e2e_orca_template()
 
 
 class WorkroRunIntakeScopeAndFallbackStubTests(unittest.TestCase):
@@ -839,7 +695,7 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
         self.orca_state = self.tmp / "orca-state.json"
         self.gh_state = self.tmp / "gh-state.json"
         self.cap_script = self.tmp / "fake_capacity.sh"
-        _write_exec(self.cap_script, FAKE_CAPACITY_SCRIPT)
+        write_fake_capacity_script(self.cap_script, codex_source="实测/local")
         self.task_file = self.tmp / "task.md"
         self.task_file.write_text("Update `scoped_sym` in `src/scoped.py`.\n", encoding="utf-8")
 
@@ -913,9 +769,12 @@ class WorkroRunReviewFallbackRealStackTests(unittest.TestCase):
             self.stub_bin / "orca",
             REAL_E2E_ORCA_TEMPLATE.format(python=sys.executable, src_dir=str(SRC_DIR), state_file=str(self.orca_state), log_file=str(self.orca_log)),
         )
-        _write_exec(
+        write_fake_gh_pr_view(
             self.stub_bin / "gh",
-            FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)),
+            state_file=self.gh_state,
+            log_file=self.gh_log,
+            pr_number=42,
+            writer_wt_key="writer_wt",
         )
 
     def _run_real_driver(self, run_id: str = "c2-1") -> subprocess.CompletedProcess[str]:

@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 
+from tests._helpers_fake_cli import write_exec, write_fake_gh_merge
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OPS_DIR = REPO_ROOT / "scripts" / "ops"
@@ -51,8 +53,7 @@ def _git(cwd: Path, *args: str, home: Path) -> str:
 
 
 def _write_executable(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(0o700)
+    write_exec(path, content, mode=0o700)
 
 
 class OpsScriptsSmokeTests(unittest.TestCase):
@@ -111,62 +112,7 @@ class OpsScriptsSmokeTests(unittest.TestCase):
         calls_log = self.root / "gh-calls.jsonl"
         calls_log.write_text("", encoding="utf-8")
 
-        fake_gh = self.fake_bin / "gh"
-        _write_executable(
-            fake_gh,
-            f"""#!{sys.executable}
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(args) + "\\n")
-if os.environ.get("FAKE_GH_ENV_LOG"):
-    with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"argv": args, "gh_host": os.environ.get("GH_HOST")}}) + "\\n")
-
-if args[:2] == ["pr", "merge"]:
-    sys.exit(0)
-if args[:2] == ["api", "graphql"]:
-    resolved = os.environ.get("FAKE_THREADS_RESOLVED", "yes") == "yes"
-    print(json.dumps({{
-        "data": {{
-            "repository": {{
-                "pullRequest": {{
-                    "reviewThreads": {{
-                        "totalCount": 1,
-                        "nodes": [{{"isResolved": resolved}}],
-                    }}
-                }}
-            }}
-        }}
-    }}))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "user":
-    print(os.environ.get("FAKE_USER_JSON", json.dumps({{"login": "operator", "type": "User"}})))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/commits":
-    print(os.environ.get("FAKE_PR_COMMITS_JSON", json.dumps([{{"commit": {{"message": "feature"}}}}])))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42":
-    print(json.dumps({{
-        "number": 42,
-        "state": "open",
-        "merged": False,
-        "title": os.environ.get("FAKE_PR_TITLE", "synthetic pr title"),
-        "body": os.environ.get("FAKE_PR_BODY", "synthetic pr body"),
-        "base": {{"ref": "main", "repo": {{"full_name": os.environ["WORKRO_OPS_REPO"]}}}},
-        "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
-    }}))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
-    print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
-    sys.exit(0)
-sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
-sys.exit(1)
-""",
-        )
+        fake_gh = write_fake_gh_merge(self.fake_bin / "gh", support_env_overrides=True, mode=0o700)
 
         cfg = self._workro_config_dir(denylist_body="# empty denylist for tests\n")
         deploy_root = self._make_deploy_root()
@@ -433,57 +379,10 @@ sys.exit(1)
         calls_log = self.root / ("gh-calls-conflict.jsonl" if conflicting else "gh-calls-batch.jsonl")
         calls_log.write_text("", encoding="utf-8")
 
-        fake_gh = self.fake_bin / "gh"
-        _write_executable(
-            fake_gh,
-            f"""#!{sys.executable}
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(args) + "\\n")
-
-if args[:2] == ["pr", "merge"]:
-    sys.exit(0)
-if args[:2] == ["api", "graphql"]:
-    print(json.dumps({{
-        "data": {{
-            "repository": {{
-                "pullRequest": {{
-                    "reviewThreads": {{
-                        "totalCount": 1,
-                        "nodes": [{{"isResolved": True}}],
-                    }}
-                }}
-            }}
-        }}
-    }}))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "user":
-    print(os.environ.get("FAKE_USER_JSON", json.dumps({{"login": "operator", "type": "User"}})))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42/commits":
-    print(os.environ.get("FAKE_PR_COMMITS_JSON", json.dumps([{{"commit": {{"message": "head1"}}}}, {{"commit": {{"message": "head2"}}}}])))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/pulls/42":
-    print(json.dumps({{
-        "number": 42,
-        "state": "open",
-        "merged": False,
-        "title": os.environ.get("FAKE_PR_TITLE", "synthetic pr title"),
-        "body": os.environ.get("FAKE_PR_BODY", "synthetic pr body"),
-        "base": {{"ref": "main", "repo": {{"full_name": os.environ["WORKRO_OPS_REPO"]}}}},
-        "head": {{"sha": os.environ["FAKE_PR_HEAD"]}},
-    }}))
-    sys.exit(0)
-if args[:1] == ["api"] and args[1] == "repos/" + os.environ["WORKRO_OPS_REPO"] + "/commits/" + os.environ["FAKE_PR_HEAD"].lower() + "/statuses?per_page=100":
-    print(os.environ.get("FAKE_STATUSES_JSON", json.dumps([{{"context": "88/review", "state": "success", "creator": {{"login": "reviewer", "type": "User"}}}}])))
-    sys.exit(0)
-sys.stderr.write("unexpected gh invocation: " + repr(args) + "\\n")
-sys.exit(1)
-""",
+        fake_gh = write_fake_gh_merge(
+            self.fake_bin / "gh",
+            default_commits=[{"commit": {"message": "head1"}}, {"commit": {"message": "head2"}}],
+            mode=0o700,
         )
 
         cfg = self._workro_config_dir(denylist_body="# empty denylist for tests\n")

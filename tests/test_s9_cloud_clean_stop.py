@@ -18,6 +18,7 @@ import unittest
 from typing import Any, Dict, List, Optional
 from tests import test_claude_cloud as cc
 from tests._helpers_cli_run import any_stages, git_identity_env, readings_without_valid, write_exec as _write_exec
+from tests._helpers_fake_cli import write_fake_claude_dispatch
 from tests._helpers_workro_run import FAKE_CAPACITY_SCRIPT, FAKE_ORCA_TEMPLATE, PROJ_ID, REPO_KEY, SRC_DIR, _init_git_repo
 from workro import cursor_cloud, exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger
@@ -144,26 +145,12 @@ class _WorkroRunClaudeCloudBase(unittest.TestCase):
     self.task_file.write_text("Update note.txt for clean-stop replay.\n", encoding="utf-8")
 
   def _write_fake_claude_script(self) -> Path:
-    script = self.tmp / "fake_claude_dispatch.py"
-    script.write_text(
-      "#!/usr/bin/python3\n"
-      "import json, os, sys\n"
-      "from pathlib import Path\n"
-      "argv = sys.argv[1:]\n"
-      "spec = json.load(open(argv[argv.index('--spec-file') + 1], encoding='utf-8'))\n"
-      "dispatch_id = 'sess_clean_stop_01'\n"
-      "status = os.environ.get('FAKE_SESSION_STATUS', 'ended')\n"
-      "state = os.environ['WORKRO_STATE_DIR']\n"
-      "folder = Path(state) / 'claude_sessions'\n"
-      "folder.mkdir(parents=True, exist_ok=True)\n"
-      "(folder / f'{dispatch_id}.json').write_text(\n"
-      "    json.dumps({'dispatch_id': dispatch_id, 'status': status}), encoding='utf-8')\n"
-      "print(json.dumps({'ok': True, 'lane': 'claude-cloud', 'dispatch_id': dispatch_id,\n"
-      "                  'branch': spec['branch_out'], 'url': None}, separators=(',', ':')))\n",
-      encoding="utf-8",
+    return write_fake_claude_dispatch(
+      self.tmp / "fake_claude_dispatch.py",
+      dispatch_id="sess_clean_stop_01",
+      write_session_state=True,
+      mode=0o700,
     )
-    script.chmod(0o700)
-    return script
 
   def _write_operator_configs(self, *, wait_timeout_s: float, poll_s: float) -> None:
     routing = {

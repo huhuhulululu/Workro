@@ -12,6 +12,7 @@ import textwrap
 import time
 import unittest
 
+from tests._helpers_fake_cli import write_exec, write_fake_claude_cli
 from workro import cursor_cloud
 
 
@@ -82,9 +83,7 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         checkout = root / "checkout"
         checkout.mkdir()
         self.checkout = checkout
-        fake = root / "claude"
-        fake.write_text(FAKE_CLAUDE, encoding="utf-8")
-        fake.chmod(0o700)
+        write_exec(root / "claude", FAKE_CLAUDE, mode=0o700)
         self.spec = {
             "repo": "fixture/repo", "model": "sonnet[1m]", "sample": "synthetic only",
             "base": "a" * 40, "branch_out": "workro/fixture-1", "agent": "claude",
@@ -262,18 +261,12 @@ class ClaudeCloudDispatchScriptTests(unittest.TestCase):
         bin_dir = root / "bin-no-extra-env"
         bin_dir.mkdir()
         baked_record = root / "baked-record.json"
-        fake_cli = bin_dir / "claude"
-        fake_cli.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            f"open({str(baked_record)!r}, 'w', encoding='utf-8').write(json.dumps("
-            "{'cwd': os.getcwd(), 'user': os.environ.get('USER'), "
-            "'anthropic': [key for key in os.environ if key.startswith('ANTHROPIC_')]}))\n"
-            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')\n"
-            "sys.stderr.flush()\n",
-            encoding="utf-8",
+        write_fake_claude_cli(
+            bin_dir / "claude",
+            record_path=baked_record,
+            record_user_and_anthropic=True,
+            mode=0o700,
         )
-        fake_cli.chmod(0o700)
         anthropic_key = "ANTHROPIC_" + "API_KEY"
         parent_env = {
             "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.defpath)),
