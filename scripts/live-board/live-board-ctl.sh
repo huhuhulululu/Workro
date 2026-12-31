@@ -16,6 +16,7 @@ ROUTING_WRITE=0
 case "${LIVE_BOARD_ENABLE_ROUTING_WRITE:-}" in 1|true|yes) ROUTING_WRITE=1 ;; esac
 EPHEMERAL=0
 LOCK_HELD=0
+LOCK_STALE_SECONDS=60
 EPH_DIR=""
 EPH_PID=""
 
@@ -55,6 +56,7 @@ cleanup() {
   if [ "$LOCK_HELD" = 1 ]; then
     rm -rf "$STATE_DIR/ctl.lock"
   fi
+  { exec 9<&-; } 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -114,14 +116,36 @@ healthy() {
   python3 -I -B - "http://$(url_host "$1"):$2/api/health" <<'PY' >/dev/null 2>&1
 import json, sys, urllib.request
 with urllib.request.urlopen(sys.argv[1], timeout=2) as response:
-    sys.exit(0 if json.load(response).get("ok") is True else 1)
+    sys.exit(0 if response.status == 200 and json.load(response).get("ok") is True else 1)
+PY
+}
+
+stop_listener_alive() {
+  python3 -I -B - "$1" "$2" <<'PY' >/dev/null 2>&1
+import http.client, sys
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=2)
+try:
+    conn.request("GET", "/api/health")
+    response = conn.getresponse()
+    status = response.status
+    try:
+        response.read(1024)
+    except Exception:
+        pass
+except Exception:
+    sys.exit(1)
+finally:
+    conn.close()
+sys.exit(0 if 100 <= status <= 599 else 1)
 PY
 }
 
 wait_healthy() {
   local pid=$1 host=$2 port=$3 tries=0
   while [ "$tries" -lt 50 ]; do
-    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -n "$pid" ]; then
+      pid_alive "$pid" || return 1
+    fi
     if healthy "$host" "$port"; then return 0; fi
     tries=$((tries + 1))
     sleep 0.2
@@ -139,11 +163,97 @@ ensure_state_dir() {
 }
 
 pid_alive() {
-  kill -0 "$1" 2>/dev/null || return 1
-  case "$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')" in
-    ''|Z*) return 1 ;;
+  local pid=$1 stat_out
+  case "$pid" in
+    ''|0*|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if ! stat_out=$(ps -o stat= -p "$pid" 2>/dev/null); then
+    # Process responded to kill -0; fail closed if ps cannot inspect it.
+    return 0
+  fi
+  stat_out=$(printf '%s\n' "$stat_out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
+  case "$stat_out" in
+    Z) return 1 ;;
+    Z*[!A-Za-z0-9+\<\>]*) return 0 ;;
+    Z*) return 1 ;;
   esac
   return 0
+}
+
+# Inspect $1 (ctl.lock) while holding exclusive flock on $STATE_DIR.
+# Exit codes:
+#   0 -> stale empty dir or stale 0-byte pid file (age >= $2 seconds); safe to remove
+#   2 -> valid regular pid file owned by us; prints integer PID on stdout
+#   1 -> live, fresh, or unexpected lock; caller must refuse
+inspect_ctl_lock() {
+  python3 -I -B - "$1" "$2" <<'PY' 2>/dev/null
+import os, re, stat, sys, time
+
+lock_dir = sys.argv[1]
+stale_s = float(sys.argv[2])
+uid = os.getuid()
+now = time.time()
+
+try:
+    lst = os.lstat(lock_dir)
+except OSError:
+    sys.exit(1)
+
+if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != uid:
+    sys.exit(1)
+
+try:
+    entries = os.listdir(lock_dir)
+except OSError:
+    sys.exit(1)
+
+if entries == []:
+    if (now - lst.st_mtime) >= stale_s:
+        sys.exit(0)
+    sys.exit(1)
+
+if entries != ["pid"]:
+    sys.exit(1)
+
+pid_path = os.path.join(lock_dir, "pid")
+try:
+    pst = os.lstat(pid_path)
+except OSError:
+    sys.exit(1)
+
+if not stat.S_ISREG(pst.st_mode) or pst.st_uid != uid:
+    sys.exit(1)
+
+if pst.st_size == 0:
+    if (now - max(lst.st_mtime, pst.st_mtime)) >= stale_s:
+        sys.exit(0)
+    sys.exit(1)
+
+if pst.st_size > 32:
+    sys.exit(1)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(pid_path, flags)
+    try:
+        raw = os.read(fd, 32).decode("ascii", errors="strict").strip()
+    finally:
+        os.close(fd)
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+
+if raw == "":
+    if (now - max(lst.st_mtime, pst.st_mtime)) >= stale_s:
+        sys.exit(0)
+    sys.exit(1)
+
+if not re.fullmatch(r"[1-9][0-9]*", raw):
+    sys.exit(1)
+
+print(raw)
+sys.exit(2)
+PY
 }
 
 acquire_lock() {
@@ -154,20 +264,23 @@ acquire_lock() {
 import fcntl, signal
 signal.alarm(10)
 fcntl.flock(9, fcntl.LOCK_EX)
-' || die "could not lock state directory"
-  local lock=$STATE_DIR/ctl.lock tries=0 owner
+' || { { exec 9<&-; } 2>/dev/null || true; die "could not lock state directory"; }
+  local lock=$STATE_DIR/ctl.lock tries=0 owner rc
   while ! mkdir -m 700 "$lock" 2>/dev/null; do
-    owner=$(cat "$lock/pid" 2>/dev/null || true)
-    case "$owner" in
-      ''|*[!0-9]*) ;;
-      *)
-        # A holder that no longer exists left the lock behind.
-        if ! pid_alive "$owner"; then
-          rm -rf "$lock"
-          continue
-        fi
-        ;;
-    esac
+    owner=""
+    rc=0
+    owner=$(inspect_ctl_lock "$lock" "$LOCK_STALE_SECONDS") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      # Verified stale empty/0-byte lock under exclusive flock on $STATE_DIR.
+      rm -rf "$lock"
+      continue
+    elif [ "$rc" -eq 2 ] && [ -n "$owner" ]; then
+      # A holder that no longer exists left the lock behind; fail closed if ps fails.
+      if ! pid_alive "$owner"; then
+        rm -rf "$lock"
+        continue
+      fi
+    fi
     tries=$((tries + 1))
     [ "$tries" -gt 50 ] && die "another live-board-ctl holds the lock"
     sleep 0.2
@@ -178,63 +291,179 @@ fcntl.flock(9, fcntl.LOCK_EX)
 }
 
 pid_lstart() {
-  ps -ww -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'
+  local out
+  out=$(ps -ww -o lstart= -p "$1" 2>/dev/null) || return $?
+  printf '%s\n' "$out" | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
 }
 
-# Print the recorded pid only when it is still our server: same script, same port, same start time.
-verified_pid() {
-  local pid port lstart
-  [ -f "$PID_FILE" ] || return 1
-  { IFS= read -r pid; IFS= read -r port; IFS= read -r lstart; } <"$PID_FILE" || return 1
+pid_command() {
+  local out
+  out=$(ps -ww -o command= -p "$1" 2>/dev/null) || return $?
+  printf '%s\n' "$out" | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# Exit codes:
+#   0 -> argv read succeeded and matches live_board_server.py with --port "$2"
+#   2 -> argv read succeeded and does NOT match live_board_server.py with --port "$2"
+#   1 -> argv could not be read or arguments invalid
+pid_matches_live_board_argv() {
+  local pid=$1 port=$2
   case "$pid" in ''|0*|*[!0-9]*) return 1 ;; esac
   case "$port" in ''|0*|*[!0-9]*) return 1 ;; esac
   # ps flattens argv, so a space inside a filename cannot be distinguished from a separator.
-  python3 -I -B - "$pid" "$port" <<'PY' 2>/dev/null || return 1
+  python3 -I -B - "$pid" "$port" <<'PY' 2>/dev/null
 import os, sys
 
 pid, port = map(int, sys.argv[1:])
 if not (0 < pid < 2**31 and 0 < port <= 65535):
     sys.exit(1)
-if sys.platform == "darwin":
-    import ctypes as c
-    # KERN_PROCARGS2 contains argc, the executable path, padding, then NUL-separated arguments.
-    mib = (c.c_int * 3)(1, 49, pid)
-    size = c.c_size_t(os.sysconf("SC_ARG_MAX"))
-    buf = bytearray(size.value)
-    data = (c.c_char * len(buf)).from_buffer(buf)
-    if c.CDLL(None).sysctl(mib, 3, data, c.byref(size), None, 0):
+try:
+    if sys.platform == "darwin":
+        import ctypes as c
+        # KERN_PROCARGS2 contains argc, the executable path, padding, then NUL-separated arguments.
+        mib = (c.c_int * 3)(1, 49, pid)
+        size = c.c_size_t(os.sysconf("SC_ARG_MAX"))
+        buf = bytearray(size.value)
+        data = (c.c_char * len(buf)).from_buffer(buf)
+        if c.CDLL(None).sysctl(mib, 3, data, c.byref(size), None, 0):
+            sys.exit(1)
+        argc = c.c_int.from_buffer(buf).value
+        start = buf.index(0, c.sizeof(c.c_int), size.value) + 1
+        while start < size.value and buf[start] == 0:
+            start += 1
+        argv = []
+        for _ in range(argc):
+            end = buf.index(0, start, size.value)
+            argv.append(bytes(buf[start:end]))
+            start = end + 1
+    elif sys.platform.startswith("linux"):
+        with open(f"/proc/{pid}/cmdline", "rb") as stream:
+            raw = stream.read()
+        if not raw:
+            sys.exit(1)
+        argv = raw.split(b"\0")
+    else:
         sys.exit(1)
-    argc = c.c_int.from_buffer(buf).value
-    start = buf.index(0, c.sizeof(c.c_int), size.value) + 1
-    while start < size.value and buf[start] == 0:
-        start += 1
-    argv = []
-    for _ in range(argc):
-        end = buf.index(0, start, size.value)
-        argv.append(bytes(buf[start:end]))
-        start = end + 1
-elif sys.platform.startswith("linux"):
-    with open(f"/proc/{pid}/cmdline", "rb") as stream:
-        argv = stream.read().split(b"\0")
-else:
+except Exception:
     sys.exit(1)
 
 args = argv[1:]
 while args and args[0] in (b"-I", b"-B"):
     args.pop(0)
 if not args or os.path.basename(args[0]) != b"live_board_server.py" or args.count(b"--port") != 1:
-    sys.exit(1)
+    sys.exit(2)
 i = args.index(b"--port") + 1
-sys.exit(i >= len(args) or args[i] != str(port).encode())
+if i >= len(args) or args[i] != str(port).encode():
+    sys.exit(2)
+sys.exit(0)
 PY
-  [ -n "$lstart" ] && [ "$(pid_lstart "$pid")" = "$lstart" ] || return 1
+}
+
+# Print the recorded pid only when it is still our server: same script, same port, same start time.
+verified_pid() {
+  local pid port lstart observed_lstart
+  [ -f "$PID_FILE" ] || return 1
+  { IFS= read -r pid; IFS= read -r port; IFS= read -r lstart; } <"$PID_FILE" || return 1
+  pid_matches_live_board_argv "$pid" "$port" || return 1
+  observed_lstart=$(pid_lstart "$pid") || return 1
+  [ -n "$lstart" ] && [ "$observed_lstart" = "$lstart" ] || return 1
   echo "$pid"
 }
 
-detect_launchd_pid() {
+# Inspect $PID_FILE when it exists.
+# Exit codes:
+#   0 -> verified as our live-board server; prints PID on stdout
+#   2 -> confirmed stale, dead, or genuinely unrelated process; safe to remove $PID_FILE
+#   1 -> process is alive and identity is indeterminate (e.g. ps failed/empty); prints raw PID, keep $PID_FILE
+inspect_pid_file() {
+  local pid="" raw_pid="" raw_port="" stored_lstart=""
+  local observed_lstart="" observed_cmd="" lstart_rc=0 cmd_rc=0 argv_rc=0
+  [ -f "$PID_FILE" ] || return 2
+  if pid=$(verified_pid); then
+    echo "$pid"
+    return 0
+  fi
+  { IFS= read -r raw_pid; IFS= read -r raw_port; IFS= read -r stored_lstart; } <"$PID_FILE" || true
+  case "$raw_pid" in
+    ''|0*|*[!0-9]*) return 2 ;;
+  esac
+  if ! kill -0 "$raw_pid" 2>/dev/null || ! pid_alive "$raw_pid"; then
+    return 2
+  fi
+  # Process is alive: re-check identity cleanly before ever removing server.pid.
+  if pid=$(verified_pid); then
+    echo "$pid"
+    return 0
+  fi
+  observed_lstart=$(pid_lstart "$raw_pid") || lstart_rc=$?
+  observed_cmd=$(pid_command "$raw_pid") || cmd_rc=$?
+  if [ "$lstart_rc" -ne 0 ] || [ -z "$observed_lstart" ] || [ "$cmd_rc" -ne 0 ] || [ -z "$observed_cmd" ]; then
+    echo "$raw_pid"
+    return 1
+  fi
+  argv_rc=0
+  pid_matches_live_board_argv "$raw_pid" "$raw_port" || argv_rc=$?
+  if [ "$argv_rc" -eq 0 ] && [ -n "$stored_lstart" ] && [ "$observed_lstart" = "$stored_lstart" ]; then
+    echo "$raw_pid"
+    return 0
+  fi
+  if [ -n "$stored_lstart" ] && [ "$observed_lstart" != "$stored_lstart" ]; then
+    return 2
+  fi
+  if [ "$argv_rc" -eq 2 ]; then
+    return 2
+  fi
+  case "$observed_cmd" in
+    *live_board_server.py*)
+      echo "$raw_pid"
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
+terminate_verified_pid() {
+  local target_pid=$1 tries=0
+  if pid_alive "$target_pid" && [ "$(verified_pid || true)" = "$target_pid" ]; then
+    kill -TERM "$target_pid" 2>/dev/null || true
+    tries=0
+    while pid_alive "$target_pid" && [ "$tries" -lt 50 ]; do
+      tries=$((tries + 1))
+      sleep 0.2
+    done
+  fi
+  if pid_alive "$target_pid" && [ "$(verified_pid || true)" = "$target_pid" ]; then
+    kill -KILL "$target_pid" 2>/dev/null || true
+    tries=0
+    while pid_alive "$target_pid" && [ "$tries" -lt 25 ]; do
+      tries=$((tries + 1))
+      sleep 0.1
+    done
+  fi
+  if pid_alive "$target_pid"; then
+    die "server pid=$target_pid did not exit after SIGKILL"
+  fi
+}
+
+launchd_list_output() {
   command -v launchctl >/dev/null 2>&1 || return 1
-  local pid
-  pid=$(launchctl list "$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*"PID" = \([0-9][0-9]*\);$/\1/p')
+  launchctl list "$LABEL" 9<&- 2>/dev/null
+}
+
+launchd_loaded() {
+  launchd_list_output >/dev/null
+}
+
+parse_launchd_pid() {
+  printf '%s\n' "$1" | awk '!found && /^[[:space:]]*"PID" = [1-9][0-9]*;$/ { sub(/^[[:space:]]*"PID" = /, ""); sub(/;$/, ""); print; found = 1 }'
+}
+
+detect_launchd_pid() {
+  local out pid
+  out=$(launchd_list_output) || return 1
+  pid=$(parse_launchd_pid "$out")
   [ -n "$pid" ] || return 1
   echo "$pid"
 }
@@ -273,53 +502,134 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local pid tries=0
+  local file_pid="" pid_rc=0 pid_mismatch=0
+  local launchd_out="" launchd_pid="" launchd_was_loaded=0 uid target tries=0
   ensure_state_dir
   acquire_lock
-  if [ ! -f "$PID_FILE" ]; then
-    echo "not running"
+  if launchd_out=$(launchd_list_output); then
+    launchd_was_loaded=1
+    launchd_pid=$(parse_launchd_pid "$launchd_out")
+  fi
+
+  # Boot out launchd first even when server.pid verifies so KeepAlive cannot respawn.
+  if [ "$launchd_was_loaded" = 1 ]; then
+    uid=$(id -u)
+    target="gui/${uid}/${LABEL}"
+    launchctl bootout "$target" 9<&- || die "launchctl bootout failed for ${target}"
+    tries=0
+    while launchd_loaded && [ "$tries" -lt 50 ]; do
+      tries=$((tries + 1))
+      sleep 0.2
+    done
+    if launchd_loaded; then
+      die "launchd job ${LABEL} is still loaded after bootout"
+    fi
+  fi
+
+  if [ -f "$PID_FILE" ]; then
+    pid_rc=0
+    file_pid=$(inspect_pid_file) || pid_rc=$?
+    if [ "$pid_rc" -eq 0 ] && [ -n "$file_pid" ]; then
+      terminate_verified_pid "$file_pid"
+      rm -f "$PID_FILE"
+    elif [ "$pid_rc" -eq 2 ]; then
+      rm -f "$PID_FILE"
+      pid_mismatch=1
+      file_pid=""
+    else
+      die "live pid=${file_pid:-unknown} in server.pid could not be verified (ps failed or returned empty output)"
+    fi
+  fi
+
+  if [ "$launchd_was_loaded" = 1 ]; then
+    if [ -n "$launchd_pid" ]; then
+      tries=0
+      while pid_alive "$launchd_pid" && [ "$tries" -lt 50 ]; do
+        tries=$((tries + 1))
+        sleep 0.2
+      done
+      if pid_alive "$launchd_pid"; then
+        die "launchd job pid=$launchd_pid is still alive after bootout"
+      fi
+    fi
+    tries=0
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+      tries=$((tries + 1))
+      sleep 0.2
+    done
+    if stop_listener_alive "$HOST" "$PORT"; then
+      die "live board is still responding on /api/health after launchctl bootout"
+    fi
+    echo "stopped"
     return 0
   fi
-  if ! pid=$(verified_pid); then
-    rm -f "$PID_FILE"
+
+  if [ -n "$file_pid" ]; then
+    tries=0
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+      tries=$((tries + 1))
+      sleep 0.2
+    done
+    if stop_listener_alive "$HOST" "$PORT"; then
+      die "live board is still responding on /api/health after stop"
+    fi
+    echo "stopped"
+    return 0
+  fi
+
+  if stop_listener_alive "$HOST" "$PORT"; then
+    die "live board is still responding on /api/health; cannot confirm stopped"
+  fi
+  if [ "$pid_mismatch" = 1 ]; then
     echo "pid file did not match a running live-board server; no signal sent"
     return 0
   fi
-  kill -TERM "$pid" 2>/dev/null || true
-  while pid_alive "$pid" && [ "$tries" -lt 50 ]; do
-    tries=$((tries + 1))
-    sleep 0.2
-  done
-  if pid=$(verified_pid); then
-    kill -KILL "$pid" 2>/dev/null || true
-    tries=0
-    while pid_alive "$pid" && [ "$tries" -lt 25 ]; do
-      tries=$((tries + 1))
-      sleep 0.1
-    done
-    if pid=$(verified_pid); then
-      die "server pid=$pid did not exit after SIGKILL"
-    fi
-  fi
-  rm -f "$PID_FILE"
-  echo "stopped"
+  echo "not running"
 }
 
 cmd_restart() {
-  local pid uid target new_pid tries=0
+  local launchd_out="" pid="" uid target new_pid="" tries=0
+  local detached_pid="" pid_rc=0
   ensure_state_dir
   acquire_lock
-  if ! verified_pid >/dev/null 2>&1 && pid=$(detect_launchd_pid); then
-    rm -f "$PID_FILE"
+  if launchd_out=$(launchd_list_output); then
+    pid=$(parse_launchd_pid "$launchd_out")
+    if [ -f "$PID_FILE" ]; then
+      pid_rc=0
+      detached_pid=$(inspect_pid_file) || pid_rc=$?
+      if [ "$pid_rc" -eq 0 ] && [ -n "$detached_pid" ]; then
+        if [ -z "$pid" ] || [ "$detached_pid" != "$pid" ]; then
+          terminate_verified_pid "$detached_pid"
+          rm -f "$PID_FILE"
+        fi
+      elif [ "$pid_rc" -eq 2 ]; then
+        rm -f "$PID_FILE"
+      else
+        die "live pid=${detached_pid:-unknown} in server.pid could not be verified (ps failed or returned empty output)"
+      fi
+    fi
     uid=$(id -u)
     target="gui/${uid}/${LABEL}"
-    launchctl kickstart -k "$target" || die "launchctl kickstart -k failed for ${target}"
+    launchctl kickstart -k "$target" 9<&- || die "launchctl kickstart -k failed for ${target}"
+    rm -f "$PID_FILE"
     new_pid=$(detect_launchd_pid || true)
-    while [ "$tries" -lt 10 ] && { [ -z "$new_pid" ] || [ "$new_pid" = "$pid" ]; }; do
+    while [ "$tries" -lt 20 ] && { [ -z "$new_pid" ] || { [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; }; }; do
       tries=$((tries + 1))
       sleep 0.1
       new_pid=$(detect_launchd_pid || true)
     done
+    if [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; then
+      new_pid=""
+    fi
+    if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
+      die "restarted launchd job did not become healthy; see server.log in the state directory"
+    fi
+    if [ -z "$new_pid" ]; then
+      new_pid=$(detect_launchd_pid || true)
+      if [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; then
+        new_pid=""
+      fi
+    fi
     if [ -n "$new_pid" ]; then
       echo "restarted under launchd pid=$new_pid"
     else
