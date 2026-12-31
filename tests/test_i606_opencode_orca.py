@@ -345,6 +345,89 @@ class OpencodeContractTests(unittest.TestCase):
         self.assertNotIn("--repo", remote_argv)
         self.assertNotIn("--base-branch", remote_argv)
 
+    def test_format_opencode_model_and_magpie_prefix_in_local_and_remote_argv(self) -> None:
+        magpie_3seg = "gw-test/bob/gpt-6.3-astra"
+        magpie_4seg = f"magpie/{magpie_3seg}"
+
+        self.assertEqual(orca_probe.format_opencode_model(magpie_3seg), magpie_4seg)
+        self.assertEqual(orca_probe.format_opencode_model(magpie_4seg), magpie_4seg)
+        self.assertEqual(orca_probe.format_opencode_model("openai/gpt-6.3-astra"), "openai/gpt-6.3-astra")
+        self.assertEqual(orca_probe.format_opencode_model("magpie/bob/gpt-6.3-astra"), "magpie/bob/gpt-6.3-astra")
+        self.assertEqual(orca_probe.format_opencode_model("gpt-5.4"), "gpt-5.4")
+        self.assertEqual(orca_probe.format_opencode_model("/bob/gpt-6.3-astra"), "/bob/gpt-6.3-astra")
+        self.assertEqual(orca_probe.format_opencode_model("gw-test//gpt-6.3-astra"), "gw-test//gpt-6.3-astra")
+
+        # Local worker-start: opencode prefixes 3-segment Magpie launch_model; effort handling stays identical.
+        local_oc = orca_probe.build_worker_start_argv(
+            "orca",
+            agent="opencode",
+            model=magpie_3seg,
+            effort="high",
+            spec_file="/tmp/spec.txt",
+            existing_worktree=f"id:{_WT_ID_LOCAL}",
+        )
+        self.assertEqual(local_oc[local_oc.index("--model") + 1], magpie_4seg)
+        self.assertEqual(local_oc[local_oc.index("--effort") + 1], "high")
+        parsed, err = orca_probe.validate_worker_start_argv(local_oc)
+        self.assertIsNone(err)
+        assert parsed is not None
+        self.assertEqual(parsed["--model"], magpie_4seg)
+
+        # Effort suffix encoded in model still suppresses --effort flag identically.
+        local_oc_suffixed = orca_probe.build_worker_start_argv(
+            "orca",
+            agent="opencode",
+            model=f"{magpie_3seg}-high",
+            effort="high",
+            spec_file="/tmp/spec.txt",
+            existing_worktree=f"id:{_WT_ID_LOCAL}",
+        )
+        self.assertEqual(local_oc_suffixed[local_oc_suffixed.index("--model") + 1], f"{magpie_4seg}-high")
+        self.assertNotIn("--effort", local_oc_suffixed)
+
+        # Local worker-start: codex keeps 3-segment Magpie launch_model untouched.
+        local_codex = orca_probe.build_worker_start_argv(
+            "orca",
+            repo_selector="id:proj_1",
+            agent="codex",
+            model=magpie_3seg,
+            effort="high",
+            spec_file="/tmp/spec.txt",
+            base_sha=_BASE_SHA,
+        )
+        self.assertEqual(local_codex[local_codex.index("--model") + 1], magpie_3seg)
+        self.assertEqual(local_codex[local_codex.index("--effort") + 1], "high")
+
+        # Remote worker-start: opencode prefixes 3-segment Magpie launch_model; codex keeps it untouched.
+        cfg, cfg_err = orca_remote.parse_orca_remote_config(_remote_orca_cfg_dict(agents=["opencode", "codex"]))
+        self.assertIsNone(cfg_err)
+        assert cfg is not None
+
+        remote_oc = orca_remote.build_worker_start_argv(
+            cfg,
+            agent="opencode",
+            task_title="workro:t1:n1:a1",
+            spec_file="/tmp/spec.md",
+            model=magpie_3seg,
+            effort="high",
+            existing_worktree=f"id:{_WT_ID_REMOTE}",
+        )
+        self.assertEqual(remote_oc[remote_oc.index("--model") + 1], magpie_4seg)
+        self.assertEqual(remote_oc[remote_oc.index("--effort") + 1], "high")
+
+        remote_codex = orca_remote.build_worker_start_argv(
+            cfg,
+            repo_key="org-x/repo-y",
+            agent="codex",
+            task_title="workro:t1:n1:a1",
+            spec_file="/tmp/spec.md",
+            model=magpie_3seg,
+            effort="high",
+            base_sha=_BASE_SHA,
+        )
+        self.assertEqual(remote_codex[remote_codex.index("--model") + 1], magpie_3seg)
+        self.assertEqual(remote_codex[remote_codex.index("--effort") + 1], "high")
+
 
 class LocalOpencodeWorkerTests(unittest.TestCase):
     def _setup_local_env(self, root: Path):

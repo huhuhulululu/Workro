@@ -908,7 +908,8 @@ def build_worker_start_argv(
             argv.extend(("--base-branch", base_sha))
         argv.extend(("--repo", repo_selector, "--agent", agent))
     if model is not None:
-        argv.extend(("--model", model, *effort_args))
+        cli_model = orca_probe.format_opencode_model(model) if agent == "opencode" else model
+        argv.extend(("--model", cli_model, *effort_args))
     argv.extend(("--task-title", task_title, "--spec-file", spec_file, "--json"))
     return _assert_safe_argv(argv)
 

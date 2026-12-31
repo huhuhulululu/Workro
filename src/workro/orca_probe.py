@@ -610,6 +610,14 @@ def worker_start_effort_args(model: str, effort: Optional[str]) -> List[str]:
     return [EFFORT_FLAG, effort]
 
 
+def format_opencode_model(model: str) -> str:
+    """Prefix 3-segment Magpie launch models with ``magpie/`` for OpenCode CLI."""
+    parts = model.split("/")
+    if len(parts) == 3 and all(parts) and parts[0] != "magpie":
+        return f"magpie/{model}"
+    return model
+
+
 def build_worker_start_argv(
     orca_cmd: str,
     *,
@@ -642,6 +650,7 @@ def build_worker_start_argv(
     if not _is_canonical_str(model) or any(ch.isspace() for ch in model):
         raise ValueError(f"invalid model: {model!r}")
     effort_args = worker_start_effort_args(model, effort)
+    cli_model = format_opencode_model(model) if agent == "opencode" else model
     if not _is_canonical_str(spec_file) or not os.path.isabs(spec_file):
         raise ValueError(f"spec_file must be an absolute path: {spec_file!r}")
     if existing_worktree is not None:
@@ -665,7 +674,7 @@ def build_worker_start_argv(
             "--agent",
             agent,
             "--model",
-            model,
+            cli_model,
             *effort_args,
             "--spec-file",
             spec_file,
@@ -695,7 +704,7 @@ def build_worker_start_argv(
             "--agent",
             agent,
             "--model",
-            model,
+            cli_model,
             *effort_args,
             "--spec-file",
             spec_file,
