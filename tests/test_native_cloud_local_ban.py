@@ -509,12 +509,6 @@ class TestNecessityMatrixRouting(unittest.TestCase):
         self.assertIsNone(rw_res.get("placement"), rw_res)
         self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(rw_res, "claude-local/"), rw_res)
 
-        # Bundle assign.
-        bundle_node = _make_node("implement", extra={"bundle_assign": True, "size": {"estimate_lines": 50}})
-        b_res = route.route(bundle_node, cfg, _base_snapshot(), NOW_ISO)
-        self.assertIsNone(b_res.get("placement"), b_res)
-        self.assertIn(route.NATIVE_CLOUD_LOCAL_BAN_REASON, _excluded_reasons(b_res, "agy-local/"), b_res)
-
         # High-risk dual-blind.
         hr_node = _make_node("review", risk="high")
         hr_res = route.route(hr_node, cfg, _base_snapshot(), NOW_ISO, allow_single_seat_last_resort=True)

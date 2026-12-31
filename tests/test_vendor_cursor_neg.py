@@ -347,19 +347,7 @@ class CursorDispatchNegTests(unittest.TestCase):
         self.assertIn("agent=bc-okagent1 branch=workro/t1 url=https://cursor.com/agents?id=bc-okagent1", proc.stdout)
         self._assert_secret_absent(proc.stdout, "stdout")
         self._assert_secret_absent(proc.stderr, "stderr")
-        argv = self.reg_log.read_text(encoding="utf-8")
-        self.assertIn("bc-okagent1", argv)
-        self._assert_secret_absent(argv, "argv")
-
-    def test_f1_unset_console_state_skips_registrar_without_default(self):
-        script = self._start(
-            200,
-            {"id": "bc-okagent2", "target": {"url": "https://cursor.com/agents?id=bc-okagent2"}},
-        )
-        proc = self._run(script, include_console_state=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("WORKRO_CONSOLE_STATE_DIR", proc.stderr)
-        self.assertFalse(self.reg_log.exists(), "registrar must not run when WORKRO_CONSOLE_STATE_DIR is unset")
+        self.assertFalse(self.reg_log.exists(), "dead registrar hook must stay pruned")
 
     def test_f3_429_rate_limit_exceeded_exits_8(self):
         script = self._start(429, {"error": {"code": "rate_limit_exceeded", "message": "too many requests"}})

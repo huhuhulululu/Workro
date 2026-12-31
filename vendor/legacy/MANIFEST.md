@@ -70,7 +70,7 @@ The CI scope script and high-risk path list have their own source commit recorde
 
 ## 行为变更（相对来源基线）
 
-相对来源提交的原样逻辑，下列九处是行为修正：
+相对来源提交的原样逻辑，下列十处是行为修正：
 
 1. `cursor-dispatch.sh`：HTTP 200 的任一成功字段（含 `id`、`target.url`）若含本机密钥原文或其 Basic 编码，在写入结果文件、进入 shell 变量、打到标准输出或交给登记器之前，按畸形响应退出 `7`。比对只在已经读到密钥的 Python 步骤内完成，密钥不进 argv、不进 shell 变量。
 2. `cursor-dispatch.sh`：先按 HTTP 状态决定退出码（`401`/`403` 为 `4`，`429` 为 `8`），额度关键字只用于其余状态。因此 `429` 且正文为 `rate_limit_exceeded` 退出 `8`，`401` 且正文含 `usage` 退出 `4`；其余状态上的额度拒绝仍退出 `3`。
@@ -81,3 +81,4 @@ The CI scope script and high-risk path list have their own source commit recorde
 7. `agy-dispatch.sh`：`--where local` 无头模式下 agy 1.5.31 会自动拒绝需要自定义权限的内置工具调用（如 `update_steps`）并以 `status=SUCCESS`、退出 0、空回复、非空 `denied_actions` 结束本轮。包装器与 `wait` 现把非空 `denied_actions` 列表（即使 `SUCCESS` 且退出 0）判为 `DENIED`：`headless-status.json` 记 `status=DENIED` 与 `denied_actions` 名称，`wait` 以 22 立即失败、标准输出 `status=DENIED`、标准错误列出被拒动作，不推送、不转人工；本机固定前言新增一条：无头模式禁止调用 `update_steps`、`manage_task`、`ask_question`、`schedule`、`invoke_subagent`，长命令直接等它跑完。会话级 `permissions.allow` 不变。
 8. `agy-dispatch.sh`：`wait` 增加有界看门狗（`python3 -I -B` 按子进程树限时，`SIGTERM` 宽限后 `SIGKILL`，子进程保持与 `wait` 同进程组以便外层整组 `SIGKILL` 一并回收，且子进程自身非零/被信号结束归为 `1` 不与 `124`/`129`/`130`/`143` 混淆），覆盖 `orca agent list`/`agent read`/`terminal read`、轮询休眠与超时后的 `orca terminal close`，避免读终端卡死越过截止时间；经 `--host` 远端转发时在 `--timeout` 前预留短余量以在调用方本机截止前完成清理退出，保持 `ssh -n` 非 PTY 流、绝不用 `ssh -tt`；看门狗到期返回 `124` 前若任务目录已有本机 `headless-status.json`，非 `SUCCESS` 状态（如 `ERROR`、`WAITING`、`DENIED`）按既有立即失败口径退出并报告真实状态，`SUCCESS` 且退出 `0` 仍按既有完成与推送路径收尾，均不以 `124` 掩盖。不新增文本/正则扫描，`agy -p`、推送规则、提问文件处理与 `--where cloud` 均不变。
 9. `cursor-dispatch.sh`：创建调用收到 HTTP 400–499（不含 `408`/`409`/`425`/`429`）且正文为完整 JSON 对象、任意深度不含非空 `id`/`agentId` 键值且不含 `bc-` 代理 id 文本时（含 `401`/`402`/`403` 及带额度错误码的 `400`），以新退出码 `10` 结束（主壳透传 `10`），同时在 stderr 保留原有单行分类（额度/认证/其他、HTTP 状态码与错误码），供调用方判定未启动并切换下一条车道；形如 `[invalid_argument] Error` 的 `error` 字符串按既有错误码正则、长度上限与本机密钥比对规则提取括号内错误码，其余服务端正文仍不输出；`408`/`409`/`425`/`5xx`/重定向/超时/截断或不可读正文/非 JSON 对象/含代理 id 保持原退出码，`429` 仍退出 `8`，发请求前余量预检仍退出 `3`。
+10. 清理已移除或不可达的旧脚本钩子：移除 `scripts/vm/free-breaker.sh`（已内联至 `src/workro/vm_adapter.py` 的 `VMPlaneBreaker`）与零引用的 `scripts/ci/high-risk-paths.txt`；裁剪 `agy-dispatch.sh` 与 `cursor-dispatch.sh` 中对未收录 `cloud-task-register.sh` / `mainline_board.py` 的失效钩子，并让 `cursor-dispatch.sh` 的 `C_CAPACITY` 在同级缺失时回退查找仓根 `scripts/fleet/capacity.sh`；裁剪 `lease.sh`、`instabox-api.sh` 与 `policy.sh` 中不可达的旧辅助函数。

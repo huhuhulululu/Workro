@@ -15,7 +15,6 @@ _policy_git() {
           GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null exec git "$@" )
 }
-_policy_slug_norm() { tr '[:upper:]' '[:lower:]' | sed -E 's#/+$##; s#\.git$##; s#/+$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#'; }
 # _repo_remote_slugs <repo> → 该仓各远端（fetch 与 push、原始与改写后）规整成的小写 owner/repo，每行一个，去重
 #   一次 git 调用读出全部远端地址（原始配置值，含 include）与地址改写规则；只有存在改写规则时才逐个远端取改写后的值
 _repo_remote_slugs() {
@@ -126,30 +125,6 @@ EOK
   echo "$hit"
 }
 repo_local_only() { _policy_flag "$1" local_only; }
-repo_sensitive() { _policy_flag "$1" sensitive; }
-# repo_writer_allowed <repo> <executor> → rc 0 允许 / 1 拒绝：local_only 仓只允许 claude-rw 与该仓 allow_writers 列出的写者
-# （claude-rw 走 Claude 订阅与主脑同一信任边界；其余写者即使 location=local 也经外部网关 / 云端把仓内代码送出本机）
-repo_writer_allowed() {
-  local w
-  [ "$(repo_local_only "$1")" = true ] || return 0
-  [ "$2" = claude-rw ] && return 0
-  for w in $(repo_allow_writers "$1"); do [ "$w" = "$2" ] && return 0; done
-  return 1
-}
-# repo_policy_hint <repo> → 打印命中键里的 hint 文本（多键以「；」连接；policy 不可用或没有 hint 则空）。hint 只是提示，不改默认也不拦（设计稿 3.2）
-repo_policy_hint() {
-  local policy hits k out="" h
-  policy=$(_policy_file)
-  hits=$(_policy_keys_hit "$1") || return 0
-  while IFS= read -r k; do
-    [ -n "$k" ] || continue
-    h=$(jq -r --arg k "$k" '.[$k] | if type=="object" and (.hint|type)=="string" then .hint else "" end' "$policy" 2>/dev/null)
-    [ -z "$h" ] || out="${out:+${out}；}${h}"
-  done <<EOK
-$hits
-EOK
-  printf '%s' "$out"
-}
 # repo_cloud_listed <repo> → rc 0 = 仓在 cloud-lane.md「允许上云的仓库」表里（按 remote 规整成 owner/repo 与表第一列比，忽略大小写）；清单读不到按「不在」处理（只会多要一次确认）
 # 清单位置：LEGION_CLOUD_LANE_FILE，其次 WORKRO_CLOUD_LANE_FILE（未设则按「不在」失败关闭）。出机通道（VM 写者、云端派发）经 repo_egress_verdict 把它当硬拦截用
 repo_cloud_listed() {
@@ -188,16 +163,4 @@ repo_egress_verdict_slug() {
   [ "$(_policy_flag_hits "$hits" local_only)" = false ] || { echo local_only; return 1; }
   repo_slug_listed "$1" || { echo not_listed; return 1; }
   echo allow
-}
-repo_allow_writers() {
-  local policy hits k out=""
-  policy=$(_policy_file)
-  hits=$(_policy_keys_hit "$1") || return 0
-  while IFS= read -r k; do
-    [ -n "$k" ] || continue
-    out="$out $(jq -r --arg k "$k" '(.[$k].allow_writers // []) | if type=="array" then map(select(type=="string")) | join(" ") else "" end' "$policy" 2>/dev/null)"
-  done <<EOK
-$hits
-EOK
-  printf '%s' "${out# }"
 }

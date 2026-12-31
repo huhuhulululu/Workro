@@ -129,8 +129,6 @@ C_AGY="agy"
 C_EXPECT="expect"
 C_NOTIFIER="terminal-notifier"
 C_OSASCRIPT="osascript"
-C_REGISTRAR="${HERE}/../console/cloud-task-register.sh"
-C_MAINLINE_BOARD="${HERE}/../console/mainline_board.py"
 C_KEY_DRIVER="${TAIL_DIR}/agy-key-driver.exp"
 C_WITH_TIMEOUT="${HERE}/../lib/with-timeout.sh"
 # 密钥形态正则（内置定义，不再依赖外部 vmrun.sh）；前缀前须为行首或非字母数字下划线连字符
@@ -204,7 +202,6 @@ case "${HOME}" in
     ;;
 esac
 C_AGY_SETTINGS="${WORKRO_AGY_SETTINGS_FILE:-${_C_DEFAULT_AGY_SETTINGS}}"
-C_CONSOLE_STATE="${WORKRO_CONSOLE_STATE_DIR:-}"
 C_STATE_DIR="${WORKRO_CLOUD_STATE_DIR:-${_C_DEFAULT_STATE_DIR}}"
 C_CLOUD_PAUSE_FILE="${WORKRO_CLOUD_PAUSE_FILE:-${_C_DEFAULT_PAUSE_FILE}}"
 C_LAUNCH_DIR="${C_STATE_DIR:+${C_STATE_DIR}/agy-launch}"
@@ -239,145 +236,6 @@ _validate_cloud_state_dir() {
   while [ "${C_STATE_DIR%/}" != "${C_STATE_DIR}" ]; do C_STATE_DIR="${C_STATE_DIR%/}"; done
   [ -n "${C_STATE_DIR}" ] || die 2 "WORKRO_CLOUD_STATE_DIR 不能为根目录，拒绝运行"
   C_LAUNCH_DIR="${C_STATE_DIR}/agy-launch"
-}
-
-resolve_default_branch_from_refs() {
-  local refs_file="${1:-${TMP}/refs.txt}"
-  local line="" br=""
-  [ -f "${refs_file}" ] || return 1
-  while IFS= read -r line; do
-    case "${line}" in
-      "ref: refs/heads/"*"	HEAD")
-        br="${line#ref: refs/heads/}"
-        br="${br%	HEAD}"
-        if [ -n "${br}" ]; then
-          printf '%s' "${br}"
-          return 0
-        fi
-        ;;
-    esac
-  done < "${refs_file}"
-  return 1
-}
-
-register_default_base() {
-  if [ -n "${BASE}" ]; then
-    printf '%s' "${BASE}"
-  else
-    resolve_default_branch_from_refs
-  fi
-}
-
-register_note_line() {
-  printf '%s' "$1" | tr '\n\r' ' '
-}
-
-dispatch_machine_name() {
-  if [ "${WHERE}" = "local" ]; then
-    hostname 2>/dev/null || uname -n
-  elif [ -n "${AGY_DISPATCH_VIA_HOST:-}" ]; then
-    printf '%s' "${AGY_DISPATCH_VIA_HOST}"
-  elif [ "${HAVE_HOST}" = 1 ]; then
-    printf '%s' "${HOST_NAME}"
-  else
-    printf '%s' "Agy 云端"
-  fi
-}
-
-cloud_task_register() {
-  if [ -z "${C_CONSOLE_STATE}" ]; then
-    printf 'WARN: 未设置 WORKRO_CONSOLE_STATE_DIR，跳过控制台登记\n' >&2
-    return 0
-  fi
-  CONSOLE_STATE="${C_CONSOLE_STATE}" /bin/bash "${C_REGISTRAR}" "$@" >/dev/null 2>&1 \
-    || printf 'WARN: 控制台登记失败（登记器 %s），不影响退出码\n' "${C_REGISTRAR##*/}" >&2
-}
-
-utc_now_iso() {
-  date -u '+%Y-%m-%dT%H:%M:%SZ'
-}
-
-# 先确定给定目录所属的实际项目根（不越过 .git 边界；git worktree 回主仓根），只读该根下的 .claude-state/board.json。
-# 找到则打印物理路径（含符号链接/损坏文件，交由 mainline_board.py 校验并报错），找不到则空输出。
-find_board_file() {
-  local start_dir="${1:-}"
-  [ -n "${start_dir}" ] && [ -d "${start_dir}" ] || return 0
-  "${C_PY}" -I -B -c '
-import os, subprocess, sys
-
-start = sys.argv[1]
-git_cmd = sys.argv[2]
-home = os.path.realpath(os.path.expanduser("~")) if os.environ.get("HOME") else ""
-
-def board_in(d):
-    p = os.path.join(d, ".claude-state", "board.json")
-    return p if os.path.lexists(p) else ""
-
-def worktree_main_root(d):
-    env = dict(os.environ)
-    env.pop("GIT_DIR", None)
-    env.pop("GIT_WORK_TREE", None)
-    try:
-        r = subprocess.run(
-            [git_cmd, "-C", d, "rev-parse", "--git-common-dir"],
-            capture_output=True, text=True, timeout=2, env=env,
-        )
-    except Exception:
-        return ""
-    if r.returncode != 0 or not r.stdout.strip():
-        return ""
-    common = os.path.realpath(os.path.join(d, r.stdout.strip()))
-    if os.path.basename(common) != ".git":
-        return ""
-    return os.path.dirname(common)
-
-def find_project_root(d):
-    cur = os.path.realpath(d)
-    for _ in range(40):
-        git_entry = os.path.join(cur, ".git")
-        if os.path.isfile(git_entry):
-            return worktree_main_root(cur)
-        if os.path.isdir(git_entry):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur or (home and cur == home):
-            return ""
-        cur = parent
-    return ""
-
-root = find_project_root(start)
-if not root:
-    sys.exit(0)
-found = board_in(root)
-if found:
-    sys.stdout.write(found)
-' "${start_dir}" "${C_GIT}" 2>/dev/null || true
-}
-
-# 经 mainline_board.py --update-task 回写单条看板状态；看板缺失/损坏/未命中/回写失败只写 stderr，绝不改变主流程退出码。
-# 用法：board_sync_update <board_file> <board_id> <status> [--terminal ...] ...
-board_sync_update() {
-  local bfile="$1" bid="$2" bstatus="$3"
-  shift 3
-  if [ -z "${bfile}" ]; then
-    printf 'WARN: 未找到项目看板（.claude-state/board.json），跳过看板回写\n' >&2
-    return 0
-  fi
-  if [ ! -f "${C_MAINLINE_BOARD}" ]; then
-    printf 'WARN: 看板回写失败（缺少 %s），不影响退出码\n' "${C_MAINLINE_BOARD##*/}" >&2
-    return 0
-  fi
-  local err_out="" brc=0
-  err_out=$("${C_PY}" -I -B "${C_MAINLINE_BOARD}" --update-task "${bfile}" \
-    --id "${bid}" --status "${bstatus}" ${1+"$@"} 2>&1 1>/dev/null)
-  brc=$?
-  case "${brc}" in
-    0) ;;
-    3) printf 'NOTE: 看板回写跳过（%s）\n' "${err_out:-看板中未找到条目 ${bid}}" >&2 ;;
-    4) printf 'NOTE: 看板回写跳过（%s）\n' "${err_out:-条目当前绑定终端句柄与本次 wait 不一致}" >&2 ;;
-    *) printf 'WARN: 看板回写失败（%s），不影响退出码\n' "${err_out:-退出码 ${brc}}" >&2 ;;
-  esac
-  return 0
 }
 
 no_ws_ctrl() {
@@ -424,45 +282,6 @@ sq() {
 # ============================================================================
 # --host 薄包装：ssh 过去执行对方已部署的同一个脚本，自身不接触任何密钥
 # ============================================================================
-host_origin_lookup_dispatch() {
-  local tid="$1"
-  if [ -z "${C_CONSOLE_STATE}" ]; then
-    printf 'WARN: 未设置 WORKRO_CONSOLE_STATE_DIR，无法查询控制台登记簿\n' >&2
-    return 1
-  fi
-  CONSOLE_STATE="${C_CONSOLE_STATE}" "${C_PY}" -I -B -c '
-import json, os, sys
-path = os.path.join(os.environ["CONSOLE_STATE"], "cloud-tasks.jsonl")
-tid = sys.argv[1]
-out = {"repo": "", "branch": "", "purpose": "", "model": ""}
-if not os.path.isfile(path):
-    sys.stdout.write("\t".join(out[k] for k in ("repo", "branch", "purpose", "model")) + "\n")
-    sys.exit(0)
-for line in reversed(open(path, encoding="utf-8").read().splitlines()):
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        o = json.loads(line)
-    except ValueError:
-        continue
-    if not isinstance(o, dict):
-        continue
-    if o.get("kind") == "agy" and o.get("id") == tid and (o.get("event") or "dispatch") == "dispatch":
-        for k in out:
-            v = o.get(k)
-            if isinstance(v, str):
-                out[k] = v
-        break
-sys.stdout.write("\t".join(out[k] for k in ("repo", "branch", "purpose", "model")) + "\n")
-' "${tid}"
-}
-
-# 发起端登记：与该任务最后一条事件（类型与备注）相同时由登记器在锁内跳过，并发 wait 不会重复写
-host_origin_register() {
-  cloud_task_register "$@" --dedupe-last
-}
-
 # --host 转发被 INT/TERM/HUP 打断：结束 ssh 与透传进程、删临时目录后按信号退出
 HF_PIDS=""
 HF_TMPD=""
@@ -470,143 +289,6 @@ host_forward_abort() {
   [ -z "${HF_PIDS}" ] || kill ${HF_PIDS} 2>/dev/null
   [ -z "${HF_TMPD}" ] || rm -rf "${HF_TMPD}"
   exit "$1"
-}
-
-host_origin_after_forward() {
-  local sub="$1" rc="$2" host="$3" outf="$4" errf="$5"
-  local hf_repo="$6" hf_task="$7" hf_model="$8" hf_base="$9" hf_purpose="${10}"
-  local hf_terminal="${11}" hf_branch="${12}" hf_board_id="${13:-}"
-
-  [ "${sub}" != quota ] || return 0
-
-  local hf_board_file="" hf_bid="" hf_now=""
-  hf_board_file="$(find_board_file "${CALL_CWD_INIT}")"
-  hf_bid="${hf_board_id:-${hf_task}}"
-
-  if [ "${sub}" = dispatch ]; then
-    [ "${rc}" = 0 ] || return 0
-    local term_line="" handle="" branch=""
-    term_line=$("${C_GREP}" -a '^terminal=' "${outf}" 2>/dev/null | tail -n 1) || term_line=""
-    [ -n "${term_line}" ] || return 0
-    handle="${term_line#terminal=}"
-    handle="${handle%% *}"
-    case "${term_line}" in
-      *" branch="*) branch="${term_line#* branch=}"; branch="${branch%% *}" ;;
-    esac
-    case "${handle}" in
-      "") return 0 ;;
-      *[!A-Za-z0-9._-]*) return 0 ;;
-    esac
-    [ -n "${hf_repo}" ] && [ -n "${hf_task}" ] || return 0
-    [ -n "${branch}" ] || branch="workro/${hf_task}"
-    [ -n "${hf_purpose}" ] || hf_purpose="agy-dispatch ${hf_task}"
-    local reg_args=(--event dispatch --model "${hf_model}" --machine "${host}")
-    [ -z "${hf_base}" ] || reg_args+=(--base "${hf_base}")
-    host_origin_register agy "${handle}" "${hf_repo}" "${branch}" "${hf_purpose}" "${reg_args[@]}"
-    if [ -n "${hf_board_file}" ] || [ -n "${hf_board_id}" ]; then
-      hf_now="$(utc_now_iso)"
-      board_sync_update "${hf_board_file}" "${hf_bid}" "在途" \
-        --terminal "${handle}" --branch "${branch}" \
-        --dispatched-at "${hf_now}" --updated-at "${hf_now}" \
-        --evidence "${branch} (${handle})"
-    fi
-    return 0
-  fi
-
-  if [ "${sub}" != wait ]; then
-    return 0
-  fi
-
-  [ -n "${hf_terminal}" ] && [ -n "${hf_task}" ] || return 0
-  local repo="${hf_repo}" branch="${hf_branch}" purpose="${hf_purpose}" model="${hf_model}"
-  if [ -z "${repo}" ] || [ -z "${branch}" ] || [ -z "${purpose}" ]; then
-    local lu="" lr="" lb="" lp=""
-    lu="$(host_origin_lookup_dispatch "${hf_terminal}" 2>/dev/null)" || return 0
-    lr=$(printf '%s' "${lu}" | cut -f1)
-    lb=$(printf '%s' "${lu}" | cut -f2)
-    lp=$(printf '%s' "${lu}" | cut -f3)
-    [ -n "${repo}" ] || repo="${lr}"
-    [ -n "${branch}" ] || branch="${lb}"
-    [ -n "${purpose}" ] || purpose="${lp}"
-  fi
-  [ -n "${repo}" ] || return 0
-  [ -n "${branch}" ] || branch="workro/${hf_task}"
-  [ -n "${purpose}" ] || purpose="agy-dispatch ${hf_task}"
-
-  local status_line="" st_label="" st_commit="" note=""
-  status_line=$("${C_GREP}" -a '^status=' "${outf}" 2>/dev/null | tail -n 1) || status_line=""
-  if [ -n "${status_line}" ]; then
-    st_label="${status_line#status=}"
-    st_label="${st_label%% terminal=*}"
-    case "${status_line}" in
-      *commit=*) st_commit="${status_line#*commit=}"; st_commit="${st_commit%% *}" ;;
-    esac
-  fi
-
-  local b_st="" b_out="" b_ev="" b_next=""
-  case "${rc}" in
-    0)
-      [ "${st_label}" = "done" ] || return 0
-      local reg_args=(--event returned)
-      if "${C_PY}" -I -B -c 'import re,sys; sys.exit(0 if re.fullmatch(r"[0-9a-f]{40}", sys.argv[1] or "", re.I) else 1)' "${st_commit}" 2>/dev/null; then
-        reg_args+=(--head "${st_commit}")
-      fi
-      host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" "${reg_args[@]}"
-      b_st="待验收"
-      if [ -n "${st_commit}" ] && [ "${st_commit}" != "-" ]; then
-        b_out="交回成功（提交 ${st_commit:0:7}）"
-        b_ev="${branch} (${st_commit:0:7})"
-      else
-        b_out="交回成功"
-        b_ev="${branch} (${hf_terminal})"
-      fi
-      ;;
-    11)
-      host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" --event ask --note "弹了授权"
-      b_st="卡住"; b_out="弹了授权"; b_ev="${branch} (${hf_terminal})"; b_next="检测到信任弹窗（弹了授权），分支 ${branch}，终端 ${hf_terminal}"
-      ;;
-    13)
-      b_st="卡住"; b_out="已交回但终端关闭失败（rc=13）"; b_ev="${branch} (${hf_terminal})"; b_next="${b_out}，分支 ${branch}，终端 ${hf_terminal}"
-      ;;
-    20|21|22|23|24)
-      case "${st_label}" in
-        done) return 0 ;;
-      esac
-      if [ "${rc}" = 24 ]; then
-        host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" --event ask --note "远端引用越权变更"
-        b_st="卡住"; b_out="远端引用越权变更（rc=24）"
-      elif [ "${rc}" = 20 ] && "${C_PY}" -I -B -c 'import sys; p=sys.argv[1]; sys.exit(0 if "代理在提问" in open(p, encoding="utf-8", errors="replace").read() else 1)' "${errf}" 2>/dev/null; then
-        host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" --event ask
-        b_st="卡住"; b_out="需要人工介入：代理在提问（等待回答）"
-      else
-        note="$(register_note_line "${st_label}")"
-        if [ "${rc}" != 23 ] && [ -n "${note}" ]; then
-          host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" --event ask --note "${note}"
-        fi
-        b_st="卡住"; b_out="${note:-需要人工介入（rc=${rc}）}"
-      fi
-      b_ev="${branch} (${hf_terminal})"; b_next="${b_out}（分支 ${branch}，终端 ${hf_terminal}）"
-      ;;
-    124)
-      host_origin_register agy "${hf_terminal}" "${repo}" "${branch}" "${purpose}" --event timeout
-      b_st="卡住"; b_out="超时"; b_ev="${branch} (${hf_terminal})"; b_next="等待超时，分支 ${branch}，终端 ${hf_terminal}"
-      ;;
-    1)
-      b_st="卡住"; b_out="代理失败（rc=1）"; b_ev="${branch} (${hf_terminal})"; b_next="${b_out}，分支 ${branch}，终端 ${hf_terminal}"
-      ;;
-  esac
-  if [ -n "${b_st}" ] && { [ -n "${hf_board_file}" ] || [ -n "${hf_board_id}" ]; }; then
-    hf_now="$(utc_now_iso)"
-    if [ -n "${b_next}" ]; then
-      board_sync_update "${hf_board_file}" "${hf_bid}" "${b_st}" \
-        --terminal "${hf_terminal}" --expect-terminal "${hf_terminal}" --branch "${branch}" --updated-at "${hf_now}" \
-        --evidence "${b_ev}" --outcome "${b_out}" --next "${b_next}"
-    else
-      board_sync_update "${hf_board_file}" "${hf_bid}" "${b_st}" \
-        --terminal "${hf_terminal}" --expect-terminal "${hf_terminal}" --branch "${branch}" --updated-at "${hf_now}" \
-        --evidence "${b_ev}" --outcome "${b_out}"
-    fi
-  fi
 }
 
 host_forward() {
@@ -759,9 +441,6 @@ exit $rc'
     rm -rf "${HF_TMPD}"
     die 12 "服务器 ${host} 不可达或 ssh 连接中断（ssh 退出 255，连接超时 ${C_SSH_CONNECT_TIMEOUT} 秒）"
   fi
-  host_origin_after_forward "${hf_sub}" "${rc}" "${host}" "${outf}" "${errf}" \
-    "${hf_repo}" "${hf_task}" "${hf_model}" "${hf_base}" "${hf_purpose}" \
-    "${hf_terminal}" "${hf_branch}" "${hf_board_id}"
   rm -rf "${HF_TMPD}"
   exit "${rc}"
 }
@@ -991,15 +670,6 @@ EOF_META
   fi
   local WAIT_SECRET_RE="${_C_SECRET_RE}"
   [ -n "${BRANCH}" ] || BRANCH="workro/${TASK}"
-  local WAIT_BOARD_ID="${BOARD_ID:-${META_BOARD_ID:-${TASK}}}"
-  local WAIT_BOARD_FILE="${META_BOARD_FILE}"
-  if [ -z "${WAIT_BOARD_FILE}" ]; then
-    if [ -n "${META_CWD}" ]; then
-      WAIT_BOARD_FILE="$(find_board_file "${META_CWD}")"
-    else
-      WAIT_BOARD_FILE="$(find_board_file "${CALL_CWD_INIT}")"
-    fi
-  fi
   [ "${WHERE}" = "local" ] || WHERE="cloud"
   # G3：云端任务必须可定位到发起前引用快照（refs-before.json），缺 --task-dir / 索引或快照文件即失败关闭（rc 24）
   if [ "${WHERE}" = "cloud" ] && { [ -z "${META_REFS_BEFORE}" ] || [ ! -f "${META_REFS_BEFORE}" ]; }; then
@@ -1364,32 +1034,6 @@ EOT
   elif [ "${HAS_SNAPSHOT}" = 1 ] && [ -n "${REPO}" ]; then
     REMOTE="${C_REMOTE_PREFIX}${REPO}.git"
   fi
-
-  wait_cloud_register() {
-    local pur="${WAIT_PURPOSE}"
-    [ -n "${pur}" ] || pur="agy-dispatch ${TASK}"
-    cloud_task_register agy "${HANDLE}" "${REPO}" "${BRANCH}" "${pur}" "$@"
-  }
-
-  wait_board_sync() {
-    local bst="$1" bout="$2" bnext="${3:-}"
-    local bnow="" bev=""
-    bnow="$(utc_now_iso)"
-    if [ "${bst}" = "待验收" ] && [ -n "${SHORT_SHA}" ] && [ "${SHORT_SHA}" != "-" ]; then
-      bev="${BRANCH} (${SHORT_SHA})"
-    else
-      bev="${BRANCH} (${HANDLE})"
-    fi
-    if [ -n "${bnext}" ]; then
-      board_sync_update "${WAIT_BOARD_FILE}" "${WAIT_BOARD_ID}" "${bst}" \
-        --terminal "${HANDLE}" --expect-terminal "${HANDLE}" --branch "${BRANCH}" --updated-at "${bnow}" \
-        --evidence "${bev}" --outcome "${bout}" --next "${bnext}"
-    else
-      board_sync_update "${WAIT_BOARD_FILE}" "${WAIT_BOARD_ID}" "${bst}" \
-        --terminal "${HANDLE}" --expect-terminal "${HANDLE}" --branch "${BRANCH}" --updated-at "${bnow}" \
-        --evidence "${bev}" --outcome "${bout}"
-    fi
-  }
 
   local NOTIFIED=0
   notify_once() {
@@ -2819,8 +2463,6 @@ PYEOF
     if [ "${CLOSED_ALREADY}" != 1 ]; then
       close_and_cleanup
     fi
-    wait_cloud_register --event ask --note "远端引用越权变更"
-    wait_board_sync "卡住" "远端引用越权变更" "检测到远端引用越权变更，拒绝报成功（分支 ${BRANCH}，终端 ${HANDLE}）"
     notify_once "越权变更" "${SHORT_SHA}"
     printf 'ERROR: %s\n' "${v_msg}" >&2
     printf 'status=越权变更 terminal=%s branch=%s commit=%s\n' "${HANDLE}" "${BRANCH}" "${SHORT_SHA}"
@@ -2835,7 +2477,7 @@ PYEOF
     if ! v_msg=$(verify_cloud_refs_scope); then
       fail_ref_scope_violation "${v_msg}"
     fi
-    local tail_txt="" note_line="" board_outcome=""
+    local tail_txt=""
     if [ -f "${SCREEN_FILE}" ]; then
       tail_txt=$(tail -n 15 "${SCREEN_FILE}" 2>/dev/null) || tail_txt=""
     fi
@@ -2844,31 +2486,6 @@ PYEOF
       ( umask 077; printf '%s\n\n画面最后若干行（已抹除密钥）：\n%s\n' "${why}" "${tail_txt}" > "${OUT_FILE}.tmp.$$" ) \
         && mv -f "${OUT_FILE}.tmp.$$" "${OUT_FILE}"
     fi
-    case "${why}" in
-      *"代理在提问"*)
-        wait_cloud_register --event ask
-        board_outcome="需要人工介入：代理在提问（等待回答）"
-        ;;
-      *)
-        note_line="$(register_note_line "${label}")"
-        wait_cloud_register --event ask --note "${note_line}"
-        case "${rc}" in
-          21) board_outcome="限额耗尽" ;;
-          22)
-            if [ "${label}" = "致命报错" ]; then
-              board_outcome="致命报错"
-            elif [ "${label}" = "DENIED" ]; then
-              board_outcome="DENIED：无头模式拒绝了需要自定义权限的动作"
-            else
-              board_outcome="需要人工介入：代理进程已退出"
-            fi
-            ;;
-          23) board_outcome="推送失败" ;;
-          *) board_outcome="需要人工介入（未交付或工作区异常）" ;;
-        esac
-        ;;
-    esac
-    wait_board_sync "卡住" "${board_outcome}" "${board_outcome}（分支 ${BRANCH}，终端 ${HANDLE}）"
     notify_once "${label}" "${SHORT_SHA}"
     printf '%s\n画面最后若干行（已抹除密钥）：\n%s\n' "${why}" "${tail_txt}" >&2
     # 固定标签作为守卫拒绝的最后一行，供收集端判定失败原因。
@@ -3529,8 +3146,6 @@ EOF_HL
       if ! v_msg=$(verify_cloud_refs_scope); then
         fail_ref_scope_violation "${v_msg}"
       fi
-      wait_cloud_register --event ask --note "弹了授权"
-      wait_board_sync "卡住" "弹了授权" "检测到信任弹窗（弹了授权），分支 ${BRANCH}，终端 ${HANDLE}"
       notify_once "弹了授权" "${SHORT_SHA}"
       die 11 "检测到 Agy 信任确认弹窗（弹了授权），已中止等待"
     fi
@@ -3602,10 +3217,6 @@ EOF_HL
           write_final_out
           close_and_cleanup
           if [ "${CLOSE_OK}" != 1 ]; then
-            if [ -n "${CUR_SHA}" ]; then
-              wait_cloud_register --event returned --head "${CUR_SHA}"
-            fi
-            wait_board_sync "卡住" "已交回但终端关闭失败（rc=13）" "已交回但终端关闭失败（rc=13），分支 ${BRANCH}，终端 ${HANDLE}"
             notify_once "完成" "${SHORT_SHA}"
             die 13 "任务已完成，但 orca terminal close 未成功调用，拒绝以成功退出"
           fi
@@ -3618,14 +3229,10 @@ EOF_HL
           write_final_out
           close_and_cleanup
           if [ "${CLOSE_OK}" != 1 ]; then
-            wait_board_sync "卡住" "终端关闭失败（rc=13）" "终端关闭失败（rc=13），分支 ${BRANCH}，终端 ${HANDLE}"
             notify_once "关闭失败" "${SHORT_SHA}"
             die 13 "任务已完成，但 orca terminal close 未成功调用，拒绝以成功退出"
           fi
           if [ "${DRIVER_STOPPED}" != 1 ]; then
-            local drv_note="驱动进程未退出（rc=13）"
-            [ -z "${DRIVER_STOP_ERR}" ] || drv_note="${drv_note}：${DRIVER_STOP_ERR}"
-            wait_board_sync "卡住" "驱动进程未退出（rc=13）" "${drv_note}，分支 ${BRANCH}，终端 ${HANDLE}"
             notify_once "关闭失败" "${SHORT_SHA}"
             die 13 "任务已完成，但驱动进程未能确认退出（${DRIVER_STOP_ERR:-未知原因}），拒绝在未确认驱动退出时执行最终引用核查"
           fi
@@ -3635,14 +3242,6 @@ EOF_HL
           fi
           STATE="done"
         fi
-        if [ -n "${CUR_SHA}" ]; then
-          wait_cloud_register --event returned --head "${CUR_SHA}"
-        fi
-        local done_outcome="交回成功"
-        if [ -n "${SHORT_SHA}" ] && [ "${SHORT_SHA}" != "-" ]; then
-          done_outcome="交回成功（提交 ${SHORT_SHA}）"
-        fi
-        wait_board_sync "待验收" "${done_outcome}"
         notify_once "完成" "${SHORT_SHA}"
         remove_clone
         printf 'status=done terminal=%s branch=%s commit=%s\n' "${HANDLE}" "${BRANCH}" "${SHORT_SHA}"
@@ -3722,8 +3321,6 @@ EOF_HL
   if ! v_msg=$(verify_cloud_refs_scope); then
     fail_ref_scope_violation "${v_msg}"
   fi
-  wait_cloud_register --event timeout
-  wait_board_sync "卡住" "超时（${TIMEOUT_S}s）" "等待超时（${TIMEOUT_S}s），分支 ${BRANCH}，终端 ${HANDLE}"
   notify_once "超时" "${SHORT_SHA}"
   [ "${WHERE}" != "local" ] || printf 'NOTE: 未推送，克隆目录 %s 保留\n' "${CLONE_DIR}" >&2
   die 124 "等待 Agy 任务 ${TASK} 超时（${TIMEOUT_S}s）"
@@ -5208,39 +4805,9 @@ while [ ! -f "${TASK_DIR}/driver.ready" ]; do
   startup_poll=$(( startup_poll + 1 ))
 done
 
-# 定位本次派发对应的项目看板与条目 id：只按实际目标项目根的 .claude-state/board.json 定位，没有就告警跳过，不回退到别的项目。
 EFFECTIVE_BOARD_ID="${BOARD_ID:-${TASK}}"
-if [ "${HAVE_EXPLICIT_CWD}" = 1 ]; then
-  DISPATCH_BOARD_FILE="$(find_board_file "${LAUNCH_CWD}")"
-elif [ "${WHERE}" = "local" ]; then
-  if LEGION_REPO_POLICY="${C_REPO_POLICY}" _repo_remote_slugs "${CALL_CWD_INIT}" 2>/dev/null | grep -qxF -- "${REPO_SLUG}"; then
-    DISPATCH_BOARD_FILE="$(find_board_file "${CALL_CWD_INIT}")"
-  fi
-elif [ -n "${ACTUAL_CWD:-}" ] && [ "${ACTUAL_CWD}" != "${LAUNCH_CWD}" ]; then
-  DISPATCH_BOARD_FILE="$(find_board_file "${ACTUAL_CWD}")"
-else
-  if LEGION_REPO_POLICY="${C_REPO_POLICY}" _repo_remote_slugs "${CALL_CWD_INIT}" 2>/dev/null | grep -qxF -- "${REPO_SLUG}"; then
-    DISPATCH_BOARD_FILE="$(find_board_file "${CALL_CWD_INIT}")"
-  fi
-fi
-
 # 写入 meta.json 与按 terminal handle 索引，供 wait 自动定位
 pyrun write_meta || exit $?
-
-# ---- 8 经现有登记器登记（状态目录由 WORKRO_CONSOLE_STATE_DIR 提供；未设或失败只告警）----
-REG_MACHINE="$(dispatch_machine_name)"
-REG_ARGS=(--event dispatch --model "${MODEL}" --machine "${REG_MACHINE}")
-if REG_BASE="$(register_default_base)"; then
-  REG_ARGS+=(--base "${REG_BASE}")
-fi
-cloud_task_register agy "${TERM_HANDLE}" "${REPO}" "${BRANCH}" "${PURPOSE}" "${REG_ARGS[@]}"
-
-# ---- 8.5 经 mainline_board.py 回写项目看板条目为在途（失败只写 stderr，不阻塞派发）----
-DISPATCH_NOW="$(utc_now_iso)"
-board_sync_update "${DISPATCH_BOARD_FILE}" "${EFFECTIVE_BOARD_ID}" "在途" \
-  --terminal "${TERM_HANDLE}" --branch "${BRANCH}" \
-  --dispatched-at "${DISPATCH_NOW}" --updated-at "${DISPATCH_NOW}" \
-  --evidence "${BRANCH} (${TERM_HANDLE})"
 
 emit_record
 [ "${WHERE}" != "local" ] || printf 'clone=%s\n' "${CLONE_DIR}" >&2

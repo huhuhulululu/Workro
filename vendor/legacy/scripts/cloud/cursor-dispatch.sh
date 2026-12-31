@@ -47,15 +47,16 @@ C_API_HOST="api.cursor.com"
 C_PY="python3"
 C_GIT="git"
 C_GREP="grep"
-C_REGISTRAR="${HERE}/../console/cloud-task-register.sh"
 C_CAPACITY="${HERE}/../fleet/capacity.sh"
+if [ ! -f "${C_CAPACITY}" ] && [ -f "${HERE}/../../../../scripts/fleet/capacity.sh" ]; then
+  C_CAPACITY="${HERE}/../../../../scripts/fleet/capacity.sh"
+fi
 # 密钥形态正则（内置定义，不再依赖外部 vmrun.sh）；前缀前须为行首或非字母数字下划线连字符
 _C_SECRET_LB='(^|[^[:alnum:]_-])'
 _C_SECRET_RE="${_C_SECRET_LB}sk-[A-Za-z0-9_-]{20,}|${_C_SECRET_LB}ibk_[A-Za-z0-9_-]{16,}|${_C_SECRET_LB}gh[pousr]_[A-Za-z0-9]{30,}|${_C_SECRET_LB}github_pat_[A-Za-z0-9_]{20,}|${_C_SECRET_LB}AKIA[0-9A-Z]{16}|${_C_SECRET_LB}xox[baprs]-[A-Za-z0-9-]{10,}|${_C_SECRET_LB}sk_(live|test)_[A-Za-z0-9]{10,}|${_C_SECRET_LB}AIza[0-9A-Za-z_-]{35}|${_C_SECRET_LB}eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|${_C_SECRET_LB}_authToken[[:space:]]*=|${_C_SECRET_LB}[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=[[:space:]]*[^[:space:]]|${_C_SECRET_LB}-----BEGIN [A-Z ]*PRIVATE KEY-----"
 C_REMOTE_PREFIX="https://github.com/"
 C_KEY_FILE="${WORKRO_CURSOR_API_KEY_FILE:-}"
 unset WORKRO_CURSOR_API_KEY_FILE
-C_CONSOLE_STATE="${WORKRO_CONSOLE_STATE_DIR:-}"
 C_EGRESS_GATE="${HERE}/../lib/egress-gate.sh"
 C_REPO_POLICY="${WORKRO_REPO_POLICY:-}"
 C_CLOUD_LANE="${WORKRO_CLOUD_LANE_FILE:-}"
@@ -70,75 +71,6 @@ MAX_ENVIRONMENT_LEN=64
 
 die() { local rc="$1"; shift; printf '%s\n' "$*" >&2; exit "$rc"; }
 usage() { sed -n '2,/^set -u$/p' "$0" | sed '$d' >&2; exit 64; }
-
-resolve_default_branch_from_refs() {
-  local refs_file="${1:-${TMP}/refs.txt}"
-  local line="" br=""
-  [ -f "${refs_file}" ] || return 1
-  while IFS= read -r line; do
-    case "${line}" in
-      "ref: refs/heads/"*"	HEAD")
-        br="${line#ref: refs/heads/}"
-        br="${br%	HEAD}"
-        if [ -n "${br}" ]; then
-          printf '%s' "${br}"
-          return 0
-        fi
-        ;;
-    esac
-  done < "${refs_file}"
-  return 1
-}
-
-register_default_base() {
-  if [ -n "${BASE}" ]; then
-    printf '%s' "${BASE}"
-  else
-    resolve_default_branch_from_refs
-  fi
-}
-
-cloud_task_register() {
-  if [ -z "${C_CONSOLE_STATE}" ]; then
-    printf 'WARN: 未设置 WORKRO_CONSOLE_STATE_DIR，跳过控制台登记\n' >&2
-    return 0
-  fi
-  CONSOLE_STATE="${C_CONSOLE_STATE}" /bin/bash "${C_REGISTRAR}" "$@" >/dev/null 2>&1 \
-    || printf 'WARN: 控制台登记失败（登记器 %s），派发已成功\n' "${C_REGISTRAR##*/}" >&2
-}
-
-# 每次真实启动经登记器登记：同分支已有派发则带 --event redispatch，由登记器同锁原子判重落盘
-cloud_task_register_launch() {
-  if [ -z "${C_CONSOLE_STATE}" ]; then
-    printf 'WARN: 未设置 WORKRO_CONSOLE_STATE_DIR，跳过控制台登记\n' >&2
-    return 0
-  fi
-  local reg="${C_CONSOLE_STATE}/cloud-tasks.jsonl" ev="dispatch" reg_base=""
-  if [ -f "$reg" ] && "${C_PY}" -I -B - "$reg" cursor "${REPO}" "${BRANCH}" <<'PY' >/dev/null 2>&1
-import json, sys
-path, kind, repo, branch = sys.argv[1:5]
-with open(path, encoding="utf-8", errors="replace") as f:
-    for line in f:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            o = json.loads(s)
-        except ValueError:
-            continue
-        if isinstance(o, dict) and o.get("kind") == kind and o.get("repo") == repo and o.get("branch") == branch and (o.get("event") or "dispatch") in ("dispatch", "redispatch"):
-            sys.exit(0)
-sys.exit(1)
-PY
-  then
-    ev="redispatch"
-  fi
-  local REG_ARGS=(--event "${ev}" --model "${MODEL}" --machine "Cursor 云端")
-  if reg_base="$(register_default_base)"; then
-    REG_ARGS+=(--base "${reg_base}")
-  fi
-  cloud_task_register cursor "${AID}" "${REPO}" "${BRANCH}" "${PURPOSE}" "${REG_ARGS[@]}"
-}
 
 REPO=""; TASK=""; PROMPT_FILE=""; MODEL=""; BASE=""; PURPOSE=""; ENVIRONMENT=""; ENVIRONMENT_SET=0; REFS_DIR=".claude-state/cloud"; DRY=0
 NO_TAIL=0; NO_TAIL_REASON=""
@@ -850,9 +782,6 @@ rc=$?
 CHILD=""
 [ "${rc}" = 0 ] || { case "${rc}" in 2|3|4|5|6|7|8|9|10|65) exit "${rc}" ;; *) exit 2 ;; esac; }
 { read -r AID; read -r AURL; } < "${TMP}/result"
-
-# ---- 7 经现有登记器登记（带锁、整文件重写；登记簿位置由本脚本常量指定；失败只告警）----
-cloud_task_register_launch
 
 emit_record
 printf 'agent=%s branch=%s url=%s\n' "${AID}" "${BRANCH}" "${AURL}"

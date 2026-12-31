@@ -633,38 +633,6 @@ class WorkKindsRoutingTest(unittest.TestCase):
         result = route(node, config, snapshot, NOW)
         self.assertEqual(result["account"], "acct-paid")
 
-    def test_bundle_assign_respects_work_kinds_preference_and_exclusion(self):
-        ratings = [
-            _make_rating(
-                "impl-codex", "codex", "openai", "gpt-5.4", priority=0,
-                extra={"roles": ["writer", "reviewer"], "tiers": ["bounded_fix"]},
-            ),
-            _make_rating(
-                "impl-agy", "agy", "google", "gemini-2.5-pro", priority=5,
-                work_kinds=["frontend"],
-                extra={"roles": ["writer", "reviewer"], "tiers": ["bounded_fix"]},
-            ),
-            _make_rating(
-                "impl-grok", "grok", "xai", "grok-4", priority=0,
-                work_kinds=["plugin"],
-                extra={"roles": ["writer", "reviewer"], "tiers": ["bounded_fix"]},
-            ),
-        ]
-        node, config, snapshot = _build_fixture(ratings=ratings)
-        config["routing"]["tier_table"] = [{"task_type": "implement", "max_lines": 350, "tier": "bounded_fix"}]
-        config["routing"]["model_family"] = [
-            {"prefix": "gpt-", "family": "openai"},
-            {"prefix": "gemini-", "family": "google"},
-            {"prefix": "grok-", "family": "xai"},
-        ]
-        node["bundle_assign"] = True
-        node["size"] = {"estimate_lines": 50}
-        node["work_kinds"] = ["frontend"]
-        result = route(node, config, snapshot, NOW)
-        self.assertEqual(result["writer"]["cand"], "impl-agy")
-        self.assertEqual(result["reviewers"][0]["cand"], "impl-codex")
-        self.assertIn({"cand": "grok-local/grok-4", "reason": "work_kind_mismatch"}, result["excluded"])
-
 
 if __name__ == "__main__":
     unittest.main()
