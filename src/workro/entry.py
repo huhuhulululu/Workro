@@ -11,7 +11,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from . import entry_bot_repo, entry_parts, entry_wait, notify
+from . import entry_bot_repo, entry_parts, entry_wait, notify, sys_io
 from .ledger import Ledger
 
 GO_REPOS = ("huhuhulululu/Workro",)
@@ -32,16 +32,13 @@ def exit_code(result):
 
 
 def _write_json(path, document):
-    # Writers hold the run lock. A retry can reuse a temporary file left by a stopped writer.
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as stream:
-            json.dump(document, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    sys_io.atomic_write_text(
+        path,
+        json.dumps(document, sort_keys=True),
+        mode=0o600,
+        dir_fsync=True,
+        mkdir=False,
+    )
 
 
 def _read_specs(plan_dir: Path, names) -> list[dict]:

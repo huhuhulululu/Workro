@@ -473,7 +473,11 @@ def launch_guard(config_dir: Union[str, Path]) -> Iterator[Tuple[str, int]]:
     launch_id = os.urandom(16).hex()
     path = _launch_path(cfg_dir, launch_id)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
     except OSError as exc:
         raise HostReservationError("cannot create launch lock", code="reservation_lock_invalid") from exc
     try:
