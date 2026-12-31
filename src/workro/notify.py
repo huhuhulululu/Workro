@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib, json, math, os, re, subprocess, sys, tempfile, time
+import hashlib, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, TextIO, Union
 
-from .accept_core import _redact_error_text
+from . import redact, sys_io
+
+_redact_error_text = redact.redact_error_text
 
 __all__ = ("origin_from_env", "write_report", "notify", "SESSION_BOT_FILENAME")
 
@@ -137,24 +139,7 @@ def _report_digest(fields: Mapping[str, Any]) -> str:
 
 
 def _atomic_write(dest: Path, text: str) -> None:
-    os.makedirs(dest.parent, mode=0o700, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(text.encode("utf-8"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, dest)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    sys_io.atomic_write_text(dest, text, mode=0o600, dir_mode=0o700, mkdir=True, reject_symlink_dest=True)
 
 
 def write_report(run_dir: Union[str, Path], fields: Mapping[str, Any]) -> Path:
@@ -173,9 +158,7 @@ def write_report(run_dir: Union[str, Path], fields: Mapping[str, Any]) -> Path:
 
 def _read_record(path: Path) -> Optional[Dict[str, Any]]:
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(sys_io.read_regular_nofollow(path).decode("utf-8"))
         return data if isinstance(data, dict) else None
     except (OSError, ValueError, RecursionError):
         return None
@@ -200,11 +183,8 @@ class _SendResult(NamedTuple):
 
 
 def _redact_notify_error(result: _SendResult, env: Mapping[str, str]) -> str:
-    text = result.error
-    secrets = {v for k, v in env.items() if _TOKEN_ENV_RE.match(k) and isinstance(v, str) and v}
-    for value in sorted(secrets, key=len, reverse=True):
-        text = text.replace(value, "[REDACTED]")
-    line = " ".join(_redact_error_text(text).split()) or result.outcome
+    secrets = [v for k, v in env.items() if _TOKEN_ENV_RE.match(k) and isinstance(v, str) and v]
+    line = " ".join(redact.redact_error_text(result.error, extra_literals=secrets).split()) or result.outcome
     # Keep the refusal code, or the end of an unstructured diagnostic.
     return line[:400] if result.refusal_code else line[-400:]
 

@@ -27,7 +27,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import stat
 import subprocess
 import sys
@@ -35,7 +34,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
-from . import policy, route, schema
+from . import policy, redact, route, schema, sys_io
 
 MAX_PROBE_TIMEOUT_S: float = 30.0
 DEFAULT_PROBE_TIMEOUT_S: float = 30.0
@@ -342,29 +341,18 @@ def _build_probe_command(
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=1.0)
+    if sys_io.reap_process_group(proc, term_grace_s=1.0, kill_grace_s=1.0):
         return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+    for action in (proc.terminate, proc.kill):
         try:
-            proc.kill()
+            action()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        pass
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _default_probe_runner(
@@ -642,36 +630,19 @@ def _write_backup_file(lanes_path: Path, raw_bytes: bytes, stamp: str) -> Path:
 
 
 def _atomic_write_json(path: Path, payload_bytes: bytes, mode: int) -> None:
-    if path.is_symlink():
-        raise policy.ConfigFileError("symlink rejected", path)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
     try:
-        try:
-            view = memoryview(payload_bytes)
-            written = 0
-            while written < len(view):
-                written += os.write(fd, view[written:])
-            os.fchmod(fd, mode or 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if path.is_symlink():
-            raise policy.ConfigFileError("symlink rejected", path)
-        os.replace(tmp_name, str(path))
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        sys_io.atomic_write_bytes(
+            path,
+            payload_bytes,
+            mode=mode or 0o600,
+            mkdir=False,
+            dir_fsync=True,
+            reject_symlink_dest=True,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise policy.ConfigFileError("symlink rejected", path) from exc
         raise
-    try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
 
 
 def _valid_lanes_doc(doc: Mapping[str, Any], *, require_base_schema: bool) -> bool:
@@ -781,8 +752,9 @@ def format_probe_report(report: Mapping[str, Any]) -> str:
         prev = row.get("previous_status", "")
         curr = row.get("status", "")
         arrow = f"{prev} -> {curr}" if prev != curr else curr
+        reason = redact.redact_error_text(str(row.get("probe_reason", "")))
         lines.append(
             f"  {row.get('lane_id', '')}: {arrow} "
-            f"(reason={row.get('probe_reason', '')}, probed_at={row.get('probed_at', '')})"
+            f"(reason={reason}, probed_at={row.get('probed_at', '')})"
         )
     return "\n".join(lines) + "\n"
