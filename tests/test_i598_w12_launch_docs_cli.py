@@ -1,6 +1,7 @@
 """W12-3: v1.0.0 launch honesty — changelog, README quickstart, reconcile stub labeling."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -13,6 +14,25 @@ from pathlib import Path
 REPO_ROOT = Path(os.path.realpath(__file__)).parent.parent
 CHANGELOG_PATH = REPO_ROOT / "CHANGELOG.md"
 README_PATH = REPO_ROOT / "README.md"
+
+_PROBE_ISOLATED_LANES = json.dumps(
+    {
+        "stages": [{"name": "build", "placement_constraint": "any"}],
+        "lanes": [
+            {
+                "id": "smoke-forbidden",
+                "agent": "grok",
+                "placement": "local",
+                "status": "forbidden",
+                "entry": None,
+                "submit_point": None,
+                "reject_codes": None,
+                "key": "direct",
+            }
+        ],
+    },
+    indent=2,
+)
 
 
 def _v1_0_0_section(changelog_text: str) -> str:
@@ -31,8 +51,23 @@ def _changelog_advertised_subcommands(section: str) -> set[str]:
     return found
 
 
-def _run_workro(argv: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    merged = {**os.environ, **(env or {})}
+def _run_workro(
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    config_dir: Path | None = None,
+    state_dir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")
+    }
+    merged.update(env or {})
+    if config_dir is not None:
+        merged["WORKRO_CONFIG_DIR"] = str(config_dir)
+    if state_dir is not None:
+        merged["WORKRO_STATE_DIR"] = str(state_dir)
     merged.setdefault("PYTHONPATH", str(REPO_ROOT / "src"))
     return subprocess.run(
         [sys.executable, "-m", "workro", *argv],
@@ -64,6 +99,7 @@ class ReadmeEnglishQuickstartTests(unittest.TestCase):
             "accept-policy.json",
             "setuptools>=61",
             "workro 1.0.0",
+            "$HOME/.config/aro-smoke",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
@@ -84,6 +120,13 @@ class ReconcileHonestyAndChangelogCliTests(unittest.TestCase):
             combined,
         )
 
+    def test_reconcile_help_marks_reserved_not_yet_implemented(self) -> None:
+        proc = _run_workro(["reconcile", "--help"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        combined = (proc.stdout + proc.stderr).lower()
+        self.assertIn("reserved", combined)
+        self.assertIn("not yet implemented", combined)
+
     def test_reconcile_stub_exits_one_with_not_implemented(self) -> None:
         proc = _run_workro(["reconcile"])
         self.assertEqual(proc.returncode, 1)
@@ -96,24 +139,53 @@ class ReconcileHonestyAndChangelogCliTests(unittest.TestCase):
         self.assertNotIn("reconcile", advertised)
 
         with tempfile.TemporaryDirectory(prefix="workro-w12-3-") as tmp:
-            cfg = Path(os.path.realpath(tmp)) / "cfg"
-            cfg.mkdir()
+            base = Path(os.path.realpath(tmp))
+            cfg = base / "cfg"
+            state = base / "state"
+            init_cfg = base / "init-cfg"
+            state.mkdir()
+
+            boot = _run_workro(
+                ["init", "--config-dir", str(cfg)],
+                config_dir=cfg,
+                state_dir=state,
+            )
+            self.assertEqual(boot.returncode, 0, boot.stdout + boot.stderr)
+            (cfg / "lanes.json").write_text(_PROBE_ISOLATED_LANES, encoding="utf-8")
 
             sample_argv: dict[str, list[str]] = {
-                "init": ["init", "--config-dir", str(cfg)],
-                "doctor": ["doctor", "--config-dir", str(cfg)],
-                "probe": ["probe", "--config-dir", str(cfg)],
-                "occupancy": ["occupancy", "--config-dir", str(cfg)],
-                "stop": ["stop", "node-1", "--config-dir", str(cfg), "--state-dir", str(cfg / "state")],
-                "release": ["release", "node-1", "--reason", "smoke", "--config-dir", str(cfg), "--state-dir", str(cfg / "state")],
-                "go": ["go"],
+                "init": ["init", "--config-dir", str(init_cfg)],
+                "doctor": ["doctor", "--config-dir", str(cfg), "--no-gateway-exec"],
+                "probe": ["probe", "--config-dir", str(cfg), "--json"],
+                "occupancy": ["occupancy", "show", "--config-dir", str(cfg)],
+                "stop": [
+                    "stop",
+                    "node-1",
+                    "--reason",
+                    "smoke",
+                    "--config-dir",
+                    str(cfg),
+                    "--state-dir",
+                    str(state),
+                ],
+                "release": ["--state-dir", str(state), "release", "node-1", "--reason", "smoke"],
+                "go": ["go", "--sweep", "--check"],
             }
 
             for cmd in sorted(advertised):
                 with self.subTest(command=cmd):
                     argv = sample_argv.get(cmd, [cmd, "--help"])
-                    proc = _run_workro(argv)
+                    proc = _run_workro(
+                        argv,
+                        config_dir=cfg,
+                        state_dir=state,
+                    )
                     combined = (proc.stdout + proc.stderr).lower()
+                    self.assertNotIn(
+                        "invalid_arguments",
+                        combined,
+                        f"changelog-advertised workro {cmd} must parse (argv={argv!r})",
+                    )
                     self.assertNotIn(
                         "not implemented",
                         combined,

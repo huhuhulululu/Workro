@@ -1312,7 +1312,11 @@ def _build_parser():
     ))
     status_cmd = sub.add_parser("status", help="Show current ledger node states and optional plane counts.")
     status_cmd.add_argument("--planes", action="store_true", help="Include per-plane occupancy counts in the status output.")
-    sub.add_parser("reconcile", help="(reserved; not yet implemented) Manual state reconciliation placeholder.")
+    sub.add_parser(
+        "reconcile",
+        help="(reserved; not yet implemented) Manual state reconciliation placeholder.",
+        description="(reserved; not yet implemented) Manual state reconciliation placeholder.",
+    )
     sub.add_parser("init", parents=[config_dir_again], help="Install default configuration templates and run doctor.")
     _add_args(sub.add_parser("doctor", parents=[config_dir_again], help="Run read-only configuration and environment health checks."), (
         (("--start-check",), {"action": "store_true", "help": "Verify the engine deployment pin and startup imports."}),

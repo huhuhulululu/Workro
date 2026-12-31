@@ -9,7 +9,7 @@
 2. **变更日志完备**  
    确认 `CHANGELOG.md` 已按 Keep a Changelog 格式记录本次发布版本条目，内容仅基于真实合入行为，不含私有主机名、网关名、账户标识、邮箱或个人路径。
 3. **变更日志与 CLI 诚实性**  
-   对 `CHANGELOG.md` 当前发布条目中以 `` `workro <subcommand>` `` 形式列出的每个子命令，确认其实装而非占位：运行 `workro <subcommand> --help`（或等价最小调用）不得仅以 `not implemented` 失败退出；保留占位（如 `(reserved; not yet implemented)`）的子命令不得写入变更日志的已发布能力列表。
+   对 `CHANGELOG.md` 当前发布条目中以 `` `workro <subcommand>` `` 形式列出的每个子命令，确认其实装而非占位：顶层 `workro --help` 中该子命令一行不得含 `(reserved; not yet implemented)` 标记；且须用**最小真实调用**（不限于 `--help`）验证能进入命令处理逻辑而非以 `not implemented` 或参数解析失败（`invalid_arguments`）退出。保留占位（如 `(reserved; not yet implemented)`）的子命令不得写入变更日志的已发布能力列表。
 
 ## 2. Wheel 构建与隔离安装冒烟
 
