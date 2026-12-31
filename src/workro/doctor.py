@@ -307,8 +307,34 @@ def _grok_vm_lanes(lanes_cfg: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     return [
         entry
         for entry in lanes_cfg.get("lanes", ())
-        if isinstance(entry, Mapping) and entry.get("id") == "grok-vm"
+        if isinstance(entry, Mapping)
+        and entry.get("id") == "grok-vm"
+        and entry.get("status") != "stopped"
     ]
+
+
+def _check_onboarding_config_files(config_dir: Path) -> List[Dict[str, str]]:
+    """Warn on primary hosts when shipped example templates exist but operator files are absent."""
+    findings: List[Dict[str, str]] = []
+    example_exec = config_dir / "local-exec.example.json"
+    if example_exec.is_file() and not (config_dir / "local-exec.json").exists():
+        findings.append(
+            _finding(
+                "setup_local_exec_missing",
+                "warn",
+                "local-exec.json is missing; copy local-exec.example.json to local-exec.json and set repos, selectors, and push URLs",
+            )
+        )
+    example_accept = config_dir / "accept-policy.example.json"
+    if example_accept.is_file() and not (config_dir / "accept-policy.json").exists():
+        findings.append(
+            _finding(
+                "setup_accept_policy_missing",
+                "warn",
+                "accept-policy.json is missing; copy accept-policy.example.json to accept-policy.json and set per-repo verify_commands",
+            )
+        )
+    return findings
 
 
 def _nonempty_str(env: Mapping[str, str], key: str) -> Optional[str]:
@@ -1492,6 +1518,8 @@ def run_doctor(
                     f"start_check refused ({start_check['source']}: {start_check['reason']})",
                 )
             )
+    if effective_role != "secondary":
+        findings.extend(_check_onboarding_config_files(local_dir))
     if routing is not None:
         findings.extend(_check_routing_config(routing, lanes_cfg))
     findings.extend(_check_repo_policy(local_dir))

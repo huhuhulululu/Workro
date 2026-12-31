@@ -1,0 +1,17 @@
+{
+  "repos": {
+    "example/demo-repo": "/opt/workro-example/repos/demo-repo"
+  },
+  "repo_selectors": {
+    "example/demo-repo": "id:demo-project-id"
+  },
+  "repo_push_urls": {
+    "example/demo-repo": "https://github.com/example/demo-repo.git"
+  },
+  "entries": {
+    "orca_cmd": "orca",
+    "git_cmd": "git"
+  },
+  "git_author_name": "Workro",
+  "git_author_email": "noreply\u0040users.noreply.github.com"
+}
