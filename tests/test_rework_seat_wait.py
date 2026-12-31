@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from tests import test_s9_rework_family as family_rework
 from tests.test_rework_claude_first import CLAUDE, CLAUDE_FLAGS, CODEX, GEMINI, _round_events
-from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
 from workro import accept_policy, dispatch, ledger, rework_writer, route, slots
 
 EXCLUDE = rework_writer.EXCLUDE_WRITER_FAMILY

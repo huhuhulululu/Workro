@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_dispatch import VMAcceptFixtureMixin
-from tests.test_s9_stop_successor import CleanOrcaStop
+from tests._helpers_stop_successor import CleanOrcaStop
 from tests.test_scheduler import make_node, record_bound_completion
 from workro import cli, dispatch, exec_local, exec_local_report
 from workro.ledger import Ledger

@@ -17,7 +17,7 @@ from unittest import mock
 from tests import test_entry_sweep as sweep
 from tests._helpers_cli_run import policy_docs
 from tests.test_entry_sweep_outage import DAY, DELAYS, OutageFixture
-from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
+from tests._helpers_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import cli, dispatch, entry, entry_bot_repo, entry_sweep, entry_wait, exec_local, host_reservations
 from workro.ledger import Ledger
 from workro.policy import policy_digest

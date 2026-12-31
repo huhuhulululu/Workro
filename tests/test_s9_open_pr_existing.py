@@ -15,7 +15,7 @@ from tests._helpers_accept_exec import (
     TIP_SHA,
     _seed_writer_accept,
 )
-from tests.test_accept_remote_guard import _passing_review
+from tests._helpers_accept_remote import _passing_review
 from workro import accept
 from workro.ledger import Ledger
 

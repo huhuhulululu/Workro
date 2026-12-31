@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.test_s1b_entry import EntryDeps, start, write_plan_specs
+from tests._helpers_s1b_entry import EntryDeps, start, write_plan_specs
 from workro import cli, entry, entry_wait, notify
 
 REPO = entry.GO_REPOS[0]

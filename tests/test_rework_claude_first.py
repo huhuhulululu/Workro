@@ -13,7 +13,7 @@ from pathlib import Path
 from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
-from tests.test_workro_run import REPO_KEY, _WorkroRunRealEndToEndBase
+from tests._helpers_workro_run import REPO_KEY, _WorkroRunRealEndToEndBase
 from workro import accept_policy, rework_writer, route
 
 CLAUDE = peer.CLAUDE

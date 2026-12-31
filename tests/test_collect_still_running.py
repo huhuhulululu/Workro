@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tests import test_remote_dispatch
+from tests import _helpers_remote_dispatch as test_remote_dispatch
 from tests._helpers_remote_dispatch import remote_submit_event, submit_ok
 from tests import test_writer_next_attempt as writer_next_attempt
 from workro import cli, exec_local, remote_dispatch
@@ -28,7 +28,7 @@ MISSING = Result(1, "", "synthetic failure")
 
 class CollectStillRunningTests(unittest.TestCase):
     def setUp(self):
-        self.fx = test_remote_dispatch.RemoteAOrcaDispatchTests()
+        self.fx = test_remote_dispatch.RemoteAOrcaDispatchBase()
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.addCleanup(self.fx.tearDown)

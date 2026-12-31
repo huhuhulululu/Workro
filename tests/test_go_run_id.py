@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_s1b_entry import GOAL, EntryDeps, pause_after_drive
+from tests._helpers_s1b_entry import GOAL, EntryDeps, pause_after_drive
 from workro import cli, entry, entry_wait
 
 ROOT = Path(__file__).resolve().parent.parent

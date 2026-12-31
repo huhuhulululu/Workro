@@ -18,7 +18,7 @@ import unittest
 from typing import Any, Dict, List, Optional
 from tests import test_claude_cloud as cc
 from tests._helpers_cli_run import any_stages, git_identity_env, readings_without_valid, write_exec as _write_exec
-from tests.test_workro_run import FAKE_CAPACITY_SCRIPT, FAKE_ORCA_TEMPLATE, PROJ_ID, REPO_KEY, SRC_DIR, _init_git_repo
+from tests._helpers_workro_run import FAKE_CAPACITY_SCRIPT, FAKE_ORCA_TEMPLATE, PROJ_ID, REPO_KEY, SRC_DIR, _init_git_repo
 from workro import cursor_cloud, exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger
 from workro.policy import policy_digest

@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tests import test_s9_stop_successor as successor
+from tests import _helpers_stop_successor as successor
 from workro import exec_local, exec_local_support, host_reservations
 
 

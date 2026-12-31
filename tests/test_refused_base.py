@@ -9,7 +9,7 @@ import time as stdlib_time
 import unittest
 from unittest.mock import patch
 
-from tests.test_workro_run import _WorkroRunDriverBase
+from tests._helpers_workro_run import _WorkroRunDriverBase
 from workro.accept import ReviewNeedsHuman, inspect_worktree, stop_on_refused_base
 
 KINDS = (("160000", "commit", "non_regular_file_rejected"), ("120000", "blob", "symlink_rejected"))

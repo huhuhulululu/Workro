@@ -17,7 +17,7 @@ SRC_DIR = REPO_ROOT / "src"
 
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
-from tests.test_workro_run import _isolated_checkout  # noqa: E402
+from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, exec_local, ledger, orca_probe, policy, scopecheck  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"

@@ -11,10 +11,10 @@ from unittest import mock
 
 from tests import test_high_risk_gates
 from tests._helpers_accept_exec import _seed_writer_accept
-from tests.test_accept_remote_guard import _ANTHROPIC, _GOOGLE, _high_risk_evidence, _py
+from tests._helpers_accept_remote import _ANTHROPIC, _GOOGLE, _high_risk_evidence, _py
 from tests.test_high_risk_gates import _HighRiskCliCase, _XAI
-from tests.test_review_cloud_branch import _CloudReviewHarness
-from tests.test_workro_run import _WorkroRunRealEndToEndBase
+from tests._helpers_review_cloud import _CloudReviewHarness
+from tests._helpers_workro_run import _WorkroRunRealEndToEndBase
 from workro import accept, exec_local, ship
 from workro.ledger import Ledger
 from workro.scheduler import GraphError

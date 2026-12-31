@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 from unittest import mock
 
-from tests.test_accept_remote_guard import _py
+from tests._helpers_accept_remote import _py
 from tests.test_s1a_accept_integrity import _FailOneRead, _LocalDecisionCase
 from tests.test_s1a_review_roles import ROLES
 from workro import accept, dispatch

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
-from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
 from workro import ledger, rework_writer
 
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.cli_harness import write_synthetic_repo_policy
-from tests.test_s9_intake_split import _DECISION, _FIXTURE_FILES, _git_env, _task
+from tests._helpers_intake_split import _DECISION, _FIXTURE_FILES, _git_env, _task
 from workro import accept_scope, cli, intake_split, plan_check
 
 _ACCEPTED_PLAIN = (

@@ -25,7 +25,7 @@ from tests._helpers_accept_exec import E_BASE_SHA as BASE_SHA, _make_valid_dispa
 from tests.cli_harness import write_synthetic_repo_policy
 import tests.test_oauth_codex_select as oauth_select_mod
 import tests.test_oauth_followup as oauth_followup_mod
-from tests.test_s9_intake_split import _git_env, _task
+from tests._helpers_intake_split import _git_env, _task
 from workro import cli, dispatch, entry, exec_local, intake_split, plan_check, route, split_worker
 from workro.exec_local import CommandResult, execute_local
 from workro.intake_split import SplitRefused

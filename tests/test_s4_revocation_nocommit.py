@@ -6,8 +6,8 @@ import shutil
 import tempfile
 import unittest
 
-from tests import test_accept_remote_guard as remote
-from tests.test_review_cloud_branch import _CloudReviewHarness
+from tests import _helpers_accept_remote as remote
+from tests._helpers_review_cloud import _CloudReviewHarness
 from tests.test_s1a_accept_integrity import _LocalDecisionCase
 from tests.test_s1a_review_roles import ROLES
 from workro import accept, accept_policy, dispatch, exec_local, plan_check

@@ -6,7 +6,7 @@ import json
 import subprocess
 import unittest
 
-from tests import test_remote_dispatch
+from tests import _helpers_remote_dispatch as test_remote_dispatch
 from tests._helpers_remote_dispatch import remote_submit_event, submit_ok
 from workro import dispatch, exec_local, remote_dispatch
 from workro.ledger import Ledger
@@ -26,7 +26,7 @@ RUNNING, SUCCEEDED, MISSING = state("running"), state("succeeded"), Result(1, ""
 
 class RemoteDeadWriterTests(unittest.TestCase):
     def setUp(self):
-        self.fx = test_remote_dispatch.RemoteAOrcaDispatchTests()
+        self.fx = test_remote_dispatch.RemoteAOrcaDispatchBase()
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.addCleanup(self.fx.tearDown)

@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests import test_remote_dispatch
+from tests import _helpers_remote_dispatch as test_remote_dispatch
 from tests._helpers_remote_dispatch import codex_remote_lanes, git_stdio_tuple
 from tests._helpers_remote_dispatch import remote_submit_event, submit_ok
 from workro import accept, exec_local, orca_remote, remote_dispatch
@@ -61,7 +61,7 @@ CLEAR_WRONG = {
 
 class RemotePollMissingTests(unittest.TestCase):
     def setUp(self):
-        self.fx = test_remote_dispatch.RemoteAOrcaDispatchTests()
+        self.fx = test_remote_dispatch.RemoteAOrcaDispatchBase()
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.addCleanup(self.fx.tearDown)

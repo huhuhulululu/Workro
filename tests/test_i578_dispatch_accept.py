@@ -16,9 +16,9 @@ import unittest
 from unittest.mock import patch
 
 from tests.synthetic_shapes import mail_address
-from tests.test_accept_remote_guard import _passing_review, _remote_repo
-from tests.test_review_cloud_branch import _CloudReviewHarness
-from tests.test_s9_vm_writer_shared import VMWriterSharedTestBase
+from tests._helpers_accept_remote import _passing_review, _remote_repo
+from tests._helpers_review_cloud import _CloudReviewHarness
+from tests._helpers_vm_writer import VMWriterSharedTestBase
 from workro import accept, exec_local, vm_adapter
 from workro.ledger import Ledger
 

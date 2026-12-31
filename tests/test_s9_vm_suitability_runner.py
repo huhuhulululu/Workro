@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_route import make_lane
-from tests.test_s9_vm_writer_shared import VMWriterSharedTestBase
+from tests._helpers_vm_writer import VMWriterSharedTestBase
 from workro import cli, dispatch, load_telemetry, rework_writer, vm_adapter, vm_writer_cmd
 from workro.ledger import Ledger
 from workro.vm_adapter import (

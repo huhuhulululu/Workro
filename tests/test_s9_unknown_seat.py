@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests.test_s9_seat_hold import SeatHoldTests
-from tests.test_s9_stop_successor import CleanOrcaStop, clean_destination_show, clean_stop_calls
+from tests._helpers_stop_successor import CleanOrcaStop, clean_destination_show, clean_stop_calls
 from workro import dispatch, exec_local, host_reservations, orca_remote, remote_dispatch, rule_bundle
 from workro.ledger import Ledger
 

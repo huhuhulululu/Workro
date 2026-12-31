@@ -9,7 +9,7 @@ from tests import test_cursor_refusal as cursor_run
 from tests import test_s9_peer_writer as peer
 from tests import test_s9_rework_writer_fallback as prior_rework
 from tests._helpers_cli_run import git_identity_env
-from tests.test_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import FAKE_AGY_DISPATCH, _WorkroRunRealEndToEndBase, _write_exec
 from workro import ledger
 
 CLAUDE = peer.CLAUDE

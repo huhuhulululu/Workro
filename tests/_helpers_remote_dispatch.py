@@ -16,6 +16,14 @@ from unittest.mock import patch
 
 from workro import exec_local, remote_dispatch
 from workro.policy import policy_digest
+import shutil
+import signal
+import tempfile
+import time
+from typing import Tuple
+import unittest
+from tests.cli_harness import CliFlowMixin
+from tests.synthetic_shapes import mail_address
 
 FAKE_SCRIPT = Path(__file__).resolve().parent / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 SYNTH_SECRET = "sk" + "-synthsecret1234567890"
@@ -543,3 +551,318 @@ def submit_event_call(values: Mapping[str, str]) -> str:
     ordered = [key for key in _SUBMIT_KEYS if key not in ("type", "node_type")]
     parts = [f"{key}={values[key]}" for key in ordered if key in values]
     return "remote_submit_event(" + ", ".join(parts) + ")"
+
+
+_DEFAULT_WORKTREE = object()
+
+
+class RemoteDispatchAdapterBase(CliFlowMixin, unittest.TestCase):
+    """Shared remote-dispatch adapter fixture without test_* methods."""
+
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_log = self.root / "fake_calls.log"
+        self.fake_env_log = self.root / "fake_env.log"
+        self.ssh_bin = self.root / "fake_ssh_bin"
+        self.ssh_bin.mkdir(exist_ok=True)
+        write_executable(self.ssh_bin / "ssh", FAKE_SSH)
+        path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+        install_agy_orca_stub(self)
+        self.default_worktree = f"id:wt-1::{self.repo_dir}"
+        self._configure_remote_env()
+
+    def _preflight_ok_result(self) -> exec_local.CommandResult:
+        from workro import rule_bundle
+        return exec_local.CommandResult(0, f"rules_digest={rule_bundle.rules_digest(self.repo_dir)}\n", "")
+
+    def _configure_remote_env(
+        self,
+        *,
+        script: Optional[str] = str(FAKE_SCRIPT),
+        host: Optional[str] = "synth-remote-host",
+        worktree: Any = _DEFAULT_WORKTREE,
+        wait_timeout_s: Optional[Any] = 5400,
+        where: Optional[str] = "local",
+        base: Optional[str] = None,
+        push_url: Optional[str] = None,
+        nested_all: bool = False,
+        include_local_lane: bool = True,
+        placement: str = "agy_cloud",
+    ) -> None:
+        if worktree is _DEFAULT_WORKTREE:
+            worktree = self.default_worktree
+        lanes = [make_lane(
+            lane_id="codex-vm", agent="codex", account_lane="codex",
+            placement=placement, priority=0,
+            entry=AGY_DISPATCH_ENTRY, submit_point=REMOTE_DISPATCH_SUBMIT,
+        )]
+        if include_local_lane:
+            lanes.append(make_lane(
+                lane_id="local_orca_worker", agent="codex", account_lane="codex",
+                placement="local", priority=2,
+                entry=ORCA_WORKER_ENTRY, submit_point=ORCA_WORKER_SUBMIT,
+            ))
+        lanes_doc = lanes_document(lanes)
+        local_exec: Dict[str, Any] = {
+            "repos": {self.REPO: str(self.repo_dir)},
+            "repo_push_urls": {self.REPO: push_url or (self.root / "missing-remote.git").as_uri()},
+            "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+        }
+        rd: Dict[str, Any] = {}
+        if nested_all:
+            if script is not None:
+                rd["script"] = script
+            if host is not None:
+                rd["host"] = host
+        else:
+            if script is not None:
+                local_exec["remote_dispatch_script"] = script
+            if host is not None:
+                local_exec["remote_host"] = host
+        if worktree is not None:
+            rd["worktree"] = worktree
+        if wait_timeout_s is not None:
+            rd["wait_timeout_s"] = wait_timeout_s
+        if where is not None:
+            rd["where"] = where
+        if base is not None:
+            rd["base"] = base
+        if rd:
+            local_exec["remote_dispatch"] = rd
+        self.write_operator_configs(lanes=lanes_doc, local_exec=local_exec)
+        limits_path = self.config_dir / "limits.json"
+        limits = json.loads(limits_path.read_text(encoding="utf-8"))
+        limits["placement_exec_host"] = {"value": {
+            "remote-a": "remote-a", "agy_cloud": "remote-a", "legacy_remote": "fixture-off-host",
+        }}
+        limits_path.write_text(json.dumps(limits), encoding="utf-8")
+        write_repo_policy(self.config_dir, self.REPO)
+
+    def _prepare_remote_routed_node(
+        self, item_ref: str = "impl-1", owned_files: Optional[List[str]] = None, *, placement: str = "agy_cloud"
+    ) -> None:
+        self.intake_plan_claim(item_ref=item_ref, owned_files=owned_files or ["src/app.py"])
+        with patch("workro.cli.readings.snapshot", return_value=self.fresh_snapshot()):
+            code, rows, _ = self.invoke("route", item_ref, "--placement", "codex-vm")
+        self.assertEqual(code, 0, rows)
+        self.assertEqual(rows[0]["decision"]["placement"], placement)
+        self.assertEqual(rows[0]["decision"]["lane_id"], "codex-vm")
+
+    def _execution_from_dispatch_row(self, row: dict) -> exec_local.ExecutionResult:
+        fields = {k: row[k] for k in exec_local.ExecutionResult.__dataclass_fields__ if k in row}
+        return exec_local.ExecutionResult(**fields)
+
+
+
+class RemoteAOrcaDispatchBase(CliFlowMixin, unittest.TestCase):
+    """Shared remote-a Orca dispatch fixture without test_* methods."""
+
+    def fresh_snapshot(self):
+        snap = super().fresh_snapshot()
+        snap["remote_load"] = {"host": "remote-a", "state": "ok", "load_1m": 0.5,
+                               "taken_at": snap["taken_at"], "reason": None}
+        return snap
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bare_remote = self.root / "remote-origin.git"
+        subprocess.run(
+            ["git", "clone", "--bare", "-q", str(self.repo_dir), str(self.bare_remote)],
+            check=True,
+        )
+        self.worker_email = mail_address("workro-bot", "example.invalid")
+        self._write_orca_local_exec()
+
+    def _set_repo_policy(self, *, local_only: bool = False, repo_class: str = "normal") -> None:
+        write_repo_policy(self.config_dir, self.REPO, local_only=local_only, repo_class=repo_class)
+
+    def _write_orca_local_exec(
+        self,
+        *,
+        orca_overrides: Optional[Dict[str, Any]] = None,
+        include_orca: bool = True,
+        include_agy_rd: bool = False,
+        push_url: Optional[str] = None,
+        push_credential: Optional[Dict[str, Any]] = None,
+        lanes: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        orca_block: Dict[str, Any] = {
+            "enabled": True,
+            "command": "orca",
+            "environment": "remote-a-env",
+            "repo_selectors": {self.REPO: "id:proj-remote-a"},
+            "agents": ["codex", "grok"],
+            "worker_identity": {"name": "Workro Bot", "email": self.worker_email},
+            "poll_interval_s": 5,
+            "timeouts": {"submit_s": 60, "poll_s": 15, "collect_s": 300, "release_s": 15},
+        }
+        if orca_overrides:
+            for k, v in orca_overrides.items():
+                if v is None and k == "enabled":
+                    orca_block.pop("enabled", None)
+                else:
+                    orca_block[k] = v
+        local_exec: Dict[str, Any] = {
+            "repos": {self.REPO: str(self.repo_dir)},
+            "repo_push_urls": {self.REPO: push_url or self.bare_remote.as_uri()},
+            "repo_selectors": {self.REPO: f"id:{self.REPO_PROJECT_ID}"},
+            "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+        }
+        if include_orca:
+            local_exec["orca"] = orca_block
+        if push_credential is not None:
+            local_exec["push_credential"] = push_credential
+        if include_agy_rd:
+            local_exec["remote_dispatch"] = {
+                "script": str(FAKE_SCRIPT),
+                "host": "synth-remote-host",
+                "worktree": f"id:wt-1::{self.repo_dir}",
+                "where": "local",
+                "wait_timeout_s": 5400,
+            }
+        self.write_operator_configs(lanes=lanes, local_exec=local_exec)
+        self._set_repo_policy(local_only=False, repo_class="normal")
+
+    def _make_record(self, *, agent: str = "codex", model: str = "gpt-5.4", family: str = "openai",
+                     node_id: str = "impl-orca-1", task_id: str = "task-orca-1", attempt_id: int = 1,
+                     rules_digest: Optional[str] = None) -> exec_local.DispatchRecord:
+        from workro import rule_bundle
+        return exec_local.DispatchRecord(
+            node_id=node_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            lane=f"{agent}-remote",
+            agent=agent,
+            model=model,
+            effort="high",
+            account_handle="acct-a1",
+            target_repo_key=self.REPO,
+            base_sha=self.base_sha,
+            owned_files=("src/app.py",),
+            spec_text="Bounded spec for remote-a Orca worker",
+            node_type="implement",
+            family=family,
+            fence=1,
+            rules_digest=rules_digest if rules_digest is not None else rule_bundle.rules_digest(self.repo_dir),
+        )
+
+    def _push_branch_commit(self, branch: str) -> str:
+        work = self.root / f"push-work-{branch.replace('/', '_')}"
+        subprocess.run(["git", "clone", "-q", str(self.bare_remote), str(work)], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "Workro Bot"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "workro@localhost"], check=True)
+        subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", branch], check=True)
+        (work / "src").mkdir(exist_ok=True)
+        (work / "src" / "app.py").write_text("print('pushed')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "src/app.py"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "remote push"], check=True)
+        sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(work), "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], check=True)
+        return sha
+
+
+
+class RunWaitProcessGroupBase(unittest.TestCase):
+    """Shared process-group cleanup fixture without test_* methods."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pids = self.tmp / "pids"
+        self.addCleanup(self._cleanup_recorded_pids)
+
+    def _cleanup_recorded_pids(self) -> None:
+        if not self.pids.exists():
+            return
+        try:
+            recorded = [int(tok) for tok in self.pids.read_text(encoding="utf-8").split()]
+        except (OSError, ValueError):
+            return
+        if recorded:
+            try:
+                os.killpg(recorded[0], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in recorded:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def _group_of(self) -> Tuple[int, int]:
+        # The child writes "<own pid> <grandchild pid>"; wait for both to be recorded.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            parts = self.pids.read_text().split() if self.pids.exists() else []
+            if len(parts) == 2:
+                leader, grandchild = int(parts[0]), int(parts[1])
+                self.addCleanup(self._force_kill, leader, grandchild)
+                return leader, grandchild
+            time.sleep(0.01)
+        self.fail("child did not record its pids")
+
+    @staticmethod
+    def _force_kill(leader: int, grandchild: int) -> None:
+        for kill, target in ((os.killpg, leader), (os.kill, grandchild)):
+            try:
+                kill(target, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    @staticmethod
+    def _is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True, check=False)
+        state = proc.stdout.strip()
+        return proc.returncode == 0 and bool(state) and not state.startswith("Z")
+
+    def _live_members(self, pgid: int) -> List[int]:
+        # Zombies awaiting their reaper are not running processes; count only the living.
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return []
+        except PermissionError:
+            pass
+        proc = subprocess.run(["ps", "-e", "-o", "pid=", "-o", "pgid=", "-o", "stat="], text=True, capture_output=True, check=True)
+        members: List[int] = []
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                pid, p_pgid, stat = int(parts[0]), int(parts[1]), parts[2]
+                if p_pgid == pgid and not stat.startswith("Z"):
+                    members.append(pid)
+        return members
+
+    def _script(self, grandchild: str, then: str) -> List[str]:
+        return ["sh", "-c", f'{grandchild} & echo "$$ $!" > "$1"; {then}', "sh", str(self.pids)]
+
+    def _assert_group_gone(self, pgid: int, grandchild: int) -> None:
+        # Check the grandchild by pid too: it must be gone whichever group it ended up in.
+        self.assertTrue(self._is_alive(os.getpid()))
+        self.assertIn(os.getpid(), self._live_members(os.getpgid(0)))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not self._is_alive(grandchild) and self._live_members(pgid) == []:
+                return
+            time.sleep(0.01)
+        self.assertFalse(self._is_alive(grandchild), f"grandchild {grandchild} still running")
+        self.assertEqual(self._live_members(pgid), [])
+
+
+_SYNTH_COMMIT = SYNTH_COMMIT
+_parse_fake_log = parse_fake_log

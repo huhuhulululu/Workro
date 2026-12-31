@@ -15,7 +15,7 @@ from workro import exec_local
 from workro import exec_local_support
 from workro import host_reservations
 from workro.ledger import Ledger
-from tests.test_s9_stop_successor import CleanOrcaStop, clean_stop_calls
+from tests._helpers_stop_successor import CleanOrcaStop, clean_stop_calls
 
 
 class ReleaseSettledWorkerTests(unittest.TestCase):

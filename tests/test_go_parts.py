@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from tests._helpers_cli_run import policy_docs, write_json_docs
-from tests.test_s1b_entry import write_plan_specs
+from tests._helpers_s1b_entry import write_plan_specs
 from workro import cli, entry, entry_parts, entry_sweep, entry_wait, host_reservations, notify
 from workro.policy import policy_digest
 

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.test_s9_stop_successor import CleanOrcaStop
+from tests._helpers_stop_successor import CleanOrcaStop
 from workro import cli, exec_local
 from workro.ledger import Ledger, LedgerError
 

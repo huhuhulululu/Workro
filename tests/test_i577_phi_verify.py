@@ -16,8 +16,8 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.replay_helpers import load_replay_fixture
-from tests.test_accept_remote_guard import _passing_review, _remote_repo
-from tests.test_review_cloud_branch import _CloudReviewHarness
+from tests._helpers_accept_remote import _passing_review, _remote_repo
+from tests._helpers_review_cloud import _CloudReviewHarness
 from workro import accept, accept_scope, cli, doctor, policy
 from workro.ledger import Ledger
 

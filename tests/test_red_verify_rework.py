@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.test_workro_run import (
+from tests._helpers_workro_run import (
     FAKE_AGY_DISPATCH,
     REPO_KEY,
     TIP_SHA,

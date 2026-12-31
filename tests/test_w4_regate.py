@@ -543,7 +543,7 @@ class W4RealEntrypointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from tests._helpers_cli_run import materialize_e2e_operator, write_exec
-        from tests.test_workro_run import (
+        from tests._helpers_workro_run import (
             DRIVER,
             FAKE_AGY_DISPATCH,
             FAKE_CAPACITY_SCRIPT,

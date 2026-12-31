@@ -26,9 +26,9 @@ import unittest
 from typing import Any, Dict, List, Optional, Sequence
 
 from tests.cli_harness import CliFlowMixin
-from tests.test_accept_remote_guard import _ANTHROPIC, _GOOGLE, _OPENAI, _high_risk_evidence, _py, _remote_repo
-from tests.test_review_cloud_branch import _CloudReviewHarness
-from tests.test_s9_stop_successor import CleanOrcaStop
+from tests._helpers_accept_remote import _ANTHROPIC, _GOOGLE, _OPENAI, _high_risk_evidence, _py, _remote_repo
+from tests._helpers_review_cloud import _CloudReviewHarness
+from tests._helpers_stop_successor import CleanOrcaStop
 from workro import accept as workro_accept
 from workro import automerge, cli, exec_local, plan_check
 from workro.accept_decide import open_remote_pr

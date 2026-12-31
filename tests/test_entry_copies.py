@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_s1b_entry import SHIP, EntryDeps, start
+from tests._helpers_s1b_entry import SHIP, EntryDeps, start
 from workro import accept_fs, entry
 
 

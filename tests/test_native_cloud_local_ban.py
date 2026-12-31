@@ -20,7 +20,7 @@ from unittest import mock
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.replay_helpers import REPLAY_READINGS_MAP
 from tests.test_s1b_split_worker import _FAKE_ORCA, _FakeClock
-from tests.test_s9_intake_split import _FIXTURE_FILES, _git_env, _task
+from tests._helpers_intake_split import _FIXTURE_FILES, _git_env, _task
 from workro import cli, dispatch, doctor, exec_local, host_reservations, intake_split, ledger, policy, readings, route, schema, split_worker
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

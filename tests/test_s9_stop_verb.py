@@ -17,15 +17,9 @@ from tests.test_s9_review_leg_deadline import (
     DIFF_SHA_1,
     _VIRTUAL_CLOCK_WRAPPER,
 )
-from tests.test_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBase
+from tests._helpers_stop_successor import _StopVerbBase, clean_stop_calls
+from tests._helpers_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBase
 from workro import accept_policy, cli, dispatch, exec_local, host_reservations, ledger, orca_probe, orca_remote, remote_dispatch
-
-
-def clean_stop_calls(*args):
-    # Imported here: tests.test_s9_stop_successor imports this module.
-    from tests.test_s9_stop_successor import clean_stop_calls as _calls
-    return _calls(*args)
-
 
 FAKE_ORCA_STOP_TEMPLATE = '''#!{python}
 # Synthetic orca_probe test stub for Issue 329 part 2.
@@ -464,256 +458,11 @@ else:
 '''
 
 
-class StopVerbTests(unittest.TestCase):
+class StopVerbTests(_StopVerbBase):
     """Acceptance tests S1-S4 for `workro stop` and `orca_remote.build_worker_stop_argv`."""
 
-    REPO = "example/synth-repo"
-    PLAN_SHA = "a" * 64
-    BASE_SHA = "b" * 40
-    NODE_ID = "impl-1"
-    LOCAL_DID = "ctx_synth_stop_local1"
-    REMOTE_DID = "ctx_remstop01"
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(os.path.realpath(self._tmp.name))
-        self.state_dir = self.root / "state"
-        self.config_dir = self.root / "config"
-        self.home_dir = self.root / "home"
-        self.tmp_dir = self.root / "tmp"
-        self.repo_dir = self.root / "repo"
-        for directory in (self.state_dir, self.config_dir, self.home_dir, self.tmp_dir, self.repo_dir):
-            directory.mkdir(parents=True, exist_ok=True)
-
-        self._saved_env = {
-            key: os.environ.get(key)
-            for key in ("HOME", "TMPDIR", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR", "ORCA_CLI_COMMAND", "ORCA_ENVIRONMENT")
-        }
-        os.environ["HOME"] = str(self.home_dir)
-        os.environ["TMPDIR"] = str(self.tmp_dir)
-        os.environ["WORKRO_CONFIG_DIR"] = str(self.config_dir)
-        os.environ.pop("WORKRO_STATE_DIR", None)
-        os.environ.pop("ORCA_CLI_COMMAND", None)
-        os.environ.pop("ORCA_ENVIRONMENT", None)
-
-        self._write_configs()
-
-    def tearDown(self) -> None:
-        for key, value in self._saved_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        self._tmp.cleanup()
-
-    def _write_configs(self, *, orca_block: dict | None = None, orca_cmd: str = "orca") -> None:
-        limits = {
-            "freshness_s": {"value": 600, "source": "synthetic"},
-            "local_workers": {"value": [2, 3], "source": "synthetic"},
-            "plane_caps": {"value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3}},
-            "external_procs": {"value": 12, "source": "synthetic"},
-        }
-        local_exec: dict = {
-            "repos": {self.REPO: str(self.repo_dir)},
-            "repo_push_urls": {self.REPO: f"https://github.com/{self.REPO}.git"},
-            "repo_selectors": {self.REPO: "id:proj_synth_0001"},
-            "entries": {"orca_cmd": orca_cmd, "git_cmd": "git"},
-        }
-        if orca_block is not None:
-            local_exec["orca"] = orca_block
-        (self.config_dir / "limits.json").write_text(json.dumps(limits), encoding="utf-8")
-        (self.config_dir / "local-exec.json").write_text(json.dumps(local_exec), encoding="utf-8")
-
-    def _remote_orca_block(self, *, enabled: bool = True, command: str = "orca-rem", environment: str = "remote-a-env") -> dict:
-        return {
-            "enabled": enabled,
-            "command": command,
-            "environment": environment,
-            "repo_selector": "name:synth-repo",
-            "agents": ["codex", "grok"],
-            "worker_identity": {"name": "Synth Bot", "email": mail_address("synth-bot", "example.invalid")},
-            "poll_interval_s": 5.0,
-            "timeouts": {"submit_s": 30, "poll_s": 10, "collect_s": 60, "release_s": 15},
-        }
-
-    def _invoke(self, *args: str, runner=None, prepend_state_dir: bool = True):
-        out, err = io.StringIO(), io.StringIO()
-        argv = (["--state-dir", str(self.state_dir), *args] if prepend_state_dir else list(args))
-        with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(argv, runner=runner)
-        rows = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
-        return code, rows, err.getvalue()
-
-    def _ledger_bytes(self) -> bytes:
-        path = self.state_dir / "ledger.jsonl"
-        return path.read_bytes() if path.exists() else b""
-
-    def _intake_plan_claim(self, node_id: str, *, kind: str = "implement", writer_id: str | None = None) -> tuple[int, int]:
-        handover_path = self.root / f"{node_id}-handover.json"
-        if kind == "review":
-            assert writer_id is not None
-            handover = {
-                "item_ref": node_id,
-                "repo": self.REPO,
-                "acceptance": ["checks pass"],
-                "data_level": "normal",
-                "risk_tier": "small",
-                "handed_at": "2026-12-18T00:00:00Z",
-                "kind": "review",
-                "base_sha": self.BASE_SHA,
-                "writer_node": {
-                    "id": writer_id,
-                    "type": "implement",
-                    "risk": "small",
-                    "actual_family": "openai",
-                    "mainline": writer_id,
-                },
-            }
-        else:
-            handover = {
-                "item_ref": node_id,
-                "repo": self.REPO,
-                "acceptance": ["checks pass"],
-                "data_level": "normal",
-                "risk_tier": "small",
-                "handed_at": "2026-12-18T00:00:00Z",
-                "kind": kind,
-                "source": {"plan_sha256": self.PLAN_SHA, "approval": "approval-1"},
-                "base_sha": self.BASE_SHA,
-                "owned_files": [f"src/{node_id}.py"],
-            }
-        handover_path.write_text(json.dumps(handover), encoding="utf-8")
-        self.assertEqual(self._invoke("intake-handover", str(handover_path))[0], 0)
-        self.assertEqual(self._invoke("plan", node_id)[0], 0)
-        code, rows, err = self._invoke("next")
-        self.assertEqual(code, 0, (rows, err))
-        self.assertEqual(rows[0]["node"], node_id)
-        return int(rows[0]["attempt"]), int(rows[0]["fence"])
-
-    def _setup_open_local_submit(self, *, node_id: str = NODE_ID, dispatch_id: str = LOCAL_DID) -> tuple[int, int]:
-        attempt, fence = self._intake_plan_claim(node_id)
-        ledger.Ledger(str(self.state_dir)).append_many([
-            {
-                "type": "route",
-                "node": node_id,
-                "graph": node_id,
-                "feature": node_id,
-                "node_type": "implement",
-                "placement": "local",
-                "lane": "local_orca_worker",
-                "agent": "codex",
-                "model": "gpt-5.4",
-                "effort": "high",
-                "account": "acct-a1",
-                "family": "openai",
-                "attempt": attempt,
-                "fence": fence,
-                "timestamp": 1700000000.0,
-            },
-            {
-                "type": "submit",
-                "status": "submitted",
-                "state": "submitted",
-                "node": node_id,
-                "graph": node_id,
-                "feature": node_id,
-                "node_type": "implement",
-                "placement": "local",
-                "lane": "local_orca_worker",
-                "agent": "codex",
-                "model": "gpt-5.4",
-                "effort": "high",
-                "account": "acct-a1",
-                "family": "openai",
-                "attempt": attempt,
-                "fence": fence,
-                "sample_ref": dispatch_id,
-                "repo": self.REPO,
-                "sha": self.BASE_SHA,
-                "timestamp": 1700000001.0,
-            },
-        ])
-        ok, err = host_reservations.reserve(
-            "local",
-            "local",
-            f"tok-{node_id}-{attempt}",
-            1,
-            self.state_dir,
-            cap=3,
-            config_dir=self.config_dir,
-            now=1700000002.0,
-            node_id=node_id,
-            task_id=node_id,
-            attempt_id=attempt,
-            dispatch_id=dispatch_id,
-            deadline_utc="2026-12-18T00:01:00Z",
-        )
-        self.assertTrue(ok, err)
-        return attempt, fence
-
-    def _setup_open_remote_a_submit(
-        self,
-        *,
-        node_id: str = "remote-1",
-        dispatch_id: str = REMOTE_DID,
-        env_name: str = "remote-a-env",
-        submit_reason: str | None = None,
-        agent: str = "codex",
-        kind: str = "implement",
-        writer_id: str | None = None,
-    ) -> tuple[int, int]:
-        self._write_configs(orca_block=self._remote_orca_block(environment=env_name))
-        attempt, fence = self._intake_plan_claim(node_id, kind=kind, writer_id=writer_id)
-        if submit_reason is None:
-            submit_reason = orca_remote.format_environment_binding(env_name, attempt_id=attempt)
-        ledger.Ledger(str(self.state_dir)).append_many([
-            {
-                "type": "route",
-                "node": node_id,
-                "graph": node_id,
-                "feature": node_id,
-                "node_type": kind,
-                "placement": "remote-a",
-                "lane": f"{agent}-remote",
-                "agent": agent,
-                "model": "gpt-5.4" if agent == "codex" else "grok-4",
-                "effort": "high",
-                "account": "acct-r1",
-                "family": "openai" if agent == "codex" else "xai",
-                "attempt": attempt,
-                "fence": fence,
-                "timestamp": 1700000000.0,
-            },
-            {
-                "type": "submit",
-                "status": "submitted",
-                "state": "submitted",
-                "node": node_id,
-                "graph": node_id,
-                "feature": node_id,
-                "node_type": kind,
-                "placement": "remote-a",
-                "lane": f"{agent}-remote",
-                "agent": agent,
-                "model": "gpt-5.4" if agent == "codex" else "grok-4",
-                "effort": "high",
-                "account": "acct-r1",
-                "family": "openai" if agent == "codex" else "xai",
-                "attempt": attempt,
-                "fence": fence,
-                "sample_ref": dispatch_id,
-                "branch": remote_dispatch._orca_review_branch(node_id, attempt) if kind == "review" else f"workro/{node_id}",
-                "repo": self.REPO,
-                "sha": self.BASE_SHA,
-                **({"commit": TIP_SHA} if kind == "review" else {}),
-                "reason": submit_reason,
-                "timestamp": 1700000001.0,
-            },
-        ])
-        return attempt, fence
-
     def _make_stop_and_show_runner(self, dispatch_id: str, *, stop_rc: int = 0, post_stop_state: str = "stopped"):
-        from tests.test_s9_stop_successor import CleanOrcaStop
+        from tests._helpers_stop_successor import CleanOrcaStop
 
         calls: list[list[str]] = []
         state = {"current": "running"}
@@ -805,7 +554,7 @@ class StopVerbTests(unittest.TestCase):
             "paired-synth-env": {},
         }
 
-        from tests.test_s9_stop_successor import CleanOrcaStop
+        from tests._helpers_stop_successor import CleanOrcaStop
 
         clean = CleanOrcaStop()
 
