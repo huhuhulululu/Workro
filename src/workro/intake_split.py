@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -103,16 +104,33 @@ def _revision_brief(brief: str, refusal: SplitRefused, original: Optional[str] =
 
 
 def default_skill_path() -> Path:
-    """Path of the decompose skill shipped next to this package's source tree."""
-    return Path(__file__).resolve().parents[2] / SKILL_RELPATH
+    """Path of the decompose skill shipped in the checkout or installed wheel data."""
+    return policy._resolve_bundled_asset(
+        __file__,
+        SKILL_RELPATH,
+        "_bundled_skills",
+        Path("workro-decompose") / "SKILL.md",
+        SKILL_RELPATH,
+    )
 
 
 def load_skill_text(path: Optional[os.PathLike[str] | str] = None) -> str:
     skill = Path(path) if path is not None else default_skill_path()
+    fd: Optional[int] = None
     try:
-        text = skill.read_text(encoding="utf-8")
+        fd = os.open(skill, os.O_RDONLY | os.O_NOFOLLOW)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SplitRefused("skill_unreadable", f"decompose skill is not a regular file: {skill}")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = None
+            text = stream.read()
+    except SplitRefused:
+        raise
     except (OSError, UnicodeDecodeError) as exc:
         raise SplitRefused("skill_unreadable", f"decompose skill unreadable: {skill}: {exc}") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
     if not text.strip():
         raise SplitRefused("skill_unreadable", f"decompose skill is empty: {skill}")
     return text

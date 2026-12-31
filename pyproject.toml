@@ -24,3 +24,7 @@ packages = ["workro", "workro._bundled_config"]
 
 [tool.setuptools.package-data]
 "workro._bundled_config" = ["*.json"]
+
+[tool.setuptools.data-files]
+"share/workro/catalog" = ["catalog/model-info.json"]
+"share/workro/skills/workro-decompose" = ["skills/workro-decompose/SKILL.md"]

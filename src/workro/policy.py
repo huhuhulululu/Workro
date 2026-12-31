@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import sysconfig
 from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
@@ -177,8 +179,70 @@ def default_example_dir():
     return Path(__file__).resolve().parents[2] / "config"
 
 
+def _is_safe_regular_under(root, candidate):
+    """Return True iff candidate is a regular non-symlink file with no symlinked dirs under root."""
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, share_rel):
+    """Prefer checkout tree first; fall back to bundled wheel data without following symlinks."""
+    resolved = Path(pkg_file).resolve()
+    pkg_dir = resolved.parent
+    checkout = resolved.parents[2] / checkout_rel if len(resolved.parents) > 2 else pkg_dir / checkout_rel
+    if os.path.lexists(checkout):
+        return checkout
+    candidates = [
+        (pkg_dir, pkg_dir / bundled_subdir / bundled_rel),
+        (pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel),
+    ]
+    seen_roots = {pkg_dir, pkg_dir.parent}
+    extra_roots = []
+    try:
+        data_root = sysconfig.get_path("data")
+    except (KeyError, AttributeError, OSError, TypeError, ValueError):
+        data_root = None
+    if data_root:
+        extra_roots.append(Path(data_root).resolve())
+    if sys.prefix:
+        extra_roots.append(Path(sys.prefix).resolve())
+    if len(resolved.parents) > 4:
+        extra_roots.append(resolved.parents[4])
+    pkg_parents = set(pkg_dir.parents)
+    for root in extra_roots:
+        if root not in seen_roots and root in pkg_parents:
+            seen_roots.add(root)
+            candidates.append((root, root / "share" / "workro" / share_rel))
+    for root, candidate in candidates:
+        if _is_safe_regular_under(root, candidate):
+            return candidate
+    return checkout
+
+
 def default_catalog_path():
-    return Path(__file__).resolve().parents[2] / "catalog" / "model-info.json"
+    return _resolve_bundled_asset(
+        __file__,
+        Path("catalog") / "model-info.json",
+        "_bundled_catalog",
+        Path("model-info.json"),
+        Path("catalog") / "model-info.json",
+    )
 
 
 def load_catalog_models(catalog_path=None):
