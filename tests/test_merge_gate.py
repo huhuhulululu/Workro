@@ -1424,6 +1424,112 @@ class CIFanOutTests(_HostedGateFixture):
         self.assertNotEqual(joined.returncode, 0)
         self.assertIn(f"part {source} has no assigned tests", joined.stderr)
 
+    def test_heavy_split_files_assign_every_case_once_and_cut_eight_shard_skew(self):
+        heavy_counts = {
+            "s9_vm_writer_e2e": 24,
+            "red_verify_rework": 21,
+            "s9_rework_family": 14,
+            "early_ci": 41,
+            "keyless_entry": 82,
+            "s9_review_leg_deadline": 18,
+            "s9_g1_push": 5,
+            "s9_slot_hold": 40,
+        }
+        heavy_paths = {f"tests/test_{name}.py" for name in heavy_counts}
+        # Build a realistic 8-shard suite containing the 8 stateless heavy files,
+        # w4_regate (setUpClass fixture, stays whole), s1b_go, workro_run, and small files.
+        head = self.commit_cases(
+            copy_files=(SPLIT_FILE, SERIAL_FILE),
+            w4_regate=3,
+            cli=8,
+            policy=6,
+            route=6,
+            accept=6,
+            **heavy_counts,
+        )
+        plan = self.plan(head)
+        self.assertEqual(plan["part_count"], PART_COUNT)
+
+        # (a) Exact partition: every case across every split file (including all 8 heavy
+        # split files) is assigned to EXACTLY ONE shard (0 lost, 0 duplicated).
+        self.assert_each_case_in_one_part(plan, plan["collected"])
+        for part in plan["parts"]:
+            self.assertTrue(
+                heavy_paths.isdisjoint(part["files"]),
+                f"part {part['index']} kept a heavy split file whole: {heavy_paths.intersection(part['files'])}",
+            )
+        for path in sorted(heavy_paths):
+            expected_ids = [nid for nid in plan["collected"] if nid.split("::", 1)[0] == path]
+            assigned_ids = [
+                nid for part in plan["parts"] for nid in part["cases"] if nid.split("::", 1)[0] == path
+            ]
+            self.assertEqual(Counter(assigned_ids), Counter(expected_ids), path)
+            spread = sum(1 for part in plan["parts"] if any(nid.split("::", 1)[0] == path for nid in part["cases"]))
+            self.assertGreaterEqual(spread, 2, f"{path} did not spread across shards")
+        # w4_regate has setUpClass shared state and must remain whole on one shard.
+        self.assertEqual([p["index"] for p in plan["parts"] if REGATE_FILE in p["files"]], [2])
+        self.assertEqual(self.parts(head), [0] * PART_COUNT)
+        self.assertEqual(self.hosted("join", head).returncode, 0)
+
+        # (b) Compare 8-shard skew against the old 2-file split list (empty HEAVY_SPLIT_FILES).
+        gate_text = GATE.read_text(encoding="utf-8")
+        old_gate = self.directory / "old-two-file-gate.sh"
+        old_text = re.sub(
+            r"HEAVY_SPLIT_FILES = frozenset\(\{[^}]*\}\)",
+            "HEAVY_SPLIT_FILES = frozenset()",
+            gate_text,
+            count=1,
+        )
+        self.assertNotEqual(old_text, gate_text)
+        old_gate.write_text(old_text, encoding="utf-8")
+        old_plan = self.plan(head, script=old_gate)
+
+        table_text = gate_text.split("# gate-weights: start\n", 1)[1].split("# gate-weights: end\n", 1)[0]
+        weights = {}
+        for line in table_text.splitlines():
+            m = re.fullmatch(r"# weight (tests/\S+\.py(?:::\S+)?) ([1-9][0-9]*)", line)
+            self.assertIsNotNone(m, line)
+            weights[m[1]] = int(m[2])
+        defaults = {SPLIT_FILE: 30, SERIAL_FILE: 5}
+
+        def shard_metrics(target_plan):
+            file_counts = target_plan["files"]
+            totals = []
+            max_bricks = []
+            for part in target_plan["parts"]:
+                by_file = {}
+                for path in part["files"]:
+                    w = weights.get(path, max(1, (file_counts[path] + 3) // 4))
+                    by_file[path] = by_file.get(path, 0.0) + w
+                for nid in part["cases"]:
+                    path = nid.split("::", 1)[0]
+                    if path in defaults:
+                        cw = weights.get(nid, defaults[path])
+                    else:
+                        cw = weights.get(path, max(1, (file_counts[path] + 3) // 4)) / file_counts[path]
+                    by_file[path] = by_file.get(path, 0.0) + cw
+                totals.append(sum(by_file.values()))
+                max_bricks.append(max(by_file.values()) if by_file else 0.0)
+            return max(totals) - min(totals), max(max_bricks) - min(max_bricks), max(max_bricks)
+
+        old_total_skew, old_brick_skew, old_max_brick = shard_metrics(old_plan)
+        new_total_skew, new_brick_skew, new_max_brick = shard_metrics(plan)
+        self.assertLess(
+            new_total_skew,
+            old_total_skew * 0.5,
+            f"expected >=50% total skew drop: old={old_total_skew:.2f}s new={new_total_skew:.2f}s",
+        )
+        self.assertLess(
+            new_brick_skew,
+            old_brick_skew,
+            f"expected brick skew drop: old={old_brick_skew:.2f}s new={new_brick_skew:.2f}s",
+        )
+        self.assertLess(
+            new_max_brick,
+            old_max_brick,
+            f"expected max single-file brick drop: old={old_max_brick:.1f}s new={new_max_brick:.1f}s",
+        )
+
 
 class CIWorkflowAndClosedTests(unittest.TestCase):
     """Verify requirements A, B (plan failure/cancellation), and F on ci.yml and ci-closed.yml."""

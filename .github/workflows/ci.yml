@@ -319,6 +319,21 @@ jobs:
           path: ${{ runner.temp }}/ci-results/
           if-no-files-found: warn
 
+      - name: Verify symlinked TMPDIR compatibility (macOS /var guard)
+        if: needs.plan.outputs.docs_only != 'true' && matrix.part == 0
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_tmp="${RUNNER_TEMP:?missing RUNNER_TEMP}/real-tmp"
+          sym_tmp="$RUNNER_TEMP/sym-tmp"
+          mkdir -p -- "$real_tmp"
+          ln -sfn -- "$real_tmp" "$sym_tmp"
+          trap 'rm -rf -- "$sym_tmp" "$real_tmp"' EXIT
+          TMPDIR="$sym_tmp" PYTHONPATH=src python -m pytest -q \
+            tests/test_i593_w8_ci_symlink_guard.py \
+            tests/test_i593_w5_cursor_cloud_split.py \
+            tests/test_i593_w7_readings_split.py
+
   part-py312:
     needs: [plan, plan-py312]
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false

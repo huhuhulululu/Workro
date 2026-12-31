@@ -381,6 +381,19 @@ COMMAND = sys.argv[6]
 LEAK_INDEX = 0 if PART_COUNT == 1 else 2
 SERIAL_FILE = 'tests/test_workro_run.py'
 SPLIT_FILE = 'tests/test_s1b_go.py'
+# Heavy stateless suites (>= 116s) split by case across multi-part runs so one
+# file does not sit as a 116-191s brick on one xdist worker under --dist loadfile.
+# tests/test_w4_regate.py is intentionally excluded (setUpClass fixture, pinned whole).
+HEAVY_SPLIT_FILES = frozenset({
+    'tests/test_s9_vm_writer_e2e.py',
+    'tests/test_red_verify_rework.py',
+    'tests/test_s9_rework_family.py',
+    'tests/test_early_ci.py',
+    'tests/test_keyless_entry.py',
+    'tests/test_s9_review_leg_deadline.py',
+    'tests/test_s9_g1_push.py',
+    'tests/test_s9_slot_hold.py',
+})
 # Seconds of a case that the weight table does not know.
 MIDDLE_SECONDS = {SPLIT_FILE: 30, SERIAL_FILE: 5}
 # Calibrated fallback seconds per test case for unweighted whole/partial files.
@@ -388,6 +401,12 @@ DEFAULT_CASE_SECONDS = 0.25
 # The class fixture of this whole file keeps one worker busy for this long.
 FIXTURE_FILE = 'tests/test_w4_regate.py'
 FIXTURE_SECONDS = 150
+
+
+def active_heavy_splits(file_counts):
+    if PART_COUNT <= 1:
+        return set()
+    return {path for path in HEAVY_SPLIT_FILES if file_counts.get(path, 0) >= 2}
 
 
 def file_seconds(path, count, weights):
@@ -561,10 +580,11 @@ def pack(collected, weights, partial_files=()):
     serial_cases = [node_id for node_id in collected if file_of(node_id) == SERIAL_FILE]
     # One worker of a part runs all its split cases in turn, and its serial cases
     # run alone after them, so balance the seconds of both together. Then place the
-    # remaining files against the unified total load so no shard accumulates both
-    # heavy split/serial cases and disproportionate whole-file weight.
+    # remaining whole files, partial selections, and heavy split-file cases against
+    # the unified total load so no shard accumulates heavy bricks or skewed load.
     long_load = dict.fromkeys(range(PART_COUNT), 0)
-    placed = {SERIAL_FILE, SPLIT_FILE} | partial_set
+    heavy_splits = active_heavy_splits(counts) - partial_set
+    placed = {SERIAL_FILE, SPLIT_FILE} | heavy_splits | partial_set
     fixture_placed = bool(split_cases and FIXTURE_FILE in counts)
     if fixture_placed:
         # Selecting methods still runs their class fixture. Keep those selectors
@@ -585,14 +605,31 @@ def pack(collected, weights, partial_files=()):
         total_load[LEAK_INDEX] += fixture_cost - FIXTURE_SECONDS
     items = [(file_seconds(path, count, weights), count, 0, path, None) for path, count in counts.items() if path not in placed]
     items += [(max(1, math.ceil(len(cases) * DEFAULT_CASE_SECONDS)), len(cases), 1, path, cases) for path, cases in partial_by_file.items()]
-    for cost, count, kind, name, cases in sorted(items, key=lambda item: (-item[0], -item[1], item[2], item[3])):
+    if heavy_splits:
+        heavy_by_file = {}
+        for node_id in collected:
+            path = file_of(node_id)
+            if path in heavy_splits:
+                heavy_by_file.setdefault(path, []).append(node_id)
+        for path, cases in sorted(heavy_by_file.items()):
+            case_cost = file_seconds(path, counts[path], weights) / len(cases)
+            for node_id in cases:
+                items.append((case_cost, 1, 2, node_id, path))
+    per_file_load = {}
+    for cost, count, kind, name, extra in sorted(items, key=lambda item: (-item[0], -item[1], item[2], item[3])):
         # Balance combined long-case and file seconds across parts; on a tie prefer
-        # the part with the fewest long seconds so small selections spread out first.
-        index = min(total_load, key=lambda item: (total_load[item], long_load[item], item))
-        if kind == 0:
-            parts[index]['files'].append(name)
+        # fewer cases of the same split file (then fewer long seconds) so cases spread.
+        if kind == 2:
+            pf = per_file_load.setdefault(extra, dict.fromkeys(range(PART_COUNT), 0))
+            index = min(total_load, key=lambda item: (total_load[item], pf[item], long_load[item], item))
+            parts[index]['cases'].append(name)
+            pf[index] += 1
         else:
-            parts[index]['cases'].extend(cases)
+            index = min(total_load, key=lambda item: (total_load[item], long_load[item], item))
+            if kind == 0:
+                parts[index]['files'].append(name)
+            else:
+                parts[index]['cases'].extend(extra)
         total_load[index] += cost
     for part in parts:
         part['files'].sort()
@@ -626,7 +663,7 @@ def check_plan(plan):
         require(max(Counter(map(pair, collected)).values()) == 1, 'plan node ids share a JUnit identity')
         require(files == Counter(map(file_of, collected)), 'plan files do not match its node ids')
         require(partial_set <= set(files), 'plan partial files missing from collected tests')
-    case_file_set = {SERIAL_FILE, SPLIT_FILE} | partial_set
+    case_file_set = {SERIAL_FILE, SPLIT_FILE} | active_heavy_splits(files) | partial_set
     planned_files, planned_cases = [], []
     for index, part in enumerate(parts):
         require(type(part) is dict and set(part) == {'index', 'files', 'cases', 'leak'}
