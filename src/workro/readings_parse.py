@@ -173,7 +173,8 @@ def _stripped(value: Any) -> Optional[str]:
 
 
 def _known_family(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and value in VALID_FAMILIES else None
+    valid_families = _readings_attr("VALID_FAMILIES", VALID_FAMILIES)
+    return value if isinstance(value, str) and value in valid_families else None
 
 
 def _paid_allowed(lane: str, paid: Any) -> bool:
@@ -198,13 +199,14 @@ def _min_over(pattern: re.Pattern, text: str, parse: Callable[[str], Optional[An
 
 
 def _agy_parts(detail: str) -> Tuple[Optional[re.Match], str]:
-    match = _AGY_REPORT_RE.search(detail)
+    match = _readings_attr("_AGY_REPORT_RE", _AGY_REPORT_RE).search(detail)
     return match, (detail[: match.start()].rstrip(" ·") if match else detail)
 
 
 def _try_utc(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> Optional[datetime]:
+    dt_cls = _readings_attr("datetime", datetime)
     try:
-        return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+        return dt_cls(year, month, day, hour, minute, second, tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -273,7 +275,8 @@ def _validate_model_families(mf: Any) -> Optional[Dict[str, str]]:
 def _lane_map_entry(clean_lane: str, spec: Any) -> Optional[Dict[str, Any]]:
     if isinstance(spec, str):
         return {"group": spec.strip()} if spec.strip() else None
-    if not isinstance(spec, dict) or spec.keys() - _LANE_SPEC_KEYS:
+    lane_spec_keys = _readings_attr("_LANE_SPEC_KEYS", _LANE_SPEC_KEYS)
+    if not isinstance(spec, dict) or spec.keys() - lane_spec_keys:
         return None
     entry: Dict[str, Any] = {}
     if "group" in spec:
@@ -303,7 +306,8 @@ def _lane_map_entry(clean_lane: str, spec: Any) -> Optional[Dict[str, Any]]:
 
 
 def _provider_map_entry(prov_name: str, spec: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(spec, dict) or spec.keys() - _PROVIDER_SPEC_KEYS:
+    provider_spec_keys = _readings_attr("_PROVIDER_SPEC_KEYS", _PROVIDER_SPEC_KEYS)
+    if not isinstance(spec, dict) or spec.keys() - provider_spec_keys:
         return None
     lane, family = _stripped(spec.get("lane", prov_name)), _known_family(spec.get("family"))
     group, paid = _stripped(spec.get("group", "unknown")), spec.get("paid", True)
@@ -370,7 +374,7 @@ def subscription_provider_window_sets(
     rmap = readings_map if readings_map is not None else {"lanes": {}, "providers": {}, "valid": True}
     if not isinstance(rmap, dict) or not rmap.get("valid"):
         return ()
-    return _provider_required_window_sets(lane, rmap, paid=False)
+    return _readings_attr("_provider_required_window_sets", _provider_required_window_sets)(lane, rmap, paid=False)
 
 
 def _req_window_present(windows: Mapping[str, Any], key: str) -> bool:
@@ -380,7 +384,8 @@ def _req_window_present(windows: Mapping[str, Any], key: str) -> bool:
     if std is not None and std in windows and windows[std] is not None:
         return True
     if isinstance(key, str):
-        norm = _GATEWAY_WINDOW_KEYS.get(key.strip().lower())
+        gw_keys = _readings_attr("_GATEWAY_WINDOW_KEYS", _GATEWAY_WINDOW_KEYS)
+        norm = gw_keys.get(key.strip().lower())
         if norm is not None and norm in windows and windows[norm] is not None:
             return True
     return False
@@ -397,7 +402,9 @@ def _lookup_lane_required_windows(
     lcfg = lanes_cfg.get(lane) if isinstance(lanes_cfg.get(lane), dict) else {}
     if "required_windows" in lcfg:
         return _window_tuple(lcfg["required_windows"])
-    candidates = _provider_required_window_sets(lane, readings_map, paid=paid)
+    candidates = _readings_attr("_provider_required_window_sets", _provider_required_window_sets)(
+        lane, readings_map, paid=paid
+    )
     if not candidates:
         return None
     if len(candidates) == 1:
@@ -424,12 +431,14 @@ def subscription_required_windows(
     rmap = readings_map if readings_map is not None else {"lanes": {}, "providers": {}, "valid": True}
     if not rmap.get("valid"):
         return None
-    return _lookup_lane_required_windows(lane, rmap, windows=windows)
+    return _readings_attr("_lookup_lane_required_windows", _lookup_lane_required_windows)(
+        lane, rmap, windows=windows
+    )
 
 
 def _parse_lane_required_windows(lane: str, paid: bool, readings_map: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
     rw = (
-        _lookup_lane_required_windows(lane, readings_map, paid=paid)
+        _readings_attr("_lookup_lane_required_windows", _lookup_lane_required_windows)(lane, readings_map, paid=paid)
         if isinstance(readings_map, dict) and readings_map.get("valid")
         else None
     )
@@ -450,7 +459,8 @@ def _iso_utc(dt: datetime) -> str:
 
 
 def _parse_iso(raw: str) -> Optional[datetime]:
-    match = _FULL_ISO_RE.match(raw.strip()) if isinstance(raw, str) else None
+    full_iso_re = _readings_attr("_FULL_ISO_RE", _FULL_ISO_RE)
+    match = full_iso_re.match(raw.strip()) if isinstance(raw, str) else None
     if not match:
         return None
     tz_raw = match.group(7) or "Z"
@@ -462,8 +472,9 @@ def _parse_iso(raw: str) -> Optional[datetime]:
         if hours > 23 or minutes > 59:
             return None
         tz = timezone((1 if tz_raw[0] == "+" else -1) * timedelta(hours=hours, minutes=minutes))
+    dt_cls = _readings_attr("datetime", datetime)
     try:
-        dt = datetime(
+        dt = dt_cls(
             int(match.group(1)), int(match.group(2)), int(match.group(3)),
             int(match.group(4)), int(match.group(5)), int(match.group(6) or 0), tzinfo=tz,
         ).astimezone(timezone.utc)
@@ -476,18 +487,20 @@ def _parse_reset_at(raw: str, ref_dt: datetime) -> Optional[str]:
     text = (raw or "").strip()
     if not text or text == "-":
         return None
+    iso_utc = _readings_attr("_iso_utc", _iso_utc)
     full = _readings_attr("_parse_iso", _parse_iso)(text)
     if full is not None:
-        return _iso_utc(full)
-    match = _SHORT_RESET_RE.match(text)
+        return iso_utc(full)
+    match = _readings_attr("_SHORT_RESET_RE", _SHORT_RESET_RE).match(text)
     if not match:
         return None
     month, day, hour, minute = (int(match.group(i)) for i in range(1, 5))
+    try_utc = _readings_attr("_try_utc", _try_utc)
     # Feb 29 rolls to the next year; a short date more than half a year behind rolls forward too.
-    cand = _try_utc(ref_dt.year, month, day, hour, minute) or _try_utc(ref_dt.year + 1, month, day, hour, minute)
+    cand = try_utc(ref_dt.year, month, day, hour, minute) or try_utc(ref_dt.year + 1, month, day, hour, minute)
     if cand is not None and (ref_dt - cand).days > 180:
-        cand = _try_utc(ref_dt.year + 1, month, day, hour, minute)
-    return None if cand is None else _iso_utc(cand)
+        cand = try_utc(ref_dt.year + 1, month, day, hour, minute)
+    return None if cand is None else iso_utc(cand)
 
 
 def _sensitive_string_reason(value: str) -> Optional[str]:
@@ -497,10 +510,11 @@ def _sensitive_string_reason(value: str) -> Optional[str]:
     if reason is not None:
         return reason
     secret_re = _readings_attr("_SECRET_RE", _SECRET_RE)
+    sp_mod = _readings_attr("secret_patterns", secret_patterns)
     if (
         secret_re.search(value)
-        or any(pat.search(value) for pat in secret_patterns.CANONICAL_SECRET_PATTERNS.values())
-        or secret_patterns.is_high_entropy_token(value)
+        or any(pat.search(value) for pat in sp_mod.CANONICAL_SECRET_PATTERNS.values())
+        or sp_mod.is_high_entropy_token(value)
     ):
         return "credential_shape_rejected"
     return None
@@ -587,7 +601,8 @@ def _load_limit_value(doc: Any, key: str, defaults: Dict[str, Any]) -> Optional[
     if not isinstance(doc, Mapping) or key not in doc:
         return dict(defaults)
     raw = doc[key]
-    if type(raw) is not dict or not raw.keys() <= _REMOTE_LOAD_WRAPPER_KEYS or "value" not in raw:
+    wrapper_keys = _readings_attr("_REMOTE_LOAD_WRAPPER_KEYS", _REMOTE_LOAD_WRAPPER_KEYS)
+    if type(raw) is not dict or not raw.keys() <= wrapper_keys or "value" not in raw:
         return None
     if not all(_clean_limit_text(val) for k, val in raw.items() if k != "value"):
         return None
@@ -598,8 +613,9 @@ def _load_limit_value(doc: Any, key: str, defaults: Dict[str, Any]) -> Optional[
 def parse_placement_exec_hosts(doc: Any) -> Tuple[Optional[Dict[str, str]], bool]:
     key = _readings_attr("PLACEMENT_EXEC_HOST_KEY", PLACEMENT_EXEC_HOST_KEY)
     defaults = _readings_attr("DEFAULT_PLACEMENT_EXEC_HOST", DEFAULT_PLACEMENT_EXEC_HOST)
-    value = _load_limit_value(doc, key, defaults)
-    if value is None or not all(strict_reading_token(placement) and strict_reading_token(host) for placement, host in value.items()):
+    value = _readings_attr("_load_limit_value", _load_limit_value)(doc, key, defaults)
+    strict_tok = _readings_attr("strict_reading_token", strict_reading_token)
+    if value is None or not all(strict_tok(placement) and strict_tok(host) for placement, host in value.items()):
         return None, False
     return dict(value), True
 
@@ -607,7 +623,8 @@ def parse_placement_exec_hosts(doc: Any) -> Tuple[Optional[Dict[str, str]], bool
 def _validate_load_limits(value: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], bool]:
     if value is None or set(value) != {"writer", "review"}:
         return None, False
-    if not all(_finite_remote_load_number(val) and val > 0 for val in value.values()):
+    finite_num = _readings_attr("_finite_remote_load_number", _finite_remote_load_number)
+    if not all(finite_num(val) and val > 0 for val in value.values()):
         return None, False
     return dict(value), True
 
@@ -616,7 +633,8 @@ def parse_remote_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Return ({"writer": n, "review": n}, ok). An absent key means the defaults, never no limit."""
     key = _readings_attr("REMOTE_LOAD_LIMIT_KEY", REMOTE_LOAD_LIMIT_KEY)
     defaults = _readings_attr("DEFAULT_REMOTE_LOAD_MAX", DEFAULT_REMOTE_LOAD_MAX)
-    return _validate_load_limits(_load_limit_value(doc, key, defaults))
+    load_val = _readings_attr("_load_limit_value", _load_limit_value)
+    return _readings_attr("_validate_load_limits", _validate_load_limits)(load_val(doc, key, defaults))
 
 
 def parse_local_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -624,7 +642,8 @@ def parse_local_load_limits(doc: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
     key = _readings_attr("LOCAL_LOAD_LIMIT_KEY", LOCAL_LOAD_LIMIT_KEY)
     if not isinstance(doc, Mapping) or key not in doc:
         return None, True
-    return _validate_load_limits(_load_limit_value(doc, key, {}))
+    load_val = _readings_attr("_load_limit_value", _load_limit_value)
+    return _readings_attr("_validate_load_limits", _validate_load_limits)(load_val(doc, key, {}))
 
 
 def parse_loadavg(text: Any) -> Optional[float]:
@@ -696,7 +715,8 @@ def _make_account(
     lane_meta = _readings_attr("LANE_META", LANE_META)
     def_family, def_group, def_paid = lane_meta.get(lane, ("openai", "unknown", True))
     win = windows or {}
-    kept = {key: value for key, value in win.items() if value is not None or key in _KEPT_WINDOW_KEYS}
+    kept_keys = _readings_attr("_KEPT_WINDOW_KEYS", _KEPT_WINDOW_KEYS)
+    kept = {key: value for key, value in win.items() if value is not None or key in kept_keys}
     return {
         "lane": lane, "account": account, "family": family or def_family, "group": group or def_group,
         "paid": def_paid if paid is None else bool(paid),
@@ -721,11 +741,14 @@ def _infer_agy_family(group_name: str) -> str:
 
 def _pct_token(raw: str, *, clamp_negative: bool = False) -> Optional[Any]:
     text = (raw or "").strip()
-    return _parse_pct_number(text, clamp_negative=clamp_negative) if text.endswith("%") else None
+    parse_pct = _readings_attr("_parse_pct_number", _parse_pct_number)
+    return parse_pct(text, clamp_negative=clamp_negative) if text.endswith("%") else None
 
 
 def _min_pct(pattern: re.Pattern, detail: str) -> Optional[Any]:
-    return _min_over(pattern, detail, _parse_pct_number)
+    min_over = _readings_attr("_min_over", _min_over)
+    parse_pct = _readings_attr("_parse_pct_number", _parse_pct_number)
+    return min_over(pattern, detail, parse_pct)
 
 
 def _note_agy_pct(
@@ -735,7 +758,7 @@ def _note_agy_pct(
     if gname not in group_windows:
         group_windows[gname] = {"5h": None, "7d": None}
         group_order.append(gname)
-    val = _pct_token(raw_val)
+    val = _readings_attr("_pct_token", _pct_token)(raw_val)
     if val is None:
         group_unparsed.add(gname)
     elif wkey:
@@ -748,7 +771,9 @@ def _agy_window_ok(req: str, detail: str, win: Mapping[str, Any], group_name: st
     key = _std_window_key(req)
     if key:
         return win.get(key) is not None and group_name not in group_unparsed
-    return req in KNOWN_AGY_GROUP_WINDOWS and _parse_agy_named_window_pct(detail, req) is not None
+    known_agy = _readings_attr("KNOWN_AGY_GROUP_WINDOWS", KNOWN_AGY_GROUP_WINDOWS)
+    parse_agy_named = _readings_attr("_parse_agy_named_window_pct", _parse_agy_named_window_pct)
+    return req in known_agy and parse_agy_named(detail, req) is not None
 
 
 def _agy_required_windows_present(
@@ -795,9 +820,10 @@ def _parse_agy_row(
     group_order: List[str] = []
     group_zero, group_unparsed = set(), set()
     report_match, win_part = _agy_parts(detail)
+    agy_win_re = _readings_attr("_AGY_WIN_RE", _AGY_WIN_RE)
     for seg in win_part.split("·"):
         piece = seg.strip()
-        matched = _AGY_WIN_RE.match(piece) if piece else None
+        matched = agy_win_re.match(piece) if piece else None
         if matched:
             wkey = "5h" if matched.group("win").lower().startswith("5") else "7d"
             _note_agy_pct(
@@ -822,20 +848,24 @@ def _parse_agy_row(
                     ok_groups.append(gname)
                     _remember_group(group_order, gname)
         breakdown = (report_match.group("breakdown") or "").strip()
+        breakdown_item_re = _readings_attr("_AGY_BREAKDOWN_ITEM_RE", _AGY_BREAKDOWN_ITEM_RE)
+        breakdown_state_map = _readings_attr("_AGY_BREAKDOWN_STATE", _AGY_BREAKDOWN_STATE)
         for item in breakdown.split("，") if breakdown else ():
-            parsed = _AGY_BREAKDOWN_ITEM_RE.match(item.strip())
+            parsed = breakdown_item_re.match(item.strip())
             if not parsed:
                 continue
             gname = parsed.group("group").strip()
             _remember_group(group_order, gname)
-            breakdown_states[gname] = _AGY_BREAKDOWN_STATE.get(parsed.group("word"), "unknown")
+            breakdown_states[gname] = breakdown_state_map.get(parsed.group("word"), "unknown")
     make_account = _readings_attr("_make_account", _make_account)
     if not group_order:
         std_win = _readings_attr("_parse_standard_windows", _parse_standard_windows)(detail)
+        has_zero = _readings_attr("_has_zero_key_window", _has_zero_key_window)
         # Unparsed or missing AGY windows must never fall back to status='可用' as enough.
-        fallback = "exhausted" if _has_zero_key_window("agy", detail, std_win) or status in ("暂停", "余量低") else "unknown"
+        fallback = "exhausted" if has_zero("agy", detail, std_win) or status in ("暂停", "余量低") else "unknown"
         return [make_account(lane="agy", account=account, state=fallback, windows=std_win, reset_at=reset_at)]
     ok_set, has_report, results = set(ok_groups), bool(report_match), []
+    infer_family = _readings_attr("_infer_agy_family", _infer_agy_family)
     for gname in group_order:
         win = group_windows.get(gname, {"5h": None, "7d": None})
         w5, w7 = win.get("5h"), win.get("7d")
@@ -847,7 +877,7 @@ def _parse_agy_row(
             status, gname, complete, gname in group_zero or w5 == 0 or w7 == 0, ok_set, breakdown_states, has_report,
         )
         results.append(make_account(
-            lane="agy", account=account, state=gstate, family=_infer_agy_family(gname), group=gname, paid=False,
+            lane="agy", account=account, state=gstate, family=infer_family(gname), group=gname, paid=False,
             windows=win, reset_at=None if (status == "部分受限" and gstate == "enough") else reset_at,
         ))
     return results
@@ -859,7 +889,8 @@ def _is_finite_num(value: Any) -> bool:
 
 def _negative_exhausts(lane: str, key: str) -> bool:
     # Legacy subscription windows treat a negative measurement as unreadable.
-    return lane == "deepseek" or key in _EXTRA_SEGMENT_WINDOWS
+    extra_seg = _readings_attr("_EXTRA_SEGMENT_WINDOWS", _EXTRA_SEGMENT_WINDOWS)
+    return lane == "deepseek" or key in extra_seg
 
 
 def _merge_segment_windows(
@@ -867,37 +898,44 @@ def _merge_segment_windows(
 ) -> bool:
     """Merge minima and flag invalid observations even when a duplicate parsed successfully."""
     required = {_std_window_key(req) or req for req in req_windows}
-    if lane == "deepseek" or not required.isdisjoint(_EXTRA_SEGMENT_WINDOWS):
+    extra_seg = _readings_attr("_EXTRA_SEGMENT_WINDOWS", _EXTRA_SEGMENT_WINDOWS)
+    if lane == "deepseek" or not required.isdisjoint(extra_seg):
         for key in ("5h", "7d"):
             if key not in required and windows.get(key) is None:
                 windows.pop(key, None)
+    seg_patterns = _readings_attr("_WINDOW_SEG_PATTERNS", _WINDOW_SEG_PATTERNS)
+    pct_token = _readings_attr("_pct_token", _pct_token)
     invalid = False
     for segment in detail.split("·"):
         segment = segment.strip()
-        for key, pattern in _WINDOW_SEG_PATTERNS.items():
+        for key, pattern in seg_patterns.items():
             match = pattern.match(segment)
             if not match or key in probed_keys or (key == "cursor_models" and key not in required):
                 continue
-            value = _pct_token(match.group(1), clamp_negative=key in required and _negative_exhausts(lane, key))
+            value = pct_token(match.group(1), clamp_negative=key in required and _negative_exhausts(lane, key))
             if value is None:
                 if key in required or key == "extra_credits":
                     invalid = True
-            elif key in _EXTRA_SEGMENT_WINDOWS or value == 0:
+            elif key in extra_seg or value == 0:
                 _note_min(windows, key, value)
             break
     return invalid
 
 
 def _parse_standard_windows(detail: str) -> Dict[str, Optional[Any]]:
-    return {"5h": _min_pct(_WIN_5H_RE, detail), "7d": _min_pct(_WIN_7D_RE, detail)}
+    min_pct = _readings_attr("_min_pct", _min_pct)
+    win_5h_re = _readings_attr("_WIN_5H_RE", _WIN_5H_RE)
+    win_7d_re = _readings_attr("_WIN_7D_RE", _WIN_7D_RE)
+    return {"5h": min_pct(win_5h_re, detail), "7d": min_pct(win_7d_re, detail)}
 
 
 def _has_unparsable_window_segment(detail: str, key: str) -> bool:
-    pat = _WINDOW_SEG_PATTERNS.get(key)
+    pat = _readings_attr("_WINDOW_SEG_PATTERNS", _WINDOW_SEG_PATTERNS).get(key)
     if pat is None:
         return False
+    pct_token = _readings_attr("_pct_token", _pct_token)
     return any(
-        (m := pat.match(seg.strip())) is not None and _pct_token(m.group(1)) is None
+        (m := pat.match(seg.strip())) is not None and pct_token(m.group(1)) is None
         for seg in detail.split("·")
     )
 
@@ -918,11 +956,14 @@ def _extra_credits_zero_exhausts(windows: Mapping[str, Any], req_windows: Sequen
 
 
 def _parse_cursor_models_pct(detail: str) -> Optional[Any]:
-    return _min_over(_CURSOR_MODELS_RE, detail, _pct_token)
+    min_over = _readings_attr("_min_over", _min_over)
+    cursor_re = _readings_attr("_CURSOR_MODELS_RE", _CURSOR_MODELS_RE)
+    pct_token = _readings_attr("_pct_token", _pct_token)
+    return min_over(cursor_re, detail, pct_token)
 
 
 def _parse_balance_value(detail: str) -> Optional[float]:
-    m = _BALANCE_RE.search(detail)
+    m = _readings_attr("_BALANCE_RE", _BALANCE_RE).search(detail)
     if not m:
         return None
     try:
@@ -957,7 +998,7 @@ def _has_zero_key_window(
     windows: Dict[str, Optional[Any]],
     req_windows: Sequence[str] = (),
 ) -> bool:
-    for key in _ZERO_KEY_WINDOWS:
+    for key in _readings_attr("_ZERO_KEY_WINDOWS", _ZERO_KEY_WINDOWS):
         val = windows.get(key)
         if _is_finite_num(val) and val == 0:
             return True
@@ -968,13 +1009,15 @@ def _has_zero_key_window(
             return True
     if _extra_credits_zero_exhausts(windows, req_windows):
         return True
-    if lane == "cursor" and _CURSOR_TOTAL_ZERO_RE.search(detail):
+    if lane == "cursor" and _readings_attr("_CURSOR_TOTAL_ZERO_RE", _CURSOR_TOTAL_ZERO_RE).search(detail):
         return True
-    if _min_pct(_WIN_WEEKLY_SUBBUCKET_RE, detail) == 0:
+    min_pct = _readings_attr("_min_pct", _min_pct)
+    weekly_sub_re = _readings_attr("_WIN_WEEKLY_SUBBUCKET_RE", _WIN_WEEKLY_SUBBUCKET_RE)
+    if min_pct(weekly_sub_re, detail) == 0:
         return True
     cm = windows.get("cursor_models")
     if cm is None:
-        cm = _parse_cursor_models_pct(detail)
+        cm = _readings_attr("_parse_cursor_models_pct", _parse_cursor_models_pct)(detail)
     return _is_finite_num(cm) and cm == 0
 
 
@@ -993,9 +1036,11 @@ def _parse_agy_named_window_pct(detail: str, named_window: str) -> Optional[Any]
     target_group, target_win = named_window.rsplit("/", 1)
     target_key = (target_group.strip().lower(), _norm_agy_win_name(target_win))
     _match, win_part = _agy_parts(detail)
+    agy_win_re = _readings_attr("_AGY_WIN_RE", _AGY_WIN_RE)
+    parse_pct = _readings_attr("_parse_pct_number", _parse_pct_number)
     vals = []
     for seg in win_part.split("·"):
-        matched = _AGY_WIN_RE.match(seg.strip())
+        matched = agy_win_re.match(seg.strip())
         if not matched:
             continue
         seg_key = (matched.group("group").strip().lower(), _norm_agy_win_name(matched.group("win")))
@@ -1004,7 +1049,7 @@ def _parse_agy_named_window_pct(detail: str, named_window: str) -> Optional[Any]
         raw_val = matched.group("val").strip()
         if not raw_val.endswith("%"):
             return None
-        parsed = _parse_pct_number(raw_val)
+        parsed = parse_pct(raw_val)
         if parsed is None:
             return None
         vals.append(parsed)
@@ -1018,27 +1063,28 @@ def _configured_window_ok(
     probed_keys: AbstractSet[str] = frozenset(),
 ) -> bool:
     key = _std_window_key(req)
+    has_unparsable = _readings_attr("_has_unparsable_window_segment", _has_unparsable_window_segment)
     if key:
         val = windows.get(key)
         return (
             _is_finite_num(val) and val > 0
-            and (key in probed_keys or not _has_unparsable_window_segment(detail, key))
+            and (key in probed_keys or not has_unparsable(detail, key))
         )
-    if req in _EXTRA_SEGMENT_WINDOWS:
+    if req in _readings_attr("_EXTRA_SEGMENT_WINDOWS", _EXTRA_SEGMENT_WINDOWS):
         val = windows.get(req)
         return (
             _is_finite_num(val) and val > 0
-            and not _has_unparsable_window_segment(detail, req)
+            and not has_unparsable(detail, req)
         )
     if req == "cursor_models":
         cursor = windows.get("cursor_models")
-        cursor = _parse_cursor_models_pct(detail) if cursor is None else cursor
+        cursor = _readings_attr("_parse_cursor_models_pct", _parse_cursor_models_pct)(detail) if cursor is None else cursor
         return _is_finite_num(cursor) and cursor > 0
     if req == "balance":
         balance = _readings_attr("_parse_balance_value", _parse_balance_value)(detail)
         return _is_finite_num(balance) and balance > 0
-    if req in KNOWN_AGY_GROUP_WINDOWS:
-        pct = _parse_agy_named_window_pct(detail, req)
+    if req in _readings_attr("KNOWN_AGY_GROUP_WINDOWS", KNOWN_AGY_GROUP_WINDOWS):
+        pct = _readings_attr("_parse_agy_named_window_pct", _parse_agy_named_window_pct)(detail, req)
         return _is_finite_num(pct) and pct > 0
     return False
 
@@ -1049,7 +1095,8 @@ def _required_windows_satisfied(
     windows: Dict[str, Optional[Any]],
     probed_keys: AbstractSet[str] = frozenset(),
 ) -> bool:
-    return bool(req_windows) and all(_configured_window_ok(req, detail, windows, probed_keys) for req in req_windows)
+    win_ok = _readings_attr("_configured_window_ok", _configured_window_ok)
+    return bool(req_windows) and all(win_ok(req, detail, windows, probed_keys) for req in req_windows)
 
 
 def _extract_capacity_generated_at(text: str) -> Optional[datetime]:
@@ -1067,29 +1114,31 @@ def _normalize_account_handle(raw: str) -> Optional[str]:
     if not text or text == "-":
         return None
     handle = _readings_attr("_sanitize_handle", _sanitize_handle)(text)
-    if handle == "unknown" or not strict_reading_token(handle):
+    strict_tok = _readings_attr("strict_reading_token", strict_reading_token)
+    if handle == "unknown" or not strict_tok(handle):
         return None
     return handle
 
 
 def _window_reading(window: str, detail: str, windows: Mapping[str, Any]) -> Any:
-    if window in KNOWN_AGY_GROUP_WINDOWS:
-        return _parse_agy_named_window_pct(detail, window)
+    if window in _readings_attr("KNOWN_AGY_GROUP_WINDOWS", KNOWN_AGY_GROUP_WINDOWS):
+        return _readings_attr("_parse_agy_named_window_pct", _parse_agy_named_window_pct)(detail, window)
     return windows.get(_std_window_key(window) or window)
 
 
 def _availability_reason(row, status, threshold, required_windows, detail):
-    reason = _STATUS_UNAVAILABLE.get(status)
+    reason = _readings_attr("_STATUS_UNAVAILABLE", _STATUS_UNAVAILABLE).get(status)
     if reason is None and row["state"] == "exhausted":
         return "low_headroom"
     if reason is None and (row["state"] != "enough" or threshold is None):
         return "unknown"
     if reason is not None:
         return reason
+    window_reading = _readings_attr("_window_reading", _window_reading)
     for window in required_windows:
         if window == "balance":
             continue
-        value = _window_reading(window, detail, row["windows"])
+        value = window_reading(window, detail, row["windows"])
         if value is None:
             return "unknown"
         if value < threshold:
@@ -1098,7 +1147,7 @@ def _availability_reason(row, status, threshold, required_windows, detail):
 
 
 def _mark_capacity_availability(row, status, threshold, required_windows, detail):
-    reason = _availability_reason(row, status, threshold, required_windows, detail)
+    reason = _readings_attr("_availability_reason", _availability_reason)(row, status, threshold, required_windows, detail)
     if reason is not None:
         row["capacity_unavailable"] = reason
 
@@ -1148,7 +1197,9 @@ def _channel_meta_row(
     required_windows: Optional[Tuple[str, ...]] = None,
 ) -> Dict[str, Any]:
     if required_windows is None:
-        required_windows = _parse_lane_required_windows(lane, paid, readings_map)
+        required_windows = _readings_attr("_parse_lane_required_windows", _parse_lane_required_windows)(
+            lane, paid, readings_map
+        )
     return {
         "lane": lane,
         "family": family,
@@ -1200,7 +1251,8 @@ def _resolve_channel_meta(
 
 
 def _summary_7d_missing_or_unknown(detail: str, windows: Mapping[str, Any]) -> bool:
-    return windows.get("7d") is None or _has_unparsable_window_segment(detail, "7d")
+    has_unparsable = _readings_attr("_has_unparsable_window_segment", _has_unparsable_window_segment)
+    return windows.get("7d") is None or has_unparsable(detail, "7d")
 
 
 def _orca_oauth_probe_meta(readings_map: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1219,8 +1271,9 @@ def _orca_oauth_probe_meta(readings_map: Optional[Dict[str, Any]]) -> Optional[D
 def _parse_epoch_ms(raw: Any) -> Optional[datetime]:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
         return None
+    dt_cls = _readings_attr("datetime", datetime)
     try:
-        dt = datetime.fromtimestamp(float(raw) / 1000.0, tz=timezone.utc)
+        dt = dt_cls.fromtimestamp(float(raw) / 1000.0, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
     return None if dt.year < 2000 else dt
@@ -1237,7 +1290,7 @@ def _parse_orca_oauth_window(raw_win: Any) -> Tuple[Optional[Any], Optional[date
     raw_reset = raw_win.get("resetsAt")
     if raw_reset is None:
         return None, None, True
-    reset_dt = _parse_epoch_ms(raw_reset)
+    reset_dt = _readings_attr("_parse_epoch_ms", _parse_epoch_ms)(raw_reset)
     if reset_dt is None:
         return None, None, True
     return rem, reset_dt, False
@@ -1258,15 +1311,17 @@ def _build_orca_oauth_row(
         return None
     status = rl_obj.get("status") if isinstance(rl_obj, dict) else None
     status_ok = type(status) is str and status == "ok"
-    rem_5h, reset_5h, bad_5h = _parse_orca_oauth_window(rl_obj.get("session") if isinstance(rl_obj, dict) else None)
-    rem_7d, reset_7d, bad_7d = _parse_orca_oauth_window(rl_obj.get("weekly") if isinstance(rl_obj, dict) else None)
+    parse_win = _readings_attr("_parse_orca_oauth_window", _parse_orca_oauth_window)
+    rem_5h, reset_5h, bad_5h = parse_win(rl_obj.get("session") if isinstance(rl_obj, dict) else None)
+    rem_7d, reset_7d, bad_7d = parse_win(rl_obj.get("weekly") if isinstance(rl_obj, dict) else None)
     windows: Dict[str, Any] = {}
     if rem_5h is not None:
         windows["5h"] = rem_5h
     if rem_7d is not None:
         windows["7d"] = rem_7d
     resets = [dt for dt in (reset_5h, reset_7d) if dt is not None]
-    reset_at = _iso_utc(min(resets)) if resets else None
+    iso_utc = _readings_attr("_iso_utc", _iso_utc)
+    reset_at = iso_utc(min(resets)) if resets else None
     any_reset_passed = any(dt <= now_dt for dt in resets)
     windows_valid = not bad_5h and not bad_7d and rem_5h is not None and rem_7d is not None
     if not status_ok or not windows_valid or any_reset_passed:
@@ -1319,6 +1374,7 @@ def _parse_orca_oauth_accounts(
     raw_accounts = codex_obj.get("accounts")
     if not isinstance(raw_accounts, list):
         return None
+    excluded_ids = _readings_attr("_ORCA_OAUTH_EXCLUDED_IDS", _ORCA_OAUTH_EXCLUDED_IDS)
     managed_ids = set()
     for entry in raw_accounts:
         if not isinstance(entry, dict):
@@ -1326,7 +1382,7 @@ def _parse_orca_oauth_accounts(
         aid = entry.get("id") if type(entry.get("id")) is str else entry.get("accountId")
         if type(aid) is str:
             cleaned = aid.strip()
-            if cleaned and cleaned.lower() not in _ORCA_OAUTH_EXCLUDED_IDS:
+            if cleaned and cleaned.lower() not in excluded_ids:
                 managed_ids.add(cleaned)
     rows: List[Dict[str, Any]] = []
     seen_handles = set()
@@ -1383,15 +1439,18 @@ def _parse_claude_usage_probe(raw_stdout: str) -> Optional[Any]:
     result = doc.get("result")
     if type(result) is not str or not result.strip():
         return None
+    head_re = _readings_attr("_CLAUDE_PROBE_WEEK_ALL_HEAD_RE", _CLAUDE_PROBE_WEEK_ALL_HEAD_RE)
+    used_re = _readings_attr("_CLAUDE_PROBE_USED_RE", _CLAUDE_PROBE_USED_RE)
+    parse_pct = _readings_attr("_parse_pct_number", _parse_pct_number)
     found: Optional[Any] = None
     for raw_line in result.splitlines():
-        head = _CLAUDE_PROBE_WEEK_ALL_HEAD_RE.match(raw_line.strip())
+        head = head_re.match(raw_line.strip())
         if head is None:
             continue
-        used_match = _CLAUDE_PROBE_USED_RE.match(head.group("rest").strip())
+        used_match = used_re.match(head.group("rest").strip())
         if used_match is None:
             return None
-        used = _parse_pct_number(used_match.group("pct"))
+        used = parse_pct(used_match.group("pct"))
         if used is None:
             return None
         rem = round(100.0 - float(used), 6)
@@ -1425,27 +1484,31 @@ def _capacity_lane_row(
     paid = False if lane in sub_lanes else meta["paid"]
     windows = _readings_attr("_parse_standard_windows", _parse_standard_windows)(detail)
     probed_keys: AbstractSet[str] = frozenset()
-    if lane == "claude" and claude_7d_probe is not None and _summary_7d_missing_or_unknown(detail, windows):
+    summary_7d_missing = _readings_attr("_summary_7d_missing_or_unknown", _summary_7d_missing_or_unknown)
+    if lane == "claude" and claude_7d_probe is not None and summary_7d_missing(detail, windows):
         probed_7d = claude_7d_probe()
         if probed_7d is not None:
             windows["7d"] = probed_7d
             probed_keys = frozenset({"7d"})
     req_windows = meta["required_windows"]
-    invalid = _merge_segment_windows(lane, detail, windows, req_windows, probed_keys)
+    merge_segments = _readings_attr("_merge_segment_windows", _merge_segment_windows)
+    invalid = merge_segments(lane, detail, windows, req_windows, probed_keys)
     if "cursor_models" in req_windows:
-        cursor_models = _parse_cursor_models_pct(detail)
+        cursor_models = _readings_attr("_parse_cursor_models_pct", _parse_cursor_models_pct)(detail)
         if cursor_models is not None:
             _note_min(windows, "cursor_models", cursor_models)
     if (lane in sub_lanes or not paid) and "balance" in req_windows:
         req_windows = ()
     parse_balance = _readings_attr("_parse_balance_value", _parse_balance_value)
     balance = parse_balance(detail) if (paid and "balance" in req_windows) else None
-    zero = _has_zero_key_window(lane, detail, windows, req_windows=req_windows) or (balance is not None and balance <= 0)
+    has_zero = _readings_attr("_has_zero_key_window", _has_zero_key_window)
+    zero = has_zero(lane, detail, windows, req_windows=req_windows) or (balance is not None and balance <= 0)
     if paid and "balance" in req_windows:
-        _apply_paid_balance_window(windows, req_windows, balance)
+        _readings_attr("_apply_paid_balance_window", _apply_paid_balance_window)(windows, req_windows, balance)
+    probe_supplied = _readings_attr("_probe_supplied_required_windows", _probe_supplied_required_windows)
     eff_status = (
         "可用"
-        if lane == "claude" and status == "未知" and _probe_supplied_required_windows(req_windows, probed_keys)
+        if lane == "claude" and status == "未知" and probe_supplied(req_windows, probed_keys)
         else status
     )
     req_satisfied = _readings_attr("_required_windows_satisfied", _required_windows_satisfied)
@@ -1479,7 +1542,8 @@ def _parse_capacity_summary_with_meta(
     lines = (text or "").splitlines()
     threshold_re = _readings_attr("_HEADER_THRESHOLD_RE", _HEADER_THRESHOLD_RE)
     threshold_match = threshold_re.search("\n".join(lines[:5]))
-    threshold = _parse_pct_number(threshold_match.group(1)) if threshold_match else None
+    parse_pct = _readings_attr("_parse_pct_number", _parse_pct_number)
+    threshold = parse_pct(threshold_match.group(1)) if threshold_match else None
     table_start = next(
         (idx + 1 for idx, line in enumerate(lines) if line.strip().startswith("通道") and "账户" in line and "状态" in line),
         None,
@@ -1504,6 +1568,7 @@ def _parse_capacity_summary_with_meta(
     mark_avail = _readings_attr("_mark_capacity_availability", _mark_capacity_availability)
     lane_row = _readings_attr("_capacity_lane_row", _capacity_lane_row)
     make_account = _readings_attr("_make_account", _make_account)
+    row_tail_re = _readings_attr("_ROW_TAIL_RE", _ROW_TAIL_RE)
 
     accounts: List[Dict[str, Any]] = []
     ref_dt = generated_at or now_dt
@@ -1516,7 +1581,7 @@ def _parse_capacity_summary_with_meta(
         account = norm_handle(parts[1]) if meta is not None and len(parts) >= 2 else None
         if account is None:
             continue
-        tail = _ROW_TAIL_RE.match(parts[2]) if len(parts) >= 3 else None
+        tail = row_tail_re.match(parts[2]) if len(parts) >= 3 else None
         if tail is None:
             accounts.append(make_account(
                 lane=meta["lane"], account=account, state="unknown",
@@ -1558,6 +1623,7 @@ def _build_key_allow(
     accounts: Sequence[Dict[str, Any]], is_fresh: bool,
     key_allow_provider: Optional[Callable[[Sequence[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
+    key_allow_row = _readings_attr("_key_allow_row", _key_allow_row)
     if key_allow_provider is not None:
         try:
             raw_rows = key_allow_provider(accounts)
@@ -1568,6 +1634,7 @@ def _build_key_allow(
         if isinstance(raw_rows, list):
             sensitive_fn = _readings_attr("_sensitive_string_reason", _sensitive_string_reason)
             sanitize_fn = _readings_attr("_sanitize_handle", _sanitize_handle)
+            norm_why = _readings_attr("_normalize_key_allow_why", _normalize_key_allow_why)
             out: List[Dict[str, Any]] = []
             for row in raw_rows:
                 if not isinstance(row, dict):
@@ -1578,10 +1645,10 @@ def _build_key_allow(
                 model_val = str(row.get("model") or "*").strip()
                 if sensitive_fn(model_val) is not None:
                     model_val = "*"
-                out.append(_key_allow_row(
+                out.append(key_allow_row(
                     sanitize_fn(str(row.get("key") or "unknown")),
                     sanitize_fn(str(row.get("account") or "unknown")),
-                    model_val or "*", allowed_val, _normalize_key_allow_why(allowed_val, row.get("why")),
+                    model_val or "*", allowed_val, norm_why(allowed_val, row.get("why")),
                 ))
             return out
     seen, rows = set(), []
@@ -1590,14 +1657,14 @@ def _build_key_allow(
         if pair in seen:
             continue
         seen.add(pair)
-        rows.append(_key_allow_row("unknown", acct["account"], "%s/*" % acct["lane"], None, "unknown"))
+        rows.append(key_allow_row("unknown", acct["account"], "%s/*" % acct["lane"], None, "unknown"))
     return rows
 
 
 def _gateway_key(raw: Any, group: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     if isinstance(raw, str) and "/" in raw:
         gname, win = raw.rsplit("/", 1)
-        if raw in KNOWN_AGY_GROUP_WINDOWS or (gname and not win):
+        if raw in _readings_attr("KNOWN_AGY_GROUP_WINDOWS", KNOWN_AGY_GROUP_WINDOWS) or (gname and not win):
             if group not in (None, gname):
                 return None, None
             if not win:
@@ -1605,7 +1672,7 @@ def _gateway_key(raw: Any, group: Optional[str] = None) -> Tuple[Optional[str], 
             return ("5h" if win.lower().startswith("5") else "7d"), gname
     if not isinstance(raw, str):
         return None, None
-    return _GATEWAY_WINDOW_KEYS.get(raw.strip().lower()), None
+    return _readings_attr("_GATEWAY_WINDOW_KEYS", _GATEWAY_WINDOW_KEYS).get(raw.strip().lower()), None
 
 
 def _finite_nonneg(val: Any) -> Optional[float]:
@@ -1651,8 +1718,10 @@ def _gateway_source_ok(sources: Any, name: str) -> bool:
 def _claude_gateway_probe_meta(readings_map: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not isinstance(readings_map, dict) or not readings_map.get("valid"):
         return None
-    req_windows = _lookup_lane_required_windows("claude", readings_map)
-    if not req_windows or not _probe_supplied_required_windows(req_windows, frozenset({"7d"})):
+    lookup_req = _readings_attr("_lookup_lane_required_windows", _lookup_lane_required_windows)
+    probe_supplied = _readings_attr("_probe_supplied_required_windows", _probe_supplied_required_windows)
+    req_windows = lookup_req("claude", readings_map)
+    if not req_windows or not probe_supplied(req_windows, frozenset({"7d"})):
         return None
     return _readings_attr("_resolve_channel_meta", _resolve_channel_meta)("claude", readings_map)
 
@@ -1669,6 +1738,7 @@ def _claude_gateway_account(
     except ConfigFileError:
         return "claude"
     lanes = doc.get("lanes") if isinstance(doc, dict) else None
+    strict_tok = _readings_attr("strict_reading_token", strict_reading_token)
     found: List[str] = []
     for lane in lanes if isinstance(lanes, list) else ():
         if not isinstance(lane, dict):
@@ -1679,7 +1749,7 @@ def _claude_gateway_account(
         if kind != "claude" or "account_ref" not in lane:
             continue
         ref = lane.get("account_ref")
-        if type(ref) is not str or ref == "unknown" or not strict_reading_token(ref):
+        if type(ref) is not str or ref == "unknown" or not strict_tok(ref):
             return "claude"
         if ref not in found:
             found.append(ref)
@@ -1727,13 +1797,19 @@ def _accounts_from_gateway_snapshot(
     is_fresh_at = _readings_attr("_is_fresh_at", _is_fresh_at)
     make_account = _readings_attr("_make_account", _make_account)
     sub_lanes = _readings_attr("SUBSCRIPTION_LANES", SUBSCRIPTION_LANES)
+    gw_source_ok = _readings_attr("_gateway_source_ok", _gateway_source_ok)
+    gw_key = _readings_attr("_gateway_key", _gateway_key)
+    gw_number = _readings_attr("_gateway_number", _gateway_number)
+    infer_family = _readings_attr("_infer_agy_family", _infer_agy_family)
+    iso_utc = _readings_attr("_iso_utc", _iso_utc)
+    strict_tok = _readings_attr("strict_reading_token", strict_reading_token)
 
     sources = snap.get("sources") if isinstance(snap, dict) else None
     rows = snap.get("quota") if isinstance(snap, dict) else None
     grouped: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     read_times: List[datetime] = []
     fresh_times: List[datetime] = []
-    if isinstance(rows, list) and (_gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")):
+    if isinstance(rows, list) and (gw_source_ok(sources, "quota") or gw_source_ok(sources, "agy")):
         for row in rows:
             if not isinstance(row, dict) or row.get("source") != "measured":
                 continue
@@ -1743,14 +1819,14 @@ def _accounts_from_gateway_snapshot(
             if meta is None or account is None:
                 continue
             read_at = gateway_snapshot.parse_time(row.get("read_at"))
-            key, gname = _gateway_key("balance" if row.get("kind") == "balance" else row.get("window"))
+            key, gname = gw_key("balance" if row.get("kind") == "balance" else row.get("window"))
             group = gname or meta["group"]
             bucket = grouped.setdefault((meta["lane"], account, group, raw_channel), {
                 "meta": meta, "windows": {}, "held": False, "until": False, "resets": [], "reads": {}, "blocked": False, "times": [],
-                "family": _infer_agy_family(group) if gname and meta["lane"] == "agy" else meta["family"],
+                "family": infer_family(group) if gname and meta["lane"] == "agy" else meta["family"],
             })
             if "required" not in bucket:
-                bucket["required"] = tuple(_gateway_key(name, group)[0] for name in meta["required_windows"])
+                bucket["required"] = tuple(gw_key(name, group)[0] for name in meta["required_windows"])
             if read_at is not None:
                 bucket["times"].append(read_at)
             if row.get("unhealthy") is True or (row.get("kind") != "balance" and row.get("window") is None):
@@ -1774,7 +1850,7 @@ def _accounts_from_gateway_snapshot(
                     and is_fresh_at(read_at, now_dt, freshness_s)):
                 # Only a fresh negative balance is a known fact; an untimed or stale one stays unknown.
                 bucket["negative_balance"] = True
-            number = _gateway_number(row, key)
+            number = gw_number(row, key)
             required = key is not None and key in bucket["required"]
             if (number is None and required and _negative_exhausts(meta["lane"], key)
                     and _finite_negative(row.get("remaining"))):
@@ -1811,7 +1887,7 @@ def _accounts_from_gateway_snapshot(
         built = make_account(
             lane=lane, account=account, state=state, family=bucket["family"], group=group,
             paid=paid, windows=windows,
-            reset_at=_iso_utc(min(bucket["resets"])) if bucket["resets"] else None,
+            reset_at=iso_utc(min(bucket["resets"])) if bucket["resets"] else None,
         )
         if state != "enough":
             built["capacity_unavailable"] = ("paused" if bucket["until"] else "low_headroom") if state == "exhausted" else "unknown"
@@ -1823,7 +1899,7 @@ def _accounts_from_gateway_snapshot(
             fresh_times.append(own_time)
         elif own_time is not None:
             stale.append(built)
-    gateway_ok = _gateway_source_ok(sources, "quota") or _gateway_source_ok(sources, "agy")
+    gateway_ok = gw_source_ok(sources, "quota") or gw_source_ok(sources, "agy")
     primary_fresh_or_empty = bool(fresh_times) or not read_times
     claude_meta = (
         _readings_attr("_claude_gateway_probe_meta", _claude_gateway_probe_meta)(readings_map)
@@ -1834,7 +1910,7 @@ def _accounts_from_gateway_snapshot(
         probed_7d = claude_7d_probe()
         acct_handle = (
             claude_account
-            if claude_account and claude_account != "unknown" and strict_reading_token(claude_account)
+            if claude_account and claude_account != "unknown" and strict_tok(claude_account)
             else "claude"
         )
         accounts.append(_readings_attr("_gateway_claude_row", _gateway_claude_row)(claude_meta, acct_handle, probed_7d))

@@ -315,8 +315,10 @@ def _valid_remote_load_reading(reading: Any) -> bool:
         return False
     load = reading.get("load_1m")
     if reading.get("state") == "ok":
-        return _finite_remote_load_number(load) and load >= 0 and reading.get("reason") is None
-    return reading.get("state") == "missing" and load is None and _clean_limit_text(reading.get("reason"))
+        finite_num = _readings_attr("_finite_remote_load_number", _finite_remote_load_number)
+        return finite_num(load) and load >= 0 and reading.get("reason") is None
+    clean_text = _readings_attr("_clean_limit_text", _clean_limit_text)
+    return reading.get("state") == "missing" and load is None and clean_text(reading.get("reason"))
 
 
 def _read_remote_load_cache(path: Optional[Path], key: str, now_dt: datetime, cache_s: float) -> Optional[Dict[str, Any]]:
@@ -448,7 +450,7 @@ def _load_orca_oauth_accounts_argv(
 def _claude_probe_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     src = os.environ if base_env is None else base_env
     child_env: Dict[str, str] = {}
-    for key in _CLAUDE_PROBE_ENV_KEYS:
+    for key in _readings_attr("_CLAUDE_PROBE_ENV_KEYS", _CLAUDE_PROBE_ENV_KEYS):
         val = src.get(key)
         if isinstance(val, str) and val and "\x00" not in val:
             child_env[key] = val
@@ -537,6 +539,7 @@ def _advance_option(tokens: Sequence[str], index: int, value_flags: Optional[Seq
 
 
 def _option_before_positional(tokens: Sequence[str], hits: Sequence[str], sticky: Sequence[str] = ()) -> bool:
+    advance = _readings_attr("_advance_option", _advance_option)
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -546,23 +549,26 @@ def _option_before_positional(tokens: Sequence[str], hits: Sequence[str], sticky
             return True
         if not token.startswith("-"):
             return False
-        index = _advance_option(tokens, index, None, sticky)
+        index = advance(tokens, index, None, sticky)
     return False
 
 
 def _has_task_marker_before_dash(tokens: Sequence[str]) -> bool:
+    marker_tokens = _readings_attr("_GLOBAL_TASK_MARKER_TOKENS", _GLOBAL_TASK_MARKER_TOKENS)
+    marker_prefixes = _readings_attr("_GLOBAL_TASK_MARKER_PREFIXES", _GLOBAL_TASK_MARKER_PREFIXES)
     for token in tokens:
         if token == "--":
             return False
-        if token in _GLOBAL_TASK_MARKER_TOKENS or token.startswith(_GLOBAL_TASK_MARKER_PREFIXES):
+        if token in marker_tokens or token.startswith(marker_prefixes):
             return True
     return False
 
 
 def _first_positional_subcmd(tokens: Sequence[str], exe_name: str) -> Optional[str]:
-    task_flags = _CLI_TASK_FLAGS.get(exe_name, frozenset())
-    value_flags = _CLI_VALUE_FLAGS.get(exe_name, frozenset())
-    persistent = _PERSISTENT_ACP_SUBCMDS.get(exe_name, ())
+    task_flags = _readings_attr("_CLI_TASK_FLAGS", _CLI_TASK_FLAGS).get(exe_name, frozenset())
+    value_flags = _readings_attr("_CLI_VALUE_FLAGS", _CLI_VALUE_FLAGS).get(exe_name, frozenset())
+    persistent = _readings_attr("_PERSISTENT_ACP_SUBCMDS", _PERSISTENT_ACP_SUBCMDS).get(exe_name, ())
+    advance = _readings_attr("_advance_option", _advance_option)
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -573,7 +579,7 @@ def _first_positional_subcmd(tokens: Sequence[str], exe_name: str) -> Optional[s
             return None
         if not token.startswith("-"):
             return token
-        index = _advance_option(tokens, index, value_flags)
+        index = advance(tokens, index, value_flags)
     return None
 
 
@@ -598,22 +604,26 @@ def _rest_tokens_for_comm(comm_clean: str, comm_base: str, args_clean: str, toke
 def _match_exec_and_args(exe_name: str, rest_tokens: Sequence[str]) -> bool:
     if exe_name == "cursor-agent-worker":
         return False
-    persistent = _PERSISTENT_ACP_SUBCMDS.get(exe_name)
+    persistent = _readings_attr("_PERSISTENT_ACP_SUBCMDS", _PERSISTENT_ACP_SUBCMDS).get(exe_name)
     if persistent is not None:
-        if _has_task_marker_before_dash(rest_tokens):
+        if _readings_attr("_has_task_marker_before_dash", _has_task_marker_before_dash)(rest_tokens):
             return True
         if exe_name == "grok":
             return list(rest_tokens) not in (["agent"], ["agent", "stdio"])
-        return _first_positional_subcmd(rest_tokens, exe_name) not in persistent
-    if exe_name in _DIRECT_TARGETS:
+        return _readings_attr("_first_positional_subcmd", _first_positional_subcmd)(rest_tokens, exe_name) not in persistent
+    if exe_name in _readings_attr("_DIRECT_TARGETS", _DIRECT_TARGETS):
         return True
+    option_before = _readings_attr("_option_before_positional", _option_before_positional)
     if exe_name == "claude":
-        return _option_before_positional(rest_tokens, ("-p", "--print"))
-    return exe_name == "codex" and _option_before_positional(rest_tokens, ("exec",), ("exec",))
+        return option_before(rest_tokens, ("-p", "--print"))
+    return exe_name == "codex" and option_before(rest_tokens, ("exec",), ("exec",))
 
 
 def _interp_kind(head: str) -> Optional[str]:
-    for kind, names in (("env", ("env",)), ("shell", _SHELL_INTERPS), ("js", _JS_INTERPS), ("py", _PY_INTERPS)):
+    shell_interps = _readings_attr("_SHELL_INTERPS", _SHELL_INTERPS)
+    js_interps = _readings_attr("_JS_INTERPS", _JS_INTERPS)
+    py_interps = _readings_attr("_PY_INTERPS", _PY_INTERPS)
+    for kind, names in (("env", ("env",)), ("shell", shell_interps), ("js", js_interps), ("py", py_interps)):
         if head in names:
             return kind
     return None
@@ -648,15 +658,16 @@ def _unwrap_interpreter(tokens: Sequence[str], depth: int = 0) -> Optional[Tuple
         return None
     head = os.path.basename(tokens[0]).lstrip("-")
     rest = list(tokens[1:])
-    kind = _interp_kind(head)
+    kind = _readings_attr("_interp_kind", _interp_kind)(head)
     if kind is None:
         return head, rest
-    abort, values, shorts, assignments = _INTERP_SKIP[kind]
-    idx = _skip_interp_flags(rest, abort, values, short_abort_chars=shorts, skip_assignments=assignments)
+    abort, values, shorts, assignments = _readings_attr("_INTERP_SKIP", _INTERP_SKIP)[kind]
+    skip_flags = _readings_attr("_skip_interp_flags", _skip_interp_flags)
+    idx = skip_flags(rest, abort, values, short_abort_chars=shorts, skip_assignments=assignments)
     if idx is None or idx >= len(rest):
         return None
     if kind == "env":
-        return _unwrap_interpreter(rest[idx:], depth + 1)
+        return _readings_attr("_unwrap_interpreter", _unwrap_interpreter)(rest[idx:], depth + 1)
     return os.path.basename(rest[idx]), rest[idx + 1:]
 
 
@@ -672,25 +683,29 @@ def _is_external_exec_proc(comm: str, args: str) -> bool:
     tokens = args_clean.split() if args_clean else []
     if comm_base == "cursor-agent-worker":
         return False
-    if comm_base in _DIRECT_TARGETS:
-        if comm_base not in _PERSISTENT_ACP_SUBCMDS:
+    match_exec = _readings_attr("_match_exec_and_args", _match_exec_and_args)
+    if comm_base in _readings_attr("_DIRECT_TARGETS", _DIRECT_TARGETS):
+        if comm_base not in _readings_attr("_PERSISTENT_ACP_SUBCMDS", _PERSISTENT_ACP_SUBCMDS):
             return True
-        return _match_exec_and_args(comm_base, _rest_tokens_for_comm(comm_clean, comm_base, args_clean, tokens))
+        rest_for_comm = _readings_attr("_rest_tokens_for_comm", _rest_tokens_for_comm)
+        return match_exec(comm_base, rest_for_comm(comm_clean, comm_base, args_clean, tokens))
     if comm_base in ("claude", "codex"):
-        return _match_exec_and_args(comm_base, _direct_rest(comm_clean, args_clean, tokens))
-    if _interp_kind(comm_base) is None or not tokens:
+        direct_rest = _readings_attr("_direct_rest", _direct_rest)
+        return match_exec(comm_base, direct_rest(comm_clean, args_clean, tokens))
+    if _readings_attr("_interp_kind", _interp_kind)(comm_base) is None or not tokens:
         return False
-    unwrapped = _unwrap_interpreter(tokens)
+    unwrap = _readings_attr("_unwrap_interpreter", _unwrap_interpreter)
+    unwrapped = unwrap(tokens)
     if unwrapped is None or unwrapped[0] == "cursor-agent-worker":
         return False
     exe_name, rest = unwrapped
-    if _match_exec_and_args(exe_name, rest):
+    if match_exec(exe_name, rest):
         return True
     if exe_name != "orca-provider-exec" or "--" not in rest:
         return False
     inner = rest[rest.index("--") + 1:]
-    inner_unwrapped = _unwrap_interpreter(inner) if inner else None
-    return inner_unwrapped is not None and _match_exec_and_args(inner_unwrapped[0], inner_unwrapped[1])
+    inner_unwrapped = unwrap(inner) if inner else None
+    return inner_unwrapped is not None and match_exec(inner_unwrapped[0], inner_unwrapped[1])
 
 
 def count_external_procs_from_ps(
@@ -699,13 +714,15 @@ def count_external_procs_from_ps(
     if not isinstance(comm_output, str) or not isinstance(args_output, str):
         return None
     skip_pid = os.getpid() if self_pid is None else self_pid
-    args_by_pid = {int(parts[0]): parts[1] for parts in _ps_fields(args_output, 2)}
+    ps_fields = _readings_attr("_ps_fields", _ps_fields)
+    is_external = _readings_attr("_is_external_exec_proc", _is_external_exec_proc)
+    args_by_pid = {int(parts[0]): parts[1] for parts in ps_fields(args_output, 2)}
     count = 0
     saw_row = False
-    for parts in _ps_fields(comm_output, 3):
+    for parts in ps_fields(comm_output, 3):
         saw_row = True
         pid = int(parts[0])
-        if pid != skip_pid and not parts[1].startswith("Z") and _is_external_exec_proc(parts[2], args_by_pid.get(pid, "")):
+        if pid != skip_pid and not parts[1].startswith("Z") and is_external(parts[2], args_by_pid.get(pid, "")):
             count += 1
     if not saw_row and comm_output.strip():
         return None
@@ -770,7 +787,8 @@ def _local_worker_kind(worker: Any) -> Optional[str]:
     if not isinstance(worker, dict) or str(worker.get("host") or "local").strip().lower() != "local":
         return None
     terminal = str(worker.get("terminalState") or "").strip().lower()
-    if (terminal and terminal != "active") or str(worker.get("state") or "").strip().lower() in _TERMINAL_WORKER_STATES:
+    terminal_states = _readings_attr("_TERMINAL_WORKER_STATES", _TERMINAL_WORKER_STATES)
+    if (terminal and terminal != "active") or str(worker.get("state") or "").strip().lower() in terminal_states:
         return None
     liveness = str(worker.get("liveness") or "").strip().lower()
     if liveness == "exited":

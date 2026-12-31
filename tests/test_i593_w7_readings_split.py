@@ -285,6 +285,73 @@ class ReadingsMonkeypatchParityTests(unittest.TestCase):
         with mock.patch.object(readings_parse, "_sanitize_handle", return_value="acct-direct"):
             self.assertEqual(readings_parse._normalize_account_handle("raw-acct"), "acct-direct")
 
+    def test_terminal_worker_states_patch_on_readings(self) -> None:
+        custom_worker = {"host": "local", "terminalState": "active", "state": "custom_done", "liveness": "live"}
+        failed_worker = {"host": "local", "terminalState": "active", "state": "failed", "liveness": "live"}
+        self.assertEqual(readings_proc._local_worker_kind(custom_worker), "active")
+        self.assertIsNone(readings_proc._local_worker_kind(failed_worker))
+
+        with mock.patch.object(readings, "_TERMINAL_WORKER_STATES", frozenset({"custom_done"})):
+            self.assertIsNone(readings._local_worker_kind(custom_worker))
+            self.assertIsNone(readings_proc._local_worker_kind(custom_worker))
+            self.assertEqual(readings._local_worker_kind(failed_worker), "active")
+
+    def test_parse_pct_number_patch_on_readings(self) -> None:
+        seen = []
+
+        def fake_parse_pct(raw: str, *, clamp_negative: bool = False):
+            seen.append((raw, clamp_negative))
+            return 42
+
+        with mock.patch.object(readings, "_parse_pct_number", side_effect=fake_parse_pct):
+            self.assertEqual(readings_parse._pct_token("75%"), 42)
+            self.assertEqual(readings._pct_token("-5%", clamp_negative=True), 42)
+            self.assertEqual(
+                readings._parse_standard_windows("5 hours 90% · 7 days 80%"),
+                {"5h": 42, "7d": 42},
+            )
+            self.assertEqual(
+                readings._parse_agy_named_window_pct("Gemini Models/5h 90%", "Gemini Models/5h"),
+                42,
+            )
+            probe_payload = json.dumps({"result": "Current week (all models): 10% used"})
+            self.assertEqual(readings._parse_claude_usage_probe(probe_payload), 58)
+
+        self.assertIn(("75%", False), seen)
+        self.assertIn(("-5%", True), seen)
+        self.assertIn(("90%", False), seen)
+        self.assertIn(("10", False), seen)
+
+    def test_datetime_fromtimestamp_patch_on_readings(self) -> None:
+        sentinel = datetime(2027, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        seen = []
+
+        class FakeDatetime(datetime):
+            @classmethod
+            def fromtimestamp(cls, timestamp, tz=None):
+                seen.append((timestamp, tz))
+                return sentinel
+
+        with mock.patch.object(readings, "datetime", FakeDatetime):
+            parsed = readings._parse_epoch_ms(1765300000000)
+            parsed_sub = readings_parse._parse_epoch_ms(1765300000000)
+            self.assertEqual(parsed, sentinel)
+            self.assertEqual(parsed_sub, sentinel)
+
+            # _parse_iso and _try_utc also route through readings.datetime.
+            iso_dt = readings._parse_iso("2026-12-09T17:48:00Z")
+            self.assertIsInstance(iso_dt, FakeDatetime)
+            utc_dt = readings._try_utc(2026, 12, 9, 17, 48, 0)
+            self.assertIsInstance(utc_dt, FakeDatetime)
+
+        self.assertEqual(
+            seen,
+            [
+                (1765300000.0, timezone.utc),
+                (1765300000.0, timezone.utc),
+            ],
+        )
+
 
 class ReadingsSecurityAndSnapshotParityTests(unittest.TestCase):
     def test_secret_redaction_and_capacity_key_allow_parity(self) -> None:
