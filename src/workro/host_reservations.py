@@ -684,6 +684,22 @@ def _read_registry_locked(cfg_dir: Union[Path, int]) -> Dict[str, Any]:
     return {"version": REGISTRY_VERSION, "entries": entries, "state_dirs": state_dirs, "released": released}
 
 
+def _fsync_dir_best_effort(cfg_dir: Path) -> None:
+    """Best-effort parent directory fsync for crash durability."""
+    dfd = -1
+    try:
+        dfd = os.open(cfg_dir, os.O_RDONLY)
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None:
     rpath = cfg_dir / REGISTRY_FILENAME
     if os.path.lexists(rpath) and os.path.islink(rpath):
@@ -697,10 +713,11 @@ def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None
             payload,
             mode=0o600,
             mkdir=False,
-            dir_fsync=True,
+            dir_fsync=False,
         )
     except OSError as exc:
         raise HostReservationError(f"failed persisting reservation registry: {exc}", code="registry_write_failed") from exc
+    _fsync_dir_best_effort(cfg_dir)
 
 
 def entry_peers_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
@@ -806,10 +823,11 @@ def _atomic_write_entry_peers_locked(cfg_dir: Path, state_dirs: Sequence[str]) -
             payload,
             mode=0o600,
             mkdir=False,
-            dir_fsync=True,
+            dir_fsync=False,
         )
     except OSError as exc:
         raise HostReservationError(f"failed persisting entry-peers registry: {exc}", code="registry_write_failed") from exc
+    _fsync_dir_best_effort(cfg_dir)
 
 
 def _preserve_entry_peers(cfg_dir: Path, state_dirs: Sequence[str], *, lock_timeout_s: float) -> None:

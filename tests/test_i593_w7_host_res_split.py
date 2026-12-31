@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import json
 import os
 from pathlib import Path
@@ -213,7 +214,7 @@ class TestHostReservationsSplit(unittest.TestCase):
                 for call in spy_write.call_args_list:
                     self.assertEqual(call.kwargs.get("mode"), 0o600)
                     self.assertIs(call.kwargs.get("mkdir"), False)
-                    self.assertIs(call.kwargs.get("dir_fsync"), True)
+                    self.assertIs(call.kwargs.get("dir_fsync"), False)
 
             rpath = cfg_dir / host_reservations.REGISTRY_FILENAME
             ppath = cfg_dir / host_reservations.ENTRY_PEERS_FILENAME
@@ -251,6 +252,66 @@ class TestHostReservationsSplit(unittest.TestCase):
                 host_reservations._atomic_write_entry_peers_locked(cfg_dir, [str(root / "sd1")])
             self.assertEqual(peer_sym.exception.code, "registry_unreadable")
             self.assertEqual(decoy.read_text(encoding="utf-8"), '{"decoy":true}\n')
+
+    def test_post_replace_dir_fsync_is_best_effort_while_file_fsync_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            cfg_dir = root / "cfg"
+            cfg_dir.mkdir(mode=0o700)
+            doc = {"version": host_reservations.REGISTRY_VERSION, "entries": {}, "state_dirs": []}
+            peers = [str(root / "sd1")]
+            rpath = cfg_dir / host_reservations.REGISTRY_FILENAME
+            ppath = cfg_dir / host_reservations.ENTRY_PEERS_FILENAME
+
+            real_fsync = os.fsync
+            dir_fsync_calls: list[int] = []
+            file_fsync_calls: list[int] = []
+
+            def _fail_dir_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    dir_fsync_calls.append(fd)
+                    raise OSError(errno.EIO, "dir fsync io err")
+                file_fsync_calls.append(fd)
+                real_fsync(fd)
+
+            with patch.object(os, "fsync", side_effect=_fail_dir_fsync):
+                host_reservations._atomic_write_registry_locked(cfg_dir, doc)
+                host_reservations._atomic_write_entry_peers_locked(cfg_dir, peers)
+
+            self.assertEqual(len(dir_fsync_calls), 2)
+            self.assertEqual(len(file_fsync_calls), 2)
+            self.assertEqual(stat.S_IMODE(rpath.lstat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(ppath.lstat().st_mode), 0o600)
+            self.assertEqual(json.loads(rpath.read_text(encoding="utf-8")), doc)
+            self.assertEqual(
+                json.loads(ppath.read_text(encoding="utf-8")),
+                {"version": host_reservations.ENTRY_PEERS_VERSION, "state_dirs": peers},
+            )
+
+            # File fsync failure must still fail closed with registry_write_failed and leave existing files intact.
+            updated_doc = {"version": host_reservations.REGISTRY_VERSION, "entries": {}, "state_dirs": [str(root / "sd2")]}
+            updated_peers = [str(root / "sd1"), str(root / "sd2")]
+
+            def _fail_file_fsync(fd: int) -> None:
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "file fsync io err")
+                real_fsync(fd)
+
+            with patch.object(os, "fsync", side_effect=_fail_file_fsync):
+                with self.assertRaises(host_reservations.HostReservationError) as reg_err:
+                    host_reservations._atomic_write_registry_locked(cfg_dir, updated_doc)
+                self.assertEqual(reg_err.exception.code, "registry_write_failed")
+
+                with self.assertRaises(host_reservations.HostReservationError) as peer_err:
+                    host_reservations._atomic_write_entry_peers_locked(cfg_dir, updated_peers)
+                self.assertEqual(peer_err.exception.code, "registry_write_failed")
+
+            self.assertEqual(json.loads(rpath.read_text(encoding="utf-8")), doc)
+            self.assertEqual(
+                json.loads(ppath.read_text(encoding="utf-8")),
+                {"version": host_reservations.ENTRY_PEERS_VERSION, "state_dirs": peers},
+            )
+            self.assertEqual([p.name for p in cfg_dir.iterdir() if ".tmp." in p.name], [])
 
     def test_line_count_regression_guard_and_no_cross_test_imports(self) -> None:
         hr_lines = (SRC_DIR / "workro" / "host_reservations.py").read_text(encoding="utf-8").splitlines()
