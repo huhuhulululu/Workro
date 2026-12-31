@@ -10,6 +10,7 @@ Produces the shared Readings snapshot JSON dict:
 
 from __future__ import annotations
 
+from . import sys_io
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .types import VALID_FAMILIES, strict_reading_token
 import hashlib
@@ -119,7 +120,6 @@ _CURSOR_TOTAL_ZERO_RE = re.compile(r"(?:^|·)\s*Total\s+0(?:\.0+)?%(?:\s|$|·)",
 _BALANCE_RE = re.compile(r"余额\s*[≈=~:]?\s*([+-]?\$?\s*[+-]?\d+(?:,\d{3})*(?:\.\d+)?)")
 _SHORT_RESET_RE = re.compile(r"^(\d{2})-(\d{2})T(\d{2}):(\d{2})Z$")
 _FULL_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _SECRET_RE = re.compile(
     r"(?:^|\b)(?:sk[-_][A-Za-z0-9_-]{6,}|ibk_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|"
     r"github_pat_[A-Za-z0-9_-]+|xox[bp]-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,})"
@@ -630,14 +630,27 @@ def _parse_reset_at(raw: str, ref_dt: datetime) -> Optional[str]:
     return None if cand is None else _iso_utc(cand)
 
 
+def _sensitive_string_reason(value: str) -> Optional[str]:
+    from .ops_config import sensitive_string_reason
+
+    reason = sensitive_string_reason(value)
+    if reason is not None:
+        return reason
+    if _SECRET_RE.search(value):
+        return "credential_shape_rejected"
+    return None
+
+
 def _sanitize_handle(raw: str) -> str:
     text = (raw or "").strip()
-    unsafe = (
-        not text or text == "-" or any(ch in text for ch in "@/\\") or any(ch.isspace() for ch in text)
-        or _EMAIL_RE.search(text) or _SECRET_RE.search(text) or len(text) > 40
-    )
     if not text or text == "-":
         return "unknown"
+    unsafe = (
+        any(ch in text for ch in "@/\\")
+        or any(ch.isspace() for ch in text)
+        or _sensitive_string_reason(text) is not None
+        or len(text) > 40
+    )
     if unsafe:
         return "acct-%s" % hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
     return text
@@ -834,8 +847,8 @@ def _read_remote_load_cache(path: Optional[Path], key: str, now_dt: datetime, ca
     if path is None:
         return None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            doc = json.load(fh)
+        raw = sys_io.read_regular_nofollow(path, max_bytes=64 * 1024)
+        doc = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict) or doc.get("key") != key or not _valid_remote_load_reading(doc.get("reading")):
@@ -847,26 +860,18 @@ def _read_remote_load_cache(path: Optional[Path], key: str, now_dt: datetime, ca
 
 
 def _write_remote_load_cache(path: Optional[Path], key: str, reading: Dict[str, Any]) -> None:
-    """Best-effort atomic 0600 write; a failed write only costs a later fresh read."""
+    """Best-effort atomic 0600 write with fsync; a failed write only costs a later fresh read."""
     if path is None:
         return
-    tmp = None
     try:
-        import tempfile
-        fd, tmp = tempfile.mkstemp(prefix=".remote-load-", suffix=".tmp", dir=str(path.parent))
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"key": key, "reading": reading}, fh, sort_keys=True)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        tmp = None
+        sys_io.atomic_write_text(
+            path,
+            json.dumps({"key": key, "reading": reading}, sort_keys=True),
+            mode=0o600,
+            mkdir=False,
+        )
     except OSError:
         pass
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
 
 
 def remote_load_reading(
@@ -2262,7 +2267,7 @@ def _build_key_allow(
                 if not is_fresh or not isinstance(allowed_val, bool):
                     allowed_val = None
                 model_val = str(row.get("model") or "*").strip()
-                if _EMAIL_RE.search(model_val) or _SECRET_RE.search(model_val):
+                if _sensitive_string_reason(model_val) is not None:
                     model_val = "*"
                 out.append(_key_allow_row(
                     _sanitize_handle(str(row.get("key") or "unknown")),

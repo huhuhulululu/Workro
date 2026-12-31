@@ -1,15 +1,11 @@
 from __future__ import annotations
+from workro import sys_io
 from workro.exec_local_config import *
 from workro.accept import _is_path_within_dir as _is_within_dir
 from workro.host_reservations import (
     HostReservationError,
     count_local_attempts,
-    counts as reservation_counts,
-    heartbeat as reservation_heartbeat,
-    lock_path as reservation_lock_path,
     reap_expired_reservations,
-    registry_path as reservation_registry_path,
-    release as release_reservation,
     replay_activity,
     reserve as reserve_slot,
 )
@@ -297,25 +293,7 @@ def _read_owned_list(state_dir: str, execution: ExecutionResult) -> Optional[Lis
 
 
 def _atomic_write_bytes(dest_path: str, payload: bytes) -> None:
-    parent = os.path.dirname(dest_path)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    tmp_path = f"{dest_path}.tmp.{os.getpid()}.{time.time_ns()}"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, dest_path)
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    sys_io.atomic_write_bytes(dest_path, payload, mode=0o600, dir_mode=0o700, mkdir=True)
 
 
 def _copy_report_artifact_to_state_dir(

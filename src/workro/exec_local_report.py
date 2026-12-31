@@ -521,15 +521,34 @@ def record_worker_report(
                 slot_kept=True,
                 reason=tip_err_code,
             )
+        sub_sha = sub_ev.get("sha") if sub_ev else None
+        if sub_sha is None:
+            fallback_sub = next(
+                (
+                    ev for ev in reversed(ledger_events)
+                    if ev.get("type") == "submit"
+                    and ev.get("node") == execution.node_id
+                    and ev.get("sample_ref") == execution.dispatch_id
+                ),
+                None,
+            )
+            sub_sha = fallback_sub.get("sha") if fallback_sub else None
         base_sha = next(
-            (s.lower() for s in (execution.base_sha, sub_ev.get("sha") if sub_ev else None) if isinstance(s, str) and _HEX40_RE.match(s.lower())),
+            (s.lower() for s in (execution.base_sha, sub_sha) if isinstance(s, str) and _HEX40_RE.match(s.lower())),
             None,
         )
-        if writer_tip_sha is not None and writer_tip_sha.lower() == base_sha:
+        if writer_tip_sha is not None and base_sha is not None and writer_tip_sha.lower() == base_sha:
             # The commit lands on the branch before the receipt append, so a stop in between is collected again as committed work.
             writer_tip_sha, failure_reason = _settle_uncommitted_changes(
                 execution, base_sha, state_dir=ledger.state_dir, runner=active_runner, git_cmd=git_cmd,
             )
+            if (
+                failure_reason is None
+                and isinstance(writer_tip_sha, str)
+                and _HEX40_RE.match(writer_tip_sha.lower())
+                and writer_tip_sha.lower() == base_sha
+            ):
+                failure_reason = "empty_diff"
             if failure_reason is not None:
                 outcome_status, exit_code = "failed", 1
     receipt_usage = _build_usage(report.get("usage"), duration_s=_compute_duration_s(sub_ev.get("timestamp") if sub_ev else None, ts), default_source="worker_report")
