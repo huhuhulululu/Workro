@@ -20,7 +20,7 @@ def _run_detail(runner, argv, *, env=None, cwd=None, timeout=None, fallback="", 
     if ok is not None:
         return ok, res, None
     detail = err if err else (res.stderr.strip() if use_stderr and res is not None else fallback)
-    return None, res, detail
+    return None, res, _redact_error_text(detail) if isinstance(detail, str) else detail
 
 def _purge_roots(roots):
     for root in roots:
@@ -729,7 +729,7 @@ def _run_verify_sequence(
             return _stop("infra_red", detail, -1, timed_out=True, limit_s=limit_s, elapsed_s=elapsed_s)
         if err is not None or res is None:
             red = classify_failure({"step": display, "exit_reason": err or "runner unavailable"})
-            return _stop(red, err or "verify command execution failed", -1)
+            return _stop(red, _redact_error_text(err) if err else "verify command execution failed", -1)
         combined_err = "\n".join(part for part in (res.stderr.strip(), res.stdout.strip()) if part)
         red = classify_failure({"step": display, "exit_reason": combined_err or f"exit_code={res.returncode}"})
         if red not in VALID_RED_CLASSES:
