@@ -22,7 +22,8 @@
   --space-5: 20px;
   --space-6: 24px;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.14);
-  --transition-fast: 140ms ease;
+  --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.38);
+  --transition-fast: 150ms ease;
 }
 
 [data-theme="dark"] {
@@ -88,6 +89,7 @@
   --status-muted: #4b5868;
   --status-muted-bg: rgba(75, 88, 104, 0.11);
   --shadow-sm: 0 1px 2px rgba(23, 29, 36, 0.06);
+  --shadow-float: 0 10px 28px rgba(23, 29, 36, 0.14);
 }
 
 /* ==========================================================================
@@ -164,7 +166,11 @@ a:hover { text-decoration: underline; }
 .needs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-3); }
 .groups-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: var(--space-3); }
 .runs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--space-3); }
-.models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--space-2); }
+.models-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-3); }
+.models-wrap { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.lanes-groups { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.lane-group { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.lane-group-head { display: flex; align-items: center; gap: var(--space-2); font-size: 12.5px; font-weight: 700; color: var(--text-secondary); letter-spacing: 0.02em; }
 .lanes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: var(--space-3); }
 .diff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--space-3); }
 
@@ -211,29 +217,65 @@ a:hover { text-decoration: underline; }
 .run-id { font-family: var(--font-mono); font-weight: 700; font-size: 13px; word-break: break-all; }
 .run-reason { font-size: 12px; color: var(--status-warn); word-break: break-word; }
 
-.rating-card.is-dirty, .lane-card.is-dirty { border-color: var(--accent); }
+.plug-nav-card { padding: var(--space-3) var(--space-4); }
+.plug-subview-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--border); }
+.subview-btn, .pill-tab, .chip-toggle, .effort-pill, .backup-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast); }
+.subview-btn { padding: 6px 14px; border-radius: var(--radius-sm); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: 13px; font-weight: 700; }
+.subview-btn:hover { color: var(--text-primary); background: var(--bg-surface-alt); }
+.subview-btn[aria-pressed="true"], .pill-tab[aria-pressed="true"], .effort-pill[aria-pressed="true"], .backup-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.subview-count { font-family: var(--font-mono); font-size: 11.5px; padding: 1px 7px; border-radius: var(--radius-pill); background: var(--bg-elevated); color: var(--text-secondary); }
+.subview-btn[aria-pressed="true"] .subview-count { background: var(--bg-inset); color: var(--text-primary); }
+.plug-drawer { border-color: var(--border-strong); background: var(--bg-surface-alt); }
+.plug-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; }
+.pill-tab:hover:not(:disabled), .backup-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); }
+.chip-toggle { padding: 4px 11px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: transparent; color: var(--text-muted); font-size: 12px; }
+.chip-toggle:hover { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
+.chip-toggle[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+.rating-card { padding: 10px 14px; gap: 8px; transition: border-color var(--transition-fast), background var(--transition-fast); }
+.rating-card.is-dirty, .lane-card.is-dirty, .model-toggle-card.is-dirty { border-color: var(--accent); border-left: 3px solid var(--accent); }
 .rating-card.is-model-off { background: var(--bg-disabled); border-color: var(--border-disabled); border-style: dashed; }
-.rating-identity { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
-.rating-controls, .effort-risk-grid { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
-.field-group { display: flex; flex-direction: column; gap: 4px; }
-.field-label { font-size: 11.5px; color: var(--text-muted); font-weight: 600; }
-.input-priority { width: 82px; font-family: var(--font-mono); }
+.rating-row-main { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.prio-stepper { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.prio-badge, .step-btn { min-height: 36px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); color: var(--text-primary); font-weight: 700; cursor: pointer; transition: background var(--transition-fast), border-color var(--transition-fast); }
+.prio-badge { min-width: 44px; padding: 0 9px; background: var(--bg-inset); font-family: var(--font-mono); font-size: 12.5px; }
+.prio-badge:hover, .prio-badge[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.step-btn { min-width: 36px; padding: 0; background: var(--bg-surface); font-size: 14px; }
+.step-btn:hover:not(:disabled) { background: var(--bg-elevated); border-color: var(--accent); color: var(--accent); }
+.step-btn:disabled, .backup-chip:disabled { background: var(--bg-disabled); color: var(--text-disabled); border-color: var(--border-disabled); border-style: dashed; cursor: not-allowed; }
+.rating-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; flex: 1 1 180px; }
+.rating-model-name { font-family: var(--font-mono); font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.effort-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: var(--radius-pill); background: var(--bg-inset); border: 1px solid var(--border); }
+.effort-pill { min-width: 40px; padding: 0 11px; border-radius: var(--radius-pill); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 700; }
+.effort-pill:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.effort-risk-rows { display: flex; flex-direction: column; gap: 5px; }
+.effort-risk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.risk-tier-label { font-size: 11.5px; font-weight: 700; color: var(--text-muted); min-width: 20px; }
+.prio-quick-bar, .rating-detail-drawer, .lane-detail-drawer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-inset); border: 1px solid var(--border); font-size: 12px; color: var(--text-muted); }
+.rating-detail-drawer { flex-direction: column; align-items: stretch; gap: 8px; }
 .catalog-hint { font-size: 12px; color: var(--text-muted); word-break: break-word; }
 
-.model-toggle-card { background: var(--bg-surface-alt); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
-.model-toggle-info { display: flex; flex-direction: column; min-width: 0; }
-.model-name { font-family: var(--font-mono); font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
-.model-source { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+.model-toggle-card { background: var(--bg-surface-alt); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; cursor: pointer; transition: border-color var(--transition-fast), background var(--transition-fast); }
+.model-toggle-card:hover:not(.is-locked) { border-color: var(--accent); background: var(--bg-elevated); }
+.model-toggle-card.is-locked { cursor: default; background: var(--bg-disabled); border-color: var(--border-disabled); border-style: dashed; }
+.model-toggle-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.model-name { font-family: var(--font-mono); font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-source { font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.models-extra-box { display: flex; flex-direction: column; gap: var(--space-3); padding-top: var(--space-2); border-top: 1px dashed var(--border); }
 
-.switch-btn { padding: 4px 10px; border-radius: var(--radius-pill); border: 1px solid var(--border-strong); background: var(--status-ok-bg); color: var(--status-ok); font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
+.switch-btn { min-height: 36px; min-width: 66px; padding: 6px 14px; border-radius: var(--radius-pill); border: 1px solid var(--status-ok); background: var(--status-ok-bg); color: var(--status-ok); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background var(--transition-fast), border-color var(--transition-fast); }
 .switch-btn[aria-checked="false"] { background: var(--status-err-bg); color: var(--status-err); border-color: var(--status-err); }
 .switch-btn:disabled, .switch-btn[aria-checked="false"]:disabled { background: var(--bg-disabled); color: var(--text-disabled); border-color: var(--border-disabled); border-style: dashed; cursor: not-allowed; }
 
+.backup-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.backup-chip { padding: 5px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; text-align: left; white-space: normal; }
+.plug-save-bar { position: sticky; bottom: 12px; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 12px 16px; border-radius: var(--radius-lg); border: 1px solid var(--accent); background: var(--bg-surface); box-shadow: var(--shadow-float); }
+.save-bar-info { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-weight: 700; font-size: 13.5px; }
 .diff-box { background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .diff-lines { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; word-break: break-word; }
 .diff-lines .diff-conflict { color: var(--status-warn); font-weight: 600; }
 .diff-lines .diff-note { color: var(--text-muted); }
-.rollback-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .empty-state { padding: var(--space-4); text-align: center; color: var(--text-muted); font-size: 13px; background: var(--bg-surface-alt); border: 1px dashed var(--border); border-radius: var(--radius-md); }
 .footer-note { margin-top: auto; padding-top: var(--space-3); border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); font-size: 11.5px; color: var(--text-muted); }
 
@@ -251,6 +293,9 @@ a:hover { text-decoration: underline; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .planes-grid, .needs-grid, .models-grid, .diff-grid { grid-template-columns: 1fr; }
   .input-search { max-width: 100%; flex-basis: 100%; }
+  .plug-subview-tabs { width: 100%; }
+  .subview-btn { flex: 1 1 auto; justify-content: center; padding: 6px 10px; }
+  .plug-save-bar { bottom: 8px; padding: 10px 12px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -393,58 +438,81 @@ a:hover { text-decoration: underline; }
       </div>
 
       <div id="plug-workspace" class="tabpanel" hidden>
-        <div class="section-card">
+        <div class="section-card plug-nav-card">
           <div class="plug-toolbar">
-            <div class="target-meta-row" id="plug-target-meta"></div>
+            <div id="plug-subview-tabs" class="plug-subview-tabs" role="group" aria-label="路由拔插子视图"></div>
             <div class="commit-actions">
-              <button id="btn-plug-reload" type="button" class="btn btn-sm" aria-label="重新拉取服务端路由配置">重新加载</button>
-              <button id="btn-plug-reset" type="button" class="btn btn-sm" aria-label="放弃全部未保存草稿">放弃草稿</button>
+              <button id="btn-plug-history" type="button" class="btn btn-sm" aria-expanded="false" aria-controls="plug-history-drawer" aria-label="切换历史与版本抽屉" data-focus-key="plug:history">历史与版本</button>
+              <button id="btn-plug-reload" type="button" class="btn btn-sm" aria-label="重新拉取服务端路由配置" data-focus-key="plug:reload">刷新</button>
             </div>
           </div>
         </div>
 
-        <div class="section-card">
-          <div class="section-head"><h2 class="section-title">评级排序与 Effort（仅编辑 priority / effort）</h2><span id="plug-ratings-meta" class="section-meta">--</span></div>
-          <div class="filter-bar">
+        <div id="plug-history-drawer" class="section-card plug-drawer" hidden>
+          <div class="section-head">
+            <h2 class="section-title">历史与版本</h2>
+            <div class="target-meta-row" id="plug-target-meta"></div>
+          </div>
+          <div class="diff-grid">
+            <div class="diff-box">
+              <div class="section-head"><strong class="section-title">routing.json 备份</strong><button id="btn-rollback-routing" type="button" class="btn btn-danger btn-sm" aria-label="回滚 routing 配置" disabled>回滚 routing</button></div>
+              <div id="backup-list-routing" class="backup-list" role="group" aria-label="选择 routing 回滚备份"></div>
+            </div>
+            <div class="diff-box">
+              <div class="section-head"><strong class="section-title">lanes.json 备份</strong><button id="btn-rollback-lanes" type="button" class="btn btn-danger btn-sm" aria-label="回滚 lanes 配置" disabled>回滚 lanes</button></div>
+              <div id="backup-list-lanes" class="backup-list" role="group" aria-label="选择 lanes 回滚备份"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="plug-view-models" class="section-card">
+          <div class="section-head"><h2 class="section-title">模型开关</h2><span id="plug-models-meta" class="section-meta">--</span></div>
+          <div id="plug-models-grid" class="models-wrap"></div>
+        </div>
+
+        <div id="plug-view-lanes" class="section-card" hidden>
+          <div class="section-head"><h2 class="section-title">车道开关</h2><span id="plug-lanes-meta" class="section-meta">--</span></div>
+          <div class="plug-filter-row">
+            <div id="plug-lane-status-tabs" class="segmented" role="group" aria-label="按车道状态筛选"></div>
+            <div id="plug-lane-plane-tabs" class="segmented" role="group" aria-label="按平面分类筛选"></div>
+          </div>
+          <div id="plug-lanes-grid" class="lanes-groups"></div>
+        </div>
+
+        <div id="plug-view-ratings" class="section-card" hidden>
+          <div class="section-head"><h2 class="section-title">顺序与深度</h2><span id="plug-ratings-meta" class="section-meta">--</span></div>
+          <div class="plug-filter-row">
             <div id="plug-task-tabs" class="segmented" role="group" aria-label="按任务类型筛选评级"></div>
-            <input id="plug-rating-query" type="search" class="input input-search" placeholder="筛选评级 id、agent 或模型" aria-label="筛选评级">
+            <input id="plug-rating-query" type="search" class="input input-search" placeholder="筛选模型、agent 或 id" aria-label="筛选评级">
           </div>
           <div id="plug-ratings-list" class="ratings-list"></div>
         </div>
 
-        <div class="section-card">
-          <div class="section-head"><h2 class="section-title">模型启停（disabled_models）</h2><span id="plug-models-meta" class="section-meta">核心保留项已锁定，启停通过 disabled_models 对象数组提交</span></div>
-          <div id="plug-models-grid" class="models-grid"></div>
-          <div id="plug-bans-wrap" class="filter-bar"></div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-head"><h2 class="section-title">执行车道状态（lanes）</h2><span id="plug-lanes-meta" class="section-meta">--</span></div>
-          <div id="plug-lanes-grid" class="lanes-grid"></div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-head"><h2 class="section-title">变更预览、单目标保存与回滚</h2><span id="plug-diff-meta" class="section-meta">每次写入仅提交单个目标并校验 If-Match / revision</span></div>
+        <div id="plug-diff-drawer" class="section-card plug-drawer" hidden>
+          <div class="section-head"><h2 class="section-title">改动明细与单目标提交</h2><span id="plug-diff-meta" class="section-meta">每次写入校验 If-Match / revision</span></div>
           <div class="diff-grid">
             <div class="diff-box">
-              <div class="section-head"><strong class="section-title">目标：routing.json</strong><span id="diff-routing-badge" class="pill pill-muted">无改动</span></div>
+              <div class="section-head"><strong class="section-title">routing.json</strong><span id="diff-routing-badge" class="pill pill-muted">无改动</span></div>
               <ul id="diff-routing-list" class="diff-lines"></ul>
               <div class="commit-actions"><button id="btn-save-routing" type="button" class="btn btn-primary btn-sm" aria-label="保存路由配置" disabled>保存 routing</button></div>
-              <div class="rollback-row">
-                <select id="select-backup-routing" class="select" aria-label="选择 routing 回滚备份"></select>
-                <button id="btn-rollback-routing" type="button" class="btn btn-danger btn-sm" aria-label="回滚 routing 配置" disabled>一键回滚 routing</button>
-              </div>
             </div>
-
             <div class="diff-box">
-              <div class="section-head"><strong class="section-title">目标：lanes.json</strong><span id="diff-lanes-badge" class="pill pill-muted">无改动</span></div>
+              <div class="section-head"><strong class="section-title">lanes.json</strong><span id="diff-lanes-badge" class="pill pill-muted">无改动</span></div>
               <ul id="diff-lanes-list" class="diff-lines"></ul>
               <div class="commit-actions"><button id="btn-save-lanes" type="button" class="btn btn-primary btn-sm" aria-label="保存车道配置" disabled>保存 lanes</button></div>
-              <div class="rollback-row">
-                <select id="select-backup-lanes" class="select" aria-label="选择 lanes 回滚备份"></select>
-                <button id="btn-rollback-lanes" type="button" class="btn btn-danger btn-sm" aria-label="回滚 lanes 配置" disabled>一键回滚 lanes</button>
-              </div>
             </div>
+          </div>
+        </div>
+
+        <div id="plug-save-bar" class="plug-save-bar" role="region" aria-label="未保存改动操作栏" hidden>
+          <div class="save-bar-info">
+            <span id="plug-save-summary">0 项改动待生效</span>
+            <span id="plug-save-conflicts" class="pill pill-warn" hidden>0 项冲突</span>
+          </div>
+          <div class="commit-actions">
+            <button id="btn-plug-toggle-diff" type="button" class="btn btn-sm" aria-expanded="false" aria-controls="plug-diff-drawer" aria-label="展开或收起改动明细" data-focus-key="plug:toggle-diff">查看明细</button>
+            <button id="btn-plug-reset" type="button" class="btn btn-sm" aria-label="放弃全部未保存草稿" data-focus-key="plug:reset">放弃</button>
+            <button id="btn-plug-save-all" type="button" class="btn btn-primary btn-sm" aria-label="保存全部改动生效" data-focus-key="plug:save-all">保存生效</button>
           </div>
         </div>
       </div>
@@ -736,33 +804,17 @@ a:hover { text-decoration: underline; }
   };
 
   const plugState = {
-    initialized: false,
-    loading: false, pendingReload: null, loadPromise: null,
-    apiEnabled: null,
-    csrfToken: '',
-    targets: { routing: null, lanes: null },
-    taskTypes: [],
-    efforts: Core.EFFORT_OPTIONS.slice(),
-    coreDisabledModels: [],
-    agentPlacementBans: [],
-    backups: { routing: [], lanes: [] },
-    latestBackups: { routing: null, lanes: null },
-    serverRatings: [],
-    serverDisabledModels: [],
-    serverLanes: [],
-    draftRatings: [],
-    draftDisabledModels: [],
-    draftLaneStatus: {},
+    initialized: false, loading: false, pendingReload: null, loadPromise: null, apiEnabled: null, csrfToken: '',
+    targets: { routing: null, lanes: null }, taskTypes: [], efforts: Core.EFFORT_OPTIONS.slice(),
+    coreDisabledModels: [], agentPlacementBans: [],
+    backups: { routing: [], lanes: [] }, latestBackups: { routing: null, lanes: null },
+    serverRatings: [], serverDisabledModels: [], serverLanes: [],
+    draftRatings: [], draftDisabledModels: [], draftLaneStatus: {},
     rebaseNotes: { routing: { conflicts: {}, missing: [], dropped: [] }, lanes: { conflicts: {}, missing: [], dropped: [] } },
-    catalogModels: [],
-    catalogByModel: {},
-    catalogUnavailable: false,
-    catalogMessage: '',
-    selectedTaskType: 'all',
-    ratingQuery: '',
-    selectedBackup: { routing: '', lanes: '' },
-    savingTarget: null,
-    feedback: null
+    catalogModels: [], catalogByModel: {}, catalogUnavailable: false, catalogMessage: '',
+    activeSubview: 'models', showExtraModels: false, showHistoryDrawer: false, showDiffDrawer: false,
+    laneStatusFilter: 'live', lanePlaneFilter: 'all', expandedLanes: {}, expandedRatings: {}, prioPickerId: null,
+    selectedTaskType: '', ratingQuery: '', selectedBackup: { routing: '', lanes: '' }, savingTarget: null, feedback: null
   };
 
   /* ========================================================================
@@ -1279,15 +1331,8 @@ a:hover { text-decoration: underline; }
   const getDisabledEntry = (list, name) => list.find((row) => row && String(row.model || '').toLowerCase() === String(name || '').toLowerCase()) || null;
   const isModelDisabledInList = (list, name) => Boolean(getDisabledEntry(list, name));
 
-  function setPlugFeedback(kind, title, detail, showReload) {
-    plugState.feedback = { kind, title, detail, showReload: Boolean(showReload) };
-    renderPlugFeedback();
-  }
-
-  function clearPlugFeedback() {
-    plugState.feedback = null;
-    renderPlugFeedback();
-  }
+  const setPlugFeedback = (kind, title, detail, showReload) => { plugState.feedback = { kind, title, detail, showReload: Boolean(showReload) }; renderPlugFeedback(); };
+  const clearPlugFeedback = () => { plugState.feedback = null; renderPlugFeedback(); };
 
   function renderPlugFeedback() {
     const banner = byId('plug-feedback-banner');
@@ -1314,18 +1359,12 @@ a:hover { text-decoration: underline; }
 
   async function initPlugSubsystem() {
     plugState.initialized = true;
-    if (snapState.demo) {
-      setPlugReadOnly('当前处于 ?demo=1 离线演示模式，路由拔插接口已保持只读隔离。');
-      return;
-    }
+    if (snapState.demo) { setPlugReadOnly('当前处于 ?demo=1 离线演示模式，路由拔插接口已保持只读隔离。'); return; }
     try {
       const res = await fetch('/api/health', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const health = await res.json();
-      if (!health || health.routing_config_api === false) {
-        setPlugReadOnly('服务端 health.routing_config_api 为关闭状态，当前仅允许只读查看，不会触发写入。');
-        return;
-      }
+      if (!health || health.routing_config_api === false) { setPlugReadOnly('服务端 health.routing_config_api 为关闭状态，当前仅允许只读查看，不会触发写入。'); return; }
       plugState.apiEnabled = true;
       await Promise.all([loadPlugConfig({ resetRouting: true, resetLanes: true }), loadPlugCatalog()]);
     } catch (err) {
@@ -1383,17 +1422,21 @@ a:hover { text-decoration: underline; }
         plugState.rebaseNotes.lanes = lanesNext.notes;
       }
       plugState.taskTypes = Array.isArray(view.task_types) ? view.task_types.slice() : ['implement', 'review', 'diagnose'];
+      if (!plugState.selectedTaskType || (plugState.selectedTaskType !== 'all' && !plugState.taskTypes.includes(plugState.selectedTaskType))) {
+        plugState.selectedTaskType = plugState.taskTypes[0] || 'all';
+      }
+      if (opts.rebase) {
+        const hasRebaseInfo = ['routing', 'lanes'].some((t) => {
+          const n = plugState.rebaseNotes[t];
+          return Object.keys(n.conflicts).length > 0 || n.missing.length > 0 || (n.dropped && n.dropped.length > 0);
+        });
+        if (hasRebaseInfo) plugState.showDiffDrawer = true;
+      }
       plugState.efforts = Array.isArray(view.efforts) && view.efforts.length > 0 ? view.efforts.slice() : Core.EFFORT_OPTIONS.slice();
       plugState.coreDisabledModels = freshCoreDisabled;
       plugState.agentPlacementBans = Array.isArray(view.agent_placement_bans) ? Core.deepClone(view.agent_placement_bans) : [];
-      plugState.backups = {
-        routing: view.backups && Array.isArray(view.backups.routing) ? view.backups.routing.slice() : [],
-        lanes: view.backups && Array.isArray(view.backups.lanes) ? view.backups.lanes.slice() : []
-      };
-      plugState.latestBackups = {
-        routing: view.latest_backups ? view.latest_backups.routing : null,
-        lanes: view.latest_backups ? view.latest_backups.lanes : null
-      };
+      plugState.backups = { routing: view.backups && Array.isArray(view.backups.routing) ? view.backups.routing.slice() : [], lanes: view.backups && Array.isArray(view.backups.lanes) ? view.backups.lanes.slice() : [] };
+      plugState.latestBackups = { routing: view.latest_backups ? view.latest_backups.routing : null, lanes: view.latest_backups ? view.latest_backups.lanes : null };
       syncSelectedBackups();
       byId('plug-readonly-banner').hidden = true;
       byId('plug-workspace').hidden = false;
@@ -1409,45 +1452,29 @@ a:hover { text-decoration: underline; }
       const res = await fetch('/api/routing-config/catalog', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
       const doc = await res.json().catch(() => ({}));
       if (res.status === 503 || doc.error === 'catalog_unavailable' || doc.code === 'catalog_unavailable') {
-        plugState.catalogUnavailable = true;
-        plugState.catalogMessage = doc.message || '模型目录暂不可用，不影响既有评级与车道编辑。';
-        plugState.catalogModels = [];
-        plugState.catalogByModel = {};
+        plugState.catalogUnavailable = true; plugState.catalogMessage = doc.message || '模型目录暂不可用，不影响既有评级与车道编辑。'; plugState.catalogModels = []; plugState.catalogByModel = {};
       } else if (!res.ok) {
-        plugState.catalogUnavailable = true;
-        plugState.catalogMessage = `获取模型目录失败（HTTP ${res.status}），不影响既有评级与车道编辑。`;
+        plugState.catalogUnavailable = true; plugState.catalogMessage = `获取模型目录失败（HTTP ${res.status}），不影响既有评级与车道编辑。`;
       } else {
         const models = Array.isArray(doc.models) ? doc.models : [];
-        plugState.catalogUnavailable = false;
-        plugState.catalogMessage = '';
-        plugState.catalogModels = models;
-        plugState.catalogByModel = {};
+        plugState.catalogUnavailable = false; plugState.catalogMessage = ''; plugState.catalogModels = models; plugState.catalogByModel = {};
         for (const row of models) if (row && row.model && !plugState.catalogByModel[row.model]) plugState.catalogByModel[row.model] = row;
       }
-    } catch (_err) {
-      plugState.catalogUnavailable = true;
-      plugState.catalogMessage = '模型目录读取异常，不影响既有评级与车道编辑。';
-    }
+    } catch (_err) { plugState.catalogUnavailable = true; plugState.catalogMessage = '模型目录读取异常，不影响既有评级与车道编辑。'; }
     renderCatalogBanner();
     if (plugState.apiEnabled) renderPlugWorkspace();
   }
 
   function renderCatalogBanner() {
-    const banner = byId('plug-catalog-banner');
-    if (plugState.catalogUnavailable && plugState.apiEnabled) {
-      byId('plug-catalog-detail').textContent = plugState.catalogMessage || '模型目录暂不可用，不影响既有评级与车道编辑。';
-      banner.hidden = false;
-    } else {
-      banner.hidden = true;
-    }
+    const show = plugState.catalogUnavailable && plugState.apiEnabled;
+    if (show) byId('plug-catalog-detail').textContent = plugState.catalogMessage || '模型目录暂不可用，不影响既有评级与车道编辑。';
+    byId('plug-catalog-banner').hidden = !show;
   }
 
   function syncSelectedBackups() {
     for (const target of ['routing', 'lanes']) {
       const list = plugState.backups[target] || [];
-      if (!plugState.selectedBackup[target] || !list.includes(plugState.selectedBackup[target])) {
-        plugState.selectedBackup[target] = plugState.latestBackups[target] || list[0] || '';
-      }
+      if (!plugState.selectedBackup[target] || !list.includes(plugState.selectedBackup[target])) plugState.selectedBackup[target] = plugState.latestBackups[target] || list[0] || '';
     }
   }
 
@@ -1605,29 +1632,41 @@ a:hover { text-decoration: underline; }
     return lines.concat(missingLines('lanes'));
   }
 
-  function collectAllKnownModels() {
-    const seen = new Set();
-    const names = [];
-    const add = (name) => {
-      if (typeof name !== 'string' || !name) return;
-      const key = name.toLowerCase();
-      if (!seen.has(key)) { seen.add(key); names.push(name); }
-    };
-    plugState.coreDisabledModels.forEach(add);
-    plugState.draftDisabledModels.forEach((d) => add(d.model));
-    plugState.serverRatings.forEach((r) => add(r.model));
-    plugState.catalogModels.forEach((m) => add(m.model));
-    return names;
+  const TASK_TYPE_LABELS = { implement: '实现', review: '审查', diagnose: '诊断' };
+  const EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '极高' };
+  const RISK_TIER_LABELS = { small: '小', normal: '中', high: '高' };
+  const PLANE_GROUP_ORDER = ['cloud', 'remote', 'vm', 'local'];
+  const PLANE_GROUP_LABELS = { cloud: '云端', remote: '远端', vm: '虚拟机', local: '本机' };
+  const QUICK_PRIORITIES = [0, 1, 2, 3, 4, 5, 6];
+
+  const classifyLanePlane = (pl) => {
+    const p = String(pl || '').toLowerCase();
+    return p === 'local' ? 'local' : (p.includes('cloud') ? 'cloud' : (p === 'vm' || p.includes('vm') ? 'vm' : 'remote'));
+  };
+
+  function getModelPartitions() {
+    const pSeen = new Set(), primary = [], eSeen = new Set(), extra = [];
+    for (const r of plugState.serverRatings) {
+      if (typeof r.model !== 'string' || !r.model) continue;
+      const k = r.model.toLowerCase();
+      if (!pSeen.has(k)) { pSeen.add(k); eSeen.add(k); primary.push(r.model); }
+    }
+    const addExtra = (n) => { if (typeof n === 'string' && n) { const k = n.toLowerCase(); if (!eSeen.has(k)) { eSeen.add(k); extra.push(n); } } };
+    plugState.coreDisabledModels.forEach(addExtra);
+    plugState.draftDisabledModels.forEach((d) => addExtra(d.model));
+    plugState.serverDisabledModels.forEach((d) => addExtra(d.model));
+    plugState.catalogModels.forEach((m) => addExtra(m.model));
+    return { primary, extra };
   }
 
   function toggleModelDisabled(modelName) {
     if (isCoreDisabledModel(modelName)) return;
     const lower = String(modelName).toLowerCase();
     if (isModelDisabledInList(plugState.draftDisabledModels, modelName)) {
-      plugState.draftDisabledModels = plugState.draftDisabledModels.filter((entry) => String(entry.model || '').toLowerCase() !== lower);
+      plugState.draftDisabledModels = plugState.draftDisabledModels.filter((e) => String(e.model || '').toLowerCase() !== lower);
     } else {
-      const origEntry = getDisabledEntry(plugState.serverDisabledModels, modelName);
-      plugState.draftDisabledModels.push({ model: modelName, source: origEntry && origEntry.source ? origEntry.source : 'ui-live-board' });
+      const orig = getDisabledEntry(plugState.serverDisabledModels, modelName);
+      plugState.draftDisabledModels.push({ model: modelName, source: orig && orig.source ? orig.source : 'ui-live-board' });
     }
     renderPlugWorkspace();
   }
@@ -1639,297 +1678,279 @@ a:hover { text-decoration: underline; }
       const t = plugState.targets[name];
       wrap.appendChild(createPill(`${name} rev ${t ? t.revision : '--'} · ${t && t.sha256 ? t.sha256.slice(0, 8) : '--'}`, 'info'));
     }
-    const dirtyTotal = computeRoutingDiff().concat(computeLanesDiff()).filter((line) => !line.note).length;
+    const dirtyTotal = computeRoutingDiff().concat(computeLanesDiff()).filter((l) => !l.note).length;
     byId('tab-count-plug').textContent = dirtyTotal > 0 ? `${dirtyTotal} 待存` : '已同步';
   }
 
-  function readAttr(node, name) {
-    if (!node) return '';
-    if (typeof node.getAttribute === 'function') return node.getAttribute(name) || '';
-    return node.attrs && node.attrs[name] ? String(node.attrs[name]) : '';
-  }
-
+  const readAttr = (node, name) => (!node ? '' : (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : (node.attrs && node.attrs[name] ? String(node.attrs[name]) : '')));
   function findByFocusKey(root, key) {
     if (!root || !key) return null;
     if (readAttr(root, 'data-focus-key') === key) return root;
-    const kids = root.children || [];
-    for (let i = 0; i < kids.length; i += 1) {
-      const hit = findByFocusKey(kids[i], key);
-      if (hit) return hit;
-    }
+    for (const kid of root.children || []) { const hit = findByFocusKey(kid, key); if (hit) return hit; }
     return null;
   }
-
   function capturePlugFocus(root) {
     const active = document.activeElement;
-    if (!active || !root) return null;
-    if (typeof root.contains === 'function' && !root.contains(active)) return null;
-    const focusKey = readAttr(active, 'data-focus-key');
-    const id = active.id || readAttr(active, 'id');
+    if (!active || !root || (typeof root.contains === 'function' && !root.contains(active))) return null;
+    const focusKey = readAttr(active, 'data-focus-key'), id = active.id || readAttr(active, 'id');
     if (!focusKey && !id) return null;
-    let selStart = null;
-    let selEnd = null;
-    try {
-      if (typeof active.selectionStart === 'number') selStart = active.selectionStart;
-      if (typeof active.selectionEnd === 'number') selEnd = active.selectionEnd;
-    } catch (_err) { /* ignore non-selectable input types such as number */ }
+    let selStart = null, selEnd = null;
+    try { if (typeof active.selectionStart === 'number') selStart = active.selectionStart; if (typeof active.selectionEnd === 'number') selEnd = active.selectionEnd; } catch (_err) {}
     return { focusKey, id, selStart, selEnd };
   }
-
   function restorePlugFocus(root, saved) {
     if (!saved || !root) return;
-    let target = saved.focusKey ? findByFocusKey(root, saved.focusKey) : null;
-    if (!target && saved.id) target = byId(saved.id);
+    const target = (saved.focusKey ? findByFocusKey(root, saved.focusKey) : null) || (saved.id ? byId(saved.id) : null);
     if (!target || target.disabled || target.hidden || typeof target.focus !== 'function') return;
     try { target.focus({ preventScroll: true }); } catch (_err) { try { target.focus(); } catch (_e2) {} }
-    if (saved.selStart !== null && typeof target.setSelectionRange === 'function') {
-      try { target.setSelectionRange(saved.selStart, saved.selEnd === null ? saved.selStart : saved.selEnd); } catch (_err) {}
-    }
+    if (saved.selStart !== null && typeof target.setSelectionRange === 'function') try { target.setSelectionRange(saved.selStart, saved.selEnd === null ? saved.selStart : saved.selEnd); } catch (_err) {}
   }
 
-  function renderPlugRatings() {
-    const tabsWrap = byId('plug-task-tabs');
-    const listWrap = byId('plug-ratings-list');
-    clearNode(tabsWrap);
-    clearNode(listWrap);
+  const withPlugFocus = (fn) => { const ws = byId('plug-workspace'), s = capturePlugFocus(ws); fn(); restorePlugFocus(ws, s); };
+  const tapBtn = (className, text, aria, focusKey, onClick, opts = {}) => {
+    const btn = el('button', { type: 'button', className, text, disabled: opts.disabled, attrs: { 'aria-label': aria, 'data-focus-key': focusKey, ...(opts.attrs || {}) } });
+    if (!opts.disabled && onClick) btn.addEventListener('click', onClick);
+    return btn;
+  };
+  const makePillRow = (cls, items, onPick, extraAttrs = {}) => {
+    const row = el('div', { className: cls, attrs: extraAttrs });
+    for (const [val, label, pressed, aria, key] of items) {
+      row.appendChild(tapBtn('effort-pill', label, aria, key, () => onPick(val), { attrs: { 'aria-pressed': pressed ? 'true' : 'false' } }));
+    }
+    return row;
+  };
 
-    for (const taskType of ['all', ...plugState.taskTypes]) {
-      const btn = el('button', { type: 'button', className: 'seg-btn', text: taskType === 'all' ? '全部任务类型' : taskType, attrs: { 'aria-pressed': plugState.selectedTaskType === taskType ? 'true' : 'false', 'data-focus-key': `task-tab:${taskType}` } });
-      btn.addEventListener('click', () => {
-        const ws = byId('plug-workspace');
-        const savedFocus = capturePlugFocus(ws);
-        plugState.selectedTaskType = taskType;
-        renderPlugRatings();
-        restorePlugFocus(ws, savedFocus);
-      });
+  function renderPlugSubviewBar() {
+    const tabsWrap = byId('plug-subview-tabs');
+    clearNode(tabsWrap);
+    const liveLanes = plugState.serverLanes.filter((l) => (plugState.draftLaneStatus[l.id] || l.status) === 'live').length;
+    const defs = [['models', '模型开关', String(getModelPartitions().primary.length)], ['lanes', '车道开关', `${liveLanes}/${plugState.serverLanes.length}`], ['ratings', '顺序与深度', String(plugState.draftRatings.length)]];
+    for (const [id, label, count] of defs) {
+      const btn = el('button', { type: 'button', className: 'subview-btn', attrs: { 'aria-pressed': plugState.activeSubview === id ? 'true' : 'false', 'aria-label': `切换到${label}`, 'data-focus-key': `subview:${id}` } }, el('span', { text: label }), el('span', { className: 'subview-count', text: count }));
+      btn.addEventListener('click', () => withPlugFocus(() => { plugState.activeSubview = id; renderPlugSubviewBar(); }));
       tabsWrap.appendChild(btn);
     }
+    for (const id of ['models', 'lanes', 'ratings']) byId(`plug-view-${id}`).hidden = plugState.activeSubview !== id;
+    byId('plug-history-drawer').hidden = !plugState.showHistoryDrawer;
+    byId('btn-plug-history').setAttribute('aria-expanded', plugState.showHistoryDrawer ? 'true' : 'false');
+  }
 
-    const q = (plugState.ratingQuery || '').trim().toLowerCase();
-    const filtered = plugState.draftRatings.filter((r) => {
-      if (plugState.selectedTaskType !== 'all' && r.task_type !== plugState.selectedTaskType) return false;
-      return !q || `${r.id || ''} ${r.agent || ''} ${r.model || ''} ${r.task_type || ''}`.toLowerCase().includes(q);
-    });
-    byId('plug-ratings-meta').textContent = `共 ${plugState.draftRatings.length} 条既有评级（显示 ${filtered.length} 条，按契约不增删条目）`;
-    if (filtered.length === 0) {
-      listWrap.appendChild(el('div', { className: 'empty-state', text: '没有匹配的评级条目。' }));
-      return;
+  const buildQuickPrioBar = (r) => el('div', { className: 'prio-quick-bar', attrs: { role: 'group', 'aria-label': `${r.id} 快速优先级` } },
+    el('span', { text: '快选优先级：' }),
+    ...QUICK_PRIORITIES.map((p) => tapBtn('effort-pill', `P${p}`, `${r.id} 设为 P${p}`, `rating:${r.id}:prio-set:${p}`, () => { r.priority = p; plugState.prioPickerId = null; renderPlugWorkspace(); }, { attrs: { 'aria-pressed': r.priority === p ? 'true' : 'false' } }))
+  );
+
+  function renderPlugRatings() {
+    const tabsWrap = byId('plug-task-tabs'), listWrap = byId('plug-ratings-list');
+    clearNode(tabsWrap); clearNode(listWrap);
+    for (const t of [...plugState.taskTypes, 'all']) {
+      const label = t === 'all' ? '全部' : (TASK_TYPE_LABELS[t] || t);
+      tabsWrap.appendChild(tapBtn('pill-tab', label, `按任务类型筛选 ${label}`, `task-tab:${t}`, () => withPlugFocus(() => { plugState.selectedTaskType = t; renderPlugRatings(); }), { attrs: { 'aria-pressed': plugState.selectedTaskType === t ? 'true' : 'false' } }));
     }
+    const q = (plugState.ratingQuery || '').trim().toLowerCase();
+    const filtered = plugState.draftRatings.filter((r) => (plugState.selectedTaskType === 'all' || r.task_type === plugState.selectedTaskType) && (!q || `${r.id || ''} ${r.agent || ''} ${r.model || ''} ${r.task_type || ''}`.toLowerCase().includes(q)))
+      .sort((a, b) => (a.priority - b.priority) || String(a.id).localeCompare(String(b.id)));
+    byId('plug-ratings-meta').textContent = `显示 ${filtered.length} / ${plugState.draftRatings.length} 条 · 按优先级升序`;
+    if (filtered.length === 0) { listWrap.appendChild(el('div', { className: 'empty-state', text: '没有匹配的评级条目。' })); return; }
 
-    for (const rating of filtered) {
-      const dirty = isRatingDirty(rating);
-      const modelOff = isModelDisabledInList(plugState.draftDisabledModels, rating.model);
-      const cat = plugState.catalogByModel[rating.model] || null;
+    for (const r of filtered) {
+      const dirty = isRatingDirty(r), modelOff = isModelDisabledInList(plugState.draftDisabledModels, r.model);
+      const cat = plugState.catalogByModel[r.model] || null, isRiskMap = Boolean(r.effort && typeof r.effort === 'object');
+      const isExpanded = Boolean(plugState.expandedRatings[r.id]), isPrioOpen = plugState.prioPickerId === r.id;
 
-      const priorityInput = el('input', { type: 'number', className: 'input input-priority', value: rating.priority, attrs: { min: '0', step: '1', 'aria-label': `${rating.id} 优先级`, 'data-focus-key': `rating:${rating.id}:priority` } });
-      priorityInput.addEventListener('input', () => {
-        const parsed = Number(priorityInput.value);
-        if (priorityInput.value !== '' && Number.isFinite(parsed) && parsed >= 0 && Math.floor(parsed) === parsed) {
-          rating.priority = parsed;
-          renderPlugTargetMeta();
-          renderDiffAndCommitBar();
-        }
-      });
-      priorityInput.addEventListener('change', () => {
-        const parsed = Number(priorityInput.value);
-        if (priorityInput.value === '' || !Number.isFinite(parsed) || parsed < 0 || Math.floor(parsed) !== parsed) { priorityInput.value = String(rating.priority); return; }
-        rating.priority = parsed;
-        renderPlugWorkspace();
-      });
+      const prioStepper = el('div', { className: 'prio-stepper' },
+        tapBtn('prio-badge', `P${r.priority}`, `${r.id} 快速选择优先级`, `rating:${r.id}:prio-pick`, () => { plugState.prioPickerId = isPrioOpen ? null : r.id; renderPlugWorkspace(); }, { attrs: { 'aria-expanded': isPrioOpen ? 'true' : 'false' } }),
+        tapBtn('step-btn', '↑', `${r.id} 提高优先级`, `rating:${r.id}:prio-up`, () => { r.priority = Math.max(0, r.priority - 1); renderPlugWorkspace(); }, { disabled: r.priority <= 0 }),
+        tapBtn('step-btn', '↓', `${r.id} 降低优先级`, `rating:${r.id}:prio-down`, () => { r.priority = (Number(r.priority) || 0) + 1; renderPlugWorkspace(); })
+      );
 
-      const isRiskMap = rating.effort && typeof rating.effort === 'object';
-      const effortControls = el('div', { className: 'effort-risk-grid' });
-      const modeSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} effort 模式`, 'data-focus-key': `rating:${rating.id}:effort-mode` } });
-      fillSelect(modeSelect, [['string', '统一档位'], ['risk_map', '按风险映射']], isRiskMap ? 'risk_map' : 'string');
-      modeSelect.addEventListener('change', () => {
-        if (modeSelect.value === 'string') rating.effort = (rating.effort && rating.effort.normal) || 'high';
-        else { const base = typeof rating.effort === 'string' ? rating.effort : 'high'; rating.effort = { small: base, normal: base, high: base }; }
-        renderPlugWorkspace();
-      });
-      effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'effort 形态' }), modeSelect));
+      const effortNode = isRiskMap
+        ? el('div', { className: 'effort-risk-rows' }, ...Core.RISK_TIERS.map((tier) => el('div', { className: 'effort-risk-row' },
+            el('span', { className: 'risk-tier-label', text: RISK_TIER_LABELS[tier] || tier }),
+            makePillRow('effort-pills', plugState.efforts.map((o) => [o, EFFORT_LABELS[o] || o, r.effort[tier] === o, `${r.id} ${tier} effort ${o}`, `rating:${r.id}:effort:${tier}:${o}`]), (v) => { r.effort[tier] = v; renderPlugWorkspace(); })
+          )))
+        : makePillRow('effort-pills', plugState.efforts.map((o) => [o, EFFORT_LABELS[o] || o, r.effort === o, `${r.id} effort ${o}`, `rating:${r.id}:effort:${o}`]), (v) => { r.effort = v; renderPlugWorkspace(); }, { role: 'group', 'aria-label': `${r.id} 思考深度` });
 
-      const effortOpts = plugState.efforts.map((o) => [o, o]);
-      if (isRiskMap) {
-        for (const tier of Core.RISK_TIERS) {
-          const tierSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} ${tier} effort`, 'data-focus-key': `rating:${rating.id}:effort:${tier}` } });
-          fillSelect(tierSelect, effortOpts, rating.effort[tier] || 'high');
-          tierSelect.addEventListener('change', () => { rating.effort[tier] = tierSelect.value; renderPlugWorkspace(); });
-          effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: `effort.${tier}` }), tierSelect));
-        }
-      } else {
-        const singleSelect = el('select', { className: 'select', attrs: { 'aria-label': `${rating.id} effort 档位`, 'data-focus-key': `rating:${rating.id}:effort:single` } });
-        fillSelect(singleSelect, effortOpts, typeof rating.effort === 'string' ? rating.effort : 'high');
-        singleSelect.addEventListener('change', () => { rating.effort = singleSelect.value; renderPlugWorkspace(); });
-        effortControls.appendChild(el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'effort' }), singleSelect));
+      const detailBtn = tapBtn('chip-toggle', isExpanded ? '收起' : '详情', `${r.id} 详情`, `rating:${r.id}:detail`, () => { plugState.expandedRatings[r.id] = !isExpanded; renderPlugWorkspace(); }, { attrs: { 'aria-expanded': isExpanded ? 'true' : 'false' } });
+
+      let detailDrawer = null;
+      if (isExpanded) {
+        const meta = [`id: ${r.id}`, `${r.family || '--'}/${r.group || '--'}`, `source: ${r.source || '--'}`];
+        if (r.launch_model) meta.push(`launch_model: ${r.launch_model}`);
+        for (const k of ['work_kinds', 'tiers', 'roles']) if (Array.isArray(r[k]) && r[k].length > 0) meta.push(`${k}: ${r[k].join(',')}`);
+        if (r.metered === true) meta.push('metered');
+        const modePills = makePillRow('effort-pills', [['string', '统一档位', !isRiskMap, `${r.id} 统一档位`, `rating:${r.id}:effort-mode:string`], ['risk_map', '按风险映射', isRiskMap, `${r.id} 按风险映射`, `rating:${r.id}:effort-mode:risk_map`]], (m) => {
+          r.effort = m === 'string' ? ((r.effort && r.effort.normal) || 'high') : (() => { const b = typeof r.effort === 'string' ? r.effort : 'high'; return { small: b, normal: b, high: b }; })();
+          renderPlugWorkspace();
+        });
+        detailDrawer = el('div', { className: 'rating-detail-drawer' }, !isPrioOpen ? buildQuickPrioBar(r) : null, el('div', { className: 'catalog-hint mono', text: meta.join(' · ') }), cat && cat.positioning ? el('div', { className: 'catalog-hint', text: `目录定位（${cat.vendor || cat.family || '--'}）：${cat.positioning}` }) : null, el('div', { className: 'effort-risk-row' }, el('span', { className: 'section-meta', text: '深度模式：' }), modePills));
       }
 
-      const optionalMeta = [];
-      if (rating.launch_model) optionalMeta.push(`launch_model: ${rating.launch_model}`);
-      if (Array.isArray(rating.work_kinds) && rating.work_kinds.length > 0) optionalMeta.push(`work_kinds: ${rating.work_kinds.join(',')}`);
-      if (Array.isArray(rating.tiers) && rating.tiers.length > 0) optionalMeta.push(`tiers: ${rating.tiers.join(',')}`);
-      if (Array.isArray(rating.roles) && rating.roles.length > 0) optionalMeta.push(`roles: ${rating.roles.join(',')}`);
-      if (rating.metered === true) optionalMeta.push('metered');
-
       listWrap.appendChild(el('article', { className: `rating-card${dirty ? ' is-dirty' : ''}${modelOff ? ' is-model-off' : ''}` },
-        el('div', { className: 'rating-head' },
-          el('div', { className: 'rating-identity' },
-            el('strong', { className: 'mono', text: rating.id }),
-            createPill(rating.task_type, 'info'),
-            el('span', { className: 'tag', text: `agent:${rating.agent}` }),
-            el('span', { className: 'tag', text: rating.model }),
-            el('span', { className: 'tag', text: `${rating.family} / ${rating.group}` })
-          ),
-          el('div', { className: 'topbar-meta' }, dirty ? createPill('已修改', 'info') : null, modelOff ? createPill('模型已禁用', 'err') : createPill('模型启用中', 'ok'))
+        el('div', { className: 'rating-row-main' }, prioStepper,
+          el('div', { className: 'rating-identity' }, el('span', { className: 'rating-model-name', text: r.model }), el('span', { className: 'tag', text: r.agent }), plugState.selectedTaskType === 'all' ? createPill(TASK_TYPE_LABELS[r.task_type] || r.task_type, 'info') : null, modelOff ? createPill('模型已停用', 'err') : null),
+          effortNode, detailBtn
         ),
-        el('div', { className: 'rating-controls' }, el('label', { className: 'field-group' }, el('span', { className: 'field-label', text: 'priority（非负整数）' }), priorityInput), effortControls),
-        el('div', { className: 'catalog-hint' }, el('span', { text: `source: ${rating.source || '--'}` }), optionalMeta.length > 0 ? el('span', { text: ` · ${optionalMeta.join(' · ')}` }) : null),
-        cat && cat.positioning ? el('div', { className: 'catalog-hint', text: `目录说明（${cat.vendor || cat.family || '--'}）：${cat.positioning}` }) : null
+        isPrioOpen ? buildQuickPrioBar(r) : null, detailDrawer
       ));
     }
   }
 
   function renderPlugModels() {
-    const grid = byId('plug-models-grid');
-    const bansWrap = byId('plug-bans-wrap');
-    clearNode(grid);
-    clearNode(bansWrap);
+    const wrap = byId('plug-models-grid');
+    clearNode(wrap);
+    const { primary, extra } = getModelPartitions();
+    const activeOn = primary.filter((m) => !isModelDisabledInList(plugState.draftDisabledModels, m)).length;
+    byId('plug-models-meta').textContent = `${primary.length} 个评级模型 · ${activeOn} 开启`;
 
-    for (const modelName of collectAllKnownModels()) {
-      const coreLocked = isCoreDisabledModel(modelName);
-      const disabledEntry = getDisabledEntry(plugState.draftDisabledModels, modelName);
-      const isEnabled = !disabledEntry;
-      const btn = el('button', {
-        type: 'button', className: 'switch-btn', text: coreLocked ? '核心锁定' : (isEnabled ? '已启用' : '已禁用'), disabled: coreLocked,
-        attrs: { role: 'switch', 'aria-checked': isEnabled ? 'true' : 'false', 'aria-label': `切换模型 ${modelName} 启停状态`, 'data-focus-key': `model-switch:${modelName}` }
-      });
-      if (!coreLocked) btn.addEventListener('click', () => toggleModelDisabled(modelName));
-      const sourceText = coreLocked ? 'core_disabled_models（不可启用）' : (disabledEntry ? `source: ${disabledEntry.source}` : '未在 disabled_models 中');
-      grid.appendChild(el('div', { className: 'model-toggle-card' },
-        el('div', { className: 'model-toggle-info' }, el('span', { className: 'model-name', text: modelName }), el('span', { className: 'model-source', text: sourceText })),
-        btn
-      ));
-    }
-
-    if (plugState.agentPlacementBans.length > 0) {
-      bansWrap.appendChild(el('span', { className: 'section-meta', text: 'agent 平面禁用（只读展示）：' }));
-      for (const ban of plugState.agentPlacementBans) {
-        bansWrap.appendChild(el('span', { className: 'tag', text: `${ban.agent} !@ ${ban.placement}${ban.source ? ` (${ban.source})` : ''}` }));
+    const buildCard = (name, isPrimary) => {
+      const locked = isCoreDisabledModel(name), dis = getDisabledEntry(plugState.draftDisabledModels, name), on = !dis;
+      const dirty = isModelDisabledInList(plugState.draftDisabledModels, name) !== isModelDisabledInList(plugState.serverDisabledModels, name);
+      let sub = locked ? '核心锁定（不可启用）' : (dis ? `目录外 · ${dis.source}` : '目录外模型');
+      if (isPrimary) {
+        const refs = plugState.serverRatings.filter((r) => String(r.model || '').toLowerCase() === name.toLowerCase());
+        const fam = (refs[0] && refs[0].family) || (plugState.catalogByModel[name] && plugState.catalogByModel[name].vendor) || '';
+        const tasks = Array.from(new Set(refs.map((r) => TASK_TYPE_LABELS[r.task_type] || r.task_type).filter(Boolean))).join('/');
+        sub = [fam, tasks].filter(Boolean).join(' · ') || '评级模型';
       }
+      const btn = tapBtn('switch-btn', locked ? '核心锁定' : (on ? '开启' : '停用'), `切换模型 ${name} 启停状态`, `model-switch:${name}`, (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        toggleModelDisabled(name);
+      }, { disabled: locked, attrs: { role: 'switch', 'aria-checked': on ? 'true' : 'false' } });
+      const card = el('div', { className: `model-toggle-card${dirty ? ' is-dirty' : ''}${locked ? ' is-locked' : ''}` },
+        el('div', { className: 'model-toggle-info' }, el('span', { className: 'model-name', text: name }), el('span', { className: 'model-source', text: dirty ? `${sub} · 已修改` : sub })), btn
+      );
+      if (!locked) card.addEventListener('click', () => toggleModelDisabled(name));
+      return card;
+    };
+
+    const primaryGrid = el('div', { className: 'models-grid', attrs: { id: 'plug-models-primary' } });
+    if (primary.length === 0) primaryGrid.appendChild(el('div', { className: 'empty-state', text: '暂无评级模型。' }));
+    else for (const m of primary) primaryGrid.appendChild(buildCard(m, true));
+    wrap.appendChild(primaryGrid);
+
+    if (extra.length > 0 || plugState.agentPlacementBans.length > 0) {
+      const banSuffix = plugState.agentPlacementBans.length > 0 ? ` · ${plugState.agentPlacementBans.length} 条禁令` : '';
+      const toggleExtra = tapBtn('chip-toggle', `锁定与目录外模型 (${extra.length})${banSuffix} ${plugState.showExtraModels ? '▾' : '▸'}`, '展开或收起锁定与目录外模型', 'models:toggle-extra', () => { plugState.showExtraModels = !plugState.showExtraModels; renderPlugWorkspace(); }, { attrs: { id: 'btn-plug-models-extra', 'aria-expanded': plugState.showExtraModels ? 'true' : 'false', 'aria-controls': 'plug-models-extra' } });
+      wrap.appendChild(el('div', null, toggleExtra));
+      const extraBox = el('div', { className: 'models-extra-box', attrs: { id: 'plug-models-extra' } });
+      extraBox.hidden = !plugState.showExtraModels;
+      if (extra.length > 0) extraBox.appendChild(el('div', { className: 'models-grid' }, ...extra.map((m) => buildCard(m, false))));
+      if (plugState.agentPlacementBans.length > 0) {
+        extraBox.appendChild(el('div', { className: 'filter-bar', attrs: { id: 'plug-bans-wrap' } }, el('span', { className: 'section-meta', text: 'agent 平面禁用（只读）：' }), ...plugState.agentPlacementBans.map((b) => el('span', { className: 'tag', text: `${b.agent} !@ ${b.placement}${b.source ? ` (${b.source})` : ''}` }))));
+      }
+      wrap.appendChild(extraBox);
     }
   }
 
   function renderPlugLanes() {
-    const grid = byId('plug-lanes-grid');
-    clearNode(grid);
-    const lanes = plugState.serverLanes;
-    byId('plug-lanes-meta').textContent = `共 ${lanes.length} 条车道 · 可切换 ${lanes.filter((l) => l.toggleable).length} 条`;
+    const statusTabs = byId('plug-lane-status-tabs'), planeTabs = byId('plug-lane-plane-tabs'), grid = byId('plug-lanes-grid');
+    clearNode(statusTabs); clearNode(planeTabs); clearNode(grid);
+    const lanes = plugState.serverLanes, curOf = (l) => plugState.draftLaneStatus[l.id] || l.status;
+    const liveCount = lanes.filter((l) => curOf(l) === 'live').length;
+    byId('plug-lanes-meta').textContent = `运行中 ${liveCount} / 共 ${lanes.length} 条 · 可切换 ${lanes.filter((l) => l.toggleable).length} 条`;
 
-    for (const lane of lanes) {
-      const draftStatus = plugState.draftLaneStatus[lane.id];
-      const currentStatus = draftStatus || lane.status;
-      const isDirty = Boolean(draftStatus && draftStatus !== lane.status);
-      const isLive = currentStatus === 'live';
-      const tone = isLive ? 'ok' : (currentStatus === 'stopped' ? 'warn' : (currentStatus === 'forbidden' ? 'err' : 'muted'));
-
-      const toggleBtn = el('button', {
-        type: 'button', className: 'switch-btn', text: isLive ? 'live（运行）' : currentStatus, disabled: !lane.toggleable,
-        attrs: { role: 'switch', 'aria-checked': isLive ? 'true' : 'false', 'aria-label': `切换车道 ${lane.id} 状态`, 'data-focus-key': `lane-switch:${lane.id}` }
-      });
-      if (lane.toggleable) {
-        toggleBtn.addEventListener('click', () => {
-          const next = currentStatus === 'live' ? 'stopped' : 'live';
-          if (next === lane.status) delete plugState.draftLaneStatus[lane.id];
-          else plugState.draftLaneStatus[lane.id] = next;
-          renderPlugWorkspace();
-        });
+    for (const [id, label, aria] of [['live', `运行中 (${liveCount})`, '筛选运行中车道'], ['all', `全部 (${lanes.length})`, '筛选全部车道'], ['stopped', `已停用 (${lanes.length - liveCount})`, '筛选已停用车道']]) {
+      statusTabs.appendChild(tapBtn('pill-tab', label, aria, `lane-status:${id}`, () => withPlugFocus(() => { plugState.laneStatusFilter = id; renderPlugLanes(); }), { attrs: { 'aria-pressed': plugState.laneStatusFilter === id ? 'true' : 'false' } }));
+    }
+    const groups = PLANE_GROUP_ORDER.filter((g) => lanes.some((l) => classifyLanePlane(l.placement) === g));
+    if (plugState.lanePlaneFilter !== 'all' && !groups.includes(plugState.lanePlaneFilter)) plugState.lanePlaneFilter = 'all';
+    planeTabs.hidden = groups.length <= 1;
+    if (groups.length > 1) {
+      for (const [id, label] of [['all', '全部平面'], ...groups.map((g) => [g, PLANE_GROUP_LABELS[g]])]) {
+        planeTabs.appendChild(tapBtn('pill-tab', label, `按平面筛选 ${label}`, `lane-plane:${id}`, () => withPlugFocus(() => { plugState.lanePlaneFilter = id; renderPlugLanes(); }), { attrs: { 'aria-pressed': plugState.lanePlaneFilter === id ? 'true' : 'false' } }));
       }
+    }
 
-      const blockReasonText = !lane.toggleable && lane.toggle_block_reason ? (Core.LANE_BLOCK_REASONS[lane.toggle_block_reason] || lane.toggle_block_reason) : '';
-      grid.appendChild(el('article', { className: isDirty ? 'lane-card is-dirty' : 'lane-card' },
-        el('div', { className: 'lane-head' }, el('strong', { className: 'mono', text: lane.id }), createPill(currentStatus, tone)),
-        el('div', { className: 'run-tags' },
-          el('span', { className: 'tag', text: `agent:${lane.agent}` }),
-          el('span', { className: 'tag', text: `plane:${lane.placement}` }),
-          lane.account_lane ? el('span', { className: 'tag', text: `acct:${lane.account_lane}` }) : null,
-          lane.priority !== undefined ? el('span', { className: 'tag', text: `prio:${lane.priority}` }) : null,
-          isDirty ? createPill(`原值 ${lane.status}`, 'info') : null
-        ),
-        el('div', { className: 'commit-actions' }, toggleBtn, lane.paused ? createPill('已暂停', 'warn') : null),
-        blockReasonText
-          ? el('div', { className: 'catalog-hint', text: `不可切换原因：${blockReasonText}（${lane.toggle_block_reason}）` })
-          : el('div', { className: 'catalog-hint', text: `入口：${lane.entry || '--'}` })
+    const filtered = lanes.filter((l) => {
+      const cur = curOf(l);
+      if (plugState.laneStatusFilter === 'live' && cur !== 'live' && l.status !== 'live') return false;
+      if (plugState.laneStatusFilter === 'stopped' && cur === 'live' && l.status === 'live') return false;
+      return plugState.lanePlaneFilter === 'all' || classifyLanePlane(l.placement) === plugState.lanePlaneFilter;
+    });
+    if (filtered.length === 0) { grid.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下没有车道。' })); return; }
+
+    for (const grp of PLANE_GROUP_ORDER) {
+      const items = filtered.filter((l) => classifyLanePlane(l.placement) === grp);
+      if (items.length === 0) continue;
+      const cardsGrid = el('div', { className: 'lanes-grid' });
+      for (const lane of items) {
+        const draftStatus = plugState.draftLaneStatus[lane.id], cur = draftStatus || lane.status;
+        const isDirty = Boolean(draftStatus && draftStatus !== lane.status), isLive = cur === 'live', isExpanded = Boolean(plugState.expandedLanes[lane.id]);
+        const toggleBtn = tapBtn('switch-btn', !lane.toggleable ? '已锁定' : (isLive ? '运行中' : '已停用'), `切换车道 ${lane.id} 状态`, `lane-switch:${lane.id}`, () => {
+          const next = cur === 'live' ? 'stopped' : 'live';
+          if (next === lane.status) delete plugState.draftLaneStatus[lane.id]; else plugState.draftLaneStatus[lane.id] = next;
+          renderPlugWorkspace();
+        }, { disabled: !lane.toggleable, attrs: { role: 'switch', 'aria-checked': isLive ? 'true' : 'false' } });
+        const detailBtn = tapBtn('chip-toggle', isExpanded ? '收起' : '详情', `${lane.id} 详情`, `lane-detail:${lane.id}`, () => { plugState.expandedLanes[lane.id] = !isExpanded; renderPlugWorkspace(); }, { attrs: { 'aria-expanded': isExpanded ? 'true' : 'false' } });
+        const blockReason = !lane.toggleable && lane.toggle_block_reason ? (Core.LANE_BLOCK_REASONS[lane.toggle_block_reason] || lane.toggle_block_reason) : '';
+        const meta = [`status: ${cur}`, `entry: ${lane.entry || '--'}`];
+        if (lane.account_lane) meta.push(`acct: ${lane.account_lane}`);
+        if (lane.priority !== undefined) meta.push(`prio: ${lane.priority}`);
+        if (lane.toggle_block_reason) meta.push(`code: ${lane.toggle_block_reason}`);
+        cardsGrid.appendChild(el('article', { className: isDirty ? 'lane-card is-dirty' : 'lane-card' },
+          el('div', { className: 'lane-head' }, el('strong', { className: 'mono', text: lane.id }), toggleBtn),
+          el('div', { className: 'plug-filter-row' }, el('div', { className: 'run-tags' }, el('span', { className: 'tag', text: lane.agent }), el('span', { className: 'tag', text: lane.placement }), isDirty ? createPill(`原值 ${lane.status}`, 'info') : null, lane.paused ? createPill('已暂停', 'warn') : null), detailBtn),
+          blockReason ? el('div', { className: 'catalog-hint', text: `锁定原因：${blockReason}` }) : null,
+          isExpanded ? el('div', { className: 'lane-detail-drawer mono', text: meta.join(' · ') }) : null
+        ));
+      }
+      grid.appendChild(el('section', { className: 'lane-group', attrs: { 'data-plane-group': grp } },
+        el('div', { className: 'lane-group-head' }, el('span', { text: PLANE_GROUP_LABELS[grp] }), createPill(String(items.length), 'muted')), cardsGrid
       ));
     }
   }
 
   function renderTargetDiffBox(target, diffLines) {
-    const badge = byId(`diff-${target}-badge`);
-    const list = byId(`diff-${target}-list`);
-    const saveBtn = byId(`btn-save-${target}`);
-    const select = byId(`select-backup-${target}`);
-    const rollbackBtn = byId(`btn-rollback-${target}`);
-
-    clearNode(list);
-    const changeCount = diffLines.filter((line) => !line.note).length;
-    const conflictCount = diffLines.filter((line) => line.conflict).length;
-    if (changeCount === 0) {
-      badge.className = 'pill pill-muted';
-      badge.textContent = '无改动';
-      if (diffLines.length === 0) list.appendChild(el('li', { text: '当前草稿与服务端一致。' }));
-    } else {
-      badge.className = conflictCount > 0 ? 'pill pill-warn' : 'pill pill-info';
-      badge.textContent = conflictCount > 0 ? `${changeCount} 项待保存 · ${conflictCount} 项冲突` : `${changeCount} 项待保存`;
-    }
-    for (const line of diffLines) {
-      list.appendChild(el('li', { text: line.text, className: line.conflict ? 'diff-conflict' : (line.note ? 'diff-note' : '') }));
-    }
-
-    const busy = plugState.savingTarget !== null;
-    const hasMeta = Boolean(plugState.targets[target] && plugState.targets[target].etag);
+    const badge = byId(`diff-${target}-badge`), list = byId(`diff-${target}-list`), saveBtn = byId(`btn-save-${target}`), backupList = byId(`backup-list-${target}`), rollbackBtn = byId(`btn-rollback-${target}`);
+    clearNode(list); clearNode(backupList);
+    const changeCount = diffLines.filter((l) => !l.note).length, conflictCount = diffLines.filter((l) => l.conflict).length;
+    if (changeCount === 0) { badge.className = 'pill pill-muted'; badge.textContent = '无改动'; if (diffLines.length === 0) list.appendChild(el('li', { text: '当前草稿与服务端一致。' })); }
+    else { badge.className = conflictCount > 0 ? 'pill pill-warn' : 'pill pill-info'; badge.textContent = conflictCount > 0 ? `${changeCount} 项待保存 · ${conflictCount} 项冲突` : `${changeCount} 项待保存`; }
+    for (const l of diffLines) list.appendChild(el('li', { text: l.text, className: l.conflict ? 'diff-conflict' : (l.note ? 'diff-note' : '') }));
+    const busy = plugState.savingTarget !== null, hasMeta = Boolean(plugState.targets[target] && plugState.targets[target].etag);
     saveBtn.disabled = busy || changeCount === 0 || !hasMeta;
     saveBtn.textContent = plugState.savingTarget === target ? `提交 ${target} 中...` : `保存 ${target}`;
-
     const backups = plugState.backups[target] || [];
-    if (backups.length === 0) {
-      fillSelect(select, [['', '暂无可回滚备份']], '');
-      select.disabled = true;
-      rollbackBtn.disabled = true;
-    } else {
-      fillSelect(select, backups.map((b) => [b, b]), plugState.selectedBackup[target] || backups[0]);
-      select.disabled = busy;
+    if (backups.length === 0) { backupList.appendChild(el('span', { className: 'section-meta', text: '暂无可回滚备份' })); rollbackBtn.disabled = true; }
+    else {
+      const sel = plugState.selectedBackup[target] && backups.includes(plugState.selectedBackup[target]) ? plugState.selectedBackup[target] : backups[0];
+      plugState.selectedBackup[target] = sel;
+      for (const b of backups) {
+        backupList.appendChild(tapBtn('backup-chip', b, `选择 ${target} 备份 ${b}`, `backup:${target}:${b}`, () => withPlugFocus(() => { plugState.selectedBackup[target] = b; renderDiffAndCommitBar(); }), { disabled: busy, attrs: { 'aria-pressed': sel === b ? 'true' : 'false' } }));
+      }
       rollbackBtn.disabled = busy || !hasMeta;
     }
+    return { changeCount, conflictCount };
   }
 
   function renderDiffAndCommitBar() {
-    renderTargetDiffBox('routing', computeRoutingDiff());
-    renderTargetDiffBox('lanes', computeLanesDiff());
+    const rStats = renderTargetDiffBox('routing', computeRoutingDiff()), lStats = renderTargetDiffBox('lanes', computeLanesDiff());
+    const totalChanges = rStats.changeCount + lStats.changeCount, totalConflicts = rStats.conflictCount + lStats.conflictCount;
+    byId('plug-save-bar').hidden = totalChanges === 0;
+    byId('plug-save-summary').textContent = `${totalChanges} 项改动待生效`;
+    byId('plug-save-conflicts').hidden = totalConflicts === 0;
+    byId('plug-save-conflicts').textContent = `${totalConflicts} 项冲突`;
+    const busy = plugState.savingTarget !== null;
+    byId('btn-plug-save-all').disabled = busy || totalChanges === 0;
+    byId('btn-plug-save-all').textContent = busy ? '保存中...' : '保存生效';
+    byId('plug-diff-drawer').hidden = !plugState.showDiffDrawer;
+    byId('btn-plug-toggle-diff').setAttribute('aria-expanded', plugState.showDiffDrawer ? 'true' : 'false');
+    byId('btn-plug-toggle-diff').textContent = plugState.showDiffDrawer ? '收起明细' : '查看明细';
   }
 
   function renderPlugWorkspace() {
-    const ws = byId('plug-workspace');
-    const savedFocus = capturePlugFocus(ws);
-    renderPlugTargetMeta();
-    renderCatalogBanner();
-    renderPlugRatings();
-    renderPlugModels();
-    renderPlugLanes();
-    renderDiffAndCommitBar();
-    restorePlugFocus(ws, savedFocus);
+    withPlugFocus(() => {
+      renderPlugSubviewBar(); renderPlugTargetMeta(); renderCatalogBanner();
+      renderPlugRatings(); renderPlugModels(); renderPlugLanes(); renderDiffAndCommitBar();
+    });
   }
 
-  function buildWriteHeaders(target) {
-    return {
-      'Content-Type': 'application/json',
-      'X-Live-Board-CSRF': plugState.csrfToken,
-      'If-Match': plugState.targets[target] ? plugState.targets[target].etag : ''
-    };
-  }
+  const buildWriteHeaders = (target) => ({ 'Content-Type': 'application/json', 'X-Live-Board-CSRF': plugState.csrfToken, 'If-Match': plugState.targets[target] ? plugState.targets[target].etag : '' });
 
   function formatErrorDetails(doc) {
     if (!doc || typeof doc !== 'object') return '';
-    const parts = [];
-    const code = doc.code || doc.error || '';
+    const parts = [], code = doc.code || doc.error || '';
     if (code) parts.push(`${Core.ERROR_CODE_LABELS[code] || code} [${code}]`);
     if (doc.message) parts.push(doc.message);
     const d = doc.details;
@@ -1951,110 +1972,75 @@ a:hover { text-decoration: underline; }
       setPlugFeedback(warns.length > 0 ? 'warn' : 'ok', `${actionLabel} ${target} 成功（revision ${doc.revision}）`, detail, false);
       await loadPlugConfig({ resetRouting: target === 'routing', resetLanes: target === 'lanes', force: true });
       fetchSnapshot(true);
-      return;
+      return true;
     }
     if (status === 409) {
-      // Preserve draftRatings, draftDisabledModels, and draftLaneStatus on conflict.
       setPlugFeedback('warn', '版本冲突（HTTP 409），草稿已保留', `${formatErrorDetails(doc)}；点击「重新加载配置」会保留草稿并换到最新 revision，冲突项在改动预览中标出，核对后请再次保存。`, true);
-      return;
+      return false;
     }
     if (status === 422) {
-      // Preserve draftRatings, draftDisabledModels, and draftLaneStatus on Stage-2 rejection.
       setPlugFeedback('err', '三重门禁校验未通过（HTTP 422），草稿已保留', formatErrorDetails(doc) || '内置规则 / workro doctor / 路由 preflight 拒绝了本次变更，未写入线上文件。', false);
-      return;
+      return false;
     }
     if (status === 404) {
       const code = doc && (doc.code || doc.error);
-      if (code === 'backup_missing') {
-        setPlugFeedback('warn', '回滚备份不存在（HTTP 404 backup_missing）', `${formatErrorDetails(doc)}；请重新加载以同步最新备份列表，当前草稿未丢失。`, true);
-      } else {
-        setPlugFeedback('err', '目标接口不存在（HTTP 404）', formatErrorDetails(doc) || '路由配置接口不可用。', false);
-      }
-      return;
+      if (code === 'backup_missing') setPlugFeedback('warn', '回滚备份不存在（HTTP 404 backup_missing）', `${formatErrorDetails(doc)}；请重新加载以同步最新备份列表，当前草稿未丢失。`, true);
+      else setPlugFeedback('err', '目标接口不存在（HTTP 404）', formatErrorDetails(doc) || '路由配置接口不可用。', false);
+      return false;
     }
     setPlugFeedback('err', `${actionLabel}失败（HTTP ${status}），草稿已保留`, formatErrorDetails(doc) || '请求未通过服务端写入门禁。', status === 403);
+    return false;
   }
 
   async function submitSave(target) {
     const targetInfo = plugState.targets[target];
-    if (!targetInfo || !targetInfo.etag || !targetInfo.sha256) {
-      setPlugFeedback('err', '缺少目标版本指纹', '请先重新加载配置后再保存。', true);
-      return;
-    }
+    if (!targetInfo || !targetInfo.etag || !targetInfo.sha256) { setPlugFeedback('err', '缺少目标版本指纹', '请先重新加载配置后再保存。', true); return false; }
     let payload;
     if (target === 'routing') {
-      payload = {
-        target: 'routing',
-        expected_version_sha256: plugState.targets[target].sha256,
-        expected_revision: plugState.targets[target].revision,
-        ratings: buildCleanRatingsPayload(),
-        disabled_models: Core.deepClone(plugState.draftDisabledModels)
-      };
+      payload = { target: 'routing', expected_version_sha256: plugState.targets[target].sha256, expected_revision: plugState.targets[target].revision, ratings: buildCleanRatingsPayload(), disabled_models: Core.deepClone(plugState.draftDisabledModels) };
     } else if (target === 'lanes') {
       const lanePatch = {};
-      for (const lane of plugState.serverLanes) {
-        const next = plugState.draftLaneStatus[lane.id];
-        if (next && next !== lane.status) lanePatch[lane.id] = next;
-      }
-      if (Object.keys(lanePatch).length === 0) return;
-      payload = {
-        target: 'lanes',
-        expected_version_sha256: plugState.targets[target].sha256,
-        expected_revision: plugState.targets[target].revision,
-        lane_status: lanePatch
-      };
-    } else {
-      return;
-    }
+      for (const lane of plugState.serverLanes) { const next = plugState.draftLaneStatus[lane.id]; if (next && next !== lane.status) lanePatch[lane.id] = next; }
+      if (Object.keys(lanePatch).length === 0) return false;
+      payload = { target: 'lanes', expected_version_sha256: plugState.targets[target].sha256, expected_revision: plugState.targets[target].revision, lane_status: lanePatch };
+    } else return false;
 
-    plugState.savingTarget = target;
-    renderDiffAndCommitBar();
+    plugState.savingTarget = target; renderDiffAndCommitBar();
+    let ok = false;
     try {
-      const res = await fetch('/api/routing-config/save', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildWriteHeaders(target),
-        body: JSON.stringify(payload)
-      });
-      const doc = await res.json().catch(() => ({}));
-      await handleWriteResult(target, '保存', res.status, doc);
-    } catch (err) {
-      setPlugFeedback('err', '保存请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false);
-    } finally {
-      plugState.savingTarget = null;
-      renderDiffAndCommitBar();
+      const res = await fetch('/api/routing-config/save', { method: 'POST', credentials: 'same-origin', headers: buildWriteHeaders(target), body: JSON.stringify(payload) });
+      ok = await handleWriteResult(target, '保存', res.status, await res.json().catch(() => ({})));
+    } catch (err) { setPlugFeedback('err', '保存请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false); }
+    finally { plugState.savingTarget = null; renderDiffAndCommitBar(); }
+    return ok;
+  }
+
+  async function submitSaveAll() {
+    const needRouting = hasChanges(computeRoutingDiff()), needLanes = hasChanges(computeLanesDiff());
+    if (!needRouting && !needLanes) return;
+    let routingRev = null;
+    if (needRouting) { if (!(await submitSave('routing'))) return; routingRev = plugState.targets.routing ? plugState.targets.routing.revision : null; }
+    if (needLanes && hasChanges(computeLanesDiff())) {
+      if (!(await submitSave('lanes'))) return;
+      if (needRouting) {
+        const lanesRev = plugState.targets.lanes ? plugState.targets.lanes.revision : null, prev = plugState.feedback;
+        setPlugFeedback(prev ? prev.kind : 'ok', `保存 routing (rev ${routingRev ?? '--'}) 与 lanes (rev ${lanesRev ?? '--'}) 成功`, prev ? prev.detail : '全部改动已校验并生效。', false);
+      }
     }
   }
 
   async function submitRollback(target) {
-    const backups = plugState.backups[target] || [];
-    const targetInfo = plugState.targets[target];
+    const backups = plugState.backups[target] || [], targetInfo = plugState.targets[target];
     if (backups.length === 0 || !targetInfo || !targetInfo.etag || !targetInfo.sha256) return;
     const chosen = plugState.selectedBackup[target] || backups[0];
-    const payload = {
-      target,
-      expected_version_sha256: plugState.targets[target].sha256,
-      expected_revision: plugState.targets[target].revision
-    };
+    const payload = { target, expected_version_sha256: plugState.targets[target].sha256, expected_revision: plugState.targets[target].revision };
     if (chosen) payload.backup_name = chosen;
-
-    plugState.savingTarget = target;
-    renderDiffAndCommitBar();
+    plugState.savingTarget = target; renderDiffAndCommitBar();
     try {
-      const res = await fetch('/api/routing-config/rollback', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildWriteHeaders(target),
-        body: JSON.stringify(payload)
-      });
-      const doc = await res.json().catch(() => ({}));
-      await handleWriteResult(target, '回滚', res.status, doc);
-    } catch (err) {
-      setPlugFeedback('err', '回滚请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false);
-    } finally {
-      plugState.savingTarget = null;
-      renderDiffAndCommitBar();
-    }
+      const res = await fetch('/api/routing-config/rollback', { method: 'POST', credentials: 'same-origin', headers: buildWriteHeaders(target), body: JSON.stringify(payload) });
+      await handleWriteResult(target, '回滚', res.status, await res.json().catch(() => ({})));
+    } catch (err) { setPlugFeedback('err', '回滚请求异常，草稿已保留', err && err.message ? err.message : '网络中断', false); }
+    finally { plugState.savingTarget = null; renderDiffAndCommitBar(); }
   }
 
   /* ========================================================================
@@ -2094,14 +2080,22 @@ a:hover { text-decoration: underline; }
       plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
       plugState.draftLaneStatus = {};
       plugState.rebaseNotes = { routing: emptyNotes(), lanes: emptyNotes() };
+      plugState.showDiffDrawer = false;
       clearPlugFeedback();
       renderPlugWorkspace();
     });
 
+    byId('btn-plug-history').addEventListener('click', () => {
+      plugState.showHistoryDrawer = !plugState.showHistoryDrawer;
+      renderPlugSubviewBar();
+    });
+    byId('btn-plug-toggle-diff').addEventListener('click', () => {
+      plugState.showDiffDrawer = !plugState.showDiffDrawer;
+      renderDiffAndCommitBar();
+    });
+    byId('btn-plug-save-all').addEventListener('click', () => submitSaveAll());
     byId('btn-save-routing').addEventListener('click', () => submitSave('routing'));
     byId('btn-save-lanes').addEventListener('click', () => submitSave('lanes'));
-    byId('select-backup-routing').addEventListener('change', (ev) => { plugState.selectedBackup.routing = ev.target.value; });
-    byId('select-backup-lanes').addEventListener('change', (ev) => { plugState.selectedBackup.lanes = ev.target.value; });
     byId('btn-rollback-routing').addEventListener('click', () => submitRollback('routing'));
     byId('btn-rollback-lanes').addEventListener('click', () => submitRollback('lanes'));
     if (typeof document.addEventListener === 'function') {

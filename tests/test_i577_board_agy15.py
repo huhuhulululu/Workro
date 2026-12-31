@@ -281,6 +281,8 @@ class LiveBoardUiRebaseAndPollingSafetyTests(unittest.TestCase):
   // Configure a toggleable lane and a non-core disabled model, then draft edits on both.
   await toggleLane('lane-a');
   await toggleLane('lane-b');
+  control('plug-models-grid', '展开或收起锁定与目录外模型').fire('click');
+  await settle();
   await toggleModel('model-x'); // remove model-x from disabled_models in draft
   await setPriority('r-a', 9);
 
@@ -336,10 +338,8 @@ class LiveBoardUiRebaseAndPollingSafetyTests(unittest.TestCase):
   bump('routing');
   await click('btn-plug-reload');
 
-  // User edits effort.small: low -> medium.
-  const smallSel = control('plug-ratings-list', 'r-a small effort');
-  smallSel.value = 'medium';
-  smallSel.fire('change');
+  // User taps effort.small: low -> medium.
+  control('plug-ratings-list', 'r-a small effort medium').fire('click');
   await settle();
 
   // Server concurrently edits disjoint key effort.high: high -> xhigh.
@@ -357,9 +357,7 @@ class LiveBoardUiRebaseAndPollingSafetyTests(unittest.TestCase):
   assert.deepStrictEqual(serverRating('r-a').effort, { small: 'medium', normal: 'medium', high: 'xhigh' });
 
   // Now test same-key conflict on effort.small while server also edits disjoint effort.normal.
-  const smallSel2 = control('plug-ratings-list', 'r-a small effort');
-  smallSel2.value = 'high';
-  smallSel2.fire('change');
+  control('plug-ratings-list', 'r-a small effort high').fire('click');
   await settle();
 
   serverRating('r-a').effort.small = 'low';

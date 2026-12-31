@@ -580,11 +580,11 @@ const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r
   done();
   await settle();
 
-  // Trigger a rating change and save -> verify doc.warnings is surfaced in plug-feedback-banner!
+  // Trigger a rating change via tap stepper and save -> verify doc.warnings is surfaced in plug-feedback-banner!
   const walk = (node, pred) => { if (pred(node)) return node; for (const c of node.children) { const h = walk(c, pred); if (h) return h; } return null; };
-  const prio = walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 优先级');
-  prio.value = '9';
-  prio.fire('change');
+  const prioDown = walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 降低优先级');
+  assert.ok(prioDown, 'missing r1 priority down stepper');
+  prioDown.fire('click');
   await settle();
   document.getElementById('btn-save-routing').fire('click');
   await settle();
@@ -679,7 +679,8 @@ global.fetch = async (url, init = {}) => {
 };
 const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
 const walk = (node, pred) => { if (pred(node)) return node; for (const c of node.children) { const h = walk(c, pred); if (h) return h; } return null; };
-const getPrioInput = () => walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 优先级');
+const getPrioBadge = () => walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 快速选择优先级');
+const clickPrioDown = async () => { walk(document.getElementById('plug-ratings-list'), (n) => n.attrs['aria-label'] === 'r1 降低优先级').fire('click'); await settle(); };
 """
             + "\n" + self.page_js
             + r"""
@@ -689,13 +690,11 @@ const getPrioInput = () => walk(document.getElementById('plug-ratings-list'), (n
   document.getElementById('tab-plug').fire('click');
   await settle();
   assert.strictEqual(plugConfigCalls, 1);
-  assert.strictEqual(getPrioInput().value, '5');
+  assert.strictEqual(getPrioBadge().textContent, 'P5');
 
-  // 2. Edit r1 priority to 9 (unsaved draft).
-  const prio = getPrioInput();
-  prio.value = '9';
-  prio.fire('change');
-  await settle();
+  // 2. Edit r1 priority to 9 (unsaved draft) via tap stepper.
+  for (let i = 0; i < 4; i += 1) await clickPrioDown();
+  assert.strictEqual(getPrioBadge().textContent, 'P9');
   assert.strictEqual(document.getElementById('btn-save-routing').disabled, false);
 
   // 3. Start an earlier reload and hold its pre-save GET (rev 1, priority 5) in flight.
@@ -719,7 +718,7 @@ const getPrioInput = () => walk(document.getElementById('plug-ratings-list'), (n
   releaseStale();
   await settle();
   assert.strictEqual(plugConfigCalls, 3, 'mandatory post-save GET must run after in-flight reload completes');
-  assert.strictEqual(getPrioInput().value, '9', 'UI must show saved priority 9, not stale pre-save priority 5');
+  assert.strictEqual(getPrioBadge().textContent, 'P9', 'UI must show saved priority 9, not stale pre-save priority 5');
   assert.ok(document.getElementById('plug-target-meta').textContent.includes('routing rev 2'), document.getElementById('plug-target-meta').textContent);
   assert.strictEqual(document.getElementById('tab-count-plug').textContent, '已同步');
   assert.strictEqual(document.getElementById('btn-save-routing').textContent, '保存 routing');
