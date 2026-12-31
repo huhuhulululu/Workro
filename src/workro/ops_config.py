@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import errno
 import hashlib
 import json
@@ -14,6 +13,21 @@ import stat
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import gateway_snapshot, keyallow, policy
+from .secret_patterns import (
+    AKIA_PREFIX as _AKIA_HEAD,
+    ASIA_PREFIX as _ASIA_HEAD,
+    CANONICAL_SECRET_PATTERNS as _CANONICAL_SECRET_PATTERNS,
+    ENTROPY_THRESHOLD as _ENTROPY_THRESHOLD,
+    GH_PREFIXES as _GH_HEADS,
+    GHPAT_PREFIX as _GHPAT_PREFIX,
+    IBK_PREFIX as _IBK_PREFIX,
+    PEM_BEGIN as _PEM_BEGIN,
+    PEM_END as _PEM_END,
+    PRIVATE_KEY_WORDS as _PEM_WORDS,
+    SK_PREFIX as _SK_PREFIX,
+    XOX_PREFIX as _XOX_PREFIX,
+    is_high_entropy_token as _is_high_entropy_token,
+)
 
 ALLOWED_CAPACITY_KEYS: FrozenSet[str] = frozenset({
     "version",
@@ -98,22 +112,17 @@ _PRIVATE_HOST_RE = re.compile(
     + r")\.?(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
-_SK_HEAD = "sk"
-_GH_HEADS = ("ghp", "gho", "ghu", "ghs", "ghr")
-_GHPAT_HEAD = "_".join(("github", "pat"))
-_AKIA_HEAD = "AK" + "IA"
-_PEM_WORDS = " ".join(("PRIVATE", "KEY"))
 _CREDENTIAL_SHAPE_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_-])" + re.escape(_SK_HEAD + "-") + r"[A-Za-z0-9_-]{8,}"
+    r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{8,}"
     r"|(?<![A-Za-z0-9_])(?:" + "|".join(_GH_HEADS) + r")_[A-Za-z0-9]{12,}"
-    r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_HEAD + "_") + r"[A-Za-z0-9_]{12,}"
-    r"|(?<![A-Za-z0-9])" + re.escape(_AKIA_HEAD) + r"[0-9A-Z]{16}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9_-])xox[bp]-[A-Za-z0-9_-]{8,}"
-    r"|(?<![A-Za-z0-9_-])ibk_[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{12,}"
+    r"|(?<![A-Za-z0-9])(?:" + re.escape(_AKIA_HEAD) + r"|" + re.escape(_ASIA_HEAD) + r")[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_-])" + _XOX_PREFIX + r"[baprs]-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])" + re.escape(_IBK_PREFIX) + r"[A-Za-z0-9_-]{8,}"
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}"
-    r"|-----BEGIN [A-Z0-9 ]*" + re.escape(_PEM_WORDS) + r"[A-Z0-9 ]*-----"
-    r"|(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|" + _PEM_BEGIN + r"[A-Z0-9 ]*" + re.escape(_PEM_WORDS) + r"[A-Z0-9 ]*" + _PEM_END
+    + r"|(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
     r")"
 )
 _CRED_KV_RE = re.compile(
@@ -123,7 +132,6 @@ _CRED_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _HIGH_ENTROPY_SEG_RE = re.compile(r"[A-Za-z0-9_+-]{32,}={0,2}")
-_ENTROPY_THRESHOLD = 4.0
 
 
 class OpsConfigError(ValueError):
@@ -141,16 +149,8 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
-def _is_high_entropy_token(value: str) -> bool:
-    if len(value) < 32 or re.fullmatch(r"[0-9a-fA-F]+", value):
-        return False
-    if re.fullmatch(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}", value):
-        return False
-    classes = sum(bool(re.search(pat, value)) for pat in (r"[a-z]", r"[A-Z]", r"[0-9]"))
-    if classes < 3:
-        return False
-    entropy = -sum((cnt / len(value)) * math.log2(cnt / len(value)) for cnt in Counter(value).values())
-    return entropy >= _ENTROPY_THRESHOLD
+def _has_canonical_secret(value: str) -> bool:
+    return any(pat.search(value) for pat in _CANONICAL_SECRET_PATTERNS.values())
 
 
 def sensitive_string_reason(value: str) -> Optional[str]:
@@ -159,7 +159,7 @@ def sensitive_string_reason(value: str) -> Optional[str]:
         return "email_shape_rejected"
     if _PRIVATE_HOST_RE.search(value):
         return "private_host_rejected"
-    if _CREDENTIAL_SHAPE_RE.search(value) or _CRED_KV_RE.search(value):
+    if _CREDENTIAL_SHAPE_RE.search(value) or _CRED_KV_RE.search(value) or _has_canonical_secret(value):
         return "credential_shape_rejected"
     for match in _HIGH_ENTROPY_SEG_RE.finditer(value):
         if _is_high_entropy_token(match.group()):
@@ -625,7 +625,7 @@ def _live_board_host_text(value: Any, *, filename: str, field: str) -> str:
     if _EMAIL_RE.search(value):
         raise OpsConfigError("email_shape_rejected", filename=filename, field=field)
     if (
-        _CREDENTIAL_SHAPE_RE.search(value) or _CRED_KV_RE.search(value)
+        _CREDENTIAL_SHAPE_RE.search(value) or _CRED_KV_RE.search(value) or _has_canonical_secret(value)
         or any(_is_high_entropy_token(m.group()) for m in _HIGH_ENTROPY_SEG_RE.finditer(value))
     ):
         raise OpsConfigError("credential_shape_rejected", filename=filename, field=field)

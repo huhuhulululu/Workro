@@ -2,13 +2,37 @@
 """Scan indexed Git blobs for leak shapes using only the stdlib."""
 
 import argparse
-from collections import Counter
-import math
+import importlib.util
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+
+def _load_secret_patterns():
+    try:
+        from workro import secret_patterns
+        return secret_patterns
+    except ImportError:
+        repo_src = Path(__file__).resolve().parents[1] / "src"
+        src_str = str(repo_src)
+        if repo_src.is_dir() and src_str not in sys.path:
+            sys.path.insert(0, src_str)
+        try:
+            from workro import secret_patterns
+            return secret_patterns
+        except ImportError:
+            mod_path = repo_src / "workro" / "secret_patterns.py"
+            spec = importlib.util.spec_from_file_location("_workro_secret_patterns", mod_path)
+            if spec is None or spec.loader is None:
+                raise
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+
+_SECRET_PATTERNS = _load_secret_patterns()
 
 
 _TS_SUFFIX_LABEL = "ts"
@@ -78,13 +102,13 @@ _PERSONAL_EMAIL_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 
-_SK_PREFIX = "sk" + "-"
-_GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
-_GHPAT_PREFIX = "github_" + "pat_"
-_AKIA_PREFIX = "AK" + "IA"
-_ASIA_PREFIX = "AS" + "IA"
-_XOX_PREFIX = "xo" + "x"
-_IBK_PREFIX = "ib" + "k_"
+_SK_PREFIX = _SECRET_PATTERNS.SK_PREFIX
+_GH_PREFIXES = _SECRET_PATTERNS.GH_PREFIXES_RE
+_GHPAT_PREFIX = _SECRET_PATTERNS.GHPAT_PREFIX
+_AKIA_PREFIX = _SECRET_PATTERNS.AKIA_PREFIX
+_ASIA_PREFIX = _SECRET_PATTERNS.ASIA_PREFIX
+_XOX_PREFIX = _SECRET_PATTERNS.XOX_PREFIX
+_IBK_PREFIX = _SECRET_PATTERNS.IBK_PREFIX
 _SSH_KEY_NAMES = "|".join(("id_" + "ed25519", "id_" + "rsa", "id_" + "ecdsa", "id_" + "dsa"))
 _CODEX_AUTH_REL = ".co" + "dex/" + "au" + "th.json"
 _PRIVATE_AUTH_PATH = re.compile(
@@ -93,29 +117,12 @@ _PRIVATE_AUTH_PATH = re.compile(
     r"|" + re.escape(_CODEX_AUTH_REL) + r"(?![A-Za-z0-9_.-])"
     r")"
 )
-_PEM_BEGIN = "-" * 5 + "BE" + "GIN "
-_PRIVATE_KEY_WORDS = "PRI" + "VATE " + "KE" + "Y"
-_PEM_END = "-" * 5
-_HEX40_QUICK = re.compile(r"[0-9a-fA-F]{40}")
-_HEX_ONLY_RE = re.compile(r"[0-9a-fA-F]+")
-_CAMEL_IDENT_RE = re.compile(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}")
-_LOWER_RE = re.compile(r"[a-z]")
-_UPPER_RE = re.compile(r"[A-Z]")
-_DIGIT_RE = re.compile(r"[0-9]")
-_HEX_PAT_KEY = (
-    r"(?:(?<![A-Za-z0-9])(?i:"
-    r"api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|"
-    r"token|secret|pat|password|passwd|credentials?|authorization|auth|bearer"
-    r")|(?<=[a-z])(?:ApiKey|AccessKey|SecretKey|AuthKey|PrivateKey|Token|Secret|Pat|Password|Passwd|Credentials?))"
-)
-_HEX_PAT_PREFIX = (
-    r"(?:"
-    + _HEX_PAT_KEY
-    + r"""["']?\s*(?::=|==|[:=])\s*["']?(?:(?i:bearer|token)\s+)?"""
-    + r"|(?<![A-Za-z0-9])(?i:bearer)\s+"
-    + r"|(?<![A-Za-z0-9])--(?i:(?:[a-z0-9_-]{1,24}-)?(?:token|secret|pat|api-key|password))\s+[\"']?"
-    + r")"
-)
+_PEM_BEGIN = _SECRET_PATTERNS.PEM_BEGIN
+_PRIVATE_KEY_WORDS = _SECRET_PATTERNS.PRIVATE_KEY_WORDS
+_PEM_END = _SECRET_PATTERNS.PEM_END
+_HEX40_QUICK = _SECRET_PATTERNS.HEX40_QUICK
+_HEX_PAT_KEY = _SECRET_PATTERNS.HEX_PAT_KEY
+_HEX_PAT_PREFIX = _SECRET_PATTERNS.HEX_PAT_PREFIX
 
 SYNTHETIC_SHAPES_PATH = "tests/synthetic_shapes.py"
 SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset({
@@ -139,78 +146,16 @@ PATTERNS = {
     "home-path": re.compile(r"/(?:Users|home)/[^/\s\x00\"'<>]+/?"),
     "private-auth-path": _PRIVATE_AUTH_PATH,
     "private-ip": _PRIVATE_IPV4,
-    "secret-sk": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{12,}"),
-    "secret-akia": re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
-    "secret-asia": re.compile(r"(?<![A-Za-z0-9])" + _ASIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
-    "secret-github": re.compile(
-        r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{16,}"
-        r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{16,}"
-    ),
-    "secret-slack": re.compile(r"(?<![A-Za-z0-9_-])" + _XOX_PREFIX + r"[baprs]-[A-Za-z0-9_-]{8,}"),
-    "secret-instabox": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_IBK_PREFIX) + r"[A-Za-z0-9_-]{8,}"),
-    "secret-private-key": re.compile(
-        _PEM_BEGIN + r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)* ){0,6}" + _PRIVATE_KEY_WORDS + r"(?: [A-Z0-9]+){0,3}" + _PEM_END
-    ),
-    "secret-hex-pat": re.compile(
-        _HEX_PAT_PREFIX + r"(?<![A-Za-z0-9])(?P<secret>[0-9a-fA-F]{40})(?![A-Za-z0-9])"
-    ),
+    **_SECRET_PATTERNS.CANONICAL_SECRET_PATTERNS,
     "slash-token": re.compile(r"[A-Za-z0-9_+/-]{30,}={0,2}"),
     "entropy-token": re.compile(r"[A-Za-z0-9_+-]{30,}={0,2}"),
 }
-ENTROPY_THRESHOLD = 4.0
-
-_ALLOWLIST_BREADTH_PROBES = (
-    "",
-    "x",
-    "zz",
-    "0123456789",
-    "generic-non-allowlisted-" + "probe-0123456789",
-    "Generic_Probe_Token_" + "0123456789_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "probe\nmultiline",
-    "generic-probe-" + "a1b2c3d4" * 15,
-    "leakscan-probe-7x9q" + "@" + "probe-domain-7x9q.invalid",
-    "@".join(("leakscan-probe-7x9q", "".join(("gm", "ail.com")))),
-    "/" + "Us" + "ers/" + "leakscan-probe-7x9q",
-    "/" + "Us" + "ers/" + "leakscan-probe-7x9q/",
-    "/" + "ho" + "me/" + "leakscan-probe-7x9q",
-    "/" + "ho" + "me/" + "leakscan-probe-7x9q/",
-    "/".join(("~", ".ssh", "id_" + "ed25519")),
-    "/".join(("~", ".co" + "dex", "au" + "th.json")),
-    ".".join(("10", "254", "253", "252")),
-    ".".join(("172", "16", "254", "253")),
-    ".".join(("192", "168", "254", "253")) + ":65432",
-    ".".join(("100", "92", "41", "18")),
-    ":".join(("fd7a", "115c", "a1e0", "", "1")),
-    "leakscan-probe-7x9q." + "lo" + "cal",
-    "leakscan-probe-7x9q." + _TS_SUFFIX_LABEL + "." + _NET_SUFFIX_LABEL,
-    _SK_PREFIX + "9f8e7d6c" * 4,
-    _SK_PREFIX + "proj-" + "Zx9Qp4Lm" * 4,
-    _AKIA_PREFIX + "Z9X8C7V6" + "B5N4M3K2",
-    _ASIA_PREFIX + "Z9X8C7V6" + "B5N4M3K2",
-    "gh" + "p_" + "9z8y7x6w" * 4 + "5v4u",
-    "gh" + "o_" + "8y7x6w5v" * 4 + "4u3t",
-    "gh" + "s_" + "7x6w5v4u" * 4 + "3t2s",
-    "gh" + "u_" + "6w5v4u3t" * 4 + "2s1r",
-    _GHPAT_PREFIX + "11a2b3c4d5e6" + "_" + "k2l3m4n5o6p7q8r9",
-    _XOX_PREFIX + "b-" + "9z8y7x6w5v4u",
-    _IBK_PREFIX + "9z8y7x6w5v4u",
-    _PEM_BEGIN + "RSA " + _PRIVATE_KEY_WORDS + _PEM_END,
-    "9f8e7d6c5b4a39281706" + "a1b2c3d4e5f60718293a",
-    "Z9x8C7v6B5n4M3k2" + "/" + "J1h0G9f8D7s6A5p4==",
-)
+ENTROPY_THRESHOLD = _SECRET_PATTERNS.ENTROPY_THRESHOLD
+_ALLOWLIST_BREADTH_PROBES = _SECRET_PATTERNS.ALLOWLIST_BREADTH_PROBES
 
 
 def high_entropy(value):
-    if len(value) < 32 or _HEX_ONLY_RE.fullmatch(value):
-        return False
-    if _CAMEL_IDENT_RE.fullmatch(value):
-        return False
-    if not (_LOWER_RE.search(value) and _UPPER_RE.search(value) and _DIGIT_RE.search(value)):
-        return False
-    n = len(value)
-    entropy = -sum((count / n) * math.log2(count / n)
-                   for count in Counter(value).values())
-    return entropy >= ENTROPY_THRESHOLD
+    return _SECRET_PATTERNS.is_high_entropy_token(value, threshold=ENTROPY_THRESHOLD)
 
 
 def load_allowlist(root, *, read_blob=None):
@@ -233,7 +178,7 @@ def load_allowlist(root, *, read_blob=None):
             pattern = re.compile(expression)
         except re.error:
             raise ValueError("invalid allowlist regex at line {}".format(number)) from None
-        if any(pattern.fullmatch(probe) for probe in _ALLOWLIST_BREADTH_PROBES):
+        if _SECRET_PATTERNS.is_allowlist_pattern_too_broad(pattern):
             raise ValueError("allowlist regex is too broad")
         rules.setdefault(name, []).append(pattern)
     return rules
@@ -280,7 +225,7 @@ def _concatenated_personal_emails(line):
     yield from _concatenated_pattern_matches(line, _PERSONAL_EMAIL_SUFFIX)
 
 
-_GH_LITERAL_PREFIXES = tuple(p + "_" for p in ("gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r")) + (_GHPAT_PREFIX,)
+_GH_LITERAL_PREFIXES = _SECRET_PATTERNS.GH_LITERAL_PREFIXES
 _HOME_LITERAL_PREFIXES = ("/" + "Us" + "ers/", "/" + "ho" + "me/")
 _AUTH_LITERAL_MARKERS = (".ssh/", _CODEX_AUTH_REL)
 _EMAIL_QUICK = re.compile(r"@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}")
