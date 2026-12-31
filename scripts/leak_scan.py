@@ -10,6 +10,9 @@ import subprocess
 import sys
 
 
+_GIT_CMD_TIMEOUT_S = 300.0
+
+
 def _load_secret_patterns():
     try:
         from workro import secret_patterns
@@ -312,9 +315,14 @@ def scan(root, paths, allowed, words, *, read_blob=None):
     ]
     for name in paths:
         path = root / name
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+        if path.is_symlink():
             raise ValueError("tracked files must be readable regular files")
-        data = path.read_bytes() if read_blob is None else read_blob(name)
+        if read_blob is None:
+            if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+                raise ValueError("tracked files must be readable regular files")
+            data = path.read_bytes()
+        else:
+            data = read_blob(name)
         encodings = ("utf-8", "utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8",)
         file_patterns = exempt_patterns if name == SYNTHETIC_SHAPES_PATH else base_patterns
         file_allowed = allowed.get(name, ())
@@ -389,6 +397,7 @@ def _load_word_patterns(text):
 def _index_blobs(root):
     entries = subprocess.check_output(
         ["git", "ls-files", "--stage", "-z"], cwd=root, stderr=subprocess.DEVNULL,
+        timeout=_GIT_CMD_TIMEOUT_S,
     )
     blobs = {}
     for entry in entries.split(b"\0"):
@@ -421,6 +430,7 @@ def main(argv=None):
     try:
         root = Path(subprocess.check_output(
             ["git", "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL,
+            timeout=_GIT_CMD_TIMEOUT_S,
         ).decode().strip())
         blobs = _index_blobs(root)
         words = []
@@ -440,7 +450,13 @@ def main(argv=None):
             allowed = load_allowlist(root, read_blob=read_blob if ".leakscan-allow" in blobs else None)
             result = scan(root, blobs, allowed, words, read_blob=read_blob)
             process.stdin.close()
-            if process.wait() != 0:
+            try:
+                rc = process.wait(timeout=_GIT_CMD_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise ValueError("cannot read repository blobs") from None
+            if rc != 0:
                 raise ValueError("cannot read repository blobs")
             return result
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
