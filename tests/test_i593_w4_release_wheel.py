@@ -583,6 +583,8 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
             site_packages = prefix / "lib" / "python3.9" / "site-packages"
             w_pkg = site_packages / "workro"
             w_pkg.mkdir(parents=True)
+            (prefix / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (site_packages / "workro-1.0.0.dist-info").mkdir()
             w_policy = w_pkg / "policy.py"
             w_split = w_pkg / "intake_split.py"
             w_policy.write_text("# stub\n", encoding="utf-8")
@@ -614,6 +616,129 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
                 with self.assertRaises(intake_split.SplitRefused) as raised:
                     intake_split.load_skill_text()
                 self.assertEqual(raised.exception.kind, "skill_unreadable")
+
+    def test_site_packages_never_blindly_climbs_parents4_to_decoy(self) -> None:
+        data = _read_pyproject()
+        with tempfile.TemporaryDirectory(prefix="workro-w4-site-decoy-") as tmp:
+            root = Path(tmp).resolve()
+
+            # (a) Arbitrary .../a/b/c/site-packages/workro/{policy,intake_split}.py (no dist-info, no pyvenv.cfg)
+            #     with decoy .../a/share/workro/... must fail closed.
+            decoy_a = root / "a"
+            decoy_a_cat = decoy_a / "share" / "workro" / "catalog" / "model-info.json"
+            decoy_a_cat.parent.mkdir(parents=True)
+            decoy_a_cat.write_text('[{"model":"decoy-a"}]\n', encoding="utf-8")
+            decoy_a_skill = decoy_a / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md"
+            decoy_a_skill.parent.mkdir(parents=True)
+            decoy_a_skill.write_text("decoy a skill\n", encoding="utf-8")
+
+            arb_pkg = decoy_a / "b" / "c" / "site-packages" / "workro"
+            arb_pkg.mkdir(parents=True)
+            arb_policy = arb_pkg / "policy.py"
+            arb_split = arb_pkg / "intake_split.py"
+            arb_policy.write_text("# stub\n", encoding="utf-8")
+            arb_split.write_text("# stub\n", encoding="utf-8")
+
+            with patch.object(policy, "__file__", str(arb_policy)), patch.object(
+                intake_split, "__file__", str(arb_split)
+            ):
+                self.assertNotEqual(policy.default_catalog_path(), decoy_a_cat)
+                self.assertIsNone(policy.load_catalog_models())
+                self.assertNotEqual(intake_split.default_skill_path(), decoy_a_skill)
+                with self.assertRaises(intake_split.SplitRefused) as raised:
+                    intake_split.load_skill_text()
+                self.assertEqual(raised.exception.kind, "skill_unreadable")
+
+            # Also verify lib/python3.x/site-packages requires BOTH workro-*.dist-info AND regular pyvenv.cfg.
+            fake_venv = root / "fake-venv"
+            fv_site = fake_venv / "lib" / "python3.12" / "site-packages"
+            fv_pkg = fv_site / "workro"
+            fv_pkg.mkdir(parents=True)
+            fv_policy = fv_pkg / "policy.py"
+            fv_split = fv_pkg / "intake_split.py"
+            fv_policy.write_text("# stub\n", encoding="utf-8")
+            fv_split.write_text("# stub\n", encoding="utf-8")
+            fv_cat = fake_venv / "share" / "workro" / "catalog" / "model-info.json"
+            fv_cat.parent.mkdir(parents=True)
+            fv_cat.write_text('[{"model":"decoy-fake-venv"}]\n', encoding="utf-8")
+            fv_skill = fake_venv / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md"
+            fv_skill.parent.mkdir(parents=True)
+            fv_skill.write_text("decoy fake venv skill\n", encoding="utf-8")
+
+            with patch.object(policy, "__file__", str(fv_policy)), patch.object(
+                intake_split, "__file__", str(fv_split)
+            ):
+                # pyvenv.cfg without dist-info -> fails closed.
+                pyvenv_cfg = fake_venv / "pyvenv.cfg"
+                pyvenv_cfg.write_text("home = /usr/bin\n", encoding="utf-8")
+                self.assertIsNone(policy.load_catalog_models())
+                with self.assertRaises(intake_split.SplitRefused) as raised:
+                    intake_split.load_skill_text()
+                self.assertEqual(raised.exception.kind, "skill_unreadable")
+
+                # dist-info without pyvenv.cfg -> fails closed.
+                pyvenv_cfg.unlink()
+                (fv_site / "workro-1.0.0.dist-info").mkdir()
+                self.assertIsNone(policy.load_catalog_models())
+                with self.assertRaises(intake_split.SplitRefused) as raised:
+                    intake_split.load_skill_text()
+                self.assertEqual(raised.exception.kind, "skill_unreadable")
+
+            # (b) --target <root>/t/a/b/site-packages WITH workro-*.dist-info present and <target>/share deleted,
+            #     with decoy <root>/t/share/workro/... -> fails closed.
+            t_root = root / "t"
+            outside = t_root / "outside"
+            outside.mkdir(parents=True)
+            target = t_root / "a" / "b" / "site-packages"
+
+            decoy_t_cat = t_root / "share" / "workro" / "catalog" / "model-info.json"
+            decoy_t_cat.parent.mkdir(parents=True)
+            decoy_t_cat.write_text('[{"model":"decoy-target-root"}]\n', encoding="utf-8")
+            decoy_t_skill = t_root / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md"
+            decoy_t_skill.parent.mkdir(parents=True)
+            decoy_t_skill.write_text("decoy target root skill\n", encoding="utf-8")
+
+            self._install_wheel_to_target(target, data, cwd=outside)
+            self.assertTrue(list(target.glob("workro-*.dist-info")), f"missing dist-info in {target}")
+            shutil.rmtree(target / "share")
+
+            base_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR")}
+            env = dict(base_env, PYTHONPATH=str(target))
+            fail_closed_probe = (
+                "import json\n"
+                "from workro import intake_split, policy\n"
+                "cat_path = str(policy.default_catalog_path())\n"
+                "skill_path = str(intake_split.default_skill_path())\n"
+                "models = policy.load_catalog_models()\n"
+                "skill_err = None\n"
+                "skill_text = None\n"
+                "try:\n"
+                "    skill_text = intake_split.load_skill_text()\n"
+                "except intake_split.SplitRefused as exc:\n"
+                "    skill_err = exc.kind\n"
+                "print(json.dumps({\n"
+                "    'catalog_path': cat_path,\n"
+                "    'skill_path': skill_path,\n"
+                "    'models': sorted(models) if models is not None else None,\n"
+                "    'skill_err': skill_err,\n"
+                "    'skill_text': skill_text,\n"
+                "}))\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", fail_closed_probe],
+                capture_output=True,
+                text=True,
+                cwd=str(outside),
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            info = json.loads(proc.stdout)
+            self.assertNotEqual(Path(info["catalog_path"]), decoy_t_cat)
+            self.assertNotEqual(Path(info["skill_path"]), decoy_t_skill)
+            self.assertIsNone(info["models"])
+            self.assertEqual(info["skill_err"], "skill_unreadable")
+            self.assertIsNone(info["skill_text"])
 
 
 class ReleaseReadinessAndLeaseSyntaxTests(unittest.TestCase):

@@ -209,6 +209,20 @@ def _inspect_bundled_candidate(root, candidate):
     return ("ok", candidate)
 
 
+def _has_workro_dist_info(site_dir):
+    """Return True iff site_dir contains a real workro-*.dist-info directory."""
+    with os.scandir(site_dir) as entries:
+        for entry in entries:
+            lower = entry.name.lower()
+            if (
+                lower.startswith("workro-")
+                and lower.endswith(".dist-info")
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                return True
+    return False
+
+
 def _source_checkout_root(resolved):
     """Return checkout root iff resolved sits at <root>/src/<pkg>/<mod> without installed dist-info."""
     if len(resolved.parents) <= 2:
@@ -222,11 +236,8 @@ def _source_checkout_root(resolved):
             return None
         if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
             return None
-        with os.scandir(src_dir) as entries:
-            for entry in entries:
-                lower = entry.name.lower()
-                if lower.startswith("workro-") and lower.endswith(".dist-info"):
-                    return None
+        if _has_workro_dist_info(src_dir):
+            return None
     except OSError:
         return None
     return checkout_root
@@ -249,16 +260,31 @@ def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, 
     seen_roots = {pkg_dir, pkg_dir.parent}
     extra_roots = []
     if len(resolved.parents) > 1 and resolved.parents[1].name in ("site-packages", "dist-packages"):
+        site_dir = resolved.parents[1]
         try:
-            data_root = sysconfig.get_path("data")
-        except (KeyError, AttributeError, OSError, TypeError, ValueError):
-            data_root = None
-        if data_root:
-            extra_roots.append(Path(data_root).resolve())
-        if sys.prefix:
-            extra_roots.append(Path(sys.prefix).resolve())
-        if len(resolved.parents) > 4:
-            extra_roots.append(resolved.parents[4])
+            has_dist_info = stat.S_ISDIR(os.lstat(site_dir).st_mode) and _has_workro_dist_info(site_dir)
+        except OSError:
+            has_dist_info = False
+        if has_dist_info:
+            try:
+                data_root = sysconfig.get_path("data")
+            except (KeyError, AttributeError, OSError, TypeError, ValueError):
+                data_root = None
+            if data_root:
+                extra_roots.append(Path(data_root).resolve())
+            if sys.prefix:
+                extra_roots.append(Path(sys.prefix).resolve())
+            if (
+                len(resolved.parents) > 4
+                and resolved.parents[3].name in ("lib", "lib64")
+                and resolved.parents[2].name.startswith("python")
+            ):
+                venv_root = resolved.parents[4]
+                try:
+                    if stat.S_ISREG(os.lstat(venv_root / "pyvenv.cfg").st_mode):
+                        extra_roots.append(venv_root)
+                except OSError:
+                    pass
     pkg_parents = set(pkg_dir.parents)
     for root in extra_roots:
         if root not in seen_roots and root in pkg_parents:

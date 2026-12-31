@@ -16,4 +16,4 @@ The format follows Keep a Changelog and this project adheres to Semantic Version
 
 ### Fixed
 
-- Non-editable wheel installations now bundle `catalog/model-info.json` and `skills/workro-decompose/SKILL.md` alongside `config/*.json`; `workro.policy.default_catalog_path()` and `workro.intake_split.default_skill_path()` prefer the source checkout first and fall back to installed package data while preserving regular-file and no-symlink checks.
+- Non-editable wheel installations now bundle `catalog/model-info.json` and `skills/workro-decompose/SKILL.md` alongside `config/*.json`; `workro.policy.default_catalog_path()` and `workro.intake_split.default_skill_path()` prefer the source checkout first and fall back to installed wheel `share/workro` data files while preserving regular-file and no-symlink checks.
