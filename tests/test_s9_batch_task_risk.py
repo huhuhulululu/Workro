@@ -52,7 +52,7 @@ def _init_git_repo(repo_dir: Path) -> str:
 
 
 STUB_ORCA_TEMPLATE = make_stub_orca_template("run_risk_1")
-STUB_WORKRO_TEMPLATE = make_stub_workro_template(use_ledger_api=True)
+STUB_WORKRO_TEMPLATE = make_stub_workro_template(use_ledger_api=True, secondary_family="fam-c")
 
 
 class BatchTaskRiskTests(unittest.TestCase):

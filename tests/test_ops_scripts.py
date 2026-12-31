@@ -112,7 +112,7 @@ class OpsScriptsSmokeTests(unittest.TestCase):
         calls_log = self.root / "gh-calls.jsonl"
         calls_log.write_text("", encoding="utf-8")
 
-        fake_gh = write_fake_gh_merge(self.fake_bin / "gh", mode=0o700)
+        fake_gh = write_fake_gh_merge(self.fake_bin / "gh", support_env_overrides=True, mode=0o700)
 
         cfg = self._workro_config_dir(denylist_body="# empty denylist for tests\n")
         deploy_root = self._make_deploy_root()

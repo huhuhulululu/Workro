@@ -142,21 +142,35 @@ def write_fake_gh_pr_view(
 
 
 def write_fake_gh_merge(
-    path: PathLike, *, default_commits: Optional[Sequence[dict[str, Any]]] = None, python: Optional[str] = None, mode: int = 0o755,
+    path: PathLike,
+    *,
+    default_commits: Optional[Sequence[dict[str, Any]]] = None,
+    support_env_overrides: bool = False,
+    python: Optional[str] = None,
+    mode: int = 0o755,
 ) -> Path:
     """Write a fake `gh` Python CLI for ops merge-pr and batch-merge smoke tests."""
     commits_json = json.dumps(list(default_commits) if default_commits is not None else [{"commit": {"message": "feature"}}])
-    body = (
-        "import json, os, sys\nargs = sys.argv[1:]\n"
-        'with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh: fh.write(json.dumps(args) + "\\n")\n'
+    env_log_block = (
         'if os.environ.get("FAKE_GH_ENV_LOG"):\n'
         '    with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as fh: '
         'fh.write(json.dumps({"argv": args, "gh_host": os.environ.get("GH_HOST")}) + "\\n")\n'
-        'if args[:2] == ["pr", "merge"]: sys.exit(0)\n'
+    ) if support_env_overrides else ""
+    graphql_block = (
         'if args[:2] == ["api", "graphql"]:\n'
         '    resolved = os.environ.get("FAKE_THREADS_RESOLVED", "yes") == "yes"\n'
         '    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"totalCount": 1, "nodes": [{"isResolved": resolved}]}}}}})); sys.exit(0)\n'
-        'if args[:1] == ["api"] and args[1] == "user":\n'
+    ) if support_env_overrides else (
+        'if args[:2] == ["api", "graphql"]:\n'
+        '    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"totalCount": 1, "nodes": [{"isResolved": True}]}}}}})); sys.exit(0)\n'
+    )
+    body = (
+        "import json, os, sys\nargs = sys.argv[1:]\n"
+        'with open(os.environ["FAKE_GH_CALLS"], "a", encoding="utf-8") as fh: fh.write(json.dumps(args) + "\\n")\n'
+        + env_log_block
+        + 'if args[:2] == ["pr", "merge"]: sys.exit(0)\n'
+        + graphql_block
+        + 'if args[:1] == ["api"] and args[1] == "user":\n'
         '    print(os.environ.get("FAKE_USER_JSON", json.dumps({"login": "operator", "type": "User"}))); sys.exit(0)\n'
         'repo = os.environ["WORKRO_OPS_REPO"]\n'
         f'if args[:1] == ["api"] and args[1] == f"repos/{{repo}}/pulls/42/commits": print(os.environ.get("FAKE_PR_COMMITS_JSON", {commits_json!r})); sys.exit(0)\n'
@@ -321,7 +335,7 @@ def make_stub_orca_template(run_id: str, *, log_calls: bool = True) -> str:
     )
 
 
-def make_stub_workro_template(*, use_ledger_api: bool = False) -> str:
+def make_stub_workro_template(*, use_ledger_api: bool = False, secondary_family: str = "fam-b") -> str:
     """Return a format-string template for the stub `workro` CLI in workro-run tests."""
     imports = "from workro import cli, exec_local, ledger, schema" if use_ledger_api else "from workro import cli, exec_local, schema"
     ledger_init = "history = ledger.Ledger(state_dir)\n" if use_ledger_api else (
@@ -335,6 +349,12 @@ def make_stub_workro_template(*, use_ledger_api: bool = False) -> str:
     write_vp = 'exec_local._atomic_write_bytes(vp, json.dumps(vdoc).encode("utf-8"))' if use_ledger_api else 'Path(vp).write_text(json.dumps(vdoc), encoding="utf-8")'
     write_inbox = 'exec_local._atomic_write_bytes(str(inbox_dir / f"{{did}}.json"), json.dumps(payload).encode("utf-8"))' if use_ledger_api else '(inbox_dir / f"{{did}}.json").write_text(json.dumps(payload), encoding="utf-8")'
     write_rep = 'exec_local._atomic_write_bytes(str(dest_rp), Path(rep["reportPath"]).read_bytes())' if use_ledger_api else 'dest_rp.write_bytes(Path(rep["reportPath"]).read_bytes())'
+    sec_lit = repr(secondary_family).replace("{", "{{").replace("}", "}}")
+    review_family_def = (
+        'def review_family(ho): return "fam-b"\n'
+        if secondary_family == "fam-b"
+        else f'def review_family(ho): return {sec_lit} if ho.get("review_role") == "blind_secondary" else "fam-b"\n'
+    )
     return (
         "#!{python}\nimport json, os, sys\nfrom pathlib import Path\n\n"
         f"sys.path.insert(0, {{src_dir!r}})\n{imports}\n\n"
@@ -349,7 +369,7 @@ def make_stub_workro_template(*, use_ledger_api: bool = False) -> str:
         'ho_dir = Path(state_dir) / "stub-ho"; ho_dir.mkdir(parents=True, exist_ok=True)\n'
         'inbox_dir = Path(cfg["inbox_dir"]); inbox_dir.mkdir(parents=True, exist_ok=True)\n'
         f"{ledger_init}"
-        'def review_family(ho): return "fam-c" if ho.get("review_role") == "blind_secondary" else "fam-b"\n'
+        f"{review_family_def}"
         'if cmd == "intake-handover":\n'
         '    doc = json.loads(Path(args[1]).read_text(encoding="utf-8"))\n'
         '    if not schema.validate(doc, cli.HANDOVER):\n        print(json.dumps({{"error": "invalid handover"}})); raise SystemExit(2)\n'

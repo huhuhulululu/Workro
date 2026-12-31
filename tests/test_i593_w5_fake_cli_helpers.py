@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -14,6 +15,7 @@ from tests import _helpers_fake_cli as fake_cli
 
 
 TESTS_DIR = Path(__file__).resolve().parent
+SRC_DIR = TESTS_DIR.parent / "src"
 
 
 class FakeCliHelpersTests(unittest.TestCase):
@@ -133,10 +135,96 @@ class FakeCliHelpersTests(unittest.TestCase):
         for tmpl in (
             fake_cli.make_stub_orca_template("r1"),
             fake_cli.make_stub_workro_template(use_ledger_api=True),
+            fake_cli.make_stub_workro_template(use_ledger_api=True, secondary_family="fam-c"),
             fake_cli.make_real_e2e_orca_template(),
         ):
             code = tmpl.format(python="/usr/bin/python3", src_dir="/tmp/src", state_file="/tmp/s", log_file="/tmp/l")
             compile(code, "<template>", "exec")
+
+    def test_fake_gh_merge_env_override_isolation(self) -> None:
+        base_env = {
+            **os.environ,
+            "WORKRO_OPS_REPO": "org/repo",
+            "FAKE_PR_HEAD": "a" * 40,
+            "GH_HOST": "ghe.example",
+            "FAKE_THREADS_RESOLVED": "no",
+        }
+
+        # Batch-merge default (support_env_overrides=False) must ignore FAKE_GH_ENV_LOG and FAKE_THREADS_RESOLVED.
+        batch_calls = self.root / "batch_calls.jsonl"
+        batch_env_log = self.root / "batch_env.jsonl"
+        gh_batch = fake_cli.write_fake_gh_merge(
+            self.root / "gh_batch", default_commits=[{"commit": {"message": "head1"}}],
+        )
+        batch_env = {**base_env, "FAKE_GH_CALLS": str(batch_calls), "FAKE_GH_ENV_LOG": str(batch_env_log)}
+        batch_gql = json.loads(subprocess.check_output([str(gh_batch), "api", "graphql"], env=batch_env, text=True))
+        self.assertTrue(batch_gql["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"])
+        self.assertFalse(batch_env_log.exists())
+
+        # Single-merge opt-in (support_env_overrides=True) must honor FAKE_GH_ENV_LOG and FAKE_THREADS_RESOLVED.
+        single_calls = self.root / "single_calls.jsonl"
+        single_env_log = self.root / "single_env.jsonl"
+        gh_single = fake_cli.write_fake_gh_merge(self.root / "gh_single", support_env_overrides=True)
+        single_env = {**base_env, "FAKE_GH_CALLS": str(single_calls), "FAKE_GH_ENV_LOG": str(single_env_log)}
+        single_gql_no = json.loads(subprocess.check_output([str(gh_single), "api", "graphql"], env=single_env, text=True))
+        self.assertFalse(single_gql_no["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"])
+        env_records = [json.loads(line) for line in single_env_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(env_records, [{"argv": ["api", "graphql"], "gh_host": "ghe.example"}])
+
+        single_gql_yes = json.loads(subprocess.check_output(
+            [str(gh_single), "api", "graphql"], env={**single_env, "FAKE_THREADS_RESOLVED": "yes"}, text=True,
+        ))
+        self.assertTrue(single_gql_yes["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"])
+
+    def test_stub_workro_template_secondary_review_family(self) -> None:
+        for label, kwargs, expected_secondary in (
+            ("default_fam_b", {}, "fam-b"),
+            ("explicit_fam_c", {"secondary_family": "fam-c"}, "fam-c"),
+        ):
+            case_dir = self.root / label
+            state_dir = case_dir / "state"
+            ho_dir = state_dir / "stub-ho"
+            ho_dir.mkdir(parents=True)
+            inbox_dir = case_dir / "inbox"
+            state_file = case_dir / "workro_state.json"
+            log_file = case_dir / "workro.log"
+            state_file.write_text(json.dumps({
+                "inbox_dir": str(inbox_dir),
+                "writer_wt": str(case_dir / "writer_wt"),
+                "review_wt": str(case_dir / "review_wt"),
+                "tip_sha": "b" * 40,
+            }), encoding="utf-8")
+
+            for nid, role in (("rev-pri", "primary"), ("rev-sec", "blind_secondary")):
+                (ho_dir / f"{nid}.json").write_text(json.dumps({
+                    "item_ref": nid,
+                    "kind": "review",
+                    "review_role": role,
+                    "repo": "org/repo",
+                    "base_sha": "a" * 40,
+                    "risk_tier": "high",
+                }), encoding="utf-8")
+
+            stub = fake_cli.write_exec(
+                case_dir / "workro",
+                fake_cli.make_stub_workro_template(**kwargs).format(
+                    python=sys.executable, src_dir=str(SRC_DIR), state_file=str(state_file), log_file=str(log_file),
+                ),
+            )
+            pri_route = json.loads(subprocess.check_output([str(stub), "--state-dir", str(state_dir), "route", "rev-pri"], text=True))
+            sec_route = json.loads(subprocess.check_output([str(stub), "--state-dir", str(state_dir), "route", "rev-sec"], text=True))
+            self.assertEqual(pri_route["decision"]["family"], "fam-b")
+            self.assertEqual(sec_route["decision"]["family"], expected_secondary)
+
+            subprocess.check_output([str(stub), "--state-dir", str(state_dir), "dispatch", "rev-sec"], text=True)
+            rep_file = case_dir / "rep.json"
+            inbox_payload = json.loads((inbox_dir / "ctx_rev_sec.json").read_text(encoding="utf-8"))
+            rep_file.write_text(json.dumps({"reportPath": inbox_payload["reportPath"]}), encoding="utf-8")
+            subprocess.check_output(
+                [str(stub), "--state-dir", str(state_dir), "report", "rev-sec", "--file", str(rep_file)], text=True,
+            )
+            ledger_events = [json.loads(line) for line in (state_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([ev["family"] for ev in ledger_events], [expected_secondary, expected_secondary])
 
 
 if __name__ == "__main__":
