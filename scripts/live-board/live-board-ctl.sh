@@ -120,6 +120,26 @@ with urllib.request.urlopen(sys.argv[1], timeout=2) as response:
 PY
 }
 
+stop_listener_alive() {
+  python3 -I -B - "$1" "$2" <<'PY' >/dev/null 2>&1
+import http.client, sys
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=2)
+try:
+    conn.request("GET", "/api/health")
+    response = conn.getresponse()
+    status = response.status
+    try:
+        response.read(1024)
+    except Exception:
+        pass
+except Exception:
+    sys.exit(1)
+finally:
+    conn.close()
+sys.exit(0 if 100 <= status <= 599 else 1)
+PY
+}
+
 wait_healthy() {
   local pid=$1 host=$2 port=$3 tries=0
   while [ "$tries" -lt 50 ]; do
@@ -271,7 +291,9 @@ fcntl.flock(9, fcntl.LOCK_EX)
 }
 
 pid_lstart() {
-  ps -ww -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'
+  local out
+  out=$(ps -ww -o lstart= -p "$1" 2>/dev/null) || return $?
+  printf '%s\n' "$out" | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
 }
 
 # Print the recorded pid only when it is still our server: same script, same port, same start time.
@@ -379,7 +401,8 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local file_pid="" launchd_out="" launchd_pid="" launchd_was_loaded=0 uid target tries=0
+  local file_pid="" raw_pid="" observed_lstart="" ps_rc=0 pid_mismatch=0
+  local launchd_out="" launchd_pid="" launchd_was_loaded=0 uid target tries=0
   ensure_state_dir
   acquire_lock
   if launchd_out=$(launchd_list_output); then
@@ -427,11 +450,22 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   elif [ -f "$PID_FILE" ]; then
+    raw_pid=""
+    { IFS= read -r raw_pid; } <"$PID_FILE" || true
+    case "$raw_pid" in
+      ''|0*|*[!0-9]*) ;;
+      *)
+        if kill -0 "$raw_pid" 2>/dev/null && pid_alive "$raw_pid"; then
+          ps_rc=0
+          observed_lstart=$(pid_lstart "$raw_pid") || ps_rc=$?
+          if [ "$ps_rc" -ne 0 ] || [ -z "$observed_lstart" ]; then
+            die "live pid=$raw_pid in server.pid could not be verified (ps failed or returned empty output)"
+          fi
+        fi
+        ;;
+    esac
     rm -f "$PID_FILE"
-    if [ "$launchd_was_loaded" != 1 ]; then
-      echo "pid file did not match a running live-board server; no signal sent"
-      return 0
-    fi
+    pid_mismatch=1
   fi
 
   if [ "$launchd_was_loaded" = 1 ]; then
@@ -446,11 +480,11 @@ cmd_stop() {
       fi
     fi
     tries=0
-    while healthy "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
       tries=$((tries + 1))
       sleep 0.2
     done
-    if healthy "$HOST" "$PORT"; then
+    if stop_listener_alive "$HOST" "$PORT"; then
       die "live board is still responding on /api/health after launchctl bootout"
     fi
     echo "stopped"
@@ -458,7 +492,23 @@ cmd_stop() {
   fi
 
   if [ -n "$file_pid" ]; then
+    tries=0
+    while stop_listener_alive "$HOST" "$PORT" && [ "$tries" -lt 25 ]; do
+      tries=$((tries + 1))
+      sleep 0.2
+    done
+    if stop_listener_alive "$HOST" "$PORT"; then
+      die "live board is still responding on /api/health after stop"
+    fi
     echo "stopped"
+    return 0
+  fi
+
+  if stop_listener_alive "$HOST" "$PORT"; then
+    die "live board is still responding on /api/health; cannot confirm stopped"
+  fi
+  if [ "$pid_mismatch" = 1 ]; then
+    echo "pid file did not match a running live-board server; no signal sent"
     return 0
   fi
   echo "not running"
@@ -468,12 +518,12 @@ cmd_restart() {
   local launchd_out="" pid="" uid target new_pid="" tries=0
   ensure_state_dir
   acquire_lock
-  if ! verified_pid >/dev/null 2>&1 && launchd_out=$(launchd_list_output); then
+  if launchd_out=$(launchd_list_output); then
     pid=$(parse_launchd_pid "$launchd_out")
-    rm -f "$PID_FILE"
     uid=$(id -u)
     target="gui/${uid}/${LABEL}"
     launchctl kickstart -k "$target" 9<&- || die "launchctl kickstart -k failed for ${target}"
+    rm -f "$PID_FILE"
     new_pid=$(detect_launchd_pid || true)
     while [ "$tries" -lt 10 ] && { [ -z "$new_pid" ] || { [ -n "$pid" ] && [ "$new_pid" = "$pid" ]; }; }; do
       tries=$((tries + 1))

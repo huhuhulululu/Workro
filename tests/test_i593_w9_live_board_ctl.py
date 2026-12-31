@@ -35,21 +35,23 @@ class _HealthHTTPServer(http.server.HTTPServer):
     allow_reuse_address = True
 
 
-class _HealthHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path == "/api/health":
-            body = json.dumps({"ok": True}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+def _make_health_handler(payload: bytes, status: int = 200) -> type[http.server.BaseHTTPRequestHandler]:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/health":
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
             self.end_headers()
-            self.wfile.write(body)
-            return
-        self.send_response(404)
-        self.end_headers()
 
-    def log_message(self, *_args) -> None:
-        pass
+        def log_message(self, *_args) -> None:
+            pass
+
+    return _Handler
 
 
 class LiveBoardCtlHardeningTests(unittest.TestCase):
@@ -115,8 +117,14 @@ class LiveBoardCtlHardeningTests(unittest.TestCase):
             timeout=timeout,
         )
 
-    def _start_inline_health_server(self, port: int) -> _HealthHTTPServer:
-        server = _HealthHTTPServer(("127.0.0.1", port), _HealthHandler)
+    def _start_inline_health_server(
+        self,
+        port: int,
+        payload: bytes | None = None,
+        status: int = 200,
+    ) -> _HealthHTTPServer:
+        body = json.dumps({"ok": True}).encode("utf-8") if payload is None else payload
+        server = _HealthHTTPServer(("127.0.0.1", port), _make_health_handler(body, status=status))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
@@ -458,6 +466,167 @@ exit 1
         self.assertEqual(res_stale_zero.returncode, 0, res_stale_zero.stderr)
         self.assertIn("not running", res_stale_zero.stdout)
         self.assertFalse(lock_dir.exists())
+
+    # (g) restart with BOTH verified server.pid AND loaded launchd uses kickstart -k
+    #     (never boots out to detached nohup).
+    def test_restart_preserves_launchd_when_server_pid_also_verifies(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+        start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        old_pid = int((self.state_dir / "server.pid").read_text(encoding="utf-8").splitlines()[0])
+
+        launch_bin = self.root / "launch-bin-g"
+        loaded_file = self.root / "launchd-g.loaded"
+        pid_file = self.root / "launchd-g.pid"
+        log_file = self.root / "launchctl-g.log"
+        loaded_file.write_text("1\n", encoding="utf-8")
+        pid_file.write_text(f"{old_pid}\n", encoding="utf-8")
+
+        def _cleanup_pids() -> None:
+            pids = {old_pid}
+            if pid_file.exists():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    pids.add(int(raw))
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(_cleanup_pids)
+
+        kickstart_script = (
+            f"  old=$(cat {str(pid_file)!r} 2>/dev/null || true)\n"
+            "  if [ -n \"$old\" ]; then\n"
+            "    kill -TERM \"$old\" 2>/dev/null || true\n"
+            "    tries=0\n"
+            "    while kill -0 \"$old\" 2>/dev/null && [ \"$tries\" -lt 25 ]; do\n"
+            "      tries=$((tries + 1))\n"
+            "      sleep 0.1\n"
+            "    done\n"
+            "  fi\n"
+            f"  {sys.executable!r} -I -B {str(fake_server)!r} --host 127.0.0.1 --port {self.port}"
+            " </dev/null >/dev/null 2>&1 9<&- &\n"
+            "  new_pid=$!\n"
+            f"  echo \"$new_pid\" > {str(pid_file)!r}\n"
+            "  exit 0\n"
+        )
+        self._install_launchctl_stub(
+            launch_bin,
+            loaded_file=loaded_file,
+            pid_file=pid_file,
+            log_file=log_file,
+            kickstart_script=kickstart_script,
+        )
+
+        res = self._ctl(
+            "restart",
+            path_prefix=[launch_bin],
+            extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        new_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.assertNotEqual(new_pid, old_pid)
+        self.assertIn(f"restarted under launchd pid={new_pid}", res.stdout)
+        uid = os.getuid()
+        logged = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn(f"kickstart -k gui/{uid}/{self.label}", logged)
+        self.assertFalse(
+            any(line.startswith("bootout ") for line in logged),
+            f"restart must not bootout launchd when server.pid also verifies: {logged}",
+        )
+        self.assertTrue(loaded_file.exists(), "launchd job must remain loaded after restart")
+        self.assertFalse((self.state_dir / "server.pid").exists(), "restart must not fall back to nohup server.pid")
+        self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+    # (h) stop with running server.pid and failing/empty ps on PATH fails closed nonzero
+    #     and keeps server.pid intact.
+    def test_stop_fails_closed_and_keeps_pid_file_when_ps_fails_or_empty(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+        start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        pid_path = self.state_dir / "server.pid"
+        pid_text = pid_path.read_text(encoding="utf-8")
+        server_pid = int(pid_text.splitlines()[0])
+
+        def _cleanup_started() -> None:
+            try:
+                os.kill(server_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup_started)
+
+        fail_ps_bin = self.root / "ps-fail-h"
+        _write_exec(fail_ps_bin / "ps", "#!/bin/sh\nexit 1\n")
+
+        empty_ps_bin = self.root / "ps-empty-h"
+        _write_exec(empty_ps_bin / "ps", "#!/bin/sh\nexit 0\n")
+
+        for case_name, prefix in (("failing_ps", [fail_ps_bin]), ("empty_ps", [empty_ps_bin])):
+            with self.subTest(case=case_name):
+                res = self._ctl("stop", path_prefix=prefix)
+                self.assertNotEqual(res.returncode, 0, f"{case_name}: stop must fail closed when ps cannot verify pid")
+                self.assertIn("could not be verified", res.stderr)
+                self.assertTrue(pid_path.is_file(), f"{case_name}: server.pid must remain intact")
+                self.assertEqual(pid_path.read_text(encoding="utf-8"), pid_text)
+                os.kill(server_pid, 0)
+                self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # With normal ps restored, stop cleanly terminates the server and removes server.pid.
+        res_ok = self._ctl("stop")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("stopped", res_ok.stdout)
+        self.assertFalse(pid_path.exists())
+
+    # (i) stop with /api/health returning 200 {"ok": false} fails closed nonzero
+    #     both with Label-only launchd AND with no launchd / missing server.pid.
+    def test_stop_fails_closed_when_health_returns_200_ok_false(self) -> None:
+        server = self._start_inline_health_server(
+            self.port,
+            payload=json.dumps({"ok": False}).encode("utf-8"),
+            status=200,
+        )
+        launch_bin = self.root / "launch-bin-i"
+        loaded_file = self.root / "launchd-i.loaded"
+        pid_file = self.root / "launchd-i.pid"
+        log_file = self.root / "launchctl-i.log"
+        pid_file.write_text("", encoding="utf-8")  # Label-only launchd output
+        self._install_launchctl_stub(
+            launch_bin,
+            loaded_file=loaded_file,
+            pid_file=pid_file,
+            log_file=log_file,
+        )
+
+        # Case 1: Label-only launchd loaded, bootout removes label, listener returns 200 {"ok": false}.
+        with self.subTest(case="label_only_launchd"):
+            loaded_file.write_text("1\n", encoding="utf-8")
+            res_launchd = self._ctl("stop", path_prefix=[launch_bin])
+            self.assertNotEqual(res_launchd.returncode, 0, "stop must fail closed on 200 {'ok': false} after bootout")
+            self.assertIn("/api/health", res_launchd.stderr)
+            self.assertFalse(loaded_file.exists())
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # Case 2: No launchd loaded and missing server.pid, listener returns 200 {"ok": false}.
+        with self.subTest(case="no_launchd_missing_pid_file"):
+            self.assertFalse(loaded_file.exists())
+            self.assertFalse((self.state_dir / "server.pid").exists())
+            res_no_launchd = self._ctl("stop", path_prefix=[launch_bin])
+            self.assertNotEqual(
+                res_no_launchd.returncode,
+                0,
+                "stop must fail closed on 200 {'ok': false} even without launchd or server.pid",
+            )
+            self.assertIn("/api/health", res_no_launchd.stderr)
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # Once the listener stops, stop with no launchd / missing server.pid succeeds cleanly.
+        server.shutdown()
+        res_ok = self._ctl("stop", path_prefix=[launch_bin])
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("not running", res_ok.stdout)
 
 
 if __name__ == "__main__":
