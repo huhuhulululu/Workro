@@ -1,6 +1,7 @@
 """Tests for Item 593 Wave 4 Card W4-7 (runtime hot-path speedup & lock consolidation)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -377,6 +378,238 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
         finally:
             if scratch_root:
                 exec_local._rmtree_scratch(scratch_root, str(self.state_dir), forbidden_roots=(str(info["local_repo"]),))
+
+    def test_oversized_seeded_store_retries_once_unseeded_and_succeeds(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-oversized-retry")
+        local_repo = info["local_repo"]
+
+        # Create local-only commits on an unrelated branch (never pushed to bare), then return to main.
+        _git(local_repo, "checkout", "-q", "-b", "local-bloat")
+        for idx in range(4):
+            (local_repo / f"local_only_{idx}.txt").write_text(f"local only history {idx}\n", encoding="utf-8")
+            _git(local_repo, "add", f"local_only_{idx}.txt")
+            _git(local_repo, "commit", "-q", "-m", f"local bloat {idx}")
+        _git(local_repo, "checkout", "-q", "main")
+
+        local_parsed = exec_local._parse_count_objects(_git(local_repo, "count-objects", "-v"))
+        bare_parsed = exec_local._parse_count_objects(_git(info["bare"], "count-objects", "-v"))
+        assert local_parsed is not None and bare_parsed is not None
+        local_objs = local_parsed[0]
+        bare_objs = bare_parsed[0]
+        self.assertGreater(local_objs, bare_objs)
+
+        _write_local_exec_cfg(self.config_dir, repo_path=str(local_repo), push_url=info["bare_url"])
+        cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+
+        def run_case(max_objects: int) -> tuple[str | None, str | None, str | None, int, list[list[str]]]:
+            commands: list[list[str]] = []
+
+            def tracking_runner(argv, *, cwd=None, env=None, timeout=None):
+                commands.append(list(argv))
+                return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+            with mock.patch.object(exec_local, "REVIEW_SCRATCH_MAX_FETCH_OBJECTS", max_objects), \
+                    mock.patch.object(
+                        exec_local,
+                        "_seed_scratch_objects_from_local",
+                        wraps=exec_local._seed_scratch_objects_from_local,
+                    ) as seed_spy:
+                sr, repo, err = exec_local._materialize_review_scratch(
+                    str(self.state_dir),
+                    cfg,
+                    REPO_KEY,
+                    str(local_repo),
+                    info["branch"],
+                    info["tip_sha"],
+                    tracking_runner,
+                    30.0,
+                    allow_local_seed_for_file_remote=True,
+                )
+            return sr, repo, err, seed_spy.call_count, commands
+
+        # 1. Local alone fits (== local_objs), but local + remote delta exceeds cap -> seeds once, retries once unseeded, succeeds.
+        sr, repo, err, seed_calls, cmds = run_case(local_objs)
+        try:
+            self.assertIsNone(err)
+            self.assertIsNotNone(repo)
+            assert repo is not None
+            self.assertEqual(seed_calls, 1)
+            self.assertEqual(len([c for c in cmds if "init" in c]), 2, cmds)
+            self.assertEqual(len([c for c in cmds if "fetch" in c]), 2, cmds)
+            self.assertEqual(_git(Path(repo), "rev-parse", "HEAD"), info["tip_sha"])
+            self.assertEqual(_git(Path(repo), "for-each-ref", "--format=%(refname)").splitlines(), ["refs/remotes/workro/target"])
+            final_parsed = exec_local._parse_count_objects(_git(Path(repo), "count-objects", "-v"))
+            assert final_parsed is not None
+            self.assertLessEqual(final_parsed[0], bare_objs)
+        finally:
+            if sr:
+                exec_local._rmtree_scratch(sr, str(self.state_dir), forbidden_roots=(str(local_repo),))
+
+        # 2. Local alone already exceeds cap -> pre-seed fast guard skips seeding directly and unseeded fetch succeeds.
+        sr, repo, err, seed_calls, cmds = run_case(local_objs - 1)
+        try:
+            self.assertIsNone(err)
+            self.assertIsNotNone(repo)
+            assert repo is not None
+            self.assertEqual(seed_calls, 0)
+            self.assertEqual(len([c for c in cmds if "init" in c]), 1, cmds)
+            self.assertEqual(len([c for c in cmds if "fetch" in c]), 1, cmds)
+            self.assertEqual(_git(Path(repo), "rev-parse", "HEAD"), info["tip_sha"])
+        finally:
+            if sr:
+                exec_local._rmtree_scratch(sr, str(self.state_dir), forbidden_roots=(str(local_repo),))
+
+        # 3. Remote branch itself exceeds cap -> even if seeded first, retries at most once and still refuses.
+        small_local = self.root / "small-local"
+        subprocess.run(
+            ["git", "clone", "-q", "--single-branch", "-b", "main", info["bare_url"], str(small_local)],
+            check=True,
+            capture_output=True,
+        )
+        small_parsed = exec_local._parse_count_objects(_git(small_local, "count-objects", "-v"))
+        assert small_parsed is not None
+        self.assertLess(small_parsed[0], bare_objs)
+        _write_local_exec_cfg(self.config_dir, repo_path=str(small_local), push_url=info["bare_url"])
+        small_cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+        cmds_too_big: list[list[str]] = []
+
+        def tracking_runner_big(argv, *, cwd=None, env=None, timeout=None):
+            cmds_too_big.append(list(argv))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        with mock.patch.object(exec_local, "REVIEW_SCRATCH_MAX_FETCH_OBJECTS", bare_objs - 1), \
+                mock.patch.object(
+                    exec_local,
+                    "_seed_scratch_objects_from_local",
+                    wraps=exec_local._seed_scratch_objects_from_local,
+                ) as seed_spy_big:
+            sr, repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                small_cfg,
+                REPO_KEY,
+                str(small_local),
+                info["branch"],
+                info["tip_sha"],
+                tracking_runner_big,
+                30.0,
+                allow_local_seed_for_file_remote=True,
+            )
+        try:
+            self.assertEqual(err, "review_scratch_fetch_too_large")
+            self.assertIsNone(repo)
+            self.assertEqual(seed_spy_big.call_count, 1)
+            self.assertEqual(len([c for c in cmds_too_big if "fetch" in c]), 2, cmds_too_big)
+        finally:
+            if sr:
+                exec_local._rmtree_scratch(sr, str(self.state_dir), forbidden_roots=(str(small_local),))
+
+    def test_oversized_local_bytes_skips_seed_and_post_fetch_byte_cap_retries_unseeded(self) -> None:
+        info = _make_remote_and_local(self.root, branch="workro/w4-7-oversized-bytes")
+        local_repo = info["local_repo"]
+
+        def deterministic_bytes(tag: str, nbytes: int) -> bytes:
+            chunks = []
+            ctr = 0
+            while sum(len(c) for c in chunks) < nbytes:
+                chunks.append(hashlib.sha256(f"{tag}:{ctr}".encode("utf-8")).digest())
+                ctr += 1
+            return b"".join(chunks)[:nbytes]
+
+        # Add a ~24 KiB incompressible local-only blob on an unrelated branch and pack local_repo.
+        _git(local_repo, "checkout", "-q", "-b", "local-heavy")
+        (local_repo / "local_blob.bin").write_bytes(deterministic_bytes("local-heavy", 24 * 1024))
+        _git(local_repo, "add", "local_blob.bin")
+        _git(local_repo, "commit", "-q", "-m", "heavy local-only blob")
+        _git(local_repo, "checkout", "-q", "main")
+        _git(local_repo, "gc", "-q")
+
+        # Add a ~12 KiB incompressible blob on the remote branch so combined (~36 KiB) > 29 KiB, while remote alone (~14 KiB) < 20 KiB.
+        (info["writer"] / "remote_blob.bin").write_bytes(deterministic_bytes("remote-feature", 12 * 1024))
+        _git(info["writer"], "add", "remote_blob.bin")
+        _git(info["writer"], "commit", "-q", "-m", "remote feature blob")
+        tip_sha = _git(info["writer"], "rev-parse", "HEAD")
+        _git(info["writer"], "push", "-q", "origin", f"HEAD:refs/heads/{info['branch']}")
+
+        local_obj_bytes, byte_err = exec_local._scratch_objects_bytes(str(local_repo))
+        self.assertIsNone(byte_err)
+        assert local_obj_bytes is not None
+        self.assertGreater(local_obj_bytes, 24 * 1024)
+
+        _write_local_exec_cfg(self.config_dir, repo_path=str(local_repo), push_url=info["bare_url"])
+        cfg = exec_local.load_local_exec_config(config_dir=self.config_dir)
+
+        # 1. Pre-seed byte fast guard: cap (20 KiB) below local packed objects (~25 KiB) skips seed copy directly.
+        cmds_skip: list[list[str]] = []
+
+        def track_skip(argv, *, cwd=None, env=None, timeout=None):
+            cmds_skip.append(list(argv))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        with mock.patch.object(exec_local, "REVIEW_SCRATCH_MAX_FETCH_BYTES", 20 * 1024), \
+                mock.patch.object(
+                    exec_local,
+                    "_seed_scratch_objects_from_local",
+                    wraps=exec_local._seed_scratch_objects_from_local,
+                ) as seed_spy_skip:
+            sr, repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(local_repo),
+                info["branch"],
+                tip_sha,
+                track_skip,
+                30.0,
+                allow_local_seed_for_file_remote=True,
+            )
+        try:
+            self.assertIsNone(err)
+            self.assertIsNotNone(repo)
+            assert repo is not None
+            self.assertEqual(seed_spy_skip.call_count, 0)
+            self.assertEqual(len([c for c in cmds_skip if "init" in c]), 1, cmds_skip)
+            self.assertEqual(len([c for c in cmds_skip if "fetch" in c]), 1, cmds_skip)
+            self.assertEqual(_git(Path(repo), "rev-parse", "HEAD"), tip_sha)
+        finally:
+            if sr:
+                exec_local._rmtree_scratch(sr, str(self.state_dir), forbidden_roots=(str(local_repo),))
+
+        # 2. Post-fetch byte retry fallback: local alone fits (cap = local_obj_bytes + 4 KiB),
+        #    combined seeded + 12 KiB remote delta exceeds cap -> retries once unseeded and succeeds.
+        cmds_retry: list[list[str]] = []
+
+        def track_retry(argv, *, cwd=None, env=None, timeout=None):
+            cmds_retry.append(list(argv))
+            return exec_local.default_runner(argv, cwd=cwd, env=env, timeout=timeout)
+
+        with mock.patch.object(exec_local, "REVIEW_SCRATCH_MAX_FETCH_BYTES", local_obj_bytes + 4 * 1024), \
+                mock.patch.object(
+                    exec_local,
+                    "_seed_scratch_objects_from_local",
+                    wraps=exec_local._seed_scratch_objects_from_local,
+                ) as seed_spy_retry:
+            sr, repo, err = exec_local._materialize_review_scratch(
+                str(self.state_dir),
+                cfg,
+                REPO_KEY,
+                str(local_repo),
+                info["branch"],
+                tip_sha,
+                track_retry,
+                30.0,
+                allow_local_seed_for_file_remote=True,
+            )
+        try:
+            self.assertIsNone(err)
+            self.assertIsNotNone(repo)
+            assert repo is not None
+            self.assertEqual(seed_spy_retry.call_count, 1)
+            self.assertEqual(len([c for c in cmds_retry if "init" in c]), 2, cmds_retry)
+            self.assertEqual(len([c for c in cmds_retry if "fetch" in c]), 2, cmds_retry)
+            self.assertEqual(_git(Path(repo), "rev-parse", "HEAD"), tip_sha)
+        finally:
+            if sr:
+                exec_local._rmtree_scratch(sr, str(self.state_dir), forbidden_roots=(str(local_repo),))
 
 
 class RemoteVerifyEnvParityTests(unittest.TestCase):

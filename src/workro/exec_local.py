@@ -1101,9 +1101,83 @@ def _resolve_local_git_dir(repo_path: str) -> Optional[str]:
     return None
 
 
+def _read_pack_object_count(pack_path: str) -> Optional[int]:
+    """Read object count from a regular git v2/v3 packfile header without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(pack_path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        hdr = os.read(fd, 12)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(hdr) != 12 or hdr[:4] != b"PACK":
+        return None
+    version = int.from_bytes(hdr[4:8], "big")
+    if version not in (2, 3):
+        return None
+    return int.from_bytes(hdr[8:12], "big")
+
+
+def _local_objects_within_seed_budget(src_git: str) -> bool:
+    """Fast pre-seed guard: return False if local .git/objects already exceeds scratch fetch caps."""
+    src_objects = os.path.join(src_git, "objects")
+    try:
+        if not stat.S_ISDIR(os.lstat(src_objects).st_mode):
+            return False
+        total_bytes = 0
+        total_objects = 0
+        src_pack_dir = os.path.join(src_objects, "pack")
+        if os.path.lexists(src_pack_dir):
+            if not stat.S_ISDIR(os.lstat(src_pack_dir).st_mode):
+                return False
+            for name in os.listdir(src_pack_dir):
+                if name.endswith(".promisor"):
+                    return False
+                if not name.endswith((".pack", ".idx", ".rev")):
+                    continue
+                p = os.path.join(src_pack_dir, name)
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+                total_bytes += st.st_size
+                if name.endswith(".pack"):
+                    cnt = _read_pack_object_count(p)
+                    if cnt is None:
+                        return False
+                    total_objects += cnt
+                if total_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES or total_objects > REVIEW_SCRATCH_MAX_FETCH_OBJECTS:
+                    return False
+        for entry in os.listdir(src_objects):
+            if not _HEX2_RE.match(entry):
+                continue
+            fanout = os.path.join(src_objects, entry)
+            if not stat.S_ISDIR(os.lstat(fanout).st_mode):
+                return False
+            for obj_name in os.listdir(fanout):
+                if not _HEX38_RE.match(obj_name):
+                    continue
+                st = os.lstat(os.path.join(fanout, obj_name))
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+                total_bytes += st.st_size
+                total_objects += 1
+                if total_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES or total_objects > REVIEW_SCRATCH_MAX_FETCH_OBJECTS:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def _can_seed_from_local_repo(repo_path: str) -> bool:
     """Return True when ``repo_path`` looks like a local git repository suitable for delta-fetch seeding."""
-    return _resolve_local_git_dir(repo_path) is not None
+    src_git = _resolve_local_git_dir(repo_path)
+    return src_git is not None and _local_objects_within_seed_budget(src_git)
 
 
 def _resolve_local_git_head(git_dir: str) -> Optional[str]:
@@ -1169,6 +1243,8 @@ def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
         return False
     if os.path.lexists(os.path.join(src_git, "shallow")):
         return False
+    if not _local_objects_within_seed_budget(src_git):
+        return False
     head_sha = _resolve_local_git_head(src_git)
     if head_sha is None:
         return False
@@ -1187,6 +1263,7 @@ def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
                     if f"{stem}.idx" in pack_entries:
                         pack_stems.append(stem)
         copied_bytes = 0
+        copied_objects = 0
         # Copy loose objects before packs so concurrent git gc (which writes packs before pruning loose) cannot lose objects.
         for entry in sorted(os.listdir(src_objects)):
             if not _HEX2_RE.match(entry):
@@ -1204,7 +1281,8 @@ def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
                 if not stat.S_ISREG(st_obj.st_mode):
                     return False
                 copied_bytes += st_obj.st_size
-                if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+                copied_objects += 1
+                if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES or copied_objects > REVIEW_SCRATCH_MAX_FETCH_OBJECTS:
                     return False
                 shutil.copyfile(src_obj, os.path.join(dst_fanout, obj_name))
         if pack_stems:
@@ -1221,7 +1299,12 @@ def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
                     if not stat.S_ISREG(st_file.st_mode):
                         return False
                     copied_bytes += st_file.st_size
-                    if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+                    if ext == ".pack":
+                        pack_cnt = _read_pack_object_count(src_file)
+                        if pack_cnt is None:
+                            return False
+                        copied_objects += pack_cnt
+                    if copied_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES or copied_objects > REVIEW_SCRATCH_MAX_FETCH_OBJECTS:
                         return False
                     shutil.copyfile(src_file, os.path.join(dst_pack_dir, stem + ext))
         if os.path.lexists(os.path.join(dst_objects, "info", "alternates")):
@@ -1238,6 +1321,8 @@ def _seed_scratch_objects_from_local(repo_path: str, scratch_repo: str) -> bool:
 def _reset_scratch_repo_dir(scratch_repo: str, scratch_root: str) -> bool:
     """Cleanly recreate an empty private 0700 scratch repo directory inside ``scratch_root``."""
     if os.path.lexists(scratch_repo):
+        if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+            return False
         if _lstat_real_scratch_dir(scratch_repo, scratch_root) is None:
             return False
         try:
@@ -1298,30 +1383,55 @@ def _materialize_review_scratch(state_dir: str, cfg: LocalExecConfig, repo_key: 
         except (OSError, ExecLocalError): return None, "review_scratch_fetch_failed"
         return (res, None) if res.returncode == 0 else (res if return_res_on_fail else None, "review_scratch_fetch_failed")
     if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None: return scratch_root, None, err
+    seeded = False
     if (_is_network_remote_url(push_url) or allow_local_seed_for_file_remote) and _can_seed_from_local_repo(repo_path):
-        if (deadline - time.monotonic()) > 0 and not _seed_scratch_objects_from_local(repo_path, scratch_repo):
-            if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
-                return scratch_root, None, "review_scratch_fetch_failed"
-            if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
-                return scratch_root, None, err
+        if (deadline - time.monotonic()) > 0:
+            if _seed_scratch_objects_from_local(repo_path, scratch_repo):
+                seeded = True
+            else:
+                if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
+                    return scratch_root, None, "review_scratch_fetch_failed"
+                if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
+                    return scratch_root, None, err
     fetch_args = ["-c", "protocol.ext.allow=never", "-c", "fetch.unpackLimit=1", *cred_args, "fetch", "-q", "--no-tags", "--no-auto-gc", "--", push_url, f"+refs/heads/{branch}:refs/remotes/workro/target"]
-    tok = _FETCH_RLIMIT_FSIZE.set(REVIEW_SCRATCH_MAX_FETCH_BYTES)
-    try:
-        fetch_res, fetch_err = _git(fetch_args, fetch_env, return_res_on_fail=True)
-    finally:
-        _FETCH_RLIMIT_FSIZE.reset(tok)
-    if fetch_err is not None:
-        if fetch_res is not None and _is_fsize_exceeded(fetch_res):
-            return scratch_root, None, "review_scratch_fetch_too_large"
-        return scratch_root, None, fetch_err
-    obj_bytes, obj_err = _scratch_objects_bytes(scratch_repo)
-    if obj_err is not None or obj_bytes is None: return scratch_root, None, obj_err or "review_scratch_fetch_failed"
-    if obj_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES: return scratch_root, None, "review_scratch_fetch_too_large"
-    cnt, err = _git(["count-objects", "-v"], local_env)
-    if err is not None or cnt is None: return scratch_root, None, err or "review_scratch_fetch_failed"
-    parsed_cnt = _parse_count_objects(cnt.stdout)
-    if parsed_cnt is None: return scratch_root, None, "review_scratch_fetch_failed"
-    if parsed_cnt[0] > REVIEW_SCRATCH_MAX_FETCH_OBJECTS or parsed_cnt[1] > REVIEW_SCRATCH_MAX_FETCH_BYTES: return scratch_root, None, "review_scratch_fetch_too_large"
+
+    def _fetch_and_check_limits() -> Optional[str]:
+        tok = _FETCH_RLIMIT_FSIZE.set(REVIEW_SCRATCH_MAX_FETCH_BYTES)
+        try:
+            fetch_res, fetch_err = _git(fetch_args, fetch_env, return_res_on_fail=True)
+        finally:
+            _FETCH_RLIMIT_FSIZE.reset(tok)
+        if fetch_err is not None:
+            if fetch_res is not None and _is_fsize_exceeded(fetch_res):
+                return "review_scratch_fetch_too_large"
+            return fetch_err
+        obj_bytes, obj_err = _scratch_objects_bytes(scratch_repo)
+        if obj_err is not None or obj_bytes is None:
+            return obj_err or "review_scratch_fetch_failed"
+        if obj_bytes > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+            return "review_scratch_fetch_too_large"
+        cnt, err = _git(["count-objects", "-v"], local_env)
+        if err is not None or cnt is None:
+            return err or "review_scratch_fetch_failed"
+        parsed_cnt = _parse_count_objects(cnt.stdout)
+        if parsed_cnt is None:
+            return "review_scratch_fetch_failed"
+        if parsed_cnt[0] > REVIEW_SCRATCH_MAX_FETCH_OBJECTS or parsed_cnt[1] > REVIEW_SCRATCH_MAX_FETCH_BYTES:
+            return "review_scratch_fetch_too_large"
+        return None
+
+    fetch_limit_err = _fetch_and_check_limits()
+    if fetch_limit_err == "review_scratch_fetch_too_large" and seeded:
+        # Local-only objects copied into the seed can push the combined store over the
+        # fetch caps even when the remote branch is within limits; retry once unseeded.
+        if not _reset_scratch_repo_dir(scratch_repo, scratch_root):
+            return scratch_root, None, "review_scratch_fetch_failed"
+        if (err := _git(["init", "-q", "--template="], local_env)[1]) is not None:
+            return scratch_root, None, err
+        seeded = False
+        fetch_limit_err = _fetch_and_check_limits()
+    if fetch_limit_err is not None:
+        return scratch_root, None, fetch_limit_err
     rev, err = _git(["rev-parse", "--verify", "refs/remotes/workro/target^{commit}"], local_env)
     if err is not None or rev is None: return scratch_root, None, err or "review_scratch_fetch_failed"
     actual = rev.stdout.strip().lower()
