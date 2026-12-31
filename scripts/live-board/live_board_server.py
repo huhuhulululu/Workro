@@ -293,11 +293,14 @@ _INFLIGHT_EVENT_TYPES = frozenset({
 })
 _MAX_LEDGER_SEAT_CACHE = 2048
 _MAX_LEDGER_SEAT_CACHE_CAP = 4096
+_MAX_LEDGER_FACTS_CACHE = 512
 _MAX_JOURNAL_CACHE = 4096
 HANDLER_TIMEOUT_S = 10
 _LEDGER_SEAT_CACHE_LOCK = threading.Lock()
 _LEDGER_SEAT_CACHE_LIMIT = _MAX_LEDGER_SEAT_CACHE
 _LEDGER_SEAT_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int, int, int], Tuple[Tuple[str, str, str, Optional[float], Optional[str]], ...]]]" = OrderedDict()
+_LEDGER_FACTS_CACHE_LOCK = threading.Lock()
+_LEDGER_FACTS_CACHE: "OrderedDict[Tuple[str, int, int, int, int, int], Dict[str, Any]]" = OrderedDict()
 
 
 def _ledger_seat_cache_limit(candidate_count: int = 0) -> int:
@@ -317,9 +320,73 @@ def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _unique(values: List[str], value: Any, limit: int = 64) -> None:
+def _ledger_facts_stat_key(raw_path: str, st: os.stat_result) -> Tuple[str, int, int, int, int, int]:
+    return (raw_path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_regular_tail_checked(
+    path: Path, limit: int,
+) -> Tuple[Optional[bytes], Optional[Tuple[str, int, int, int, int, int]]]:
+    """Read one regular file tail without following symlinks; return (data, stable_stat_key_or_None)."""
+    raw_path = str(path)
+    try:
+        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, None
+    try:
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
+            return None, None
+        cut = st_before.st_size > limit
+        if cut:
+            os.lseek(fd, st_before.st_size - limit, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit)
+        st_after = os.fstat(fd)
+        stable_key: Optional[Tuple[str, int, int, int, int, int]] = None
+        key_before = _ledger_facts_stat_key(raw_path, st_before)
+        key_after = _ledger_facts_stat_key(raw_path, st_after)
+        expected_len = limit if cut else st_before.st_size
+        if key_before == key_after and len(data) == expected_len:
+            try:
+                lst_after = os.lstat(raw_path)
+            except OSError:
+                lst_after = None
+            if (
+                lst_after is not None
+                and stat.S_ISREG(lst_after.st_mode)
+                and _ledger_facts_stat_key(raw_path, lst_after) == key_after
+            ):
+                stable_key = key_after
+        return (data.split(b"\n", 1)[-1] if cut else data), stable_key
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+
+
+def _unique(
+    values: List[str],
+    value: Any,
+    limit: int = 64,
+    *,
+    seen_raw: Optional[set] = None,
+    seen_san: Optional[set] = None,
+) -> None:
+    if type(value) is not str or not value:
+        return
+    if seen_raw is not None:
+        if value in seen_raw:
+            return
+        seen_raw.add(value)
     text = sanitize_text(value, limit)
-    if text and text not in values:
+    if not text:
+        return
+    if seen_san is not None:
+        if text not in seen_san:
+            seen_san.add(text)
+            values.append(text)
+    elif text not in values:
         values.append(text)
 
 
@@ -672,18 +739,90 @@ def _parse_limits_caps(
     return True, plane_caps, placement_caps, lane_caps, total_cap, limit_host_planes, host_mapped
 
 
+def _empty_ledger_facts() -> Dict[str, Any]:
+    return {
+        "nodes": [], "placements": [], "agents": [], "models": [], "rework_rounds": 0,
+        "pr_number": None, "last_event": None, "last_event_at": None, "started_at": None,
+    }
+
+
+def _clone_ledger_facts(entry: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "nodes": list(entry["nodes"]),
+        "placements": list(entry["placements"]),
+        "agents": list(entry["agents"]),
+        "models": list(entry["models"]),
+        "rework_rounds": entry["rework_rounds"],
+        "pr_number": entry["pr_number"],
+        "last_event": entry["last_event"],
+        "last_event_at": entry["last_event_at"],
+        "started_at": entry["started_at"],
+    }
+
+
 def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: bool = False) -> Dict[str, Any]:
-    """Whitelisted facts from one run ledger tail, plus complete-ledger inflight seats when requested."""
-    facts: Dict[str, Any] = {"nodes": [], "placements": [], "agents": [], "models": [], "rework_rounds": 0,
-                             "pr_number": None, "last_event": None, "last_event_at": None, "started_at": None}
-    events = _read_ledger_events(path)
-    for event in events:
+    """Whitelisted facts from one run ledger tail (stat-cached, fail-closed), plus inflight seats when requested."""
+    raw_path = str(path)
+    try:
+        lst = os.lstat(raw_path)
+    except OSError:
+        facts = _empty_ledger_facts()
+        if collect_inflight:
+            facts["inflight_by_plane"] = {}
+        return facts
+    if not stat.S_ISREG(lst.st_mode):
+        facts = _empty_ledger_facts()
+        if collect_inflight:
+            facts["inflight_by_plane"] = {}
+        return facts
+
+    lstat_key = _ledger_facts_stat_key(raw_path, lst)
+    with _LEDGER_FACTS_CACHE_LOCK:
+        cached = _LEDGER_FACTS_CACHE.get(lstat_key)
+        if cached is not None:
+            _LEDGER_FACTS_CACHE.move_to_end(lstat_key)
+            facts = _clone_ledger_facts(cached)
+            cached_hit = True
+        else:
+            cached_hit = False
+    if cached_hit:
+        if collect_inflight:
+            facts["inflight_by_plane"] = _read_ledger_inflight_seats(path, now=now)
+        return facts
+
+    facts = _empty_ledger_facts()
+    data, stable_key = _read_regular_tail_checked(path, LEDGER_TAIL_BYTES)
+    if data is None:
+        if collect_inflight:
+            facts["inflight_by_plane"] = {}
+        return facts
+
+    seen_raw_nodes: set = set()
+    seen_san_nodes: set = set()
+    seen_raw_placements: set = set()
+    seen_san_placements: set = set()
+    seen_raw_agents: set = set()
+    seen_san_agents: set = set()
+    seen_raw_models: set = set()
+    seen_san_models: set = set()
+    last_kind: Optional[str] = None
+    had_bad_line = False
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            had_bad_line = True
+            continue
+        if type(event) is not dict or type(event.get("type")) is not str:
+            continue
         kind = event["type"]
-        _unique(facts["nodes"], event.get("node"), 96)
+        _unique(facts["nodes"], event.get("node"), 96, seen_raw=seen_raw_nodes, seen_san=seen_san_nodes)
         if kind in ("route", "submit"):
-            _unique(facts["placements"], event.get("placement"))
-            _unique(facts["agents"], event.get("agent"))
-            _unique(facts["models"], event.get("model"))
+            _unique(facts["placements"], event.get("placement"), seen_raw=seen_raw_placements, seen_san=seen_san_placements)
+            _unique(facts["agents"], event.get("agent"), seen_raw=seen_raw_agents, seen_san=seen_san_agents)
+            _unique(facts["models"], event.get("model"), seen_raw=seen_raw_models, seen_san=seen_san_models)
         elif kind == "reject":
             facts["rework_rounds"] += 1
         elif kind == "pr_opened":
@@ -693,7 +832,16 @@ def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: 
         stamp = _epoch(event.get("timestamp"))
         if stamp is not None and facts["started_at"] is None:
             facts["started_at"] = stamp
-        facts["last_event"], facts["last_event_at"] = sanitize_text(kind, 32), stamp
+        last_kind = kind
+        facts["last_event_at"] = stamp
+    if last_kind is not None:
+        facts["last_event"] = sanitize_text(last_kind, 32)
+    if stable_key is not None and not had_bad_line:
+        with _LEDGER_FACTS_CACHE_LOCK:
+            _LEDGER_FACTS_CACHE[stable_key] = _clone_ledger_facts(facts)
+            _LEDGER_FACTS_CACHE.move_to_end(stable_key)
+            while len(_LEDGER_FACTS_CACHE) > _MAX_LEDGER_FACTS_CACHE:
+                _LEDGER_FACTS_CACHE.popitem(last=False)
     if collect_inflight:
         facts["inflight_by_plane"] = _read_ledger_inflight_seats(path, now=now)
     return facts
