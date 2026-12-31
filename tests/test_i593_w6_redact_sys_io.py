@@ -96,6 +96,19 @@ class RedactKeyValueAndParityTests(unittest.TestCase):
             ("AUTH_" + "TOKEN" + "='part\\'tail' ok", "AUTH_" + "TOKEN" + "='[REDACTED]' ok"),
             ("API_" + "KEY=abc&status=ok", "API_" + "KEY=[REDACTED]&status=ok"),
             ("[" + "API_" + "KEY=abc]", "[" + "API_" + "KEY=[REDACTED]]"),
+            ('pass' + 'word = "sample123"', 'pass' + 'word = "[REDACTED]"'),
+            ("API_" + 'KEY = "demo456"', "API_" + 'KEY = "[REDACTED]"'),
+            ("ACCESS_" + "TOKEN = abc", "ACCESS_" + "TOKEN = [REDACTED]"),
+            ("API_" + r'KEY=\"secret\"', "API_" + r'KEY=\"[REDACTED]\"'),
+            (r'{\"' + "API_" + r'KEY\": \"secret\"}', r'{\"' + "API_" + r'KEY\": \"[REDACTED]\"}'),
+            (
+                r'{\"' + "API_" + r'KEY\": \"part\\\"tail\", \"ok\": true}',
+                r'{\"' + "API_" + r'KEY\": \"[REDACTED]\", \"ok\": true}',
+            ),
+            (
+                "API_" + "KEY= " + "AUTH_" + "KEY = secret99",
+                "API_" + "KEY= " + "AUTH_" + "KEY = [REDACTED]",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -114,8 +127,10 @@ class RedactKeyValueAndParityTests(unittest.TestCase):
             "example/demo is waiting (checks_failed); next: sign off PR #7.",
             "input_tokens=42 output_tokens=17 public_key=ssh-ed25519 key=dispatch-1",
             "API_" + 'KEY="" ' + "ACCESS_" + "TOKEN=''",
+            "API_" + r'KEY=\"\"',
             "API_" + "KEY=\nnext_line_is_safe",
             "API_" + "KEY= status=ok",
+            "API_" + "KEY = status=ok",
             "parser nextToken=IDENTIFIER",
             "auth_failed_401",
             "commit=1111111 drift=0 release_hash=hash-a",
@@ -411,6 +426,33 @@ class AdoptedModulesTests(unittest.TestCase):
             "PRIVATE_KEY=[REDACTED]",
         ):
             self.assertIn(expected, text)
+
+        spaced_run = self.root / "notify-spaced-escaped"
+        spaced_report = notify.write_report(
+            spaced_run,
+            {
+                "phase": "ship",
+                "state": "failed",
+                "reason": (
+                    'pass' + 'word = "sample123" '
+                    + "API_" + 'KEY = "demo456" '
+                    + "ACCESS_" + "TOKEN = abc"
+                ),
+                "repo": "example/demo",
+                "outcome": "API_" + r'KEY=\"secret\" ' + r'{\"' + "API_" + r'KEY\": \"secret\"}',
+            },
+        )
+        spaced_text = spaced_report.read_text(encoding="utf-8")
+        for leaked in ("sample123", "demo456", "abc", "secret"):
+            self.assertNotIn(leaked, spaced_text)
+        for expected in (
+            'pass' + 'word = "[REDACTED]"',
+            "API_" + 'KEY = "[REDACTED]"',
+            "ACCESS_" + "TOKEN = [REDACTED]",
+            "API_" + r'KEY=\"[REDACTED]\"',
+            r'{\"' + "API_" + r'KEY\": \"[REDACTED]\"}',
+        ):
+            self.assertIn(expected, spaced_text)
 
         # Failed send diagnostic also redacts API_KEY=/ACCESS_TOKEN= in notify.json.
         fail_run = self.root / "notify-fail"

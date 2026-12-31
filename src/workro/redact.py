@@ -64,14 +64,21 @@ _SENSITIVE_KEY_STEMS = (
     r"|secret"
 )
 _KV_PREFIX = (
-    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*[_-])?(?:"
+    r"(?<![A-Za-z0-9_-])(?:\\[\"']|['\"])?(?:[A-Za-z0-9_-]*[_-])?(?:"
     + _SENSITIVE_KEY_STEMS
-    + r")['\"]?[ \t]*(?::=?[ \t]*|=)"
+    + r")(?:\\[\"']|['\"])?[ \t]*(?::=?|=)[ \t]*"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)("
     + _KV_PREFIX
-    + r')(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|\'((?:\\[^\r\n]|[^\'\\\r\n])+)\'|([\'"]?)((?:\[redacted\]|[^\s"\'&;,)\]}])+))'
+    + r")"
+    + r"(?:"
+    + r'\\"((?:[^"\\\r\n]|\\+[^"\\\r\n]|(?:\\\\\\\\)+(?=\\")|(?:\\\\\\\\)*\\\\\\"|\\\\(?:\\\\)*")+)\\"'
+    + r"|\\'((?:[^'\\\r\n]|\\+[^'\\\r\n]|(?:\\\\\\\\)+(?=\\')|(?:\\\\\\\\)*\\\\\\'|\\\\(?:\\\\)*')+)\\'"
+    + r'|"((?:\\[^\r\n]|[^"\\\r\n])+)"'
+    + r"|'((?:\\[^\r\n]|[^'\\\r\n])+)'"
+    + r'|(?!(?<=[ \t])[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=(?!=))(\\"|\\\'|[\'"]?)((?:\[redacted\]|\\(?![\'"])|[^\s"\'\\&;,)\]}])+)'
+    + r")"
 )
 
 # Deep-scrub patterns built from neutral fragments so static repo scanners stay clean.
@@ -117,10 +124,14 @@ def _sub_named_group(pat: re.Pattern, text: str, group: str, placeholder: str) -
 def _replace_kv(match: re.Match, placeholder: str) -> str:
     prefix = match.group(1)
     if match.group(2) is not None:
-        return f'{prefix}"{placeholder}"'
+        return f'{prefix}\\"{placeholder}\\"'
     if match.group(3) is not None:
+        return f"{prefix}\\'{placeholder}\\'"
+    if match.group(4) is not None:
+        return f'{prefix}"{placeholder}"'
+    if match.group(5) is not None:
         return f"{prefix}'{placeholder}'"
-    return f"{prefix}{match.group(4)}{placeholder}"
+    return f"{prefix}{match.group(6)}{placeholder}"
 
 
 def build_literal_pattern(terms: Iterable[str]) -> Optional[re.Pattern]:
