@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import argparse
+import errno
 import json
 import os
 import re
@@ -315,11 +316,18 @@ def _nonempty_str(env: Mapping[str, str], key: str) -> Optional[str]:
 
 
 def _regular_nonempty(raw: Any) -> bool:
-    if type(raw) is not str or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+    if (
+        type(raw) is not str
+        or not raw
+        or "\x00" in raw
+        or raw != raw.strip()
+        or not os.path.isabs(raw)
+        or ".." in Path(raw).parts
+    ):
         return False
     try:
         st = os.lstat(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return stat.S_ISREG(st.st_mode) and st.st_size > 0
 
@@ -383,24 +391,24 @@ def _instabox_key_ready(env: Mapping[str, str]) -> bool:
             if lookup.returncode == 0:
                 return True
     raw = _nonempty_str(env, "WORKRO_INSTABOX_KEY_DIR")
-    if raw is None or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+    if raw is None or "\x00" in raw or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
         return False
     try:
         st = os.lstat(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
         return False
     try:
         names = os.listdir(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     for name in names:
         if not _acct_file_name(name):
             continue
         try:
             child = os.lstat(os.path.join(raw, name))
-        except OSError:
+        except (OSError, ValueError):
             continue
         if stat.S_ISREG(child.st_mode) and stat.S_IMODE(child.st_mode) == 0o600 and child.st_uid == os.geteuid():
             return True
@@ -739,8 +747,15 @@ _AGENT_SEAT_COMMANDS = {
 def _command_is_runnable(command: str, env: Mapping[str, str]) -> bool:
     """True for an absolute path or a bare name on PATH that ends at a regular executable file."""
     def executable(path: str) -> bool:
-        return os.path.isfile(path) and os.access(path, os.X_OK)
+        if "\x00" in path:
+            return False
+        try:
+            return os.path.isfile(path) and os.access(path, os.X_OK)
+        except (OSError, ValueError):
+            return False
 
+    if not command or "\x00" in command:
+        return False
     if os.path.isabs(command):
         return executable(command)
     search_path = env.get("PATH")
@@ -800,14 +815,101 @@ _ORCA_REMOTE_IGNORED_ERRORS = frozenset({
 })
 
 
-def _regular_no_symlink_file(raw: Any) -> bool:
-    if type(raw) is not str or not raw or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
-        return False
+_CURSOR_CLOUD_TABLE_REASONS: Mapping[str, str] = {
+    "cursor_cloud_lane_file_missing": "missing",
+    "cursor_cloud_lane_file_symlink": "symlink",
+    "cursor_cloud_lane_file_unreadable": "unreadable",
+    "cursor_cloud_lane_file_is_dir": "is_dir",
+    "cursor_cloud_lane_file_not_regular": "not_regular",
+    "cursor_cloud_lane_file_not_absolute": "not_absolute",
+    "cursor_cloud_lane_file_in_repo": "in_repo",
+    "cursor_cloud_lane_file_in_state_dir": "in_state_dir",
+}
+
+
+def _validate_env_cloud_table_path(raw: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Validate an env-configured cloud table path without following symlinks or crashing on NUL/surrogates."""
+    if type(raw) is not str or not raw or "\x00" in raw or raw != raw.strip():
+        return None, "invalid_path"
+    try:
+        raw.encode("utf-8")
+        os.fsencode(raw)
+    except (UnicodeEncodeError, ValueError):
+        return None, "invalid_path"
+    if not os.path.isabs(raw):
+        return None, "not_absolute"
+    if ".." in Path(raw).parts:
+        return None, "invalid_path"
     try:
         st = os.lstat(raw)
+    except FileNotFoundError:
+        return None, "missing"
+    except ValueError:
+        return None, "invalid_path"
     except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode)
+        return None, "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return None, "is_dir"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_regular"
+    return raw, None
+
+
+def _regular_no_symlink_file(raw: Any) -> bool:
+    valid_path, err = _validate_env_cloud_table_path(raw)
+    return valid_path is not None and err is None
+
+
+def _read_cloud_table_text(table: str) -> Tuple[Optional[str], Optional[str]]:
+    """Read a validated regular non-symlink cloud table without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(table, flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except ValueError:
+        return None, "invalid_path"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        return None, "unreadable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "is_dir" if stat.S_ISDIR(st.st_mode) else "not_regular"
+        chunks: List[bytes] = []
+        total = 0
+        max_bytes = 8 << 20
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, "unreadable"
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _cloud_table_path_finding(source_desc: str, planes: Sequence[str], reason: str) -> Dict[str, str]:
+    planes_text = ", ".join(planes)
+    if reason == "missing":
+        return _finding(
+            "cloud_table_missing",
+            "error",
+            f"{source_desc} for {planes_text} points to a missing file; the dispatch gate refuses cloud repos",
+        )
+    return _finding(
+        "cloud_table_unreadable",
+        "error",
+        f"{source_desc} for {planes_text} is invalid or unreadable ({reason}); the dispatch gate refuses cloud repos",
+    )
 
 
 def _check_cloud_table(
@@ -833,58 +935,80 @@ def _check_cloud_table(
 
     try:
         parsed_policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
-        if parsed_policy is None:
-            return []
-        cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
     except (OverflowError, UnicodeError):
         # Out-of-range numbers and unencodable paths can raise during config validation.
         return []
 
     probe_env: Mapping[str, str] = os.environ if env is None else env
-    shared_table: Optional[str] = cloud_cfg.get("cloud_lane_file") if cloud_cfg else None
-    shared_source: Optional[str] = "local-exec.json cursor_cloud.cloud_lane_file" if shared_table else None
-
-    try:
-        local_exec_doc: Optional[Dict[str, Any]] = read_config_object(config_dir / "local-exec.json")
-    except ConfigFileError:
-        local_exec_doc = None
-
-    if shared_table is None:
-        legion_raw = probe_env.get("LEGION_CLOUD_LANE_FILE")
-        if type(legion_raw) is str and legion_raw != "":
-            if _regular_no_symlink_file(legion_raw):
-                shared_table, shared_source = legion_raw, "LEGION_CLOUD_LANE_FILE"
-        else:
-            workro_raw = _nonempty_str(probe_env, "WORKRO_CLOUD_LANE_FILE")
-            if workro_raw is not None and _regular_no_symlink_file(workro_raw):
-                shared_table, shared_source = workro_raw, "WORKRO_CLOUD_LANE_FILE"
-
+    findings: List[Dict[str, str]] = []
     by_table: Dict[Tuple[str, str], List[str]] = {}
-    for plane in active_planes:
-        table_path: Optional[str] = None
-        source_desc: Optional[str] = None
-        if plane != "cursor_cloud" and isinstance(local_exec_doc, Mapping):
-            plane_block = local_exec_doc.get(plane)
-            if isinstance(plane_block, Mapping):
-                raw_plane_table = plane_block.get("cloud_lane_file")
-                if _regular_no_symlink_file(raw_plane_table):
-                    table_path = raw_plane_table
-                    source_desc = f"local-exec.json {plane}.cloud_lane_file"
-        if table_path is None and shared_table is not None and shared_source is not None:
-            table_path, source_desc = shared_table, shared_source
-        if table_path is not None and source_desc is not None:
-            by_table.setdefault((table_path, source_desc), []).append(plane)
+
+    # cursor_cloud dispatch (cursor_cloud.py) reads ONLY local-exec.json cursor_cloud.cloud_lane_file
+    # and injects it as WORKRO_CLOUD_LANE_FILE after stripping ambient env vars.
+    if "cursor_cloud" in active_planes:
+        try:
+            local_exec_doc: Optional[Dict[str, Any]] = read_config_object(config_dir / "local-exec.json")
+        except ConfigFileError:
+            local_exec_doc = None
+        if isinstance(local_exec_doc, Mapping) and "cursor_cloud" in local_exec_doc and local_exec_doc["cursor_cloud"] is not None:
+            cc = local_exec_doc["cursor_cloud"]
+            source_desc = "local-exec.json cursor_cloud.cloud_lane_file"
+            if not isinstance(cc, Mapping):
+                findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "invalid_config"))
+            elif "cloud_lane_file" in cc and cc["cloud_lane_file"] is not None:
+                raw_repos = local_exec_doc.get("repos")
+                repo_roots = (
+                    tuple(v for v in raw_repos.values() if cursor_cloud._is_encodable_path_str(v) and v)
+                    if isinstance(raw_repos, Mapping)
+                    else ()
+                )
+                state_roots = cursor_cloud._state_dir_roots(probe_env.get("WORKRO_STATE_DIR"))
+                try:
+                    val_p, perr = cursor_cloud._valid_cursor_path(
+                        cc["cloud_lane_file"],
+                        field="cloud_lane_file",
+                        require_private=False,
+                        repo_roots=repo_roots,
+                        state_roots=state_roots,
+                    )
+                except (OSError, ValueError, OverflowError, UnicodeError):
+                    val_p, perr = None, "invalid_cursor_cloud_lane_file"
+                if perr is not None or val_p is None:
+                    reason = _CURSOR_CLOUD_TABLE_REASONS.get(perr or "", "invalid_path")
+                    findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), reason))
+                else:
+                    by_table.setdefault((val_p, source_desc), []).append("cursor_cloud")
+
+    # Non-cursor cloud planes follow policy.sh repo_slug_listed: LEGION_CLOUD_LANE_FILE, else WORKRO_CLOUD_LANE_FILE.
+    # Real dispatch never reads local-exec.json <plane>.cloud_lane_file or cursor_cloud.cloud_lane_file for them.
+    env_planes = [plane for plane in active_planes if plane != "cursor_cloud"]
+    if env_planes:
+        legion_raw = probe_env.get("LEGION_CLOUD_LANE_FILE")
+        workro_raw = probe_env.get("WORKRO_CLOUD_LANE_FILE")
+        env_raw: Optional[str] = None
+        env_source: Optional[str] = None
+        if type(legion_raw) is str and legion_raw != "":
+            env_raw, env_source = legion_raw, "LEGION_CLOUD_LANE_FILE"
+        elif type(workro_raw) is str and workro_raw != "":
+            env_raw, env_source = workro_raw, "WORKRO_CLOUD_LANE_FILE"
+        if env_raw is not None and env_source is not None:
+            valid_env_path, env_err = _validate_env_cloud_table_path(env_raw)
+            if env_err is not None or valid_env_path is None:
+                findings.append(_cloud_table_path_finding(env_source, env_planes, env_err or "invalid_path"))
+            else:
+                by_table.setdefault((valid_env_path, env_source), []).extend(env_planes)
 
     if not by_table:
-        return []
+        return findings
 
-    denied = dict(parsed_policy.denied_placements)
-    findings: List[Dict[str, str]] = []
+    denied = dict(parsed_policy.denied_placements) if parsed_policy is not None else {}
     for (table, source_desc), group_planes in by_table.items():
-        try:
-            text = Path(table).read_bytes().decode("utf-8", errors="replace")
-        except OSError:
-            text = ""  # The gate treats an unreadable table as listing nothing.
+        text, read_err = _read_cloud_table_text(table)
+        if read_err is not None or text is None:
+            findings.append(_cloud_table_path_finding(source_desc, group_planes, read_err or "unreadable"))
+            continue
+        if parsed_policy is None:
+            continue
         # Same rule as repo_slug_listed in policy.sh: awk lines end at "\n" only.
         listed = {line.split("|")[1].strip(" \t").lower() for line in text.split("\n") if "|" in line}
         for repo, local_only in parsed_policy.repos:

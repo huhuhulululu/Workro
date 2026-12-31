@@ -450,14 +450,21 @@ class SecondaryRoleDoctorTests(unittest.TestCase):
 
 
 class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
-    """Verify _check_cloud_table covers all five cloud planes, partial denials, env fallback, and per-plane tables."""
+    """Verify _check_cloud_table matches real dispatch lookup across all 5 planes and surfaces invalid/missing tables."""
 
-    def _setup_policy_and_table(self, *, repos: dict, table_text: str, local_exec: dict | None = None) -> Path:
+    def _setup_policy_and_table(
+        self,
+        *,
+        repos: dict,
+        table_text: str,
+        local_exec: dict | None = None,
+        table_name: str = "cloud-table.md",
+    ) -> Path:
         self._install_commands("codex", "claude", "orca")
         self._write_clean_base()
         self._write_json("repo-policy.json", _sealed_repo_policy(repos, legacy_policy_path="legacy-policy.json"))
         self._write_json("legacy-policy.json", {"repos": repos})
-        table = self.cap_dir / "cloud-table.md"
+        table = self.cap_dir / table_name
         table.write_text(table_text, encoding="utf-8")
         if local_exec is None:
             self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(table)}})
@@ -485,15 +492,29 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                     },
                     "example/local": {"local_only": True, "source": "operator"},
                 }
+                is_cursor = placement == "cursor_cloud"
                 table = self._setup_policy_and_table(
                     repos=repos,
                     table_text="| example/listed | row |\n",
+                    local_exec=None if is_cursor else {},
                 )
                 lanes = _live_local_lanes()
                 lanes["lanes"].append(_lane(lane_id, agent, placement, status="live"))
                 self._write_json("lanes.json", lanes)
 
-                res = doctor.run_doctor(config_dir=self.cfg_dir)
+                bindir = self._install_commands("codex", "claude", "orca")
+                env = (
+                    self._plug_env(PATH=str(bindir))
+                    if is_cursor
+                    else self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(table))
+                )
+                expected_source = (
+                    "local-exec.json cursor_cloud.cloud_lane_file"
+                    if is_cursor
+                    else "WORKRO_CLOUD_LANE_FILE"
+                )
+
+                res = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(
                     res["findings"],
@@ -502,7 +523,7 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                             "check": "cloud_table_repo_missing",
                             "severity": "warn",
                             "detail": f"repo example/missing may run on {placement} but has no row in the table that "
-                            "local-exec.json cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
+                            f"{expected_source} names; the dispatch gate refuses it",
                         }
                     ],
                 )
@@ -511,7 +532,7 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                 # Adding the missing row clears the warning.
                 with table.open("a", encoding="utf-8") as stream:
                     stream.write("| example/missing | row |\n")
-                self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir), {"ok": True, "findings": []})
+                self.assertEqual(doctor.run_doctor(config_dir=self.cfg_dir, env=env), {"ok": True, "findings": []})
 
     def test_cloud_table_multiple_live_planes_and_partial_denials(self) -> None:
         all_planes = ["agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud", "cursor_cloud"]
@@ -528,7 +549,9 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                 "denied_placements": all_planes,
             },
         }
-        self._setup_policy_and_table(repos=repos, table_text="| example/other | row |\n")
+        cursor_table = self._setup_policy_and_table(repos=repos, table_text="| example/other | row |\n")
+        env_table = self.cap_dir / "env-cloud-table.md"
+        env_table.write_text("| example/other | row |\n", encoding="utf-8")
         lanes = _live_local_lanes()
         lanes["lanes"].extend([
             _lane("cursor-cloud", "cursor", "cursor_cloud", status="live"),
@@ -539,69 +562,293 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
         ])
         self._write_json("lanes.json", lanes)
 
-        res = doctor.run_doctor(config_dir=self.cfg_dir)
+        bindir = self._install_commands("codex", "claude", "orca")
+        env = self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(env_table))
+        res = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
         self.assertTrue(res["ok"], res)
         details = [f["detail"] for f in res["findings"] if f["check"] == "cloud_table_repo_missing"]
-        self.assertEqual(len(details), 2, res)
+        self.assertEqual(len(details), 3, res)
         self.assertIn(
-            "repo example/all-open may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud, cursor_cloud ",
-            details[0],
+            "repo example/all-open may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud "
+            "but has no row in the table that WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+            details,
         )
         self.assertIn(
-            "repo example/no-cursor may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud ",
-            details[1],
+            "repo example/all-open may run on cursor_cloud "
+            "but has no row in the table that local-exec.json cursor_cloud.cloud_lane_file names; "
+            "the dispatch gate refuses it",
+            details,
         )
+        self.assertIn(
+            "repo example/no-cursor may run on agy_cloud, agy_native_cloud, claude_cloud, codex_cloud "
+            "but has no row in the table that WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+            details,
+        )
+        self.assertNotIn(str(cursor_table), json.dumps(res))
+        self.assertNotIn(str(env_table), json.dumps(res))
 
-    def test_cloud_table_env_fallback_and_per_plane_table(self) -> None:
+    def test_non_cursor_planes_use_real_env_table_and_ignore_unused_local_exec_overrides(self) -> None:
         repos = {"example/absent": {"local_only": False, "source": "operator"}}
-        table = self._setup_policy_and_table(
+        env_table = self._setup_policy_and_table(
             repos=repos,
             table_text="| example/listed | row |\n",
             local_exec={},
+            table_name="real-env-table.md",
         )
-        lanes = _live_local_lanes()
-        lanes["lanes"].append(_lane("codex-cloud", "codex", "codex_cloud", status="live"))
-        self._write_json("lanes.json", lanes)
-
+        fake_override_table = self.cap_dir / "unused-override-table.md"
+        fake_override_table.write_text("| example/absent | row |\n", encoding="utf-8")
+        legion_table = self.cap_dir / "legion-table.md"
+        legion_table.write_text("| example/other | row |\n", encoding="utf-8")
         bindir = self._install_commands("codex", "claude", "orca")
-        env = self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(table))
-        res_env = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
-        self.assertTrue(res_env["ok"], res_env)
-        self.assertEqual(
-            res_env["findings"],
-            [
-                {
-                    "check": "cloud_table_repo_missing",
-                    "severity": "warn",
-                    "detail": "repo example/absent may run on codex_cloud but has no row in the table that "
-                    "WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
-                }
-            ],
-        )
-        self.assertNotIn(str(table), json.dumps(res_env))
 
-        # Per-plane cloud_lane_file in local-exec.json is honored independently.
-        claude_table = self.cap_dir / "claude-table.md"
-        claude_table.write_text("| example/other | row |\n", encoding="utf-8")
-        lanes["lanes"] = [
-            *_live_local_lanes()["lanes"],
-            _lane("claude-cloud", "claude", "claude_cloud", status="live"),
-        ]
+        for lane_id, agent, placement in (
+            ("claude-cloud", "claude", "claude_cloud"),
+            ("agy-cloud", "agy", "agy_cloud"),
+            ("agy-native", "agy", "agy_native_cloud"),
+            ("codex-cloud", "codex", "codex_cloud"),
+        ):
+            with self.subTest(placement=placement):
+                lanes = _live_local_lanes()
+                lanes["lanes"].append(_lane(lane_id, agent, placement, status="live"))
+                self._write_json("lanes.json", lanes)
+                # Populate both an unused per-plane key and cursor_cloud.cloud_lane_file listing example/absent;
+                # real dispatch for these planes reads LEGION_CLOUD_LANE_FILE then WORKRO_CLOUD_LANE_FILE only.
+                self._write_json(
+                    "local-exec.json",
+                    {
+                        placement: {"cloud_lane_file": str(fake_override_table)},
+                        "cursor_cloud": {"cloud_lane_file": str(fake_override_table)},
+                    },
+                )
+
+                env_workro = self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(env_table))
+                res_workro = doctor.run_doctor(config_dir=self.cfg_dir, env=env_workro)
+                self.assertTrue(res_workro["ok"], res_workro)
+                self.assertEqual(
+                    res_workro["findings"],
+                    [
+                        {
+                            "check": "cloud_table_repo_missing",
+                            "severity": "warn",
+                            "detail": f"repo example/absent may run on {placement} but has no row in the table that "
+                            "WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+                        }
+                    ],
+                )
+
+                # LEGION_CLOUD_LANE_FILE takes precedence over WORKRO_CLOUD_LANE_FILE (policy.sh repo_slug_listed).
+                env_legion = self._plug_env(
+                    PATH=str(bindir),
+                    LEGION_CLOUD_LANE_FILE=str(legion_table),
+                    WORKRO_CLOUD_LANE_FILE=str(fake_override_table),
+                )
+                res_legion = doctor.run_doctor(config_dir=self.cfg_dir, env=env_legion)
+                self.assertTrue(res_legion["ok"], res_legion)
+                self.assertEqual(
+                    res_legion["findings"],
+                    [
+                        {
+                            "check": "cloud_table_repo_missing",
+                            "severity": "warn",
+                            "detail": f"repo example/absent may run on {placement} but has no row in the table that "
+                            "LEGION_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+                        }
+                    ],
+                )
+                self.assertNotIn(str(env_table), json.dumps(res_workro))
+                self.assertNotIn(str(legion_table), json.dumps(res_legion))
+
+    def test_cloud_table_nul_byte_path_does_not_crash_and_returns_finding(self) -> None:
+        self.assertFalse(doctor._regular_no_symlink_file("/tmp/secret\x00table.md"))
+        self.assertFalse(doctor._regular_nonempty("/tmp/secret\x00table.md"))
+
+        repos = {"example/app": {"local_only": False, "source": "operator"}}
+        self._setup_policy_and_table(repos=repos, table_text="| example/app | row |\n", local_exec={})
+        bindir = self._install_commands("codex", "claude", "orca")
+
+        # 1. Embedded NUL byte in WORKRO_CLOUD_LANE_FILE / LEGION_CLOUD_LANE_FILE for non-cursor cloud plane.
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("claude-cloud", "claude", "claude_cloud", status="live"))
         self._write_json("lanes.json", lanes)
-        self._write_json("local-exec.json", {"claude_cloud": {"cloud_lane_file": str(claude_table)}})
-        res_plane = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
-        self.assertTrue(res_plane["ok"], res_plane)
+        for env_key in ("WORKRO_CLOUD_LANE_FILE", "LEGION_CLOUD_LANE_FILE"):
+            with self.subTest(env_key=env_key):
+                env = self._plug_env(PATH=str(bindir), **{env_key: f"{self.cap_dir}/secret-nul\x00table.md"})
+                res = doctor.run_doctor(config_dir=self.cfg_dir, env=env)
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(
+                    res["findings"],
+                    [
+                        {
+                            "check": "cloud_table_unreadable",
+                            "severity": "error",
+                            "detail": f"{env_key} for claude_cloud is invalid or unreadable (invalid_path); "
+                            "the dispatch gate refuses cloud repos",
+                        }
+                    ],
+                )
+                self.assertNotIn("secret-nul", json.dumps(res))
+
+        # 2. Embedded NUL byte in local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud.
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("cursor-cloud", "cursor", "cursor_cloud", status="live"))
+        self._write_json("lanes.json", lanes)
+        self._write_json(
+            "local-exec.json",
+            {"cursor_cloud": {"cloud_lane_file": f"{self.cap_dir}/secret-cursor-nul\x00table.md"}},
+        )
+        res_cursor = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertFalse(res_cursor["ok"], res_cursor)
         self.assertEqual(
-            res_plane["findings"],
+            res_cursor["findings"],
             [
                 {
-                    "check": "cloud_table_repo_missing",
-                    "severity": "warn",
-                    "detail": "repo example/absent may run on claude_cloud but has no row in the table that "
-                    "local-exec.json claude_cloud.cloud_lane_file names; the dispatch gate refuses it",
+                    "check": "cloud_table_unreadable",
+                    "severity": "error",
+                    "detail": "local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud is invalid or unreadable "
+                    "(invalid_path); the dispatch gate refuses cloud repos",
                 }
             ],
         )
+        self.assertNotIn("secret-cursor-nul", json.dumps(res_cursor))
+
+    def test_cloud_table_missing_symlink_and_unreadable_paths_surface_findings(self) -> None:
+        repos = {"example/app": {"local_only": False, "source": "operator"}}
+        real_table = self._setup_policy_and_table(
+            repos=repos,
+            table_text="| example/app | row |\n",
+            local_exec={},
+            table_name="real-target-table.md",
+        )
+        bindir = self._install_commands("codex", "claude", "orca")
+
+        missing_path = self.cap_dir / "secret-missing-dir" / "deleted-table.md"
+        link_path = self.cap_dir / "secret-link-table.md"
+        link_path.symlink_to(real_table)
+        dir_path = self.cap_dir / "secret-table-dir"
+        dir_path.mkdir()
+        unreadable_path = self.cap_dir / "secret-unreadable-table.md"
+        unreadable_path.write_text("| example/app | row |\n", encoding="utf-8")
+        unreadable_path.chmod(0o000)
+        self.addCleanup(lambda: unreadable_path.chmod(0o600) if unreadable_path.exists() else None)
+
+        # 1. Non-cursor cloud plane (agy_cloud) with missing / symlink / dir / unreadable env table.
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("agy-cloud", "agy", "agy_cloud", status="live"))
+        self._write_json("lanes.json", lanes)
+
+        res_missing = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(missing_path)),
+        )
+        self.assertFalse(res_missing["ok"], res_missing)
+        self.assertEqual(
+            res_missing["findings"],
+            [
+                {
+                    "check": "cloud_table_missing",
+                    "severity": "error",
+                    "detail": "WORKRO_CLOUD_LANE_FILE for agy_cloud points to a missing file; "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-missing-dir", json.dumps(res_missing))
+
+        # Broken LEGION_CLOUD_LANE_FILE does NOT silently fall back to valid WORKRO_CLOUD_LANE_FILE.
+        res_legion_missing = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(
+                PATH=str(bindir),
+                LEGION_CLOUD_LANE_FILE=str(missing_path),
+                WORKRO_CLOUD_LANE_FILE=str(real_table),
+            ),
+        )
+        self.assertFalse(res_legion_missing["ok"], res_legion_missing)
+        self.assertEqual(res_legion_missing["findings"][0]["check"], "cloud_table_missing")
+        self.assertIn("LEGION_CLOUD_LANE_FILE", res_legion_missing["findings"][0]["detail"])
+
+        res_symlink = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(link_path)),
+        )
+        self.assertFalse(res_symlink["ok"], res_symlink)
+        self.assertEqual(
+            res_symlink["findings"],
+            [
+                {
+                    "check": "cloud_table_unreadable",
+                    "severity": "error",
+                    "detail": "WORKRO_CLOUD_LANE_FILE for agy_cloud is invalid or unreadable (symlink); "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-link-table.md", json.dumps(res_symlink))
+        self.assertNotIn("real-target-table.md", json.dumps(res_symlink))
+
+        res_dir = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(dir_path)),
+        )
+        self.assertFalse(res_dir["ok"], res_dir)
+        self.assertEqual(res_dir["findings"][0]["check"], "cloud_table_unreadable")
+        self.assertIn("(is_dir)", res_dir["findings"][0]["detail"])
+
+        if os.geteuid() != 0:
+            res_unreadable = doctor.run_doctor(
+                config_dir=self.cfg_dir,
+                env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(unreadable_path)),
+            )
+            self.assertFalse(res_unreadable["ok"], res_unreadable)
+            self.assertEqual(res_unreadable["findings"][0]["check"], "cloud_table_unreadable")
+            self.assertIn("(unreadable)", res_unreadable["findings"][0]["detail"])
+            self.assertNotIn("secret-unreadable-table.md", json.dumps(res_unreadable))
+
+        # 2. cursor_cloud with missing / symlink / unreadable local-exec.json cursor_cloud.cloud_lane_file.
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("cursor-cloud", "cursor", "cursor_cloud", status="live"))
+        self._write_json("lanes.json", lanes)
+
+        self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(missing_path)}})
+        res_cur_missing = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertFalse(res_cur_missing["ok"], res_cur_missing)
+        self.assertEqual(
+            res_cur_missing["findings"],
+            [
+                {
+                    "check": "cloud_table_missing",
+                    "severity": "error",
+                    "detail": "local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud points to a missing file; "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-missing-dir", json.dumps(res_cur_missing))
+
+        self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(link_path)}})
+        res_cur_symlink = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertFalse(res_cur_symlink["ok"], res_cur_symlink)
+        self.assertEqual(
+            res_cur_symlink["findings"],
+            [
+                {
+                    "check": "cloud_table_unreadable",
+                    "severity": "error",
+                    "detail": "local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud is invalid or unreadable "
+                    "(symlink); the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-link-table.md", json.dumps(res_cur_symlink))
+        self.assertNotIn("real-target-table.md", json.dumps(res_cur_symlink))
+
+        if os.geteuid() != 0:
+            self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(unreadable_path)}})
+            res_cur_unreadable = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+            self.assertFalse(res_cur_unreadable["ok"], res_cur_unreadable)
+            self.assertEqual(res_cur_unreadable["findings"][0]["check"], "cloud_table_unreadable")
+            self.assertIn("(unreadable)", res_cur_unreadable["findings"][0]["detail"])
+            self.assertNotIn("secret-unreadable-table.md", json.dumps(res_cur_unreadable))
 
 
 class OpsConfigLaunchdLinuxSecondaryTests(unittest.TestCase):
