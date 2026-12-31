@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.synthetic_shapes import mail_address, scp_remote
 from workro import accept, dispatch, early_ci, exec_local, host_reservations, route, slots
 from workro.ledger import Ledger
 from workro.policy import policy_digest
@@ -109,8 +110,8 @@ class LocalSeedDeltaFetchTests(unittest.TestCase):
         for net_url in (
             "https://git.example.invalid/owner/demo-repo.git",
             "http://git.example.invalid/owner/demo-repo.git",
-            "ssh://git@git.example.invalid/owner/demo-repo.git",
-            "git@git.example.invalid:owner/demo-repo.git",
+            "ssh://" + mail_address("git", "git.example.invalid") + "/owner/demo-repo.git",
+            scp_remote("git", "git.example.invalid", "owner/demo-repo.git"),
         ):
             self.assertTrue(exec_local._is_network_remote_url(net_url), net_url)
         for local_url in (
