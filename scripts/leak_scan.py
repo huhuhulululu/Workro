@@ -437,11 +437,12 @@ def main(argv=None):
             if not word_path.is_file():
                 raise ValueError("denylist must be a readable regular file")
             words = _load_word_patterns(word_path.read_text(encoding="utf-8"))
-        with subprocess.Popen(
+        process = subprocess.Popen(
             ["git", "--no-replace-objects", "cat-file", "--batch"], cwd=root,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True,
-        ) as process:
+        )
+        try:
             timed_out = False
 
             def _kill_batch():
@@ -465,7 +466,10 @@ def main(argv=None):
                     root, read_blob=read_blob if ".leakscan-allow" in blobs else None,
                 )
                 result = scan(root, blobs, allowed, words, read_blob=read_blob)
-                process.stdin.close()
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
                 rc = process.wait(timeout=_GIT_CMD_TIMEOUT_S)
                 if rc != 0:
                     raise ValueError("cannot read repository blobs")
@@ -488,6 +492,28 @@ def main(argv=None):
                     raise subprocess.TimeoutExpired(
                         ["git", "cat-file", "--batch"], _GIT_CMD_TIMEOUT_S,
                     )
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
     except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         # Exception messages may contain a local path, a denylist word, or regex text.
         print("leak-scan: cannot load repository files or scanner configuration", file=sys.stderr)

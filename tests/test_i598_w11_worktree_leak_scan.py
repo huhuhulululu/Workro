@@ -131,7 +131,7 @@ class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
     with patch.object(self.scanner.subprocess, "check_output", return_value=b"") as co_mock:
       with patch.object(self.scanner, "_index_blobs", return_value={}):
         with patch.object(self.scanner.subprocess, "Popen") as popen_mock:
-          proc = popen_mock.return_value.__enter__.return_value
+          proc = popen_mock.return_value
           proc.wait.return_value = 0
           self.scanner.main([])
       for _args, kwargs in co_mock.call_args_list:
@@ -156,7 +156,7 @@ class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
       with patch.object(self.scanner, "_index_blobs", return_value={"probe.txt": b"deadbeef"}):
         with patch.object(self.scanner, "scan", return_value=0):
           with patch.object(self.scanner.subprocess, "Popen") as popen_mock:
-            proc = popen_mock.return_value.__enter__.return_value
+            proc = popen_mock.return_value
             proc.pid = 4242
             proc.wait.side_effect = [
               self.scanner.subprocess.TimeoutExpired(cmd=["git"], timeout=0.01),
@@ -176,7 +176,7 @@ class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
     subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
     real_git = shutil.which("git")
     assert real_git is not None
-    shim_dir = Path(self._tmp.name) / "git-shim-bin"
+    shim_dir = self.repo.parent / "git-shim-bin"
     shim_dir.mkdir()
     git_shim = shim_dir / "git"
     git_shim.write_text(
@@ -212,7 +212,7 @@ class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
     subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
     real_git = shutil.which("git")
     assert real_git is not None
-    shim_dir = Path(self._tmp.name) / "git-batch-shim-bin"
+    shim_dir = self.repo.parent / "git-batch-shim-bin"
     shim_dir.mkdir()
     git_shim = shim_dir / "git"
     git_shim.write_text(
