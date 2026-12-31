@@ -26,6 +26,7 @@ DEFAULT_SUBMIT_TIMEOUT_S = 120.0
 DEFAULT_POLL_TIMEOUT_S = 30.0
 DEFAULT_COLLECT_TIMEOUT_S = 5400.0
 DEFAULT_RELEASE_TIMEOUT_S = 30.0
+DEFAULT_REVIEW_GIT_TIMEOUT_S = 120.0
 MAX_OUTPUT_BYTES = remote_adapter.DEFAULT_MAX_OUTPUT_BYTES
 
 DISPATCH_ID_RE = re.compile(r"^ctx_[a-z0-9]{1,64}$")
@@ -564,12 +565,16 @@ def write_and_push_review_verdict(
     expected_repo: Optional[str] = None,
     git_cmd: str = "git",
     runner: Any = None,
+    git_timeout_s: float = DEFAULT_REVIEW_GIT_TIMEOUT_S,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Trusted verdict wrapper: validate locally, commit verdict-only child of tip, and push."""
     from . import accept
 
     if expected_repo is not None and repo != expected_repo:
         return None, "invalid_binding"
+    if type(git_timeout_s) not in (int, float) or not math.isfinite(git_timeout_s) or git_timeout_s <= 0:
+        return None, "invalid_timeout"
+    eff_git_timeout = float(git_timeout_s)
     payload, err = build_review_verdict_payload(repo, base_ref, tip, diff_sha256, verdict)
     if err or payload is None:
         return None, err or "invalid_verdict_schema"
@@ -584,7 +589,9 @@ def write_and_push_review_verdict(
 
     def _diff_runner(argv: Sequence[str], **kw: Any) -> Any:
         eff_argv = [git_cmd, *argv[1:]] if (argv and argv[0] == "git" and git_cmd != "git") else list(argv)
-        res = exec_local._invoke_runner(run_fn, eff_argv, cwd=kw.get("cwd"), env=kw.get("env"), timeout=kw.get("timeout"))
+        raw_timeout = kw.get("timeout")
+        eff_timeout = eff_git_timeout if (raw_timeout is None or type(raw_timeout) not in (int, float) or not math.isfinite(raw_timeout) or raw_timeout <= 0) else float(raw_timeout)
+        res = exec_local._invoke_runner(run_fn, eff_argv, cwd=kw.get("cwd"), env=kw.get("env"), timeout=eff_timeout)
         return accept.CommandResult(res.returncode, res.stdout, res.stderr)
 
     actual_diff, _, diff_err = accept.compute_diff_sha256(wd, norm_base, norm_tip, runner=_diff_runner)
@@ -592,7 +599,10 @@ def write_and_push_review_verdict(
         return None, "review_diff_hash_mismatch"
 
     def _git(*args: str) -> Tuple[bool, str]:
-        res = exec_local._invoke_runner(run_fn, [git_cmd, "-C", wd, *args])
+        try:
+            res = exec_local._invoke_runner(run_fn, [git_cmd, "-C", wd, *args], timeout=eff_git_timeout)
+        except (subprocess.TimeoutExpired, OSError, exec_local.ExecLocalError):
+            return False, ""
         return res.returncode == 0, res.stdout
 
     if not _git("checkout", "--detach", norm_tip)[0]:

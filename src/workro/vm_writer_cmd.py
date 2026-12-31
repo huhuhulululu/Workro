@@ -20,6 +20,7 @@ import time
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
+from . import sys_io
 from .model_lineage import infer_family_from_model
 from .policy import read_config_object
 from .types import VALID_FAMILIES, is_group_launch_model, valid_launch_model
@@ -29,6 +30,7 @@ PathLikeStr = Union[str, os.PathLike]
 
 DEFAULT_TARBALL_TIMEOUT_S: float = 60.0
 MAX_TARBALL_TIMEOUT_S: float = 300.0
+_TARBALL_REAP_WAIT_S: float = 1.0
 
 VM_WRITER_IDENTITY_MISSING: str = "vm_writer_identity_missing"
 VM_WRITER_IDENTITY_MISMATCH: str = "vm_writer_identity_mismatch"
@@ -1166,6 +1168,32 @@ class _ExactStreamReader:
         return data
 
 
+def _reap_tarball_proc(
+    proc: subprocess.Popen,
+    *,
+    wait_timeout_s: float = _TARBALL_REAP_WAIT_S,
+) -> None:
+    """Terminate and reap a tarball subprocess (and its POSIX process group) with bounded wait."""
+    if os.name == "posix":
+        try:
+            sys_io.reap_process_group(proc, term_grace_s=0.1, kill_grace_s=0.2)
+        except (OSError, TypeError, ValueError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=wait_timeout_s)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def _write_tarball_from_tree(
     repo_real: str,
     entries: List[_TreeEntry],
@@ -1184,6 +1212,8 @@ def _write_tarball_from_tree(
     proc: Optional[subprocess.Popen] = None
     timer: Optional[threading.Timer] = None
     timed_out = threading.Event()
+    reap_lock = threading.Lock()
+    succeeded = False
     try:
         with tempfile.TemporaryFile(dir=os.path.dirname(tmp_path)) as oid_fh:
             if blob_entries:
@@ -1191,22 +1221,25 @@ def _write_tarball_from_tree(
                     oid_fh.write(f"{entry.oid}\n".encode("ascii"))
                 oid_fh.flush()
                 oid_fh.seek(0)
+                popen_kw: Dict[str, Any] = {
+                    "stdin": oid_fh,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.DEVNULL,
+                    "env": git_env,
+                    "shell": False,
+                }
+                if os.name == "posix":
+                    popen_kw["start_new_session"] = True
                 proc = subprocess.Popen(
                     [*_git_base_argv(repo_real), "cat-file", "--batch"],
-                    stdin=oid_fh,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env=git_env,
-                    shell=False,
+                    **popen_kw,
                 )
 
                 def _kill_on_timeout() -> None:
                     timed_out.set()
                     assert proc is not None
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    with reap_lock:
+                        _reap_tarball_proc(proc)
 
                 timer = threading.Timer(rem, _kill_on_timeout)
                 timer.daemon = True
@@ -1290,6 +1323,7 @@ def _write_tarball_from_tree(
                 return False
             if proc.wait(timeout=wait_rem) != 0 or timed_out.is_set():
                 return False
+        succeeded = True
         return True
     except (OSError, subprocess.TimeoutExpired, tarfile.TarError, ValueError):
         return False
@@ -1302,15 +1336,9 @@ def _write_tarball_from_tree(
                     proc.stdout.close()
                 except OSError:
                     pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait()
-                except OSError:
-                    pass
+            if not succeeded or proc.poll() is None:
+                with reap_lock:
+                    _reap_tarball_proc(proc)
 
 
 def build_vm_writer_tarball(

@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from . import accept, exec_local, exec_local_config, ledger as _ledger, load_telemetry, policy, remote_adapter
+from . import accept, exec_local, exec_local_config, ledger as _ledger, load_telemetry, policy, remote_adapter, sys_io
 
 if TYPE_CHECKING:
     from .remote_dispatch import CollectResult
@@ -161,6 +161,74 @@ def _normalize_local_git_url(url: str) -> Optional[str]:
     return None
 
 
+def _run_codex_cloud_subprocess(
+    argv: Sequence[str],
+    *,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    timeout: Optional[float] = None,
+) -> exec_local.CommandResult:
+    """Run a codex_cloud command in its own POSIX process group with finite timeout and group reaping."""
+    if timeout is None or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("codex_cloud subprocess requires a finite positive timeout")
+    popen_kw: Dict[str, Any] = {
+        "cwd": cwd,
+        "env": dict(env) if env is not None else None,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "posix":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(list(argv), **popen_kw)
+    try:
+        out_b, err_b = proc.communicate(timeout=float(timeout))
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            sys_io.reap_process_group(proc)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
+    except BaseException:
+        if proc.poll() is None:
+            if os.name == "posix":
+                sys_io.reap_process_group(proc)
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
+    return exec_local.CommandResult(
+        proc.returncode,
+        out_b.decode("utf-8", "replace"),
+        err_b.decode("utf-8", "replace"),
+    )
+
+
 def _verify_codex_cloud_worktree_origin(
     worktree: str,
     target_repo_key: str,
@@ -170,6 +238,8 @@ def _verify_codex_cloud_worktree_origin(
     timeout_s: float,
 ) -> Optional[str]:
     """Confirm `worktree` is a git repo whose `origin` remote matches `target_repo_key`."""
+    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return "codex_cloud_origin_mismatch"
     try:
         lcfg = exec_local.load_local_exec_config(config_dir=config_dir)
     except exec_local.ExecLocalError as exc:
@@ -559,7 +629,8 @@ def _verify_codex_cloud_commit_identity(
         if rem <= 0:
             raise subprocess.TimeoutExpired(argv, 0)
         fn = git_runner or exec_local.default_runner
-        return fn(argv, cwd=cwd, env=env, timeout=min(timeout, rem))
+        eff_t = rem if (timeout is None or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0) else min(float(timeout), rem)
+        return fn(argv, cwd=cwd, env=env, timeout=eff_t)
 
     try:
         with tempfile.TemporaryDirectory(prefix="workro-idchk-") as tmp:
@@ -811,6 +882,8 @@ def _execute_codex_cloud(
             review_writer_branch,
             config_dir=config_dir,
             git_runner=git_runner,
+            deadline=submit_deadline,
+            monotonic=mono,
         )
         if ref_err in ("deadline_exceeded", "ls_remote_failed", "ls_remote_malformed"):
             return rd._done(dispatch, "before_submit_point", ref_err)
@@ -1007,7 +1080,8 @@ def _execute_codex_cloud(
 
     # Release ledger.exclusive_lock() before running codex exec --cloud and post-run git ls-remote
     # so concurrent readers/writers on this run's ledger are never blocked during cloud execution.
-    active_runner = runner or exec_local.default_runner
+    active_runner = runner or _run_codex_cloud_subprocess
+    phase2_timeout = float(eff_timeout)
     phase2_outcome = "failed"
     phase2_reason = "codex_cloud_exec_failed"
     phase2_exit_code: Optional[int] = 1
@@ -1021,7 +1095,7 @@ def _execute_codex_cloud(
                 argv,
                 cwd=cfg.worktree,
                 env=child_env,
-                timeout=float(eff_timeout),
+                timeout=phase2_timeout,
             )
         except (FileNotFoundError, PermissionError, OSError):
             phase2_outcome, phase2_reason, phase2_exit_code = "failed", "codex_cloud_exec_failed", 1

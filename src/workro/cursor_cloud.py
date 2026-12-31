@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64, contextlib, dataclasses, hashlib, hmac, http.client, json, math, os, pathlib, re, secrets, signal, stat, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-from . import accept, accept_policy, exec_local, host_reservations, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, vm_adapter
+from . import accept, accept_policy, exec_local, host_reservations, lane_contract, ledger as _ledger, load_telemetry, policy, preflight_gate, remote_adapter, remote_dispatch, rule_bundle, sys_io, vm_adapter
 from .schema import unique_object
 PLACEMENT, SUBMIT_POINT, DEFAULT_POLL_S, DEFAULT_WAIT_TIMEOUT_S = "cursor_cloud", "cursor_cloud_dispatch_invoked", 15.0, remote_dispatch.DEFAULT_COLLECT_TIMEOUT_S
 MAX_RETRIES_PER_NODE, SAMPLE_PREFIX, DEFAULT_SAMPLE_LINE = 3, "真实样本：", "真实样本：不涉及，代码任务，无真机数据"
@@ -505,39 +505,35 @@ def _pg_alive(pgid: int) -> bool:
         return False
 def _terminate_process_group(proc: subprocess.Popen, grace_s: float = _SIGTERM_GRACE_S) -> None:
     """Send SIGTERM to a child process group, wait briefly for cleanup, then SIGKILL if still alive."""
-    pgid = proc.pid
-    with contextlib.suppress(OSError):
-        os.killpg(pgid, signal.SIGTERM)
-    if proc.poll() is None:
-        with contextlib.suppress(OSError):
-            proc.terminate()
-    deadline = time.monotonic() + max(0.0, grace_s)
-    while time.monotonic() < deadline:
-        if proc.poll() is not None and not _pg_alive(pgid):
-            break
-        time.sleep(0.01)
-    if proc.poll() is None or _pg_alive(pgid):
-        with contextlib.suppress(OSError):
-            os.killpg(pgid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
-            proc.kill()
-        kill_deadline = time.monotonic() + 2.0
-        while time.monotonic() < kill_deadline:
-            if proc.poll() is not None and not _pg_alive(pgid):
-                break
+    if os.name == "posix":
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            sys_io.reap_process_group(proc, term_grace_s=max(0.0, grace_s), kill_grace_s=2.0)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+    else:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+        deadline = time.monotonic() + max(0.0, grace_s)
+        while time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.01)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
     with contextlib.suppress(Exception):
         proc.communicate(timeout=1.0)
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
 def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional[Tuple[int, int]] = None, env: Optional[Mapping[str, str]] = None, *, sigterm_cleanup: bool = False) -> Tuple[Optional[int], str, str, Optional[str]]:
     env, trim = (_clean_env() if env is None else dict(env)), (lambda raw: raw if len(raw) <= 4096 else ((s := raw[-4096:]).split("\n", 1)[1] if "\n" in s else (s.split(None, 1)[1] if any(c.isspace() for c in s) else "[redacted]")))
     try:
         if runner is not None:
             res = exec_local._invoke_runner(runner, argv, cwd=None, env=env, timeout=timeout); return res.returncode, res.stdout or "", trim(res.stderr or ""), None
         if _valid_script(argv[0], True)[1] or (script_id is not None and ((st := os.lstat(argv[0])).st_dev, st.st_ino) != script_id): return None, "", "", "entry_exec_failed"
-        if not sigterm_cleanup:
-            proc = subprocess.run(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout, check=False)
-            return (None, "", "", "output_too_large") if len(proc.stdout) > remote_adapter.DEFAULT_MAX_OUTPUT_BYTES else (proc.returncode, proc.stdout.decode(), trim(proc.stderr.decode(errors="replace")), None)
-        is_main = threading.current_thread() is threading.main_thread()
+        is_main = sigterm_cleanup and (threading.current_thread() is threading.main_thread())
         prev_handler = None
         child: Optional[subprocess.Popen] = None
         def _on_sigterm(_signum, _frame):
@@ -545,7 +541,10 @@ def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional
         if is_main:
             prev_handler = signal.signal(signal.SIGTERM, _on_sigterm)
         try:
-            child = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+            popen_kw: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
+            if os.name == "posix":
+                popen_kw["start_new_session"] = True
+            child = subprocess.Popen(list(argv), **popen_kw)
             out_b, err_b = child.communicate(timeout=timeout)
             return (None, "", "", "output_too_large") if len(out_b) > remote_adapter.DEFAULT_MAX_OUTPUT_BYTES else (child.returncode, out_b.decode(), trim(err_b.decode(errors="replace")), None)
         except subprocess.TimeoutExpired:
@@ -561,7 +560,7 @@ def _run_script(argv: Sequence[str], timeout: float, runner, script_id: Optional
                 _terminate_process_group(child)
             return None, "", "", "sigterm"
         finally:
-            if child is not None and child.poll() is None:
+            if child is not None and (child.poll() is None or (os.name == "posix" and _pg_alive(child.pid))):
                 if is_main:
                     signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 _terminate_process_group(child)
@@ -2189,7 +2188,7 @@ def _dispatch_cursor_core(dispatch: exec_local.DispatchRecord, *, placement: str
         child_env = _child_env(scrub_anthropic=True, config_dir=policy.resolve_config_dir(config_dir), state_dir=state_dir) if claude else _cursor_child_env(cfg)
 
     # Phase 2: execute the dispatch script OUTSIDE ledger.exclusive_lock() so concurrent ledger operations are not blocked.
-    rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, child_env, sigterm_cleanup=claude)
+    rc, stdout, stderr, run_err = _run_script(argv, run_timeout, runner, script_id, child_env, sigterm_cleanup=True)
 
     # Phase 3: re-acquire ledger.exclusive_lock() for idempotent settlement and cleanup of write-ahead claim.
     with ledger.exclusive_lock():
