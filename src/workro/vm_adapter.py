@@ -33,6 +33,7 @@ import time
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from . import sys_io
 from .accept_core import _redact_error_text
 from .keyallow import _is_strict_command
 from .lane_contract import (
@@ -48,6 +49,54 @@ from .lane_contract import (
 from .model_lineage import infer_family_from_model
 from .policy import read_config_object, resolve_config_dir
 from .schema import unique_object
+from .vm_breaker import (
+    PlaneBreakerStatus,
+    VMPlaneBreaker,
+    VM_PLANE,
+    _BREAKER_LOCK_BUSY_ERRNOS,
+    _BREAKER_LOCK_POLL_S,
+    _BREAKER_NUM_RE,
+    _BREAKER_RC_MAP,
+    _BREAKER_TS_RE,
+    _plane_of_placement,
+    _validate_state_base,
+)
+from .vm_git import (
+    VMDeliveryResult,
+    VMPrecheckResult,
+    VM_ACCEPT_DETAIL_MAX,
+    _BRANCH_RE,
+    _EMBEDDED_CRED_URL_RE,
+    _FORBIDDEN_BRANCH_PREFIXES,
+    _HEX40_RE,
+    _PROTECTED_BRANCHES,
+    _SH_PORTABILITY_CHECKS,
+    _SH_PROTECTED_ARR_RE,
+    _SH_SED_I_RE,
+    _SH_UNPROTECTED_ARR_RE,
+    _VMSigtermInterrupt,
+    _VM_ACCEPT_DETAIL_CTRL_RE,
+    _apply_patch_to_stage,
+    _check_shell_portability_lines,
+    _extract_vm_artifact_from_stdout,
+    _extract_vm_patch_b64_from_stdout,
+    _isolated_git_env,
+    _path_matches_owned,
+    _precheck_commit_in_repo,
+    _prepare_writer_stage,
+    _run_git,
+    _stage_base_repo,
+    _validate_branch_out,
+    _validate_push_url,
+    _vm_accept_detail_text,
+    decode_patch_b64,
+    export_and_push_vm_commit,
+    precheck_vm_patch,
+    prepare_vm_accept,
+    run_vm_accept,
+    valid_vm_verify_commands,
+    vm_accept_sha,
+)
 from .vm_writer_cmd import (
     VM_WRITER_IDENTITY_MISMATCH,
     VM_WRITER_IDENTITY_MISSING,
@@ -775,7 +824,6 @@ class VMLeaseAdapter:
 # and typed lane_contract Attempt/Lease/Receipt + deadline/SIGTERM lifecycle).
 # ---------------------------------------------------------------------------
 
-VM_PLANE = "vm"
 VM_WRITER_TIER_M_TURNS = 40
 VM_WRITER_TURN_BUDGETS = MappingProxyType({"S": 20, "M": VM_WRITER_TIER_M_TURNS, "L": 60})
 VM_WRITER_DEFAULT_DEADLINE_S = 1800.0
@@ -794,12 +842,7 @@ VM_SUITABILITY_REFUSAL_REASONS = frozenset({
 _UNSUITABLE_TASK_KINDS = frozenset({
     "ci_overflow", "full_suite", "build_matrix", "long_test", "shell_heavy", "test_heavy",
 })
-_PROTECTED_BRANCHES = frozenset({"main", "master", "head", "fetch_head", "orig_head", "merge_head"})
-_FORBIDDEN_BRANCH_PREFIXES = ("origin/", "refs/", "remotes/", "tags/")
-_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
-_EMBEDDED_CRED_URL_RE = re.compile(r"://[^/\s@]+@")
 _LEGACY_VM_DIR = Path(__file__).resolve().parents[2] / "vendor" / "legacy" / "scripts" / "vm"
 
 _VERIFY_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
@@ -839,20 +882,6 @@ _TASK_TEXT_HEAVY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     )),
 )
 
-_SH_PORTABILITY_CHECKS: Tuple[Tuple[str, re.Pattern], ...] = (
-    ("readlink -f", re.compile(r"\breadlink\s+-f\b")),
-    ("date -d", re.compile(r"\bdate\s+-d\b")),
-    ("grep -P", re.compile(r"\bgrep\s+-[A-Za-z]*P\b")),
-    ("find -printf", re.compile(r"\bfind\b.*-printf\b")),
-    ("mapfile", re.compile(r"(?:^|[;&|]\s*)mapfile\b")),
-    ("declare -A", re.compile(r"\bdeclare\s+-[A-Za-z]*A\b")),
-    ("${var,,}", re.compile(r"\$\{[^}]*,,[^}]*\}")),
-    ("&>>", re.compile(r"&>>")),
-)
-_SH_SED_I_RE = re.compile(r"\bsed\s+-i(?![.\w]|(?:\s+['\"]\s*['\"]))")
-_SH_UNPROTECTED_ARR_RE = re.compile(r'"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"')
-_SH_PROTECTED_ARR_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\+')
-
 
 @dataclass(frozen=True)
 class VMSuitabilityResult:
@@ -860,35 +889,6 @@ class VMSuitabilityResult:
     reason: Optional[str] = None
     fallthrough: bool = False
     matched_signals: Tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class PlaneBreakerStatus:
-    plane: str
-    open: bool
-    allow_routing: bool
-    global_abort: bool = False
-    reason: str = "ok"
-    classification: Optional[str] = None
-    tripped_by_rc: Optional[int] = None
-
-
-@dataclass(frozen=True)
-class VMPrecheckResult:
-    ok: bool
-    reason: str = "ok"
-    details: Tuple[str, ...] = ()
-    changed_files: Tuple[str, ...] = ()
-    smokes_skipped: bool = False
-
-
-@dataclass(frozen=True)
-class VMDeliveryResult:
-    ok: bool
-    branch: str
-    sha: Optional[str] = None
-    reason: str = "ok"
-    precheck: Optional[VMPrecheckResult] = None
 
 
 @dataclass(frozen=True)
@@ -917,24 +917,8 @@ class VMWriterResult:
     actual_family: Optional[str] = None
 
 
-class _VMSigtermInterrupt(BaseException):
-    """Scoped BaseException raised by VMWriterAdapter's SIGTERM handler."""
-
-
 def default_legacy_vm_dir() -> Path:
     return _LEGACY_VM_DIR
-
-
-def _plane_of_placement(placement: Any) -> str:
-    if not isinstance(placement, str) or not placement:
-        return ""
-    if placement == "local" or placement.startswith("local_"):
-        return "local"
-    low = placement.lower()
-    for name in ("cloud", "vm", "remote"):
-        if name in low:
-            return name
-    return low
 
 
 def _validate_script_file(path: Union[str, Path], *, require_exec: bool = False) -> str:
@@ -952,20 +936,6 @@ def _validate_script_file(path: Union[str, Path], *, require_exec: bool = False)
     if not stat.S_ISREG(st.st_mode) or not os.access(raw, os.R_OK):
         raise ValueError("script path must be a readable regular non-symlink file")
     return raw
-
-
-def _validate_state_base(path: Union[str, Path]) -> str:
-    raw = os.fspath(path)
-    if type(raw) is not str or not raw or "\x00" in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
-        raise ValueError("state_base must be a clean non-empty path")
-    if not os.path.isabs(raw) or ".." in Path(raw).parts or raw.rstrip("/") == "":
-        raise ValueError("state_base must be a non-root absolute path without '..'")
-    clean = raw.rstrip("/")
-    if os.path.lexists(clean):
-        st = os.lstat(clean)
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValueError("state_base must be a real directory, not a symlink or file")
-    return clean
 
 
 def instabox_free_accounts(env: Mapping[str, str]) -> Dict[str, str]:
@@ -1256,866 +1226,6 @@ def check_vm_suitability(
     return VMSuitabilityResult(True, None, False, ())
 
 
-_BREAKER_NUM_RE = re.compile(r"^[0-9]{1,18}$")
-_BREAKER_TS_RE = re.compile(r"^[0-9]{1,18}(?: [0-9]{1,18})*$")
-_BREAKER_RC_MAP = {0: "ok", 2: "abort", 3: "skip_account", 4: "skip_account"}
-_BREAKER_LOCK_POLL_S = 0.01
-_BREAKER_LOCK_BUSY_ERRNOS = frozenset({errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK})
-
-
-class VMPlaneBreaker:
-    """Inlined stdlib Python VM-plane circuit breaker using fcntl locking and 2-line state file.
-
-    rc 5 from the VM provider trips the VM-plane breaker only; other planes (cloud, remote, local)
-    continue routing, and no global abort (no exit 23) is ever raised.
-    """
-
-    def __init__(
-        self,
-        *,
-        state_base: Union[str, Path],
-        breaker_script: Optional[Union[str, Path]] = None,
-        window_s: int = 600,
-        threshold: int = 1,
-        cooldown_s: int = 300,
-        lock_name: str = "vm-plane-breaker",
-        timeout: float = 15.0,
-    ):
-        del breaker_script
-        self.state_base = _validate_state_base(state_base)
-        self.vm_state = os.path.join(self.state_base, "vm")
-        os.makedirs(self.state_base, mode=0o700, exist_ok=True)
-        os.makedirs(self.vm_state, mode=0o700, exist_ok=True)
-        for name, val in (("window_s", window_s), ("threshold", threshold), ("cooldown_s", cooldown_s)):
-            if type(val) is not int or val < 1:
-                raise ValueError(f"{name} must be an int >= 1")
-        if not _clean_token(lock_name):
-            raise ValueError("lock_name must be a clean non-empty token")
-        if not _valid_timeout(timeout):
-            raise ValueError("timeout must be a finite number in (0, 3600]")
-        self.window_s = window_s
-        self.threshold = threshold
-        self.cooldown_s = cooldown_s
-        self.lock_name = lock_name
-        self.timeout = float(timeout)
-        self.state_file = Path(self.vm_state) / "vm-plane-breaker.state"
-        self._lock_dir = Path(self.vm_state) / "locks"
-        self._lock_file = self._lock_dir / f"{self.lock_name}.lock"
-
-    @contextmanager
-    def _locked(self):
-        fd: Optional[int] = None
-        locked = False
-        try:
-            if os.path.islink(self._lock_dir):
-                raise OSError("breaker lock dir is symlink")
-            os.makedirs(self._lock_dir, mode=0o700, exist_ok=True)
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(self._lock_file), flags, 0o600)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError("breaker lock is not a regular file")
-            deadline = time.monotonic() + self.timeout
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except (BlockingIOError, InterruptedError) as exc:
-                    now = time.monotonic()
-                    if now >= deadline:
-                        raise TimeoutError("breaker lock acquisition timed out") from exc
-                    time.sleep(min(_BREAKER_LOCK_POLL_S, deadline - now))
-                except OSError as exc:
-                    if exc.errno in _BREAKER_LOCK_BUSY_ERRNOS:
-                        now = time.monotonic()
-                        if now >= deadline:
-                            raise TimeoutError("breaker lock acquisition timed out") from exc
-                        time.sleep(min(_BREAKER_LOCK_POLL_S, deadline - now))
-                        continue
-                    raise
-            yield
-        finally:
-            if fd is not None:
-                try:
-                    if locked:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                finally:
-                    os.close(fd)
-
-    def _read_state(self) -> Optional[Tuple[int, List[int]]]:
-        try:
-            st = os.lstat(self.state_file)
-        except FileNotFoundError:
-            return 0, []
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None
-        if not os.access(self.state_file, os.R_OK | os.W_OK):
-            return None
-        try:
-            fd = os.open(str(self.state_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return None
-                raw = os.read(fd, 65537)
-            finally:
-                os.close(fd)
-        except OSError:
-            return None
-        if len(raw) > 65536 or not raw.endswith(b"\n"):
-            return None
-        parts = raw.split(b"\n")
-        if len(parts) != 3 or parts[2] != b"":
-            return None
-        try:
-            l1 = parts[0].decode("ascii")
-            l2 = parts[1].decode("ascii")
-        except UnicodeDecodeError:
-            return None
-        if not _BREAKER_NUM_RE.match(l1):
-            return None
-        if l2 and not _BREAKER_TS_RE.match(l2):
-            return None
-        return int(l1), ([int(t) for t in l2.split(" ")] if l2 else [])
-
-    def _write_state(self, open_until: int, ts_list: Sequence[int]) -> bool:
-        if os.path.islink(self.state_file) or os.path.isdir(self.state_file):
-            return False
-        payload = f"{open_until}\n{' '.join(str(t) for t in ts_list)}\n".encode("ascii")
-        tmp_path: Optional[str] = None
-        try:
-            fd, tmp_path = tempfile.mkstemp(prefix=self.state_file.name + ".", dir=str(self.state_file.parent))
-            try:
-                os.write(fd, payload)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp_path, self.state_file)
-            tmp_path = None
-            return True
-        except OSError:
-            return False
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-
-    @staticmethod
-    def _status_from_open(open_until: int, ts: int) -> PlaneBreakerStatus:
-        if open_until > 0 and ts < open_until:
-            return PlaneBreakerStatus(
-                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_open"
-            )
-        return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
-
-    def classify_rc(self, rc: int) -> str:
-        if type(rc) is not int:
-            return "env_fail"
-        return _BREAKER_RC_MAP.get(rc, "env_fail")
-
-    def check(self, plane: str = VM_PLANE, *, now: Optional[int] = None, dry_run: bool = False) -> PlaneBreakerStatus:
-        if plane != VM_PLANE:
-            return PlaneBreakerStatus(plane=plane, open=False, allow_routing=True, global_abort=False, reason="ok")
-        if dry_run and not os.path.lexists(self.state_file):
-            return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
-        ts = int(time.time()) if now is None else int(now)
-        try:
-            with self._locked():
-                parsed = self._read_state()
-                if parsed is None:
-                    return PlaneBreakerStatus(
-                        plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
-                    )
-                open_until, _ = parsed
-                if open_until > 0:
-                    if ts < open_until:
-                        return self._status_from_open(open_until, ts)
-                    if not dry_run and not self._write_state(0, ()):
-                        return PlaneBreakerStatus(
-                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
-                        )
-                return PlaneBreakerStatus(plane=VM_PLANE, open=False, allow_routing=True, global_abort=False, reason="ok")
-        except OSError:
-            return PlaneBreakerStatus(
-                plane=VM_PLANE, open=True, allow_routing=False, global_abort=False, reason="vm_plane_breaker_error"
-            )
-
-    def record_provider_rc(self, rc: int, *, now: Optional[int] = None) -> PlaneBreakerStatus:
-        ts = int(time.time()) if now is None else int(now)
-        cls = self.classify_rc(rc)
-        if cls == "ok":
-            if self.state_file.is_file() and not self.state_file.is_symlink():
-                try:
-                    with self._locked():
-                        parsed = self._read_state()
-                        if parsed is not None and parsed[1]:
-                            self._write_state(parsed[0], ())
-                except OSError:
-                    return PlaneBreakerStatus(
-                        plane=VM_PLANE, open=True, allow_routing=False,
-                        global_abort=False, reason="vm_plane_breaker_error", classification="ok", tripped_by_rc=None,
-                    )
-            st = self.check(VM_PLANE, now=ts, dry_run=True)
-            return PlaneBreakerStatus(
-                plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
-                global_abort=False, reason=st.reason, classification="ok", tripped_by_rc=None,
-            )
-        if cls == "env_fail":
-            try:
-                with self._locked():
-                    parsed = self._read_state()
-                    if parsed is None:
-                        return PlaneBreakerStatus(
-                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
-                            reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
-                        )
-                    open_until, ts_list = parsed
-                    ou = open_until if open_until > ts else 0
-                    kept = [t for t in ts_list if max(0, ts - t) < self.window_s]
-                    kept.append(ts)
-                    if len(kept) >= self.threshold:
-                        ou = max(ou, ts + self.cooldown_s)
-                    if not self._write_state(ou, kept):
-                        return PlaneBreakerStatus(
-                            plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
-                            reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
-                        )
-                    st = self._status_from_open(ou, ts)
-                    return PlaneBreakerStatus(
-                        plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing, global_abort=False,
-                        reason=st.reason, classification="env_fail", tripped_by_rc=(rc if st.open else None),
-                    )
-            except OSError:
-                return PlaneBreakerStatus(
-                    plane=VM_PLANE, open=True, allow_routing=False, global_abort=False,
-                    reason="vm_plane_breaker_error", classification="env_fail", tripped_by_rc=rc,
-                )
-        st = self.check(VM_PLANE, now=ts, dry_run=True)
-        return PlaneBreakerStatus(
-            plane=VM_PLANE, open=st.open, allow_routing=st.allow_routing,
-            global_abort=False, reason=st.reason, classification=cls, tripped_by_rc=None,
-        )
-
-    def can_route_plane(self, plane: str, *, now: Optional[int] = None) -> bool:
-        return self.check(plane, now=now).allow_routing
-
-    def filter_routable_lanes(
-        self,
-        lanes: Iterable[Mapping[str, Any]],
-        *,
-        now: Optional[int] = None,
-    ) -> Tuple[List[Mapping[str, Any]], List[Dict[str, str]]]:
-        """Filter out VM-plane lanes when the VM breaker is open; other planes keep routing."""
-        vm_status = self.check(VM_PLANE, now=now)
-        routable: List[Mapping[str, Any]] = []
-        skipped: List[Dict[str, str]] = []
-        for lane in lanes:
-            plane = _plane_of_placement(lane.get("placement")) if isinstance(lane, Mapping) else ""
-            if plane == VM_PLANE and not vm_status.allow_routing:
-                skipped.append({
-                    "lane_id": str(lane.get("id") or ""),
-                    "plane": VM_PLANE,
-                    "reason": vm_status.reason,
-                })
-            else:
-                routable.append(lane)
-        return routable, skipped
-
-
-def _validate_branch_out(branch: Any) -> Optional[str]:
-    if type(branch) is not str or not branch or not _BRANCH_RE.fullmatch(branch):
-        return "invalid_branch_out"
-    if branch.startswith(("-", "/")) or branch.endswith(("/", ".")):
-        return "invalid_branch_out"
-    if ".." in branch or "//" in branch or "@{" in branch or branch.endswith(".lock"):
-        return "invalid_branch_out"
-    segs = branch.split("/")
-    if any(not s or s.startswith(".") or s.endswith(".lock") for s in segs):
-        return "invalid_branch_out"
-    low = branch.lower()
-    if low in _PROTECTED_BRANCHES:
-        return "protected_branch_forbidden"
-    if low.startswith(_FORBIDDEN_BRANCH_PREFIXES):
-        return "invalid_branch_out"
-    return None
-
-
-def _validate_push_url(url: Any) -> Optional[str]:
-    if type(url) is not str or not url or url != url.strip() or "\x00" in url:
-        return "invalid_push_url"
-    if url.startswith("-") or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in url):
-        return "invalid_push_url"
-    if _EMBEDDED_CRED_URL_RE.search(url):
-        return "push_url_embedded_credentials"
-    return None
-
-
-def _isolated_git_env(home_dir: str) -> Dict[str, str]:
-    return {
-        "PATH": os.environ.get("PATH") or os.defpath,
-        "HOME": home_dir,
-        "TMPDIR": home_dir,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Workro VM Writer",
-        "GIT_AUTHOR_EMAIL": "workro-vm-writer.invalid",
-        "GIT_COMMITTER_NAME": "Workro VM Writer",
-        "GIT_COMMITTER_EMAIL": "workro-vm-writer.invalid",
-    }
-
-
-def _run_git(
-    argv: Sequence[str],
-    *,
-    cwd: str,
-    env: Dict[str, str],
-    timeout: float,
-    max_stdout_bytes: int = MAX_OUTPUT_LIMIT,
-) -> Tuple[Optional[int], bytes, bytes, Optional[str]]:
-    return _run_proc_capped(
-        list(argv),
-        timeout,
-        env,
-        max_stdout_bytes,
-        capture_stderr=True,
-        cwd=cwd,
-    )
-
-
-def _path_matches_owned(path: str, owned_files: Sequence[str]) -> bool:
-    norm = path.strip().replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    for pat in owned_files:
-        if type(pat) is not str or not pat.strip():
-            continue
-        p = pat.strip().replace("\\", "/")
-        while p.startswith("./"):
-            p = p[2:]
-        if norm == p:
-            return True
-        if p.endswith("/") and (norm == p.rstrip("/") or norm.startswith(p)):
-            return True
-        if p.endswith("/**"):
-            pref = p[:-3].rstrip("/")
-            if norm == pref or norm.startswith(pref + "/"):
-                return True
-        if fnmatch.fnmatchcase(norm, p):
-            return True
-    return False
-
-
-def _check_shell_portability_lines(rel_path: str, text: str) -> List[str]:
-    """Check macOS/bash3.2 traps while avoiding false positives on indented comments and flags."""
-    issues: List[str] = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
-        stripped = raw_line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if "guard-patterns:allow=" in raw_line:
-            continue
-        for label, pat in _SH_PORTABILITY_CHECKS:
-            if pat.search(raw_line):
-                issues.append(f"{rel_path}:{lineno}: {label}")
-        if re.search(r"\bstat\s+-c\b", raw_line) and not re.search(r"\bstat\s+-f\b", raw_line):
-            issues.append(f"{rel_path}:{lineno}: stat -c without stat -f")
-        if _SH_SED_I_RE.search(raw_line):
-            issues.append(f"{rel_path}:{lineno}: sed -i without backup suffix")
-        if _SH_UNPROTECTED_ARR_RE.search(raw_line) and not _SH_PROTECTED_ARR_RE.search(raw_line):
-            issues.append(f"{rel_path}:{lineno}: unprotected array expansion")
-    return issues
-
-
-def _precheck_commit_in_repo(
-    repo_dir: str,
-    *,
-    base_sha: str,
-    head_sha: str,
-    owned_files: Optional[Sequence[str]],
-    env: Dict[str, str],
-    timeout: float,
-    git_cmd: str,
-) -> VMPrecheckResult:
-    deadline = time.monotonic() + float(timeout)
-
-    def _rem() -> float:
-        return max(0.05, deadline - time.monotonic())
-
-    rc, _, _, err = _run_git(
-        [git_cmd, "-C", repo_dir, "merge-base", "--is-ancestor", base_sha, head_sha],
-        cwd=repo_dir, env=env, timeout=_rem(),
-    )
-    if err or rc != 0:
-        return VMPrecheckResult(False, "head_not_descendant", (err or "base_sha is not ancestor of head_sha",))
-
-    rc, raw_status, _, err = _run_git(
-        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "--name-status", "-z", "--no-renames", f"{base_sha}..{head_sha}"],
-        cwd=repo_dir, env=env, timeout=_rem(),
-    )
-    if err or rc != 0 or raw_status is None:
-        return VMPrecheckResult(False, "diff_failed", (err or "git diff --name-status failed",))
-
-    tokens = raw_status.decode("utf-8", errors="strict").split("\x00")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
-    if not tokens or len(tokens) % 2 != 0:
-        return VMPrecheckResult(False, "empty_patch", ("patch contains no changed files",))
-
-    changed: List[Tuple[str, str]] = []
-    for idx in range(0, len(tokens), 2):
-        status_tok, rel = tokens[idx], tokens[idx + 1]
-        if not rel or rel.startswith(("/", '"')) or "\\" in rel or ".." in Path(rel).parts:
-            return VMPrecheckResult(False, "invalid_path", (f"unsafe path: {rel}",))
-        if ".git" in Path(rel).parts:
-            return VMPrecheckResult(False, "forbidden_git_path", (f"forbidden path: {rel}",))
-        changed.append((status_tok, rel))
-
-    changed_paths = tuple(rel for _, rel in changed)
-    if owned_files is not None:
-        oos = tuple(rel for rel in changed_paths if not _path_matches_owned(rel, owned_files))
-        if oos:
-            return VMPrecheckResult(False, "out_of_scope", oos, changed_paths)
-
-    rc, raw_modes, _, err = _run_git(
-        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "--raw", "-z", "--no-renames", f"{base_sha}..{head_sha}"],
-        cwd=repo_dir, env=env, timeout=_rem(),
-    )
-    if err or rc != 0 or raw_modes is None:
-        return VMPrecheckResult(False, "diff_failed", (err or "git diff --raw failed",), changed_paths)
-    allowed_modes = frozenset({"000000", "100644", "100755"})
-    mode_toks = raw_modes.decode("utf-8", errors="strict").split("\x00")
-    if mode_toks and mode_toks[-1] == "":
-        mode_toks.pop()
-    for idx in range(0, len(mode_toks) - 1, 2):
-        meta = mode_toks[idx].lstrip(":").split()
-        if len(meta) >= 2 and (meta[0] not in allowed_modes or meta[1] not in allowed_modes):
-            return VMPrecheckResult(False, "forbidden_file_mode", (f"disallowed git mode for {mode_toks[idx + 1]}",), changed_paths)
-
-    rc, raw_diff, _, err = _run_git(
-        [git_cmd, "-C", repo_dir, "-c", "core.quotepath=off", "diff", "-U0", "--no-renames", f"{base_sha}..{head_sha}"],
-        cwd=repo_dir, env=env, timeout=_rem(),
-    )
-    if err or rc != 0 or raw_diff is None:
-        return VMPrecheckResult(False, "diff_failed", (err or "git diff failed",), changed_paths)
-
-    has_left_marker = False
-    has_right_marker = False
-    # Scan the diff as bytes: patch content is never decoded as text.
-    for line in raw_diff.splitlines():
-        if line.startswith(b"+++ "):
-            continue
-        if line.startswith(b"+"):
-            body = line[1:]
-            if body.startswith(b"<<<<<<<"):
-                has_left_marker = True
-            elif body.startswith(b">>>>>>>"):
-                has_right_marker = True
-    if has_left_marker or has_right_marker:
-        return VMPrecheckResult(False, "conflict_markers", ("unresolved merge conflict markers in added lines",), changed_paths)
-
-    details: List[str] = []
-    for status_tok, rel in changed:
-        if status_tok.startswith("D"):
-            continue
-        if not (rel.endswith(".py") or rel.endswith(".sh")):
-            continue
-        rc, blob, _, err = _run_git(
-            [git_cmd, "-C", repo_dir, "show", f"{head_sha}:{rel}"],
-            cwd=repo_dir, env=env, timeout=_rem(),
-        )
-        if err or rc != 0 or blob is None:
-            return VMPrecheckResult(False, "read_blob_failed", (f"cannot read {rel}",), changed_paths)
-        if rel.endswith(".py"):
-            try:
-                compile(blob.decode("utf-8", errors="strict"), rel, "exec")
-            except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
-                details.append(_redact_error_text(f"py_compile {rel}: {exc}"))
-        elif rel.endswith(".sh"):
-            with tempfile.NamedTemporaryFile(mode="wb", suffix=".sh", delete=False) as tf:
-                tf.write(blob)
-                tmp_sh = tf.name
-            try:
-                src_rc, _, src_err, s_fail = _run_proc_capped(
-                    ["/bin/bash", "-n", tmp_sh], _rem(), env, 4096, capture_stderr=True
-                )
-            finally:
-                try:
-                    os.unlink(tmp_sh)
-                except OSError:
-                    pass
-            if s_fail or src_rc != 0:
-                msg = src_err.decode("utf-8", errors="replace").strip().splitlines()[:1]
-                details.append(_redact_error_text(f"bash -n {rel}: {msg[0] if msg else (s_fail or src_rc)}"))
-            else:
-                details.extend(_check_shell_portability_lines(rel, blob.decode("utf-8", errors="replace")))
-
-    if details:
-        return VMPrecheckResult(
-            False, "static_check_failed", tuple(_redact_error_text(d) for d in details), changed_paths
-        )
-
-    # Legacy T06 fix: clean patches touching normal source files with no matching
-    # legacy smoke-*.sh scripts MUST pass rather than failing with "no smoke selected".
-    return VMPrecheckResult(True, "ok", (), changed_paths, smokes_skipped=True)
-
-
-def _stage_base_repo(
-    stage: str, home: str, base_repo: str, base_sha: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
-    *, preserve_bytes: bool = False,
-) -> Optional[str]:
-    if preserve_bytes:
-        # Match the VM's index from the initial checkout through git apply, even
-        # if the base or the returned patch contains its own .gitattributes.
-        info = Path(stage, ".git", "info")
-        info.mkdir(parents=True)
-        (info / "attributes").write_text("* !diff !text !eol !crlf !ident !filter !working-tree-encoding\n", encoding="ascii")
-    for cmd in (
-        [git_cmd, "-c", f"core.hooksPath={os.devnull}", "init", "-q", stage],
-        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
-         "fetch", "--no-tags", base_repo, base_sha],
-        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "checkout", "-q", "--detach", base_sha],
-    ):
-        rc, _, _, err = _run_git(cmd, cwd=home, env=env, timeout=rem_fn())
-        if err or rc != 0:
-            return _redact_error_text(err) if err else f"git setup failed: {cmd[-1]}"
-    return None
-
-
-def decode_patch_b64(value: Any) -> Optional[bytes]:
-    """Strictly decode a canonical base64 patch string; None when invalid.
-
-    Only the standard alphabet with correct padding is accepted (no whitespace,
-    no newlines, no non-zero trailing bits), so one string maps to one byte string.
-    """
-    if type(value) is not str:
-        return None
-    try:
-        raw = value.encode("ascii")
-        decoded = base64.b64decode(raw, validate=True)
-    except (UnicodeEncodeError, binascii.Error, ValueError):
-        return None
-    if base64.b64encode(decoded) != raw:
-        return None
-    return decoded
-
-
-def _apply_patch_to_stage(
-    stage: str, tmp: str, patch: Union[str, bytes], commit_message: str,
-    home: str, env: Dict[str, str], rem_fn: Callable[[], float], git_cmd: str,
-) -> Tuple[Optional[str], Optional[str], str]:
-    pfile = os.path.join(tmp, "candidate.patch")
-    if type(patch) is bytes:
-        # Binary patch: the exact bytes git produced are written and applied as-is.
-        if not patch.strip():
-            return None, "empty_patch", "patch is empty"
-        with open(pfile, "wb") as bfh:
-            bfh.write(patch)
-    else:
-        if type(patch) is not str or not patch.strip():
-            return None, "empty_patch", "patch_text is empty"
-        with open(pfile, "w", encoding="utf-8") as fh:
-            fh.write(patch)
-    for apply_flag in ("--check", "--index"):
-        rc, _, stderr_b, err = _run_git(
-            [git_cmd, "-C", stage, "apply", apply_flag, pfile],
-            cwd=home, env=env, timeout=rem_fn(),
-        )
-        if err or rc != 0:
-            msg = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else (err or "git apply failed")
-            return None, "patch_apply_failed", _redact_error_text(msg)
-    rc, _, _, err = _run_git(
-        [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "commit", "-q", "-m", commit_message],
-        cwd=home, env=env, timeout=rem_fn(),
-    )
-    if err or rc != 0:
-        return None, "empty_patch", _redact_error_text(err) if err else "patch produced no staged changes"
-    rc, rev_b, _, err = _run_git(
-        [git_cmd, "-C", stage, "rev-parse", "--verify", "HEAD^{commit}"],
-        cwd=home, env=env, timeout=rem_fn(),
-    )
-    new_head = (rev_b or b"").decode("utf-8", errors="replace").strip()
-    if err or rc != 0 or not _HEX40_RE.fullmatch(new_head):
-        return None, "staging_failed", "failed to resolve applied commit SHA"
-    return new_head, None, ""
-
-
-def precheck_vm_patch(
-    repo_dir: Union[str, Path],
-    *,
-    base_sha: str,
-    head_sha: Optional[str] = None,
-    patch_text: Optional[str] = None,
-    owned_files: Optional[Sequence[str]] = None,
-    timeout: float = 30.0,
-    git_cmd: str = "git",
-    patch_bytes: Optional[bytes] = None,
-) -> VMPrecheckResult:
-    """Validate a VM commit or patch against base_sha without legacy T06 false failures.
-
-    patch_bytes carries the exact bytes git produced (for example a decoded
-    patch_b64 export); they are applied without any text decoding.
-    """
-    if not _valid_timeout(timeout):
-        raise ValueError("timeout must be a finite number in (0, 3600]")
-    if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
-        return VMPrecheckResult(False, "invalid_base_sha", ("base_sha must be a 40-hex commit SHA",))
-    repo_path = os.fspath(repo_dir)
-    if not os.path.isdir(repo_path):
-        return VMPrecheckResult(False, "invalid_repo", ("repo_dir is missing",))
-    if patch_bytes is None and (head_sha is None) == (patch_text is None):
-        reason = "missing_precheck_input" if head_sha is None else "ambiguous_precheck_input"
-        return VMPrecheckResult(False, reason, ("provide exactly one of head_sha or patch_text",))
-    if patch_bytes is not None:
-        if head_sha is not None or patch_text is not None:
-            return VMPrecheckResult(False, "ambiguous_precheck_input",
-                                    ("provide exactly one of head_sha, patch_text or patch_bytes",))
-        if type(patch_bytes) is not bytes:
-            return VMPrecheckResult(False, "patch_apply_failed", ("patch_bytes must be bytes",))
-
-    with tempfile.TemporaryDirectory(prefix="workro-vm-precheck-") as tmp:
-        home = os.path.join(tmp, "home")
-        os.makedirs(home, mode=0o700)
-        env = _isolated_git_env(home)
-        if head_sha is not None:
-            if type(head_sha) is not str or not _HEX40_RE.fullmatch(head_sha):
-                return VMPrecheckResult(False, "invalid_head_sha", ("head_sha must be a 40-hex commit SHA",))
-            return _precheck_commit_in_repo(
-                repo_path, base_sha=base_sha, head_sha=head_sha,
-                owned_files=owned_files, env=env, timeout=timeout, git_cmd=git_cmd,
-            )
-
-        stage = os.path.join(tmp, "stage")
-        os.makedirs(stage, mode=0o700)
-        deadline = time.monotonic() + float(timeout)
-        rem_fn = lambda: max(0.05, deadline - time.monotonic())
-        setup_err = _stage_base_repo(stage, home, repo_path, base_sha, env, rem_fn, git_cmd)
-        if setup_err:
-            return VMPrecheckResult(False, "staging_failed", (setup_err,))
-        patch_in: Union[str, bytes, None] = patch_bytes if patch_bytes is not None else patch_text
-        assert patch_in is not None
-        new_head, perr, pdetail = _apply_patch_to_stage(
-            stage, tmp, patch_in, "vm precheck snapshot", home, env, rem_fn, git_cmd,
-        )
-        if perr or not new_head:
-            return VMPrecheckResult(False, perr or "staging_failed", (pdetail,))
-        return _precheck_commit_in_repo(
-            stage, base_sha=base_sha, head_sha=new_head,
-            owned_files=owned_files, env=env, timeout=rem_fn(), git_cmd=git_cmd,
-        )
-
-
-def _prepare_writer_stage(directory: str, repo: str, base: str, timeout: float, git_cmd: str) -> Optional[str]:
-    """Keep the stage alive in the parent so timeout cleanup also covers a killed entry."""
-    home = os.path.join(directory, "home")
-    stage = os.path.join(directory, "stage")
-    os.mkdir(home, 0o700)
-    os.mkdir(stage, 0o700)
-    deadline = time.monotonic() + timeout
-    error = _stage_base_repo(stage, home, repo, base, _isolated_git_env(home),
-                             lambda: max(0.05, deadline - time.monotonic()), git_cmd, preserve_bytes=True)
-    return None if error else stage
-
-
-def export_and_push_vm_commit(
-    *,
-    base_repo: Union[str, Path],
-    base_sha: str,
-    branch_out: str,
-    push_url: str,
-    bundle_path: Optional[Union[str, Path]] = None,
-    patch_text: Optional[str] = None,
-    commit_message: str = "workro: vm writer commit",
-    owned_files: Optional[Sequence[str]] = None,
-    timeout: float = 60.0,
-    git_cmd: str = "git",
-    push_credential=None,
-    credential_repo_roots: Sequence[str] = (),
-    patch_b64: Optional[str] = None,
-    scanned_tree: Optional[Tuple[str, str]] = None,
-) -> VMDeliveryResult:
-    """Export a VM commit (from git bundle or patch), run precheck, and push to branch_out.
-
-    A gateway run supplies only its private stage and scanned Git tree ID. Other
-    callers supply exactly one of bundle_path, patch_text or patch_b64. patch_b64 is the
-    base64 of the exact bytes git produced; it is decoded strictly (invalid base64 is a
-    patch error) and the bytes are applied without any text decoding.
-    """
-    if not _valid_timeout(timeout):
-        raise ValueError("timeout must be a finite number in (0, 3600]")
-    if type(base_sha) is not str or not _HEX40_RE.fullmatch(base_sha):
-        return VMDeliveryResult(False, str(branch_out), reason="invalid_base_sha")
-    br_err = _validate_branch_out(branch_out)
-    if br_err is not None:
-        return VMDeliveryResult(False, str(branch_out), reason=br_err)
-    url_err = _validate_push_url(push_url)
-    if url_err is not None:
-        return VMDeliveryResult(False, branch_out, reason=url_err)
-    base_path = os.fspath(base_repo)
-    if not os.path.isdir(base_path):
-        return VMDeliveryResult(False, branch_out, reason="invalid_base_repo")
-    if scanned_tree is not None:
-        if any(value is not None for value in (bundle_path, patch_text, patch_b64)):
-            return VMDeliveryResult(False, branch_out, reason="ambiguous_vm_export_artifact")
-        if not vm_accept_sha(scanned_tree[1]):
-            return VMDeliveryResult(False, branch_out, reason="vm_writer_scan_unconfirmed")
-    elif patch_b64 is None:
-        if (bundle_path is None) == (patch_text is None):
-            return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
-        patch_in: Union[str, bytes, None] = patch_text
-    else:
-        if bundle_path is not None or patch_text is not None:
-            return VMDeliveryResult(False, branch_out, reason="missing_vm_export_artifact")
-        patch_in = decode_patch_b64(patch_b64)
-        if patch_in is None:
-            return VMDeliveryResult(False, branch_out, reason="patch_apply_failed")
-
-    deadline = time.monotonic() + float(timeout)
-
-    def _rem() -> float:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError("deadline_exceeded")
-        return rem
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="workro-vm-deliver-") as tmp:
-            home = os.path.join(tmp, "home")
-            stage = scanned_tree[0] if scanned_tree else os.path.join(tmp, "stage")
-            os.makedirs(home, mode=0o700)
-            if scanned_tree is None:
-                os.makedirs(stage, mode=0o700)
-            env = _isolated_git_env(home)
-            push_env, cred_args = env, []
-            if push_credential is not None:
-                from . import accept
-
-                cred, cred_err = accept.parse_push_credential(
-                    push_credential, forbidden_roots=(base_path, tmp, stage, *credential_repo_roots), push_url=push_url,
-                )
-                if cred_err or cred is None:
-                    return VMDeliveryResult(False, branch_out, reason=cred_err or "invalid_push_credential")
-                cred_env, env_err = accept._push_git_env(home, cred)
-                if env_err or cred_env is None:
-                    return VMDeliveryResult(False, branch_out, reason="invalid_push_credential")
-                push_env = {**env, **cred_env, "TMPDIR": home, "GIT_CEILING_DIRECTORIES": tmp}
-                cred_args = ["-c", f"credential.https://{cred.host}.helper=",
-                             "-c", f"credential.https://{cred.host}.helper={cred.helper}"]
-            if scanned_tree is None and _stage_base_repo(stage, home, base_path, base_sha, env, _rem, git_cmd):
-                return VMDeliveryResult(False, branch_out, reason="base_fetch_failed")
-
-            if scanned_tree is not None:
-                # Reject a stale scan result, then commit that immutable tree directly.
-                rc, tree, _, err = _run_git(
-                    [git_cmd, "-C", stage, "write-tree"], cwd=home, env=env, timeout=_rem(),
-                )
-                if err or rc != 0 or tree != (scanned_tree[1] + "\n").encode("ascii"):
-                    return VMDeliveryResult(False, branch_out, reason="vm_writer_scan_unconfirmed")
-                rc, rev, _, err = _run_git(
-                    [git_cmd, "-C", stage, "commit-tree", scanned_tree[1], "-p", base_sha, "-m", commit_message],
-                    cwd=home, env=env, timeout=_rem(),
-                )
-                head_sha = vm_accept_sha((rev or b"").decode("ascii", "replace").strip())
-                if err or rc != 0 or not head_sha:
-                    return VMDeliveryResult(False, branch_out, reason="invalid_exported_commit")
-            elif bundle_path is not None:
-                bpath = os.fspath(bundle_path)
-                try:
-                    bst = os.lstat(bpath)
-                except OSError:
-                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle_path")
-                if not stat.S_ISREG(bst.st_mode):
-                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle_path")
-                rc, _, _, err = _run_git([git_cmd, "-C", stage, "bundle", "verify", bpath], cwd=home, env=env, timeout=_rem())
-                if err or rc != 0:
-                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle")
-                rc, heads_b, _, err = _run_git([git_cmd, "-C", stage, "bundle", "list-heads", bpath], cwd=home, env=env, timeout=_rem())
-                head_lines = [ln.strip() for ln in (heads_b or b"").decode("utf-8", errors="replace").splitlines() if ln.strip()]
-                if err or rc != 0 or not head_lines or len(head_lines[0].split()) < 2:
-                    return VMDeliveryResult(False, branch_out, reason="invalid_bundle")
-                bundle_ref = head_lines[0].split()[1]
-                rc, _, _, err = _run_git(
-                    [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
-                     "fetch", "--no-tags", bpath, f"{bundle_ref}:refs/heads/vm-export"],
-                    cwd=home, env=env, timeout=_rem(),
-                )
-                if err or rc != 0:
-                    return VMDeliveryResult(False, branch_out, reason="bundle_fetch_failed")
-                rc, rev_b, _, err = _run_git([git_cmd, "-C", stage, "rev-parse", "--verify", "refs/heads/vm-export^{commit}"], cwd=home, env=env, timeout=_rem())
-                head_sha = (rev_b or b"").decode("utf-8", errors="replace").strip()
-                if err or rc != 0 or not _HEX40_RE.fullmatch(head_sha):
-                    return VMDeliveryResult(False, branch_out, reason="invalid_exported_commit")
-            else:
-                assert patch_in is not None
-                head_sha, perr, _ = _apply_patch_to_stage(
-                    stage, tmp, patch_in, commit_message, home, env, _rem, git_cmd,
-                )
-                if perr or not head_sha:
-                    return VMDeliveryResult(False, branch_out, reason=perr or "invalid_exported_commit")
-
-            if head_sha.lower() == base_sha.lower():
-                return VMDeliveryResult(False, branch_out, sha=head_sha, reason="empty_patch")
-
-            precheck = _precheck_commit_in_repo(
-                stage, base_sha=base_sha, head_sha=head_sha,
-                owned_files=owned_files, env=env, timeout=_rem(), git_cmd=git_cmd,
-            )
-            if not precheck.ok:
-                return VMDeliveryResult(False, branch_out, sha=head_sha, reason=precheck.reason, precheck=precheck)
-
-            rc, _, _, err = _run_git(
-                [git_cmd, "-C", stage, "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
-                 *cred_args, "push", "--", push_url, f"{head_sha}:refs/heads/{branch_out}"],
-                cwd=home, env=push_env, timeout=_rem(),
-            )
-            if err or rc != 0:
-                return VMDeliveryResult(False, branch_out, sha=head_sha, reason="push_failed", precheck=precheck)
-            return VMDeliveryResult(True, branch_out, sha=head_sha, reason="ok", precheck=precheck)
-    except TimeoutError:
-        return VMDeliveryResult(False, branch_out, reason="deadline_exceeded")
-
-
-def _extract_vm_artifact_from_stdout(stdout: str) -> Tuple[Optional[str], Optional[str]]:
-    if not stdout or not stdout.strip():
-        return None, None
-    try:
-        doc = json.loads(stdout.strip(), object_pairs_hook=unique_object)
-    except (ValueError, RecursionError):
-        return None, None
-    if type(doc) is not dict:
-        return None, None
-    bpath = doc.get("bundle_path") if type(doc.get("bundle_path")) is str else None
-    ptext = doc.get("patch") if type(doc.get("patch")) is str else None
-    return bpath, ptext
-
-
-def _extract_vm_patch_b64_from_stdout(stdout: str) -> Tuple[Optional[str], bool]:
-    """Return (patch_b64, malformed) for a writer stdout object.
-
-    Documents without a patch_b64 key keep the existing text contract and yield
-    (None, False). A document carrying both patch and patch_b64, or a patch_b64 that
-    is not a string, is malformed. The string is returned undecoded; delivery decodes it.
-    """
-    if not stdout or not stdout.strip():
-        return None, False
-    try:
-        doc = json.loads(stdout.strip(), object_pairs_hook=unique_object)
-    except (ValueError, RecursionError):
-        return None, False
-    if type(doc) is not dict or "patch_b64" not in doc:
-        return None, False
-    value = doc["patch_b64"]
-    if "patch" in doc or type(value) is not str:
-        return None, True
-    return value, False
-
-
 def _models_canonically_agree(left: Any, right: Any) -> bool:
     if type(left) is not str or type(right) is not str:
         return False
@@ -2155,112 +1265,6 @@ def _extract_vm_writer_identity(
     raw_model = top_model if top_model is not None else doc_model
     raw_family = top_family if top_family is not None else doc_family
     return raw_model, raw_family, conflict
-
-
-def vm_accept_sha(value):
-    return (value.lower() if isinstance(value, str) and _HEX40_RE.fullmatch(value)
-            and value.strip("0") else None)
-
-
-def valid_vm_verify_commands(commands):
-    return (isinstance(commands, list) and 1 <= len(commands) <= 16
-            and all(isinstance(cmd, str) and cmd.strip() and "\x00" not in cmd and len(cmd) <= 4096 for cmd in commands))
-
-
-def prepare_vm_accept(directory, repo, sha, commands):
-    if (not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
-            or repo.split("/")[1] in (".", "..")):
-        raise ValueError("invalid_vm_repo")
-    if not vm_accept_sha(sha):
-        raise ValueError("invalid_vm_sha")
-    if not valid_vm_verify_commands(commands):
-        raise ValueError("invalid_verify_commands")
-    archive = Path(os.path.realpath(directory)) / "task.tar"
-    data = json.dumps({"url": f"https://github.com/{repo}.git", "sha": sha.lower(), "commands": commands}).encode("utf-8")
-    with tarfile.open(archive, "w") as package:
-        info = tarfile.TarInfo("task.json")
-        info.size = len(data)
-        package.addfile(info, io.BytesIO(data))
-    return str(archive)
-
-
-VM_ACCEPT_DETAIL_MAX = 256
-_VM_ACCEPT_DETAIL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-
-
-def _vm_accept_detail_text(value):
-    """Bound a provider diagnostic to one printable line; callers still redact before persisting."""
-    if not isinstance(value, str):
-        return ""
-    return " ".join(_VM_ACCEPT_DETAIL_CTRL_RE.sub(" ", value).split())[:VM_ACCEPT_DETAIL_MAX]
-
-
-def run_vm_accept(lease_adapter, task_id, archive, budget, on_submit, *, image=None, breaker=None, now_fn=time.time):
-    """Lease and run the fixed verification program, releasing on every exit path.
-
-    Returns ``(run, reason, released, detail)`` where ``detail`` keeps the bounded
-    lease ``reason`` and run ``error`` diagnostics when present.
-    """
-    if breaker is not None and not breaker.check(VM_PLANE, now=int(now_fn())).allow_routing:
-        return None, "vm_plane_breaker_open", False, {}
-    max_runtime_s, runtime_err = _resolve_acquire_max_runtime_s(
-        budget, margin_s=DEFAULT_RUN_OVERHEAD_S, provider="instabox",
-    )
-    if runtime_err is not None:
-        return None, runtime_err, False, {}
-    deadline = time.monotonic() + budget
-    install_signal = threading.current_thread() is threading.main_thread()
-
-    def interrupt(_sig, _frame):
-        raise _VMSigtermInterrupt()
-
-    previous = signal.signal(signal.SIGTERM, interrupt) if install_signal else None
-    lease, run, released = None, None, False
-    reason = "vm_acquire_unconfirmed"
-    try:
-        args = ["--provider", "instabox", "--task-id", task_id]
-        if max_runtime_s is not None:
-            args.extend(["--max-runtime-s", str(max_runtime_s)])
-        if image is not None:
-            args.extend(["--image", image])
-        lease = lease_adapter.acquire(args, timeout=min(lease_adapter.acquire_timeout, budget))
-        if lease.status != "leased":
-            raw_rc = getattr(lease, "_raw_rc", None)
-            if breaker is not None and raw_rc is not None:
-                breaker.record_provider_rc(raw_rc, now=int(now_fn()))
-            reason = lease.status if lease.status in ("denied", "cooling_down") else reason
-        elif not (reason := on_submit()):
-            rem = deadline - time.monotonic()
-            if rem >= MIN_SUITE_TIMEOUT_S:
-                suite = min(MAX_SUITE_TIMEOUT_S, int(rem))
-                run = lease_adapter.run(lease, ["--tarball", archive, "--vm-accept"],
-                    suite_timeout=suite, run_overhead_s=min(DEFAULT_RUN_OVERHEAD_S, rem - suite))
-            reason = "vm_timeout" if run is None or run.timed_out else "vm_run_failed"
-    except (OSError, ValueError, _VMSigtermInterrupt):
-        if lease is not None and lease.status == "leased":
-            reason = "vm_run_failed"
-    finally:
-        if install_signal:
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        try:
-            if lease is not None and lease.status == "leased":
-                released = lease_adapter.release(lease, ["--delete-timeout", "25"], timeout=30).status == "released"
-        except (OSError, ValueError):
-            pass
-        finally:
-            if install_signal:
-                signal.signal(signal.SIGTERM, previous)
-    if lease is not None and lease.status == "leased":
-        if not released:
-            reason = "vm_release_unconfirmed"
-        elif breaker is not None:
-            breaker.record_provider_rc(0, now=int(now_fn()))
-    detail = {}
-    if lease is not None and lease.status != "leased" and (text := _vm_accept_detail_text(lease.reason)):
-        detail["reason"] = text
-    if run is not None and (text := _vm_accept_detail_text(run.error)):
-        detail["error"] = text
-    return run, reason, released, detail
 
 
 class VMWriterAdapter:
