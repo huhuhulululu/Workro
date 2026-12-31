@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from . import engine_checkout
 from . import engine_pin
 from . import exec_local_config
 from . import keyallow
@@ -921,6 +922,25 @@ def _cloud_table_path_finding(source_desc: str, planes: Sequence[str], reason: s
     )
 
 
+def _read_vendor_env_var(config_dir: Path, name: str) -> Optional[str]:
+    """Read one env var from deploy.json's vendor_env_file via engine_checkout's safe parser."""
+    try:
+        deploy_doc = _load_optional_json_object(config_dir / "deploy.json")
+    except (ConfigFileError, OSError, ValueError):
+        return None
+    if not isinstance(deploy_doc, Mapping):
+        return None
+    vendor_env_file = deploy_doc.get("vendor_env_file")
+    if type(vendor_env_file) is not str or not vendor_env_file:
+        return None
+    try:
+        vendor_env = engine_checkout.load_vendor_env(vendor_env_file)
+    except (engine_checkout.EngineCheckoutRefused, OSError, ValueError, TypeError):
+        return None
+    value = vendor_env.get(name)
+    return value if type(value) is str and value != "" else None
+
+
 def _check_cloud_table(
     routing: Mapping[str, Any],
     lanes_cfg: Mapping[str, Any],
@@ -1003,10 +1023,13 @@ def _check_cloud_table(
                     by_table.setdefault((val_p, source_desc), []).append("cursor_cloud")
 
     # agy_cloud / agy_native_cloud dispatch via agy-dispatch.sh:210, which reads ONLY WORKRO_CLOUD_LANE_FILE
-    # (never LEGION_CLOUD_LANE_FILE and never local-exec.json).
+    # (never LEGION_CLOUD_LANE_FILE and never local-exec.json). At engine launch, engine_checkout loads
+    # deploy.json's vendor_env_file into the environment, so fall back to that file when unset/empty in env.
     agy_planes = [plane for plane in active_planes if plane != "cursor_cloud"]
     if agy_planes:
         workro_raw = probe_env.get("WORKRO_CLOUD_LANE_FILE")
+        if workro_raw is None or (type(workro_raw) is str and workro_raw == ""):
+            workro_raw = _read_vendor_env_var(config_dir, "WORKRO_CLOUD_LANE_FILE")
         if workro_raw is None or (type(workro_raw) is str and workro_raw == ""):
             findings.append(_cloud_table_path_finding("WORKRO_CLOUD_LANE_FILE", agy_planes, "not_configured"))
         else:

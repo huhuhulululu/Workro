@@ -899,12 +899,12 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                 )
 
         # 2. Live cursor_cloud with valid cloud_lane_file + stopped agy_cloud passes with 0 findings.
-        lanes_m424 = _live_local_lanes()
-        lanes_m424["lanes"].extend([
+        lanes_cursor = _live_local_lanes()
+        lanes_cursor["lanes"].extend([
             _lane("cursor-cloud", "cursor", "cursor_cloud", status="live"),
             _lane("agy-cloud", "agy", "agy_cloud", status="stopped"),
         ])
-        self._write_json("lanes.json", lanes_m424)
+        self._write_json("lanes.json", lanes_cursor)
         self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(valid_table)}})
         self.assertEqual(
             doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir))),
@@ -1138,6 +1138,108 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
             self.assertEqual(res_cur_unreadable["findings"][0]["check"], "cloud_table_unreadable")
             self.assertIn("(unreadable)", res_cur_unreadable["findings"][0]["detail"])
             self.assertNotIn("secret-unreadable-table.md", json.dumps(res_cur_unreadable))
+
+    def test_cloud_table_agy_native_falls_back_to_deploy_vendor_env_file(self) -> None:
+        repos = {"example/app": {"local_only": False, "source": "operator"}}
+        listed_table = self._setup_policy_and_table(
+            repos=repos,
+            table_text="| example/app | row |\n",
+            local_exec={},
+            table_name="vendor-listed-table.md",
+        )
+        omitted_table = self.cap_dir / "vendor-omitted-table.md"
+        omitted_table.write_text("| example/other | row |\n", encoding="utf-8")
+        symlink_table = self.cap_dir / "secret-vendor-table-link.md"
+        symlink_table.symlink_to(listed_table)
+
+        lanes = _live_local_lanes()
+        lanes["lanes"].append(_lane("agy-native", "agy", "agy_native_cloud", status="live"))
+        self._write_json("lanes.json", lanes)
+        bindir = self._install_commands("codex", "claude", "orca")
+
+        vendor_env = self.cap_dir / "secret-vendor.env"
+        _write_private(vendor_env, f'export WORKRO_CLOUD_LANE_FILE="{listed_table}"\n')
+        self._write_json("deploy.json", {"vendor_env_file": str(vendor_env)})
+
+        # 1. Plain shell (WORKRO_CLOUD_LANE_FILE absent or empty in env) reads vendor_env_file -> 0 findings.
+        for label, extra_env in (("unset", {}), ("empty", {"WORKRO_CLOUD_LANE_FILE": ""})):
+            with self.subTest(env_case=label):
+                res = doctor.run_doctor(
+                    config_dir=self.cfg_dir,
+                    env=self._plug_env(PATH=str(bindir), **extra_env),
+                )
+                self.assertEqual(res, {"ok": True, "findings": []})
+
+        # 2. When the vendor_env_file table omits the repo, doctor still reports cloud_table_repo_missing.
+        _write_private(vendor_env, f"WORKRO_CLOUD_LANE_FILE={omitted_table}\n")
+        res_omitted = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertTrue(res_omitted["ok"], res_omitted)
+        self.assertEqual(
+            res_omitted["findings"],
+            [
+                {
+                    "check": "cloud_table_repo_missing",
+                    "severity": "warn",
+                    "detail": "repo example/app may run on agy_native_cloud but has no row in the table that "
+                    "WORKRO_CLOUD_LANE_FILE names; the dispatch gate refuses it",
+                }
+            ],
+        )
+        self.assertNotIn("secret-vendor.env", json.dumps(res_omitted))
+        self.assertNotIn("vendor-omitted-table.md", json.dumps(res_omitted))
+
+        # 3. Symlink table configured in vendor_env_file still fails closed as cloud_table_unreadable.
+        _write_private(vendor_env, f"WORKRO_CLOUD_LANE_FILE={symlink_table}\n")
+        res_sym_table = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertFalse(res_sym_table["ok"], res_sym_table)
+        self.assertEqual(
+            res_sym_table["findings"],
+            [
+                {
+                    "check": "cloud_table_unreadable",
+                    "severity": "error",
+                    "detail": "WORKRO_CLOUD_LANE_FILE for agy_native_cloud is invalid or unreadable (symlink); "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-vendor-table-link.md", json.dumps(res_sym_table))
+
+        # 4. Symlink vendor_env_file or vendor_env_file lacking WORKRO_CLOUD_LANE_FILE still fails closed.
+        _write_private(vendor_env, f"WORKRO_CLOUD_LANE_FILE={listed_table}\n")
+        vendor_env_link = self.cap_dir / "secret-vendor-link.env"
+        vendor_env_link.symlink_to(vendor_env)
+        self._write_json("deploy.json", {"vendor_env_file": str(vendor_env_link)})
+        res_sym_vendor = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertTrue(res_sym_vendor["ok"], res_sym_vendor)
+        self.assertEqual(
+            res_sym_vendor["findings"],
+            [
+                {
+                    "check": "cloud_table_missing",
+                    "severity": "warn",
+                    "detail": "WORKRO_CLOUD_LANE_FILE for agy_native_cloud is not configured; "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
+        self.assertNotIn("secret-vendor-link.env", json.dumps(res_sym_vendor))
+
+        _write_private(vendor_env, "OTHER_VENDOR_KEY=ok\n")
+        self._write_json("deploy.json", {"vendor_env_file": str(vendor_env)})
+        res_absent_key = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
+        self.assertTrue(res_absent_key["ok"], res_absent_key)
+        self.assertEqual(
+            res_absent_key["findings"],
+            [
+                {
+                    "check": "cloud_table_missing",
+                    "severity": "warn",
+                    "detail": "WORKRO_CLOUD_LANE_FILE for agy_native_cloud is not configured; "
+                    "the dispatch gate refuses cloud repos",
+                }
+            ],
+        )
 
 
 class OpsConfigLaunchdLinuxSecondaryTests(unittest.TestCase):
