@@ -47,7 +47,7 @@ def default_runner(
     preexec = _make_fsize_preexec(fsize) if (fsize is not None and resource is not None and hasattr(resource, "RLIMIT_FSIZE")) else None
     env_map = dict(env) if env is not None else None
     if timeout is not None and os.name == "posix":
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             list(argv),
             cwd=cwd,
             env=env_map,
@@ -57,17 +57,20 @@ def default_runner(
             preexec_fn=preexec,
             pass_fds=pass_fds,
             start_new_session=True,
-        )
-        try:
-            stdout_b, stderr_b = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            sys_io.reap_process_group(proc)
-            raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, output=exc.output, stderr=exc.stderr) from exc
-        return CommandResult(
-            proc.returncode,
-            stdout_b.decode("utf-8", "replace"),
-            stderr_b.decode("utf-8", "replace"),
-        )
+        ) as proc:
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                sys_io.reap_process_group(proc)
+                raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, output=exc.output, stderr=exc.stderr) from exc
+            except BaseException:
+                sys_io.reap_process_group(proc)
+                raise
+            return CommandResult(
+                proc.returncode,
+                stdout_b.decode("utf-8", "replace"),
+                stderr_b.decode("utf-8", "replace"),
+            )
     proc = subprocess.run(
         list(argv), cwd=cwd, env=env_map, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec,

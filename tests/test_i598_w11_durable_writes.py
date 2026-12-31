@@ -69,6 +69,12 @@ class EntryWriteJsonTests(unittest.TestCase):
         self.assertTrue(target.is_file())
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"v": 1})
 
+    def test_write_json_does_not_create_missing_parent_directory(self) -> None:
+        target = self.root / "missing" / "nested.json"
+        with self.assertRaises((FileNotFoundError, OSError)):
+            entry._write_json(target, {"x": 1})
+        self.assertFalse(target.parent.exists())
+
 
 class NotifyRecordTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -78,20 +84,26 @@ class NotifyRecordTests(unittest.TestCase):
 
     def test_corrupt_notify_json_counts_as_notify_failed(self) -> None:
         notify_path = self.root / "notify.json"
-        notify_path.write_text("not-json", encoding="utf-8")
-        record = entry._read_notify_record(notify_path)
-        self.assertIsNotNone(record)
-        self.assertTrue(notify.needs_resend(record))
-        self.assertTrue(entry_sweep._notify_failed(self.root))
+        for payload in ("not-json", "{}", '{"outcome": "invalid"}'):
+            with self.subTest(payload=payload):
+                notify_path.write_text(payload, encoding="utf-8")
+                record = entry._read_notify_record(notify_path)
+                self.assertEqual(record, {"outcome": "unknown", "unanswered": 0})
+                self.assertTrue(notify.needs_resend(record))
+                self.assertTrue(entry_sweep._notify_failed(self.root))
 
-    def test_symlink_notify_json_counts_as_notify_failed(self) -> None:
+    def test_symlink_notify_json_does_not_trigger_notify_failed(self) -> None:
         victim = self.root / "victim.json"
         victim.write_text('{"outcome":"sent"}', encoding="utf-8")
         notify_path = self.root / "notify.json"
         notify_path.symlink_to(victim)
         record = entry._read_notify_record(notify_path)
-        self.assertTrue(notify.needs_resend(record))
-        self.assertTrue(entry_sweep._notify_failed(self.root))
+        self.assertIsNone(record)
+        self.assertFalse(entry_sweep._notify_failed(self.root))
+        notify_path.unlink()
+        notify_path.symlink_to(self.root / "dangling-target")
+        self.assertIsNone(entry._read_notify_record(notify_path))
+        self.assertFalse(entry_sweep._notify_failed(self.root))
 
 
 class DefaultRunnerTimeoutTests(unittest.TestCase):
@@ -127,6 +139,72 @@ class DefaultRunnerTimeoutTests(unittest.TestCase):
             time.sleep(0.05)
         else:
             self.fail(f"grandchild pid {gc_pid} still alive after timeout reap")
+
+    def test_sigint_reaps_grandchild_in_new_session(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX process groups only")
+        repo_src = Path(__file__).resolve().parents[1] / "src"
+        work = Path(os.path.realpath(tempfile.mkdtemp(prefix="workro-w11-2-sigint-")))
+        self.addCleanup(lambda: __import__("shutil").rmtree(work, ignore_errors=True))
+        pidfile = work / "gc.pid"
+        inner_gc = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "time.sleep(30)\n"
+        )
+        wrapper_script = (
+            "import signal, subprocess, sys, time, pathlib\n"
+            f"pidfile = pathlib.Path({str(pidfile)!r})\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "gc = subprocess.Popen(\n"
+            f"    [sys.executable, '-c', {inner_gc!r}],\n"
+            "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+            ")\n"
+            "pidfile.write_text(str(gc.pid))\n"
+            "time.sleep(120)\n"
+        )
+        caller = work / "caller.py"
+        caller.write_text(
+            "import subprocess, sys\n"
+            "from workro.exec_local_support import default_runner\n"
+            f"argv = [sys.executable, '-c', {wrapper_script!r}]\n"
+            "default_runner(argv, timeout=20)\n",
+            encoding="utf-8",
+        )
+        env = {**os.environ, "PYTHONPATH": str(repo_src)}
+        proc = subprocess.Popen(
+            [sys.executable, str(caller)],
+            env=env,
+            cwd=str(work),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: proc.poll() is None and os.kill(proc.pid, signal.SIGKILL))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if pidfile.is_file():
+                break
+            if proc.poll() is not None:
+                self.fail(f"caller exited early with code {proc.returncode}")
+            time.sleep(0.05)
+        else:
+            proc.kill()
+            self.fail("grandchild pid was never recorded")
+        os.kill(proc.pid, signal.SIGINT)
+        proc.wait(timeout=15)
+        gc_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(gc_pid, signal.SIGKILL)
+            self.fail(f"grandchild pid {gc_pid} still alive after SIGINT reap")
 
 
 class SpecFileWriteTests(unittest.TestCase):
