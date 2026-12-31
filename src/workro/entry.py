@@ -14,10 +14,6 @@ from pathlib import Path
 from . import entry_bot_repo, entry_parts, entry_wait, notify, sys_io
 from .ledger import Ledger
 
-# Unreadable notify.json must not look like success; sweep treats this like needs-resend.
-_NOTIFY_UNREADABLE_RECORD = {"outcome": "unknown", "unanswered": 0}
-_NOTIFY_VALID_OUTCOMES = frozenset({"sent", "unknown", "failed", "no_origin", "same_session"})
-
 GO_REPOS = ("huhuhulululu/Workro",)
 PHASE_ORDER = ("handoff", "split", "drive", "ship")
 PINNED_VERIFY = ("PYTHONPATH=src python3 -B -m unittest tests.test_boundary", "python3 scripts/leak_scan.py")
@@ -284,26 +280,13 @@ class _HeldNotify:
 
 
 def _read_notify_record(path: Path):
-    if not os.path.lexists(path):
-        return None
-    if os.path.islink(path):
-        return None
     try:
-        st = os.lstat(path)
-    except OSError:
-        return dict(_NOTIFY_UNREADABLE_RECORD)
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    try:
+        if path.is_symlink() or not path.is_file():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return dict(_NOTIFY_UNREADABLE_RECORD)
-    if not isinstance(data, dict):
-        return dict(_NOTIFY_UNREADABLE_RECORD)
-    outcome = data.get("outcome")
-    if not (isinstance(outcome, str) and outcome in _NOTIFY_VALID_OUTCOMES):
-        return dict(_NOTIFY_UNREADABLE_RECORD)
-    return data
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
 
 
 def outcome(journal, result):

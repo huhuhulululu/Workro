@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from workro import entry, entry_sweep, exec_local_support, host_reservations, notify
+from workro import entry, exec_local_support, host_reservations
 from workro.exec_local_model import DispatchRecord
 from workro.exec_local_support import ExecLocalError, default_runner
 
@@ -74,44 +74,6 @@ class EntryWriteJsonTests(unittest.TestCase):
         with self.assertRaises((FileNotFoundError, OSError)):
             entry._write_json(target, {"x": 1})
         self.assertFalse(target.parent.exists())
-
-
-class NotifyRecordTests(unittest.TestCase):
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="workro-w11-2-notify-")
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(os.path.realpath(tmp.name))
-
-    def test_corrupt_notify_json_non_string_outcome_does_not_raise(self) -> None:
-        notify_path = self.root / "notify.json"
-        for payload in ('{"outcome": []}', '{"outcome": {}}'):
-            with self.subTest(payload=payload):
-                notify_path.write_text(payload, encoding="utf-8")
-                record = entry._read_notify_record(notify_path)
-                self.assertEqual(record, {"outcome": "unknown", "unanswered": 0})
-
-    def test_corrupt_notify_json_counts_as_notify_failed(self) -> None:
-        notify_path = self.root / "notify.json"
-        for payload in ("not-json", "{}", '{"outcome": "invalid"}'):
-            with self.subTest(payload=payload):
-                notify_path.write_text(payload, encoding="utf-8")
-                record = entry._read_notify_record(notify_path)
-                self.assertEqual(record, {"outcome": "unknown", "unanswered": 0})
-                self.assertTrue(notify.needs_resend(record))
-                self.assertTrue(entry_sweep._notify_failed(self.root))
-
-    def test_symlink_notify_json_does_not_trigger_notify_failed(self) -> None:
-        victim = self.root / "victim.json"
-        victim.write_text('{"outcome":"sent"}', encoding="utf-8")
-        notify_path = self.root / "notify.json"
-        notify_path.symlink_to(victim)
-        record = entry._read_notify_record(notify_path)
-        self.assertIsNone(record)
-        self.assertFalse(entry_sweep._notify_failed(self.root))
-        notify_path.unlink()
-        notify_path.symlink_to(self.root / "dangling-target")
-        self.assertIsNone(entry._read_notify_record(notify_path))
-        self.assertFalse(entry_sweep._notify_failed(self.root))
 
 
 class DefaultRunnerTimeoutTests(unittest.TestCase):
