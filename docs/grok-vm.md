@@ -56,4 +56,4 @@ WORKRO_INSTABOX_KEY_DIR=/path/to/instabox-keys
 
 ## doctor
 
-`lanes.json` 存在 `grok-vm` 时，`workro doctor` 复用 `_finding`，检查名为 `grok_vm_prerequisites`。缺项顺序固定为 `PROVIDER_CMD`、`cloud_lane_list`、`instabox_key`。通道不是 `live` 时为 `warn`，不因此失败；已经是 `live` 仍缺项时为 `error`。密钥只看是否存在和模式，不读取内容。输出不含路径、账号或密钥。
+`lanes.json` 中 `grok-vm` 的 `status` 为 **`stopped`** 时，`workro doctor` **跳过** `grok_vm_prerequisites`（不产生该项 finding）。其余非 `stopped` 状态且仍登记了 `grok-vm` 时，doctor 复用 `_finding` 检查 `grok_vm_prerequisites`；缺项顺序固定为 `PROVIDER_CMD`、`cloud_lane_list`、`instabox_key`。通道不是 `live` 时为 `warn`，不因此失败；已经是 `live` 仍缺项时为 `error`。密钥只看是否存在和模式，不读取内容。输出不含路径、账号或密钥。
