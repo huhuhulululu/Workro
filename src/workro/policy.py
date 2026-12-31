@@ -201,13 +201,58 @@ def _is_safe_regular_under(root, candidate):
     return stat.S_ISREG(st.st_mode)
 
 
+def _unsafe_or_missing_path(root, candidate):
+    """Return the first symlinked intermediate dir under root so O_NOFOLLOW fails closed, else candidate."""
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        return candidate
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return candidate
+        if stat.S_ISLNK(st.st_mode):
+            return cur
+        if not stat.S_ISDIR(st.st_mode):
+            return candidate
+    return candidate
+
+
+def _source_checkout_root(resolved):
+    """Return checkout root iff resolved sits at <root>/src/<pkg>/<mod> with a regular pyproject.toml."""
+    if len(resolved.parents) <= 2:
+        return None
+    src_dir = resolved.parents[1]
+    if src_dir.name != "src":
+        return None
+    checkout_root = resolved.parents[2]
+    try:
+        if not stat.S_ISDIR(os.lstat(checkout_root).st_mode):
+            return None
+        if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
+            return None
+    except OSError:
+        return None
+    if not _is_safe_regular_under(checkout_root, checkout_root / "pyproject.toml"):
+        return None
+    return checkout_root
+
+
 def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, share_rel):
-    """Prefer checkout tree first; fall back to bundled wheel data without following symlinks."""
+    """Prefer genuine src/ checkout first; otherwise resolve bundled wheel data without following symlinks."""
     resolved = Path(pkg_file).resolve()
     pkg_dir = resolved.parent
-    checkout = resolved.parents[2] / checkout_rel if len(resolved.parents) > 2 else pkg_dir / checkout_rel
-    if os.path.lexists(checkout):
-        return checkout
+    checkout_root = _source_checkout_root(resolved)
+    checkout = checkout_root / checkout_rel if checkout_root is not None else None
+    if checkout is not None:
+        if _is_safe_regular_under(checkout_root, checkout):
+            return checkout
+        fail_path = _unsafe_or_missing_path(checkout_root, checkout)
+        if fail_path != checkout or os.path.lexists(checkout):
+            return fail_path
     candidates = [
         (pkg_dir, pkg_dir / bundled_subdir / bundled_rel),
         (pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel),
@@ -232,7 +277,9 @@ def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, 
     for root, candidate in candidates:
         if _is_safe_regular_under(root, candidate):
             return candidate
-    return checkout
+    if checkout is not None:
+        return checkout
+    return _unsafe_or_missing_path(pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel)
 
 
 def default_catalog_path():

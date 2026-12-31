@@ -220,6 +220,7 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
             repo = root / "repo"
             pkg = repo / "src" / "workro"
             pkg.mkdir(parents=True)
+            (repo / "pyproject.toml").write_text("[project]\nname = 'workro'\n", encoding="utf-8")
             fake_policy = pkg / "policy.py"
             fake_split = pkg / "intake_split.py"
             fake_policy.write_text("# stub\n", encoding="utf-8")
@@ -287,6 +288,131 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
 
             with patch.object(policy, "__file__", str(w_policy)), patch.object(
                 intake_split, "__file__", str(w_split)
+            ):
+                self.assertIsNone(policy.load_catalog_models())
+                with self.assertRaises(intake_split.SplitRefused) as raised:
+                    intake_split.load_skill_text()
+                self.assertEqual(raised.exception.kind, "skill_unreadable")
+
+    def test_target_install_ignores_decoy_parent_assets(self) -> None:
+        data = _read_pyproject()
+        expected_catalog_bytes = CATALOG_PATH.read_bytes()
+        expected_skill_text = SKILL_PATH.read_text(encoding="utf-8")
+        expected_models = sorted(policy.load_catalog_models(CATALOG_PATH) or ())
+        self.assertTrue(expected_models)
+
+        with tempfile.TemporaryDirectory(prefix="workro-w4-target-decoy-") as tmp:
+            root = Path(tmp).resolve()
+            target = root / "target"
+            outside = root / "outside"
+            outside.mkdir()
+
+            if _has_wheel_build_backend(sys.executable):
+                install = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--no-index",
+                        "--no-build-isolation",
+                        "--no-deps",
+                        str(REPO_ROOT),
+                        "--target",
+                        str(target),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    cwd=str(outside),
+                    timeout=120,
+                )
+                self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+            else:
+                _materialize_target_from_pyproject(target, data)
+
+            # Create unrelated decoy assets in the parent directory of --target.
+            decoy_cat = root / "catalog" / "model-info.json"
+            decoy_cat.parent.mkdir(parents=True)
+            decoy_cat.write_text('[{"model":"stale"}]', encoding="utf-8")
+
+            decoy_skill = root / "skills" / "workro-decompose" / "SKILL.md"
+            decoy_skill.parent.mkdir(parents=True)
+            decoy_skill.write_text("stale instructions", encoding="utf-8")
+
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR")}
+            env["PYTHONPATH"] = str(target)
+
+            probe_code = (
+                "import json\n"
+                "from pathlib import Path\n"
+                "from workro import intake_split, policy\n"
+                "cat_path = policy.default_catalog_path()\n"
+                "skill_path = intake_split.default_skill_path()\n"
+                "models = policy.load_catalog_models()\n"
+                "skill_text = intake_split.load_skill_text()\n"
+                "print(json.dumps({\n"
+                "    'catalog_path': str(cat_path),\n"
+                "    'catalog_hex': cat_path.read_bytes().hex(),\n"
+                "    'models': sorted(models) if models else [],\n"
+                "    'skill_path': str(skill_path),\n"
+                "    'skill_text': skill_text,\n"
+                "}))\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", probe_code],
+                capture_output=True,
+                text=True,
+                cwd=str(outside),
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            info = json.loads(proc.stdout)
+
+            expected_cat_path = target / "share" / "workro" / "catalog" / "model-info.json"
+            expected_skill_path = target / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md"
+            self.assertEqual(Path(info["catalog_path"]), expected_cat_path)
+            self.assertEqual(bytes.fromhex(info["catalog_hex"]), expected_catalog_bytes)
+            self.assertEqual(info["models"], expected_models)
+            self.assertNotIn("stale", info["models"])
+
+            self.assertEqual(Path(info["skill_path"]), expected_skill_path)
+            self.assertEqual(info["skill_text"], expected_skill_text)
+            self.assertNotEqual(info["skill_text"], "stale instructions")
+
+            # Even if --target is named "src", missing or symlinked pyproject.toml must not treat parent as a checkout.
+            src_target = root / "src"
+            shutil.copytree(target, src_target)
+            real_pyproject = outside / "real-pyproject.toml"
+            real_pyproject.write_text("[project]\nname = 'workro'\n", encoding="utf-8")
+            (root / "pyproject.toml").symlink_to(real_pyproject)
+
+            src_env = dict(env, PYTHONPATH=str(src_target))
+            proc_src = subprocess.run(
+                [sys.executable, "-B", "-c", probe_code],
+                capture_output=True,
+                text=True,
+                cwd=str(outside),
+                env=src_env,
+                timeout=30,
+            )
+            self.assertEqual(proc_src.returncode, 0, proc_src.stderr + proc_src.stdout)
+            src_info = json.loads(proc_src.stdout)
+            self.assertEqual(
+                Path(src_info["catalog_path"]),
+                src_target / "share" / "workro" / "catalog" / "model-info.json",
+            )
+            self.assertEqual(src_info["models"], expected_models)
+            self.assertEqual(
+                Path(src_info["skill_path"]),
+                src_target / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md",
+            )
+            self.assertEqual(src_info["skill_text"], expected_skill_text)
+
+            # Removing packaged share/workro assets fails closed instead of falling back to decoy parent files.
+            shutil.rmtree(target / "share")
+            with patch.object(policy, "__file__", str(target / "workro" / "policy.py")), patch.object(
+                intake_split, "__file__", str(target / "workro" / "intake_split.py")
             ):
                 self.assertIsNone(policy.load_catalog_models())
                 with self.assertRaises(intake_split.SplitRefused) as raised:
