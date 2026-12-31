@@ -17,6 +17,10 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+try:
+    from tests.synthetic_shapes import mail_address
+except ModuleNotFoundError:
+    from synthetic_shapes import mail_address  # type: ignore[no-redef]
 from workro import exec_local, orca_remote, orca_remote_exec, remote_dispatch, vm_remote_exec  # noqa: E402
 
 MAX_REMOTE_DISPATCH_LOC = 3200
@@ -170,7 +174,10 @@ class TestRemoteDispatchSplitW7(unittest.TestCase):
             base=None,
             poll_interval_s=1.0,
             timeouts=orca_remote.OrcaTimeouts(),
-            worker_identity=orca_remote.WorkerIdentity(name="Workro", email="noreply@users.noreply.github.com"),
+            worker_identity=orca_remote.WorkerIdentity(
+                name="Workro",
+                email=mail_address("workro-bot", "example.invalid"),
+            ),
         )
 
         # 1. Patching _query_remote_orca_worker_show and time.sleep on remote_dispatch is honored.
