@@ -2315,10 +2315,15 @@ def execute_remote(dispatch: exec_local.DispatchRecord, *, placement: str, ledge
             if child_err:
                 return _done(dispatch, "before_submit_point", child_err, spec_file=spec_file)
             created_child_worktree = True
-            _save_remote_worktree_record(
+            if _save_remote_worktree_record(
                 ledger.state_dir, dispatch.task_id, dispatch.node_id, dispatch.attempt_id,
                 worktree=worktree, parent=cfg["worktree"], host=cfg["host"], branch=expected_branch, base_sha=wt_base,
-            )
+            ) is None:
+                reap_remote_worktree(
+                    cfg["host"], worktree, cfg["worktree"], base_sha=wt_base, allow_unpushed_if_at_base=True,
+                    timeout=min(30.0, float(eff_timeout)), runner=runner,
+                )
+                return _done(dispatch, "before_submit_point", "worktree_record_write_failed", spec_file=spec_file)
             if pre_submit_check and (err := pre_submit_check()):
                 reap_remote_worktree(cfg["host"], worktree, cfg["worktree"], base_sha=wt_base, allow_unpushed_if_at_base=True, timeout=min(30.0, float(eff_timeout)), runner=runner)
                 return _done(dispatch, "rejected", err, spec_file=spec_file)
