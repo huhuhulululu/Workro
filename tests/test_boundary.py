@@ -1016,8 +1016,11 @@ def check_test_discovery(repo_root: Path, *, files: Optional[Sequence[Path]] = N
     return violations
 
 
+_SETUPTOOLS_REQ_RE = re.compile(r"^setuptools(?:[<>=!~]=?\d+(?:\.\d+)*(?:,\s*[<>=!~]=?\d+(?:\.\d+)*)*)?$")
+
+
 def check_pyproject_no_deps(repo_root: Path) -> List[str]:
-    """Verify pyproject.toml exists, has basic Workro metadata, and declares zero dependencies."""
+    """Verify pyproject.toml exists, has basic Workro metadata, declares zero runtime deps, and allows only setuptools PEP 517 build-system."""
     path = repo_root / "pyproject.toml"
     if not path.is_file():
         return ["pyproject.toml is missing"]
@@ -1044,8 +1047,24 @@ def check_pyproject_no_deps(repo_root: Path) -> List[str]:
         if project.get("optional-dependencies"):
             violations.append("pyproject.toml must not declare optional-dependencies")
         build_sys = data.get("build-system")
-        if isinstance(build_sys, dict) and build_sys.get("requires"):
-            violations.append("pyproject.toml must be metadata-only with no build-system requires")
+        if build_sys is not None:
+            if not isinstance(build_sys, dict):
+                violations.append("pyproject.toml [build-system] must be a table")
+            else:
+                backend = build_sys.get("build-backend")
+                if backend != "setuptools.build_meta":
+                    violations.append(
+                        f"pyproject.toml build-system.build-backend must be 'setuptools.build_meta', got {backend!r}"
+                    )
+                reqs = build_sys.get("requires")
+                if (
+                    not isinstance(reqs, list)
+                    or not reqs
+                    or any(not isinstance(req, str) or not _SETUPTOOLS_REQ_RE.match(req.strip()) for req in reqs)
+                ):
+                    violations.append(
+                        f"pyproject.toml build-system.requires must contain only setuptools, got {reqs!r}"
+                    )
         return violations
 
     # Python 3.9/3.10 stdlib-only lightweight TOML verification
@@ -1057,8 +1076,15 @@ def check_pyproject_no_deps(repo_root: Path) -> List[str]:
         violations.append("pyproject.toml project.requires-python must require >=3.9")
     if re.search(r"(?m)^\s*\[project\.optional-dependencies\]", text):
         violations.append("pyproject.toml must not declare optional-dependencies")
-    if re.search(r"(?m)^\s*\[build-system\]", text):
-        violations.append("pyproject.toml must be metadata-only without [build-system]")
+    build_sys_match = re.search(r"(?ms)^\s*\[build-system\]\s*\n(.*?)(?=^\s*\[|\Z)", text)
+    if build_sys_match:
+        block = build_sys_match.group(1)
+        if not re.search(r'(?m)^\s*build-backend\s*=\s*"setuptools\.build_meta"\s*$', block):
+            violations.append("pyproject.toml build-system.build-backend must be 'setuptools.build_meta'")
+        req_match = re.search(r"(?ms)^\s*requires\s*=\s*\[(.*?)\]", block)
+        raw_reqs = [item.strip().strip('"').strip("'") for item in req_match.group(1).split(",") if item.strip()] if req_match else []
+        if not raw_reqs or any(not _SETUPTOOLS_REQ_RE.match(req) for req in raw_reqs):
+            violations.append(f"pyproject.toml build-system.requires must contain only setuptools, got {raw_reqs!r}")
     deps_match = re.search(r"(?ms)^\s*dependencies\s*=\s*\[(.*?)\]", text)
     if deps_match and deps_match.group(1).strip():
         violations.append("pyproject.toml dependencies must be empty")
@@ -2044,6 +2070,16 @@ class TestBoundaryRulesNegative(unittest.TestCase):
             )
             hits = check_pyproject_no_deps(root)
             self.assertTrue(any("dependencies" in h for h in hits), hits)
+
+            self._write(
+                root,
+                "pyproject.toml",
+                '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+                '[project]\nname = "workro"\nrequires-python = ">=3.9"\ndependencies = []\n',
+            )
+            build_hits = check_pyproject_no_deps(root)
+            self.assertTrue(any("build-backend" in h for h in build_hits), build_hits)
+            self.assertTrue(any("setuptools" in h for h in build_hits), build_hits)
 
     def test_negative_gitignore_missing_entries(self) -> None:
         with temp_repo(realpath=True) as root:

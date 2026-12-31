@@ -171,6 +171,9 @@ def resolve_config_dir(config_dir=None, env=None):
 
 
 def default_example_dir():
+    bundled = Path(__file__).resolve().parent / "_bundled_config"
+    if bundled.is_dir() and not bundled.is_symlink():
+        return bundled
     return Path(__file__).resolve().parents[2] / "config"
 
 

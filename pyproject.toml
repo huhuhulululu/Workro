@@ -1,7 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "workro"
-version = "0.1.0"
+version = "1.0.0"
 description = "Deterministic task graph validation, resource-aware routing, scheduling, and append-only ledger for Workro."
 readme = "README.md"
+license = {file = "LICENSE"}
 requires-python = ">=3.9"
 dependencies = []
+
+[project.scripts]
+workro = "workro.cli:main"
+aro = "workro.cli:main"
+
+[tool.setuptools]
+packages = ["workro", "workro._bundled_config"]
+
+[tool.setuptools.package-dir]
+"workro" = "src/workro"
+"workro._bundled_config" = "config"
+
+[tool.setuptools.package-data]
+"workro._bundled_config" = ["*.json"]
