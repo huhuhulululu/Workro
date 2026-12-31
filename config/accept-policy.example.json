@@ -1,0 +1,11 @@
+{
+  "repos": {
+    "example/demo-repo": {
+      "repo": "example/demo-repo",
+      "verify_commands": [
+        "python3 -m compileall -q -x '/\\.git/' ."
+      ],
+      "high_risk_paths": []
+    }
+  }
+}

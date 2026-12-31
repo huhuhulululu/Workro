@@ -20,10 +20,12 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "config"
 class CommittedExamplesTest(unittest.TestCase):
     def test_committed_example_bytes_match_reviewed_sha256(self):
         expected = {
+            "accept-policy.example.json": "e0a723ff9805a8d1c17db8e5dc8335e997b157afbfb006621c4d4d73760d2004",
             "capacity.example.json": "315e690448e54cb4812834bc4a291e72f42a783dff6722251efea72c36bec959",
             "lanes.json": "82c13196121b7a2668f4f7bc4a1932f189255ec5fec6f3a9b748ca7a7817690f",
             "live-board.example.json": "88b1c8c024d92dbdda5fb765743f3ce08c3c6c8b61187d486b273a89abbf20a0",
             "limits.json": "4e10ea0a02e616160d1b1aa0f07f468dc569f6dcdc67a9cb03a9917f28f2b833",
+            "local-exec.example.json": "a7bf21f58aa931bbd4cf9c2fc097a6ee8a78aef6106231200c8ff46dd29743e9",
             "repo-policy.json": "d507b9cec10d0bf598b699e1f5956674a2bfe1df3c6d5b1816be823a43dbde83",
             "routing.json": "778651ecba8def99c704a47c21b720c5ac637066c4573d28519d02b6514a5db0",
         }
