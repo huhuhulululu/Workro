@@ -106,6 +106,8 @@ class LiveBoardFailClosedTests(unittest.TestCase):
 
         with lbs._LEDGER_SEAT_CACHE_LOCK:
             lbs._LEDGER_SEAT_CACHE.clear()
+        with lbs._LEDGER_FACTS_CACHE_LOCK:
+            lbs._LEDGER_FACTS_CACHE.clear()
 
     def _open_submit_line(self, *, node: str = "n-reserved") -> str:
         return json.dumps({
@@ -118,6 +120,21 @@ class LiveBoardFailClosedTests(unittest.TestCase):
             "node_type": "review",
             "timestamp": _FROZEN_NOW - 30,
         }) + "\n"
+
+    def _seed_active_entry_engine(self, run_id: str = "active-run-1") -> Path:
+        run_dir = self.cfg_dir / "state" / "entry" / run_id
+        engine = run_dir / "engine"
+        engine.mkdir(parents=True)
+        _write_private(run_dir / "journal.json", {
+            "run": run_id,
+            "repo": "org/app-alpha",
+            "risk": "normal",
+            "phase": "drive",
+            "status": "running",
+            "reason": "",
+            "wave": 1,
+        })
+        return engine
 
     def test_missing_host_reservations_returns_clean_empty(self) -> None:
         path = self.cfg_dir / "host-reservations.json"
@@ -210,6 +227,88 @@ class LiveBoardFailClosedTests(unittest.TestCase):
             fh.write(b'{"type": "heartbeat", "partial": ')
         seats = lbs._read_ledger_inflight_seats(ledger, now=_FROZEN_NOW)
         self.assertEqual(len(seats.get("claude_cloud", [])), 1)
+
+    def test_active_entry_symlink_ledger_surfaces_ledger_unreadable_on_collect(self) -> None:
+        engine = self._seed_active_entry_engine()
+        target = self.root / "other-ledger.jsonl"
+        target.write_text(self._open_submit_line(), encoding="utf-8")
+        ledger = engine / "ledger.jsonl"
+        ledger.symlink_to(target)
+        engine_resolved = os.path.realpath(str(engine))
+        _write_private(self.cfg_dir / "host-reservations.json", {
+            "state_dirs": [engine_resolved],
+            "entries": {},
+        })
+
+        snap = self.collector.collect()
+        self.assertIn(
+            {"source": "workro", "reason": "ledger_unreadable"},
+            snap["sources"]["errors"],
+        )
+
+    def test_active_entry_unopenable_ledger_surfaces_ledger_unreadable_on_collect(self) -> None:
+        engine = self._seed_active_entry_engine("active-run-2")
+        ledger = engine / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(), encoding="utf-8")
+        ledger.chmod(0o000)
+        self.addCleanup(lambda: ledger.chmod(0o600) if ledger.exists() else None)
+        engine_resolved = os.path.realpath(str(engine))
+        _write_private(self.cfg_dir / "host-reservations.json", {
+            "state_dirs": [engine_resolved],
+            "entries": {},
+        })
+
+        snap = self.collector.collect()
+        self.assertIn(
+            {"source": "workro", "reason": "ledger_unreadable"},
+            snap["sources"]["errors"],
+        )
+
+    def test_lstat_permission_error_raises_ledger_unreadable(self) -> None:
+        sd = self.root / "lstat-denied-peer"
+        sd.mkdir()
+        ledger = sd / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(), encoding="utf-8")
+
+        with mock.patch.object(os, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaises(lbs.CollectError) as exc:
+                lbs._read_ledger_inflight_seats(ledger, now=_FROZEN_NOW)
+        self.assertEqual(exc.exception.reason, "ledger_unreadable")
+
+    def test_newline_terminated_non_dict_json_raises_ledger_unreadable(self) -> None:
+        sd = self.root / "array-line-peer"
+        sd.mkdir()
+        ledger = sd / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line() + "[]\n", encoding="utf-8")
+        with self.assertRaises(lbs.CollectError) as exc:
+            lbs._read_ledger_inflight_seats(ledger, now=_FROZEN_NOW)
+        self.assertEqual(exc.exception.reason, "ledger_unreadable")
+
+    def test_failed_inflight_replay_does_not_poison_ledger_facts_cache(self) -> None:
+        sd = self.root / "facts-cache-peer"
+        sd.mkdir()
+        ledger = sd / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(node="n-facts"), encoding="utf-8")
+        lst = os.lstat(str(ledger))
+        facts_key = lbs._ledger_facts_stat_key(str(ledger), lst)
+
+        with mock.patch.object(lbs, "_read_ledger_inflight_seats", side_effect=lbs.CollectError("ledger_unreadable")):
+            with self.assertRaises(lbs.CollectError):
+                lbs._ledger_facts(ledger, now=_FROZEN_NOW, collect_inflight=True)
+
+        with lbs._LEDGER_FACTS_CACHE_LOCK:
+            self.assertNotIn(facts_key, lbs._LEDGER_FACTS_CACHE)
+        with lbs._LEDGER_SEAT_CACHE_LOCK:
+            self.assertNotIn(str(ledger), lbs._LEDGER_SEAT_CACHE)
+
+    def test_non_object_host_reservations_surfaces_reservations_unreadable_on_collect(self) -> None:
+        reg = self.cfg_dir / "host-reservations.json"
+        _write_private(reg, "[]")
+        snap = self.collector.collect()
+        self.assertIn(
+            {"source": "host_reservations", "reason": "reservations_unreadable"},
+            snap["sources"]["errors"],
+        )
 
 
 if __name__ == "__main__":

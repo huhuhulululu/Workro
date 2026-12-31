@@ -600,8 +600,10 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
     raw_path = str(path)
     try:
         lst = os.lstat(raw_path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    except OSError:
+        raise CollectError("ledger_unreadable") from None
     if not stat.S_ISREG(lst.st_mode):
         raise CollectError("ledger_unreadable")
     lstat_sig = _stat_sig(lst)
@@ -640,7 +642,9 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
                         had_unstable = True
                         continue
                     raise CollectError("ledger_unreadable") from None
-                if type(event) is dict and event.get("type") in _INFLIGHT_EVENT_TYPES:
+                if type(event) is not dict:
+                    raise CollectError("ledger_unreadable")
+                if event.get("type") in _INFLIGHT_EVENT_TYPES:
                     events.append(event)
             st_after = os.fstat(stream.fileno())
     except OSError:
@@ -762,6 +766,28 @@ def _clone_ledger_facts(entry: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _active_entry_ledger_unreadable(path: Path) -> bool:
+    """True when an active run's engine ledger exists but cannot be replayed for inflight seats."""
+    raw_path = str(path)
+    try:
+        lst = os.lstat(raw_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if os.path.islink(raw_path) or not stat.S_ISREG(lst.st_mode):
+        return True
+    try:
+        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return not stat.S_ISREG(st.st_mode)
+
+
 def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: bool = False) -> Dict[str, Any]:
     """Whitelisted facts from one run ledger tail (stat-cached, fail-closed), plus inflight seats when requested."""
     raw_path = str(path)
@@ -795,9 +821,7 @@ def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: 
     facts = _empty_ledger_facts()
     data, stable_key = _read_regular_tail_checked(path, LEDGER_TAIL_BYTES)
     if data is None:
-        if collect_inflight:
-            facts["inflight_by_plane"] = {}
-        return facts
+        raise CollectError("ledger_unreadable")
 
     seen_raw_nodes: set = set()
     seen_san_nodes: set = set()
@@ -838,14 +862,14 @@ def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: 
         facts["last_event_at"] = stamp
     if last_kind is not None:
         facts["last_event"] = sanitize_text(last_kind, 32)
+    if collect_inflight:
+        facts["inflight_by_plane"] = _read_ledger_inflight_seats(path, now=now)
     if stable_key is not None and not had_bad_line:
         with _LEDGER_FACTS_CACHE_LOCK:
             _LEDGER_FACTS_CACHE[stable_key] = _clone_ledger_facts(facts)
             _LEDGER_FACTS_CACHE.move_to_end(stable_key)
             while len(_LEDGER_FACTS_CACHE) > _MAX_LEDGER_FACTS_CACHE:
                 _LEDGER_FACTS_CACHE.popitem(last=False)
-    if collect_inflight:
-        facts["inflight_by_plane"] = _read_ledger_inflight_seats(path, now=now)
     return facts
 
 
@@ -1114,7 +1138,10 @@ class Collector:
             else:
                 continue
             engine_dir = runs_dir / name / "engine"
-            facts = _ledger_facts(engine_dir / "ledger.jsonl", now=now, collect_inflight=is_active)
+            ledger_path = engine_dir / "ledger.jsonl"
+            if is_active and _active_entry_ledger_unreadable(ledger_path):
+                raise CollectError("ledger_unreadable")
+            facts = _ledger_facts(ledger_path, now=now, collect_inflight=is_active)
             if is_active:
                 try:
                     scanned_dirs.add(os.path.realpath(str(engine_dir)))
