@@ -878,40 +878,144 @@ def _decode_wait_stdout(raw: bytes) -> str:
 
 
 _WAIT_PGRP_GRACE_S = 0.5
+_WAIT_PGRP_REAP_TIMEOUT_S = 2.0
 
 
-def _reap_wait_pgrp(proc, pgid, grace_s=_WAIT_PGRP_GRACE_S):
-    """SIGTERM the owned process group, wait a short grace period, then SIGKILL it.
+def _signal_wait_leader(proc, sig):
+    """Best-effort fallback to signal the group leader directly when os.killpg hits EPERM/OSError."""
+    if proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _reap_wait_pgrp(proc, pgid, grace_s=_WAIT_PGRP_GRACE_S, reap_timeout_s=_WAIT_PGRP_REAP_TIMEOUT_S):
+    """SIGTERM the owned process group, wait a short grace period, then SIGKILL and reap it.
 
     Runs even when the group leader has already exited: liveness is judged by
-    os.killpg(pgid, 0), as automerge._kill_pgrp does, not by the leader alone.
-    The SIGKILL escalation sits in finally blocks so an interruption during the
-    grace period (KeyboardInterrupt, another BaseException) cannot skip it.
+    os.killpg(pgid, 0), not by the leader alone. The SIGKILL escalation sits in
+    finally blocks so an interruption (KeyboardInterrupt or another BaseException)
+    mid-wait or during the grace period cannot skip it. On macOS, zombie process
+    groups can return PermissionError from os.killpg; fall back to os.kill(proc.pid, ...)
+    and keep reaping within the single bounded reap_timeout_s deadline.
     """
+    grace_budget = max(0.0, float(grace_s))
+    reap_budget = max(0.0, float(reap_timeout_s))
+    has_killpg = hasattr(os, "killpg")
     try:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-        else:
-            deadline = time.monotonic() + grace_s
-            while time.monotonic() < deadline:
-                proc.poll()  # reap the leader so a zombie does not keep the group "alive"
+        if grace_budget > 0.0:
+            term_sent = False
+            if has_killpg:
                 try:
-                    os.killpg(pgid, 0)
-                except (ProcessLookupError, PermissionError):
-                    break
-                time.sleep(0.01)
-    finally:
-        try:
-            if proc.poll() is None:
-                proc.kill()
-                try:
-                    proc.wait(timeout=1)
-                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGTERM)
+                    term_sent = True
+                except ProcessLookupError:
                     pass
+                except PermissionError:
+                    _signal_wait_leader(proc, signal.SIGTERM)
+                    term_sent = True
+                except OSError:
+                    _signal_wait_leader(proc, signal.SIGTERM)
+                    term_sent = True
+            else:
+                _signal_wait_leader(proc, signal.SIGTERM)
+                term_sent = proc.poll() is None
+
+            if term_sent:
+                grace_deadline = time.monotonic() + grace_budget
+                while True:
+                    proc.poll()  # reap the leader so a zombie does not keep the group "alive"
+                    if has_killpg:
+                        try:
+                            os.killpg(pgid, 0)
+                        except ProcessLookupError:
+                            break
+                        except PermissionError:
+                            # macOS can report EPERM while a zombie group member is draining.
+                            pass
+                        except OSError:
+                            break
+                    elif proc.poll() is not None:
+                        break
+                    remaining = grace_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    time.sleep(min(0.01, remaining))
+    finally:
+        reap_deadline = time.monotonic() + reap_budget
+        sigkill_dispatched = False
+        reap_loop_completed = False
+        try:
+            if has_killpg:
+                while True:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                        sigkill_dispatched = True
+                    except ProcessLookupError:
+                        sigkill_dispatched = True
+                        break
+                    except PermissionError:
+                        _signal_wait_leader(proc, signal.SIGKILL)
+                        sigkill_dispatched = True
+                    except OSError:
+                        _signal_wait_leader(proc, signal.SIGKILL)
+                        sigkill_dispatched = True
+                        break
+
+                    if proc.poll() is None:
+                        remaining = reap_deadline - time.monotonic()
+                        if remaining > 0.0:
+                            try:
+                                proc.wait(timeout=min(0.05, remaining))
+                            except (subprocess.TimeoutExpired, OSError):
+                                pass
+
+                    try:
+                        os.killpg(pgid, 0)
+                    except ProcessLookupError:
+                        break
+                    except PermissionError:
+                        pass
+                    except OSError:
+                        break
+
+                    remaining = reap_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    time.sleep(min(0.01, remaining))
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                sigkill_dispatched = True
+            reap_loop_completed = True
         finally:
-            automerge._kill_pgrp(pgid)
+            if not sigkill_dispatched:
+                if has_killpg:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        _signal_wait_leader(proc, signal.SIGKILL)
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            if proc.poll() is None and reap_loop_completed:
+                remaining = reap_deadline - time.monotonic()
+                if remaining > 0.0:
+                    try:
+                        proc.wait(timeout=remaining)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
 
 
 class WaitTerminated(SystemExit):

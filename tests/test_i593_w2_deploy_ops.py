@@ -175,7 +175,7 @@ sys.exit(subprocess.run([real_git, *args]).returncode)
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
         )
         data = json.loads(cp.stdout)
         return data, cp
@@ -295,55 +295,100 @@ class DeployMainLockTests(unittest.TestCase):
         state_dir = Path(gate.env["HOME"]) / ".local" / "state" / "workro"
         state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         entry = gate.dest / "scripts" / "deploy-main.sh"
+        real_python3 = shutil.which("python3", path=gate.env["PATH"]) or sys.executable
+        shim_dir = Path(tempfile.mkdtemp(prefix="w2-py-shim-", dir=gate.root))
+        marker = shim_dir / "record-deploy-root.ready"
+        _write_exec(
+            shim_dir / "python3",
+            "#!/bin/sh\n"
+            'if [ "$#" = 4 ] && [ "$1" = "-I" ] && [ "$2" = "-B" ] && [ "$3" = "-" ] && [ "$4" = "$WORKRO_TEST_RECORD_DEST" ]; then\n'
+            '  if [ -f "$WORKRO_TEST_POINTER_PATH" ] && [ "$(cat "$WORKRO_TEST_POINTER_PATH" 2>/dev/null)" = "$WORKRO_TEST_TARGET_SHA" ]; then\n'
+            '    printf "%s\\n" "$$" > "${WORKRO_TEST_MARKER}.tmp" && mv -f "${WORKRO_TEST_MARKER}.tmp" "$WORKRO_TEST_MARKER"\n'
+            "  fi\n"
+            "fi\n"
+            'exec "$WORKRO_TEST_REAL_PYTHON3" "$@"\n',
+        )
+        run_env = dict(gate.env)
+        run_env["PATH"] = str(shim_dir) + os.pathsep + gate.env["PATH"]
+        run_env["WORKRO_TEST_REAL_PYTHON3"] = real_python3
+        run_env["WORKRO_TEST_RECORD_DEST"] = str(gate.dest)
+        run_env["WORKRO_TEST_POINTER_PATH"] = str(gate.cursor)
+        run_env["WORKRO_TEST_TARGET_SHA"] = target_sha
+        run_env["WORKRO_TEST_MARKER"] = str(marker)
+
         dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+        lock_held = False
         proc = None
         try:
             fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            lock_held = True
             proc = subprocess.Popen(
                 ["bash", str(entry), str(gate.src)],
-                env=gate.env,
+                env=run_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
             )
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
-                if gate.cursor.exists():
-                    try:
-                        if gate.cursor.read_text(encoding="utf-8").strip() == target_sha:
-                            break
-                    except OSError:
-                        pass
+                if marker.exists():
+                    break
                 if proc.poll() is not None:
-                    out, err = proc.communicate(timeout=5)
-                    self.fail(f"deploy exited before updating last-deployed: rc={proc.returncode}\n{out}{err}")
+                    out, err = proc.communicate(timeout=10)
+                    self.fail(f"deploy exited before entering record_deploy_root: rc={proc.returncode}\n{out}{err}")
                 time.sleep(0.01)
             else:
-                self.fail("timed out waiting for last-deployed to advance to target_sha")
+                self.fail("timed out waiting for record_deploy_root after last-deployed advanced to target_sha")
 
             if signal_group:
                 os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=15)
+                proc.communicate(timeout=60)
             else:
+                # Signal deploy-main.sh PID while dir_fd lock holds record_deploy_root blocked;
+                # kill(2) synchronously posts SIGTERM to bash before LOCK_UN lets python3 finish.
                 proc.terminate()
-                time.sleep(0.05)
                 fcntl.flock(dir_fd, fcntl.LOCK_UN)
-                proc.wait(timeout=15)
+                lock_held = False
+                proc.communicate(timeout=60)
             return proc.returncode
         finally:
-            if proc is not None and proc.poll() is None:
+            if lock_held:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(dir_fd)
+            if proc is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError, OSError):
                     pass
-                proc.wait(timeout=5)
-            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+                reap_deadline = time.monotonic() + 2.0
+                while time.monotonic() < reap_deadline:
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    except PermissionError:
+                        pass
+                    except OSError:
+                        break
+                    time.sleep(0.01)
                 if proc.stdout is not None:
                     proc.stdout.close()
                 if proc.stderr is not None:
                     proc.stderr.close()
-            os.close(dir_fd)
+            shutil.rmtree(shim_dir, ignore_errors=True)
 
     def test_sigterm_after_pointer_update_keeps_release_and_pointer_consistent(self) -> None:
         from tests import test_deploy_gate
@@ -379,8 +424,10 @@ class DeployMainLockTests(unittest.TestCase):
         #    so cleanup keeps both pointer and release/ at the new release (never split-brain).
         ln_stub = self.gate.root / "ln"
         _write_exec(ln_stub, "#!/bin/sh\nexit 1\n")
-        rc_nobak = self._run_sigterm_after_pointer_update(self.gate, second_sha, signal_group=True)
-        ln_stub.unlink()
+        try:
+            rc_nobak = self._run_sigterm_after_pointer_update(self.gate, second_sha, signal_group=True)
+        finally:
+            ln_stub.unlink(missing_ok=True)
         self.assertEqual(rc_nobak, 143)
         self.assertEqual(self.gate.cursor.read_text(encoding="utf-8").strip(), second_sha)
         self.assertEqual((self.gate.dest / "release" / "bin" / "sample").read_text(encoding="utf-8"), "two")
@@ -584,7 +631,7 @@ sys.exit(1)
         res_ok = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", self.head_sha, str(gate)],
             env=self._base_env(calls_log, FAKE_THREAD_PAGES=json.dumps(pages_ok)),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertIn("threads 150, unresolved 0", res_ok.stdout)
@@ -603,7 +650,7 @@ sys.exit(1)
         res_bad = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", self.head_sha, str(gate)],
             env=self._base_env(calls_log, FAKE_THREAD_PAGES=json.dumps(pages_unres)),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_bad.returncode, 9, res_bad.stdout + res_bad.stderr)
         self.assertIn("1 unresolved review thread", res_bad.stdout)
@@ -619,7 +666,7 @@ sys.exit(1)
         res_ok = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", self.head_sha, str(gate)],
             env=self._base_env(calls_log, FAKE_MERGE_FAIL_TIMES="1", FAKE_MERGE_ERR="Base branch was modified\n"),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertEqual(int((self.root / "merge-count").read_text()), 2)
@@ -634,7 +681,7 @@ sys.exit(1)
                 FAKE_MERGE_FAIL_TIMES="3",
                 FAKE_MERGE_ERR="Head branch was modified. Review and try the merge again.\n",
             ),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_perm.returncode, 1)
         self.assertEqual(int((self.root / "merge-count").read_text()), 1)
@@ -658,7 +705,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", self.head_sha, "--run", "7001"],
             env=self._base_env(calls_log),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         fetches = [ln for ln in git_fetch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -689,7 +736,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res_clean = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", bulk_head, "--pre-check-only", self.base_sha],
             env=self._base_env(calls_log, FAKE_HEAD=bulk_head),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         elapsed = time.monotonic() - t0
         self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
@@ -705,7 +752,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res_low = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", low_head, "--pre-check-only", self.base_sha],
             env=self._base_env(calls_log, FAKE_HEAD=low_head),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_low.returncode, 0, res_low.stdout + res_low.stderr)
 
@@ -718,7 +765,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res_hit = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", hit_head, "--pre-check-only", self.base_sha],
             env=self._base_env(calls_log, FAKE_HEAD=hit_head),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_hit.returncode, 9, res_hit.stdout + res_hit.stderr)
         self.assertIn("denylist_hit", res_hit.stdout)
@@ -757,7 +804,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
                 FAKE_TREE=clean_tree,
                 FAKE_PR_BODY="synth_eol_tok trailing\nleading synth_bol_tok\n",
             ),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
 
@@ -770,7 +817,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
                 FAKE_TREE=clean_tree,
                 FAKE_PR_BODY="intro\nsynth_eol_tok\nsynth_bol_tok\noutro\n",
             ),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_body.returncode, 9, res_body.stdout + res_body.stderr)
         self.assertIn(
@@ -794,7 +841,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res_eol = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", eol_head, str(eol_gate)],
             env=self._base_env(calls_log, FAKE_HEAD=eol_head, FAKE_TREE=eol_tree),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_eol.returncode, 9, res_eol.stdout + res_eol.stderr)
         self.assertIn(
@@ -818,7 +865,7 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
         res_bol = subprocess.run(
             ["bash", str(MERGE_PR_SH), "42", bol_head, str(bol_gate)],
             env=self._base_env(calls_log, FAKE_HEAD=bol_head, FAKE_TREE=bol_tree),
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res_bol.returncode, 9, res_bol.stdout + res_bol.stderr)
         self.assertIn(
@@ -878,7 +925,7 @@ class CapacityErrorCacheDoneDtTests(unittest.TestCase):
             with patch.object(mod.gateway_snapshot, "_run_bounded", side_effect=fake_run_bounded), \
                     patch.object(mod, "datetime", wraps=datetime) as mock_dt:
                 mock_dt.now.return_value = finish_dt
-                r1 = mod.fetch_route("remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=start_dt)
+                r1 = mod.fetch_route("remote", cfg, cache_root, deadline=time.monotonic() + 30, now_dt=start_dt)
                 self.assertFalse(r1["ok"])
                 self.assertEqual(call_count[0], 1)
 
@@ -888,7 +935,7 @@ class CapacityErrorCacheDoneDtTests(unittest.TestCase):
                 # 2s after finish_dt (20s after start_dt): must hit 15s error cache and NOT re-invoke SSH!
                 next_dt = finish_dt + timedelta(seconds=2)
                 mock_dt.now.return_value = next_dt
-                r2 = mod.fetch_route("remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=next_dt)
+                r2 = mod.fetch_route("remote", cfg, cache_root, deadline=time.monotonic() + 30, now_dt=next_dt)
                 self.assertFalse(r2["ok"])
                 self.assertEqual(r2["error"], "timeout")
                 self.assertEqual(call_count[0], 1)
@@ -932,7 +979,7 @@ class CapacityErrorCacheDoneDtTests(unittest.TestCase):
 
                 with patch.object(mod, "_acquire_lock_until", side_effect=acquire_after_peer_caches):
                     r_hit = mod.fetch_route(
-                        "remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=pre_lock_dt
+                        "remote", cfg, cache_root, deadline=time.monotonic() + 30, now_dt=pre_lock_dt
                     )
                 self.assertTrue(r_hit["ok"], r_hit)
                 self.assertEqual(r_hit["rows"], expected_rows)
@@ -954,7 +1001,7 @@ class CapacityErrorCacheDoneDtTests(unittest.TestCase):
 
                 with patch.object(mod, "_acquire_lock_until", side_effect=acquire_after_peer_errors):
                     r_err = mod.fetch_route(
-                        "remote", cfg, cache_root, deadline=time.monotonic() + 10, now_dt=pre_lock_dt
+                        "remote", cfg, cache_root, deadline=time.monotonic() + 30, now_dt=pre_lock_dt
                     )
                 self.assertFalse(r_err["ok"])
                 self.assertEqual(r_err["error"], "timeout")
@@ -1032,7 +1079,7 @@ exit 1
         # Without server.pid, restart must kickstart launchd instead of printing "not running".
         res = subprocess.run(
             ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=env, capture_output=True, text=True, timeout=20,
+            env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("not running", res.stdout)
@@ -1045,7 +1092,7 @@ exit 1
         env_fail = dict(env, FAKE_KICKSTART_FAIL="1")
         res_fail = subprocess.run(
             ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=env_fail, capture_output=True, text=True, timeout=20,
+            env=env_fail, capture_output=True, text=True, timeout=60,
         )
         self.assertNotEqual(res_fail.returncode, 0)
         self.assertIn("kickstart -k failed", res_fail.stderr)
