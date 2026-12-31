@@ -1015,6 +1015,64 @@ sys.exit(subprocess.run([{REAL_GIT!r}, *sys.argv[1:]]).returncode)
         invocations_bad = [json.loads(ln) for ln in git_calls.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len([c for c in invocations_bad if "log" in c]), 1)
 
+    def test_batched_git_log_falls_back_to_rev_list_when_unsupported(self) -> None:
+        calls_log = self.root / "gh-log-fallback.jsonl"
+        calls_log.write_text("", encoding="utf-8")
+        self._install_fake_gh(calls_log)
+        _write_exec(
+            self.fake_bin / "git",
+            f"""#!{sys.executable}
+import os, subprocess, sys
+args = sys.argv[1:]
+if "log" in args and "-z" in args:
+    sys.exit(1)
+if os.environ.get("FAKE_FAIL_REV_LIST") == "1" and "rev-list" in args:
+    sys.exit(1)
+sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)
+""",
+        )
+
+        # Clean commit succeeds via legacy rev-list + log -1 fallback.
+        res_clean = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", self.head_sha, "--pre-check-only", self.base_sha],
+            env=self._base_env(calls_log),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+        self.assertEqual(res_clean.stderr, "")
+
+        # Denylist hit in commit message is still caught via legacy fallback.
+        _git(self.seed, "checkout", "-q", "feat", home=self.home)
+        (self.seed / "fallback_bad.txt").write_text("clean content\n", encoding="utf-8")
+        _git(self.seed, "add", "fallback_bad.txt", home=self.home)
+        _git(self.seed, "commit", "-q", "-m", "fallback bad\n\nsynth-forbidden-word", home=self.home)
+        bad_head = _git(self.seed, "rev-parse", "HEAD", home=self.home)
+        _git(self.seed, "push", "-q", "origin", "feat", home=self.home)
+        _git(self.engine, "fetch", "-q", "origin", bad_head, home=self.home)
+
+        res_bad = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", bad_head, "--pre-check-only", self.base_sha],
+            env=self._base_env(calls_log, FAKE_HEAD=bad_head),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res_bad.returncode, 9, res_bad.stdout + res_bad.stderr)
+        self.assertIn("denylist_hit", res_bad.stdout)
+
+        # Failing both batched log and rev-list still fails closed.
+        res_fail = subprocess.run(
+            ["bash", str(MERGE_PR_SH), "42", self.head_sha, "--pre-check-only", self.base_sha],
+            env=self._base_env(calls_log, FAKE_FAIL_REV_LIST="1"),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res_fail.returncode, 9, res_fail.stdout + res_fail.stderr)
+        self.assertIn("cannot read PR commits for denylist", res_fail.stdout)
+
     def test_file_mode_merge_retry_checks_already_merged_before_retrying(self) -> None:
         calls_log = self.root / "gh-merged-retry.jsonl"
         calls_log.write_text("", encoding="utf-8")

@@ -481,6 +481,33 @@ def _tree_hit_paths(tree_sha: str, matcher: _DenylistMatcher):
         sys.exit(9)
 
 
+def _pr_commit_messages_for_denylist_legacy() -> list:
+    try:
+        rev_cp = deploy_gate.run_git(engine, "rev-list", "--reverse", f"{merge_base}..{head}")
+    except SystemExit:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    if rev_cp.returncode != 0:
+        print("merge-pr: cannot read PR commits for denylist")
+        sys.exit(9)
+    messages = []
+    for line in rev_cp.stdout.splitlines():
+        sha = line.strip()
+        if not deploy_gate.SHA_RE.fullmatch(sha):
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        try:
+            log_cp = deploy_gate.run_git(engine, "log", "-1", "--format=%B", sha)
+        except SystemExit:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        if log_cp.returncode != 0:
+            print("merge-pr: cannot read PR commits for denylist")
+            sys.exit(9)
+        messages.append(log_cp.stdout)
+    return messages
+
+
 def _pr_commit_messages_for_denylist() -> list:
     try:
         log_cp = deploy_gate.run_git(
@@ -495,8 +522,7 @@ def _pr_commit_messages_for_denylist() -> list:
         print("merge-pr: cannot read PR commits for denylist")
         sys.exit(9)
     if log_cp.returncode != 0:
-        print("merge-pr: cannot read PR commits for denylist")
-        sys.exit(9)
+        return _pr_commit_messages_for_denylist_legacy()
     if not log_cp.stdout:
         return []
     if not log_cp.stdout.endswith("\x00"):
