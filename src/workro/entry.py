@@ -11,8 +11,11 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from . import entry_bot_repo, entry_parts, entry_wait, notify
+from . import entry_bot_repo, entry_parts, entry_wait, notify, sys_io
 from .ledger import Ledger
+
+# Unreadable notify.json must not look like success; sweep treats this like needs-resend.
+_NOTIFY_UNREADABLE_RECORD = {"outcome": "unknown", "unanswered": 0}
 
 GO_REPOS = ("huhuhulululu/Workro",)
 PHASE_ORDER = ("handoff", "split", "drive", "ship")
@@ -32,16 +35,12 @@ def exit_code(result):
 
 
 def _write_json(path, document):
-    # Writers hold the run lock. A retry can reuse a temporary file left by a stopped writer.
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as stream:
-            json.dump(document, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    sys_io.atomic_write_text(
+        path,
+        json.dumps(document, sort_keys=True),
+        mode=0o600,
+        dir_fsync=True,
+    )
 
 
 def _read_specs(plan_dir: Path, names) -> list[dict]:
@@ -283,13 +282,15 @@ class _HeldNotify:
 
 
 def _read_notify_record(path: Path):
+    if not os.path.lexists(path):
+        return None
     try:
         if path.is_symlink() or not path.is_file():
-            return None
+            return dict(_NOTIFY_UNREADABLE_RECORD)
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        return data if isinstance(data, dict) else dict(_NOTIFY_UNREADABLE_RECORD)
     except (OSError, ValueError, UnicodeDecodeError):
-        return None
+        return dict(_NOTIFY_UNREADABLE_RECORD)
 
 
 def outcome(journal, result):

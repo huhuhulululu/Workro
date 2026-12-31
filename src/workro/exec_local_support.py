@@ -45,8 +45,31 @@ def default_runner(
     """Default subprocess runner used when no fake runner is injected."""
     fsize = _FETCH_RLIMIT_FSIZE.get()
     preexec = _make_fsize_preexec(fsize) if (fsize is not None and resource is not None and hasattr(resource, "RLIMIT_FSIZE")) else None
+    env_map = dict(env) if env is not None else None
+    if timeout is not None and os.name == "posix":
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=env_map,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=preexec,
+            pass_fds=pass_fds,
+            start_new_session=True,
+        )
+        try:
+            stdout_b, stderr_b = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            sys_io.reap_process_group(proc)
+            raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, output=exc.output, stderr=exc.stderr) from exc
+        return CommandResult(
+            proc.returncode,
+            stdout_b.decode("utf-8", "replace"),
+            stderr_b.decode("utf-8", "replace"),
+        )
     proc = subprocess.run(
-        list(argv), cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.DEVNULL,
+        list(argv), cwd=cwd, env=env_map, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=preexec,
         check=False, pass_fds=pass_fds,
     )
@@ -238,24 +261,69 @@ def _write_spec_file(state_dir: str, dispatch: DispatchRecord, *, readonly_revie
     spec_path = _attempt_subpath(state_dir, "specs", dispatch, _spec_leaf(dispatch, hop=hop))
     if os.path.lexists(spec_path):
         raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists")
-    os.makedirs(os.path.dirname(spec_path), exist_ok=True)
+    parent = os.path.dirname(spec_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     content = dispatch.spec_text
     if readonly_review:
         lines = [dispatch.spec_text, "", "---", "mode: read-only", f"base_sha: {dispatch.base_sha}"]
         if dispatch.tip_sha is not None:
             lines.append(f"tip_sha: {dispatch.tip_sha}")
         content = "\n".join(lines)
+    _open_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _open_nofollow
+    base = os.path.basename(spec_path)
+    fd = -1
+    tmp_path = ""
+    for attempt in range(16):
+        suffix = f"{os.getpid()}.{time.time_ns()}" if attempt == 0 else f"{os.getpid()}.{time.time_ns()}.{attempt}"
+        tmp_path = os.path.join(parent, f".{base}.tmp.{suffix}")
+        try:
+            fd = os.open(tmp_path, open_flags, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists")
     try:
-        fd = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError as exc:
-        raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists") from exc
-    try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
-    except Exception:
-        os.close(fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(content)
+                fh.flush()
+                os.fchmod(fh.fileno(), 0o600)
+                os.fsync(fh.fileno())
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            raise
+        try:
+            os.link(tmp_path, spec_path)
+        except FileExistsError as exc:
+            raise ExecLocalError("spec file already exists for this attempt and lane", code="spec_file_already_exists") from exc
+        linked = tmp_path
+        tmp_path = ""
+        os.unlink(linked)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        try:
+            dir_fd = os.open(parent, dir_flags)
+        except OSError:
+            pass
+        else:
+            try:
+                try:
+                    os.fsync(dir_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EROFS):
+                        raise
+            finally:
+                os.close(dir_fd)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
-    with fh:
-        fh.write(content)
     return spec_path
 
 
