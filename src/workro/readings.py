@@ -10,7 +10,7 @@ Produces the shared Readings snapshot JSON dict:
 
 from __future__ import annotations
 
-from . import sys_io
+from . import secret_patterns, sys_io
 from .policy import ConfigFileError, read_config_object, resolve_config_dir
 from .types import VALID_FAMILIES, strict_reading_token
 import hashlib
@@ -121,8 +121,14 @@ _BALANCE_RE = re.compile(r"余额\s*[≈=~:]?\s*([+-]?\$?\s*[+-]?\d+(?:,\d{3})*(
 _SHORT_RESET_RE = re.compile(r"^(\d{2})-(\d{2})T(\d{2}):(\d{2})Z$")
 _FULL_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$")
 _SECRET_RE = re.compile(
-    r"(?:^|\b)(?:sk[-_][A-Za-z0-9_-]{6,}|ibk_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|"
-    r"github_pat_[A-Za-z0-9_-]+|xox[bp]-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{8,})"
+    r"(?:^|\b)(?:"
+    + secret_patterns.SK_PREFIX[:2] + r"[-_][A-Za-z0-9_-]{6,}"
+    r"|" + re.escape(secret_patterns.IBK_PREFIX) + r"[A-Za-z0-9_-]+"
+    r"|(?:" + secret_patterns.GH_PREFIXES_RE + r")_[A-Za-z0-9_-]+"
+    r"|" + re.escape(secret_patterns.GHPAT_PREFIX) + r"[A-Za-z0-9_-]+"
+    r"|" + secret_patterns.XOX_PREFIX + r"[baprs]-[A-Za-z0-9_-]+"
+    r"|(?:" + secret_patterns.AKIA_PREFIX + r"|" + secret_patterns.ASIA_PREFIX + r")[0-9A-Z]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,})"
 )
 
 # External process matching rules aligned with workflow scripts/cloud/local-run.sh (OPS-18).
@@ -636,7 +642,11 @@ def _sensitive_string_reason(value: str) -> Optional[str]:
     reason = sensitive_string_reason(value)
     if reason is not None:
         return reason
-    if _SECRET_RE.search(value):
+    if (
+        _SECRET_RE.search(value)
+        or any(pat.search(value) for pat in secret_patterns.CANONICAL_SECRET_PATTERNS.values())
+        or secret_patterns.is_high_entropy_token(value)
+    ):
         return "credential_shape_rejected"
     return None
 

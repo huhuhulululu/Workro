@@ -470,6 +470,9 @@ def _redact_error_text(text: str) -> str:
         out = pat.sub(repl, out)
     return out
 
+
+redact_error_text = _redact_error_text
+
 def _clean_git_env(clean_home: Optional[str] = None) -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV_KEYS and not k.startswith(_STRIPPED_GIT_ENV_PREFIXES)}
     if clean_home is not None:

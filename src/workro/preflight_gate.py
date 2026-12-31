@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-import math
 import os
 import re
 import subprocess
@@ -14,6 +12,14 @@ import warnings
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from workro import accept
+from workro.secret_patterns import (
+    ALLOWLIST_BREADTH_PROBES as _ALLOWLIST_PROBES,
+    CANONICAL_SECRET_PATTERNS,
+    ENTROPY_THRESHOLD as _ENTROPY_THRESHOLD,
+    HEX40_QUICK as _HEX40_QUICK,
+    is_allowlist_pattern_too_broad,
+    is_high_entropy_token as _high_entropy,
+)
 
 WRITER_SELF_CHECK_BLOCK = "\n".join(
     (
@@ -66,30 +72,6 @@ _SYNTHETIC_SHAPES_EXEMPT_KINDS = frozenset(
     }
 )
 
-_SK_PREFIX = "sk" + "-"
-_GH_PREFIXES = "|".join(["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"])
-_GHPAT_PREFIX = "github_" + "pat_"
-_AKIA_PREFIX = "AK" + "IA"
-_SLACK_PREFIX = "xox" + "[baprs]-"
-_PEM_BEGIN = "-" * 5 + "BE" + "GIN "
-_PRIVATE_KEY_WORDS = "PRI" + "VATE " + "KE" + "Y"
-_PEM_END = "-" * 5
-_HEX40_QUICK = re.compile(r"[0-9a-fA-F]{40}")
-_HEX_PAT_KEY = (
-    r"(?:(?<![A-Za-z0-9])(?i:"
-    r"api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|"
-    r"token|secret|pat|password|passwd|credentials?|authorization|auth|bearer"
-    r")|(?<=[a-z])(?:ApiKey|AccessKey|SecretKey|AuthKey|PrivateKey|Token|Secret|Pat|Password|Passwd|Credentials?))"
-)
-_HEX_PAT_PREFIX = (
-    r"(?:"
-    + _HEX_PAT_KEY
-    + r"""["']?\s*(?::=|==|[:=])\s*["']?(?:(?i:bearer|token)\s+)?"""
-    + r"|(?<![A-Za-z0-9])(?i:bearer)\s+"
-    + r"|(?<![A-Za-z0-9])--(?i:(?:[a-z0-9_-]{1,24}-)?(?:token|secret|pat|api-key|password))\s+[\"']?"
-    + r")"
-)
-
 _LEAK_PATTERNS: Dict[str, re.Pattern] = {
     "email": re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"
@@ -98,24 +80,10 @@ _LEAK_PATTERNS: Dict[str, re.Pattern] = {
     "private-host": re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*"),
     "home-path": re.compile(_HOME_PREFIX_PATTERN),
     "private-ip": _PRIVATE_IPV4,
-    "secret-sk": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(_SK_PREFIX) + r"[A-Za-z0-9_-]{12,}"),
-    "secret-akia": re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Z]{16}(?![A-Za-z0-9])"),
-    "secret-github": re.compile(
-        r"(?<![A-Za-z0-9_])(?:" + _GH_PREFIXES + r")_[A-Za-z0-9]{16,}"
-        r"|(?<![A-Za-z0-9_])" + re.escape(_GHPAT_PREFIX) + r"[A-Za-z0-9_]{16,}"
-    ),
-    "secret-slack": re.compile(r"(?<![A-Za-z0-9_-])" + _SLACK_PREFIX + r"[A-Za-z0-9-]{10,}"),
-    "secret-private-key": re.compile(
-        _PEM_BEGIN + r"(?:[A-Z0-9]+(?:-[A-Z0-9]+)* ){0,6}" + _PRIVATE_KEY_WORDS + r"(?: [A-Z0-9]+){0,3}" + _PEM_END
-    ),
-    "secret-hex-pat": re.compile(
-        _HEX_PAT_PREFIX + r"(?<![A-Za-z0-9])(?P<secret>[0-9a-fA-F]{40})(?![A-Za-z0-9])"
-    ),
+    **CANONICAL_SECRET_PATTERNS,
     "slash-token": re.compile(r"[A-Za-z0-9_+/-]+={0,2}"),
     "entropy-token": re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]+={0,2}"),
 }
-_ENTROPY_THRESHOLD = 4.0
-_ALLOWLIST_PROBES = ("x", "q" + "@" + "example.org", "/" + "Us" + "ers/q")
 _DIFF_WHITESPACE_OFF = (
     "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-cr-at-eol"
 )
@@ -171,19 +139,6 @@ def writer_prompt_builder(
     return _build
 
 
-def _high_entropy(value: str) -> bool:
-    if len(value) < 32 or re.fullmatch(r"[0-9a-fA-F]+", value):
-        return False
-    if re.fullmatch(r"(?:[A-Z][a-z]+[0-9]*|[A-Z][0-9]+){2,}", value):
-        return False
-    classes = sum(bool(re.search(pattern, value)) for pattern in (r"[a-z]", r"[A-Z]", r"[0-9]"))
-    entropy = -sum(
-        (count / len(value)) * math.log2(count / len(value))
-        for count in Counter(value).values()
-    )
-    return classes == 3 and entropy >= _ENTROPY_THRESHOLD
-
-
 def _parse_allowlist_bytes(data: bytes) -> Dict[str, List[re.Pattern]]:
     rules: Dict[str, List[re.Pattern]] = {}
     for number, line in enumerate(data.decode("utf-8").splitlines(), 1):
@@ -196,7 +151,7 @@ def _parse_allowlist_bytes(data: bytes) -> Dict[str, List[re.Pattern]]:
             pattern = re.compile(expression)
         except re.error:
             raise ValueError(f"invalid allowlist regex at line {number}") from None
-        if pattern.fullmatch("") or all(pattern.fullmatch(probe) for probe in _ALLOWLIST_PROBES):
+        if is_allowlist_pattern_too_broad(pattern):
             raise ValueError("allowlist regex is too broad")
         rules.setdefault(name, []).append(pattern)
     return rules

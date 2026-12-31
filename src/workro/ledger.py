@@ -1,15 +1,24 @@
 """Append-only JSONL ledger with single-writer flock and strict whitelist validation."""
 
 from contextlib import contextmanager, suppress
+import errno
 import fcntl
 import io
 import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 import unicodedata
+from .secret_patterns import (
+    AKIA_PREFIX as _AKIA_PREFIX,
+    CANONICAL_SECRET_PATTERNS as _CANONICAL_SECRET_PATTERNS,
+    GH_PREFIXES_RE as _GH_PREFIXES,
+    GHPAT_PREFIX as _GHPAT_PREFIX,
+    SK_PREFIX as _SK_PREFIX,
+)
 from .types import VALID_FAMILIES, valid_launch_model
 
 EVENT_TYPES = frozenset(
@@ -74,12 +83,6 @@ _REROUTE_FIELDS = {
 
 # Assemble sensitive detection patterns from fragments so static repo boundary
 # scanners never flag literals inside this module.
-_SK_PREFIX = "sk" + "-"
-_GH_PREFIXES = "|".join(
-    ["gh" + "p", "gh" + "o", "gh" + "u", "gh" + "s", "gh" + "r"]
-)
-_GHPAT_PREFIX = "github_" + "pat_"
-_AKIA_PREFIX = "AK" + "IA"
 _PRIVATE_KEY_PREFIX = "PRI" + "VATE"
 _PRIVATE_KEY_SUFFIX = "KE" + "Y"
 _PATH_ROOTS = "|".join(["Us" + "ers", "ho" + "me", "pri" + "vate", "va" + "r"])
@@ -106,6 +109,18 @@ _SENSITIVE_PATTERNS = (
     (
         "secret_akia",
         re.compile(r"(?<![A-Za-z0-9])" + _AKIA_PREFIX + r"[0-9A-Za-z]{4,}"),
+    ),
+    (
+        "secret_asia",
+        _CANONICAL_SECRET_PATTERNS["secret-asia"],
+    ),
+    (
+        "secret_slack",
+        _CANONICAL_SECRET_PATTERNS["secret-slack"],
+    ),
+    (
+        "secret_instabox",
+        _CANONICAL_SECRET_PATTERNS["secret-instabox"],
     ),
     (
         "secret_private_key",
@@ -637,12 +652,47 @@ def _clone_event(ev):
     }
 
 
+_OPEN_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_OPEN_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_NONREGULAR_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.ELOOP,
+        getattr(errno, "EMLINK", None),
+        errno.EISDIR,
+        errno.ENXIO,
+    )
+    if code is not None
+)
+
+
+def _open_regular_fd(path, flags):
+    """Open path without following symlinks or blocking on FIFOs, verifying a regular file."""
+    if not _OPEN_NOFOLLOW and os.path.islink(path):
+        raise LedgerError(f"refusing symlink ledger file: {os.path.basename(path)}")
+    open_flags = flags | _OPEN_NOFOLLOW | _OPEN_NONBLOCK
+    try:
+        fd = os.open(path, open_flags, 0o600)
+    except OSError as exc:
+        if exc.errno in _NONREGULAR_ERRNOS:
+            raise LedgerError(f"ledger file must be a regular file: {os.path.basename(path)}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LedgerError(f"ledger file must be a regular file: {os.path.basename(path)}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 class Ledger:
     """Single-writer flock-protected append-only JSONL ledger."""
 
     def __init__(self, state_dir=None):
         self.state_dir = resolve_state_dir(state_dir)
-        os.makedirs(self.state_dir, exist_ok=True)
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         self.path = os.path.join(self.state_dir, "ledger.jsonl")
         self.lock_path = self.path + ".lock"
         self._thread_lock = threading.RLock()
@@ -662,7 +712,7 @@ class Ledger:
         with self._thread_lock:
             if self._lock_depth == 0:
                 t0 = time.monotonic()
-                fh = open(self.lock_path, "a+", encoding="utf-8")
+                fh = open(self.lock_path, "a+", encoding="utf-8", opener=_open_regular_fd)
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 except Exception:
@@ -714,7 +764,7 @@ class Ledger:
             self._invalidate_read_cache()
             try:
                 # Unbuffered, so that closing the file cannot write the rest of a failed append again.
-                with open(self.path, "a+b", buffering=0) as out:
+                with open(self.path, "a+b", buffering=0, opener=_open_regular_fd) as out:
                     size = out.seek(0, os.SEEK_END)
                     if size:
                         out.seek(size - 1)
@@ -747,15 +797,18 @@ class Ledger:
         """Read all committed ledger events under the single-writer lock."""
         with self.exclusive_lock():
             try:
-                st = os.stat(self.path)
+                st = os.lstat(self.path)
             except FileNotFoundError:
                 self._invalidate_read_cache()
                 return []
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                self._invalidate_read_cache()
+                raise LedgerError(f"ledger file must be a regular file: {os.path.basename(self.path)}")
             stat_key = self._stat_cache_key(st)
             if self._read_cache_events is not None and self._read_cache_key == stat_key:
                 return [_clone_event(ev) for ev in self._read_cache_events]
             self._invalidate_read_cache()
-            with open(self.path, "rb") as fh:
+            with open(self.path, "rb", opener=_open_regular_fd) as fh:
                 data = fh.read()
                 st_after = os.fstat(fh.fileno())
             head, sep, tail = data.rpartition(b"\n")
