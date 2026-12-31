@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -1024,13 +1025,16 @@ class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
         fake_orca = self.bin_dir / "orca"
         _write_exec(fake_workro, "#!/bin/sh\nexit 0\n")
         _write_exec(fake_orca, "#!/bin/sh\nexit 0\n")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.free_port = probe.getsockname()[1]
         cfg_file = self.cfg_dir / "live-board.json"
         cfg_file.write_text(
             json.dumps({
                 "version": 1,
                 "host_label": "host-test",
                 "bind_host": "127.0.0.1",
-                "port": 18031,
+                "port": self.free_port,
                 "state_dir": str(self.state_dir),
                 "launchd_label": self.label,
                 "workro_bin": str(fake_workro),
@@ -1052,6 +1056,54 @@ class LiveBoardCtlLaunchdRestartTests(unittest.TestCase):
         log = self.root / "launchctl.log"
         pid_state = self.root / "launchd-pid"
         pid_state.write_text("4242\n", encoding="utf-8")
+        server_pid_file = self.root / "health-server.pid"
+        health_script = self.root / "health_server.py"
+        health_script.write_text(
+            "import http.server, json, signal, sys\n"
+            "class Server(http.server.HTTPServer):\n"
+            "    allow_reuse_address = True\n"
+            "class Handler(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/api/health':\n"
+            "            body = json.dumps({'ok': True}).encode('utf-8')\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(body)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(body)\n"
+            "            return\n"
+            "        self.send_response(404)\n"
+            "        self.end_headers()\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "srv = Server(('127.0.0.1', int(sys.argv[1])), Handler)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "srv.serve_forever()\n",
+            encoding="utf-8",
+        )
+
+        def _cleanup_server() -> None:
+            if not server_pid_file.exists():
+                return
+            try:
+                pid = int(server_pid_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                return
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    return
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+
+        self.addCleanup(_cleanup_server)
+
         _write_exec(
             self.bin_dir / "launchctl",
             f"""#!/usr/bin/env bash
@@ -1067,7 +1119,14 @@ if [ "$1" = "kickstart" ] && [ "$2" = "-k" ]; then
     echo "kickstart error" >&2
     exit 1
   fi
-  echo "5353" > {str(pid_state)!r}
+  if [ -f {str(server_pid_file)!r} ]; then
+    old=$(cat {str(server_pid_file)!r} 2>/dev/null || true)
+    [ -n "$old" ] && kill "$old" 2>/dev/null || true
+  fi
+  {sys.executable!r} -I -B {str(health_script)!r} {self.free_port} </dev/null >/dev/null 2>&1 9<&- &
+  new_pid=$!
+  echo "$new_pid" > {str(server_pid_file)!r}
+  echo "$new_pid" > {str(pid_state)!r}
   exit 0
 fi
 exit 1
@@ -1076,14 +1135,15 @@ exit 1
         env = {k: v for k, v in os.environ.items() if not k.startswith("LIVE_BOARD_")}
         env["PATH"] = str(self.bin_dir) + os.pathsep + env["PATH"]
 
-        # Without server.pid, restart must kickstart launchd instead of printing "not running".
+        # Without server.pid, restart must kickstart launchd and wait for /api/health 200.
         res = subprocess.run(
             ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=env, capture_output=True, text=True, timeout=60,
+            env=env, capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("not running", res.stdout)
-        self.assertIn("restarted under launchd pid=5353", res.stdout)
+        new_pid = pid_state.read_text(encoding="utf-8").strip()
+        self.assertIn(f"restarted under launchd pid={new_pid}", res.stdout)
         uid = os.getuid()
         logged = log.read_text(encoding="utf-8").splitlines()
         self.assertIn(f"kickstart -k gui/{uid}/{self.label}", logged)
@@ -1092,7 +1152,7 @@ exit 1
         env_fail = dict(env, FAKE_KICKSTART_FAIL="1")
         res_fail = subprocess.run(
             ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
-            env=env_fail, capture_output=True, text=True, timeout=60,
+            env=env_fail, capture_output=True, text=True, timeout=90,
         )
         self.assertNotEqual(res_fail.returncode, 0)
         self.assertIn("kickstart -k failed", res_fail.stderr)
