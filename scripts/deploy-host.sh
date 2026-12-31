@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 script, commit = sys.argv[1:]
 files = ("deploy-main.sh", "lib/deploy-gate.sh", "lib/deploy_gate.py", "drift-check.sh", "deploy-host.sh")
@@ -146,11 +147,48 @@ def deploy():
         return "host_error"
     with tempfile.TemporaryDirectory() as private:
         source = Path(private).resolve() / "source"
-        run(["git", "clone", "--branch", "main", "--", f"https://github.com/{repo}.git", source], check=True)
+        url = f"https://github.com/{repo}.git"
+        clone = run(["git", "clone", "--single-branch", "--branch", "main", "--no-tags", "--", url, source])
+        if clone.returncode == 2 and not source.exists():
+            clone = run(["git", "clone", "--branch", "main", "--", url, source])
+        clone.check_returncode()
         git = ["git", "-C", source]
+        expected = commit.encode()
         head = run([*git, "rev-parse", "--verify", "HEAD^{commit}"], capture=True, check=True)
-        if head.stdout.rstrip(b"\n") != commit.encode():
-            return "main_moved"
+        head_sha = head.stdout.rstrip(b"\n")
+        if head_sha != expected:
+            for attempt, delay in enumerate((1, 2, 3), 1):
+                time.sleep(delay)
+                fetched = run([*git, "fetch", "--no-tags", "origin", "main"])
+                if fetched.returncode != 0:
+                    print(
+                        f"deploy-host: retry {attempt}/3 fetch origin main failed rc={fetched.returncode}",
+                        file=sys.stderr,
+                    )
+                    continue
+                fetched_head = run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], capture=True)
+                if fetched_head.returncode == 0:
+                    fetched_sha = fetched_head.stdout.rstrip(b"\n")
+                    if fetched_sha == expected:
+                        cur = run([*git, "rev-parse", "--verify", "HEAD^{commit}"], capture=True)
+                        if cur.returncode == 0 and cur.stdout.rstrip(b"\n") == expected:
+                            head_sha = expected
+                            break
+                        reset = run([*git, "reset", "--hard", "FETCH_HEAD"])
+                        if reset.returncode == 0:
+                            cur = run([*git, "rev-parse", "--verify", "HEAD^{commit}"], capture=True, check=True)
+                            head_sha = cur.stdout.rstrip(b"\n")
+                            if head_sha == expected:
+                                break
+                    else:
+                        head_sha = fetched_sha
+            if head_sha != expected:
+                actual = head_sha.decode("ascii", errors="replace")
+                print(
+                    f"deploy-host: main_moved expected={commit} actual={actual} after 3 fetch retries",
+                    file=sys.stderr,
+                )
+                return "main_moved"
         different = []
         for name in files:
             blob = run([*git, "show", f"{commit}:scripts/{name}"], capture=True)
@@ -167,7 +205,12 @@ def deploy():
         if report["pointer"] != commit:
             deployed = run(["bash", scripts / "deploy-main.sh", "--repo", repo, source])
             if deployed.returncode:
-                return "host_busy" if os.path.lexists(root / ".deploy-lock") else "deploy_refused"
+                reason = "host_busy" if os.path.lexists(root / ".deploy-lock") else "deploy_refused"
+                print(
+                    f"deploy-host: deploy-main.sh failed rc={deployed.returncode} reason={reason}",
+                    file=sys.stderr,
+                )
+                return reason
         return verify(root, source)
 
 
@@ -179,9 +222,16 @@ for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
     signal.signal(sig, interrupted)
 try:
     report["reason"] = deploy()
-except (KeyboardInterrupt, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-    pass
+except KeyboardInterrupt:
+    print("deploy-host: interrupted", file=sys.stderr)
+except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    print(f"deploy-host: {type(exc).__name__}: {exc}", file=sys.stderr)
 report["ok"] = report["reason"] == "ok"
+if not report["ok"]:
+    print(
+        f"deploy-host: failed reason={report['reason']} commit={commit} pointer={report['pointer']}",
+        file=sys.stderr,
+    )
 print(json.dumps(report, separators=(",", ":")))
 sys.exit(0 if report["ok"] else 1)
 PY

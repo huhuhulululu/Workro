@@ -584,8 +584,12 @@ def fetch_route(
 
     lock_fd = _acquire_lock_until(lock_path, deadline)
     if lock_fd is None:
+        now_dt = datetime.now(timezone.utc)
         return fail_result("timeout")
     try:
+        # Refresh clock after acquiring route lock so entries stamped while waiting
+        # on the lock are not treated as negative-age misses.
+        now_dt = datetime.now(timezone.utc)
         # In-lock cache recheck.
         cached = _read_cache_json(cache_path)
         age = _cache_age_seconds(cached, now_dt)
@@ -620,13 +624,14 @@ def fetch_route(
             argv, remaining, int(cfg["max_output_bytes"]), env=env
         )
         done_dt = datetime.now(timezone.utc)
+        now_dt = done_dt
         if run_err is not None:
             clean = scrub_text(str(run_err), _build_cfg_redact_re(cfg))
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
         if rc != 0:
             clean = f"exit_code_{rc}"
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
 
         try:
@@ -635,7 +640,7 @@ def fetch_route(
                     gateway_snapshot.load_json(stdout),
                     route,
                     channel_of=cfg["channel_of"],
-                    now=now_dt,
+                    now=done_dt,
                 )
                 rows: List[Dict[str, Any]] = [project_quota_row(r, cfg) for r in raw_rows]
             elif route == "agy":
@@ -651,15 +656,15 @@ def fetch_route(
                 rows = [project_model_row(r, cfg) for r in raw_models]
             elif route == "usage":
                 parsed_usage = gateway_snapshot.parse_usage(stdout)
-                rows = _merge_usage_rows(prior_usage_rows, parsed_usage, now_dt, cfg)
+                rows = _merge_usage_rows(prior_usage_rows, parsed_usage, done_dt, cfg)
             else:
                 raise RuntimeError("unknown_route")
         except Exception as exc:
             clean = scrub_text(str(exc) or f"{route}_parse_error", _build_cfg_redact_re(cfg))
-            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(now_dt), "error": clean})
+            _atomic_write_json(err_path, {"fetched_at": gateway_snapshot.iso(done_dt), "error": clean})
             return fail_result(clean)
 
-        payload = {"fetched_at": gateway_snapshot.iso(now_dt), "rows": rows}
+        payload = {"fetched_at": gateway_snapshot.iso(done_dt), "rows": rows}
         _atomic_write_json(cache_path, payload)
         try:
             err_path.unlink()
@@ -1644,7 +1649,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     now_dt = datetime.now(timezone.utc)
 
     if args.cmd == "collect":
-        collected = collect(ALL_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
+        collected = collect(QUOTA_ROUTES, cfg, cache_root, deadline=global_deadline, now_dt=now_dt, env=env)
         for route in QUOTA_ROUTES:
             res = collected.get(route) or {}
             for r in res.get("rows") or ():

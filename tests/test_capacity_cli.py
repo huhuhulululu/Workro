@@ -1391,7 +1391,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         r1 = self._run_capacity("collect")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         calls_after_1 = len(ssh_log.read_text(encoding="utf-8").splitlines())
-        self.assertGreaterEqual(calls_after_1, 3)
+        self.assertEqual(calls_after_1, 1)
 
         # Second call with same config hits cache (no new SSH calls)
         r2 = self._run_capacity("collect")
@@ -1428,8 +1428,21 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         self._install_default_stubs(ssh_log=ssh_log)
         self._write_capacity_json(self._base_config())
 
-        res = self._run_capacity("collect")
-        self.assertEqual(res.returncode, 0, res.stderr)
+        # collect fetches QUOTA_ROUTES only (1 SSH call, skipping unused models/usage routes).
+        res_collect = self._run_capacity("collect")
+        self.assertEqual(res_collect.returncode, 0, res_collect.stderr)
+        collect_invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(collect_invocations), 1)
+        self.assertEqual(collect_invocations[0][:5], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
+        self.assertEqual(collect_invocations[0][5], "synth-gw-host")
+        self.assertEqual(len(collect_invocations[0]), 7)
+        collect_tokens = collect_invocations[0][6].split(" ")
+        self.assertEqual(collect_tokens[:4], ["/usr/bin/docker", "exec", "synth-gw-box", "/opt/workro-example/bin/gateway-cli"])
+        self.assertEqual(tuple(collect_tokens[4:]), ("quota", "--json"))
+
+        # summary fetches ALL_ROUTES (reusing cached quota and fetching models + usage).
+        res_summary = self._run_capacity("summary")
+        self.assertEqual(res_summary.returncode, 0, res_summary.stderr)
         invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(invocations), 3)
         seen_subcmds = set()
@@ -1460,7 +1473,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         self._write_capacity_json(cfg)
         loaded = ops_config.load_capacity_config(config_dir=self.cfg_dir, check_exec=True)
 
-        self.assertEqual(self._run_capacity("collect").returncode, 0)
+        self.assertEqual(self._run_capacity("summary").returncode, 0)
         usage_cache = self.cache_dir / "v1" / loaded["config_digest"] / "usage.json"
         doc = json.loads(usage_cache.read_text(encoding="utf-8"))
         # Backdate fetched_at by 3 minutes (past 60s TTL) and inject one expired (>24h) row
@@ -1480,7 +1493,7 @@ class CacheIsolationOversizedAndSshArgvTests(_CapacityFixtureBase):
         (self.fixtures_dir / "usage.csv").write_text(usage_csv_2, encoding="utf-8")
         ssh_log.write_text("", encoding="utf-8")
 
-        self.assertEqual(self._run_capacity("collect").returncode, 0)
+        self.assertEqual(self._run_capacity("summary").returncode, 0)
         inc_invocations = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         usage_calls = [inv[6].split(" ")[4:] for inv in inc_invocations if "usage" in inv[6]]
         self.assertEqual(len(usage_calls), 1)
