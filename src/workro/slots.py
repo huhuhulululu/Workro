@@ -268,7 +268,8 @@ class Slot:
 # ---------- Validation Helpers ----------
 
 
-_is_strict_int = sys_io.is_strict_int
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
 def _is_canonical_token(val: Any) -> bool:
