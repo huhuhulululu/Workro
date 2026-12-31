@@ -523,7 +523,11 @@ class VendorLegacySmokeTests(unittest.TestCase):
         for paths, expected in (
             (("docs/x.md",), "true"),
             (("README.md",), "true"),
-            (("docs/nested/page.rst", "skills/SKILL.md", "skills/tool/SKILL.md"), "true"),
+            (("docs/nested/page.rst",), "true"),
+            (("skills/SKILL.md",), "false"),
+            (("skills/tool/SKILL.md",), "false"),
+            (("skills/workro-decompose/SKILL.md",), "false"),
+            (("docs/nested/page.rst", "skills/tool/SKILL.md"), "false"),
             (("vendor/legacy/scripts/cloud/prompt-tail.md",), "false"),
             (("vendor/legacy/MANIFEST.md",), "false"),
             (("vendor/legacy/manifest.d/scripts__ci__decide-scope.sh.md",), "false"),

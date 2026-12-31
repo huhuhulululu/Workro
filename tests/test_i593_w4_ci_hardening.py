@@ -99,7 +99,69 @@ class CIHardeningWorkflowTests(unittest.TestCase):
         self.assertNotIn("decide-scope.sh", ci_text)
         self.assertIn(":(exclude,top,glob)docs/**", ci_text)
         self.assertIn(":(exclude,top,glob)*.md", ci_text)
-        self.assertIn(":(exclude,top,glob)skills/**/*.md", ci_text)
+        self.assertNotIn(":(exclude,top,glob)skills/**/*.md", ci_text)
+
+    def test_skills_only_pr_merge_is_not_docs_only_in_ci_workflow_scope_snippet(self) -> None:
+        ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
+        marker = "      - name: Check for documentation-only changes\n"
+        self.assertIn(marker, ci_text)
+        scope_script = textwrap.dedent(
+            ci_text.split(marker, 1)[1].split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            repo = root / "repo"
+            repo.mkdir()
+            gh_output = root / "github-output"
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(root),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+                "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
+                "EVENT": "pull_request",
+                "GITHUB_OUTPUT": str(gh_output),
+            }
+
+            def run(*args: str) -> str:
+                proc = subprocess.run(args, cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout.strip()
+
+            def git(*args: str) -> str:
+                return run("git", "-c", "user.name=fixture", "-c", "user.email=fixture.invalid", *args)
+
+            def write(relpath: str, content: str) -> None:
+                target = repo / relpath
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            git("init", "-q")
+            write("skills/workro-decompose/SKILL.md", "# base skill\n")
+            write("README.md", "# base readme\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+
+            for relpath, expected in (
+                ("skills/workro-decompose/SKILL.md", "false"),
+                ("skills/SKILL.md", "false"),
+                ("docs/guide.md", "true"),
+                ("README.md", "true"),
+                ("CHANGELOG.md", "true"),
+            ):
+                with self.subTest(path=relpath):
+                    git("reset", "--hard", "-q", base)
+                    git("clean", "-fdq")
+                    write(relpath, f"# changed {relpath}\n")
+                    git("add", "-A")
+                    git("commit", "-qm", f"touch {relpath}")
+                    merge = git("commit-tree", "HEAD^{tree}", "-p", base, "-p", "HEAD", "-m", "PR merge")
+                    git("reset", "--hard", "-q", merge)
+                    gh_output.write_text("", encoding="utf-8")
+                    run("bash", "-c", scope_script)
+                    self.assertEqual(gh_output.read_text(encoding="utf-8"), f"docs_only={expected}\n")
 
 
 class MergeGateRerunAttemptTests(_HostedGateFixture):

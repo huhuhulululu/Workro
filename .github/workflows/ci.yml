@@ -43,8 +43,7 @@ jobs:
             # Reject any diff outside the allowlist, including either side of a rename.
             if [[ "$diff_status" -eq 1 ]] &&
               git -c core.quotepath=off diff --no-renames --quiet --ignore-submodules=none 'HEAD^1' HEAD -- \
-                ':(exclude,top,glob)docs/**' ':(exclude,top,glob)*.md' \
-                ':(exclude,top,glob)skills/**/*.md'; then
+                ':(exclude,top,glob)docs/**' ':(exclude,top,glob)*.md'; then
               docs_only=true
             fi
           fi
