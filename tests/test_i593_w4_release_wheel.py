@@ -69,12 +69,14 @@ def _read_pyproject() -> Dict[str, Any]:
 def _has_wheel_build_backend(python_exe: str) -> bool:
     """Return True if python_exe can build a setuptools wheel offline without build isolation."""
     probe = (
-        "import importlib.util, setuptools.build_meta\n"
+        "import importlib.util, re, setuptools, setuptools.build_meta\n"
+        "m = re.match(r'^(\\d+)', str(getattr(setuptools, '__version__', '') or ''))\n"
+        "major = int(m.group(1)) if m else 0\n"
         "has_bdist = (\n"
         "    importlib.util.find_spec('setuptools.command.bdist_wheel') is not None\n"
         "    or importlib.util.find_spec('wheel.bdist_wheel') is not None\n"
         ")\n"
-        "raise SystemExit(0 if has_bdist else 1)\n"
+        "raise SystemExit(0 if (has_bdist and major >= 61) else 1)\n"
     )
     proc = subprocess.run(
         [python_exe, "-c", probe],
@@ -222,6 +224,18 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
             data_files["share/workro/skills/workro-decompose"],
             ["skills/workro-decompose/SKILL.md"],
         )
+
+    def test_wheel_build_backend_rejects_setuptools_below_61(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-w4-setuptools-old-") as tmp:
+            stub_root = Path(tmp).resolve()
+            st_pkg = stub_root / "setuptools"
+            (st_pkg / "command").mkdir(parents=True)
+            (st_pkg / "__init__.py").write_text('__version__ = "58.0.4"\n', encoding="utf-8")
+            (st_pkg / "build_meta.py").write_text("", encoding="utf-8")
+            (st_pkg / "command" / "__init__.py").write_text("", encoding="utf-8")
+            (st_pkg / "command" / "bdist_wheel.py").write_text("", encoding="utf-8")
+            with patch.dict(os.environ, {"PYTHONPATH": str(stub_root)}):
+                self.assertFalse(_has_wheel_build_backend(sys.executable))
 
     def test_wheel_install_resolves_catalog_skill_and_init_outside_checkout(self) -> None:
         data = _read_pyproject()

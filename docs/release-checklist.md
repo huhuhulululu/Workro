@@ -16,6 +16,7 @@
    ```sh
    python3 -m pip install --no-index --no-build-isolation --no-deps . --target /tmp/workro-wheel-smoke
    ```
+   注：`--no-build-isolation` 安装命令要求目标环境已安装 `setuptools>=61`（在具备网络访问时也可省略 `--no-build-isolation`）。
 2. **脱离源码树的三大入口冒烟**  
    切换工作目录到仓库检出之外，设置 `PYTHONPATH=/tmp/workro-wheel-smoke`（不指向源码 `src/`），依次核验：
    - **配置初始化（`init`）**：运行 `python3 -m workro init --config-dir /tmp/workro-smoke-cfg`，确认退出码 `0` 且完整写入打包的 `config/*.json` 模板；
