@@ -251,6 +251,30 @@ class DeployMainLockTests(unittest.TestCase):
         self.assertIn("deploy-main: drift rc=0", res.stdout)
         self.assertFalse(lock.exists())
 
+    def test_empty_preexisting_deploy_lock_dir_reports_refusal_on_stderr(self) -> None:
+        lock = self.gate.dest / ".deploy-lock"
+        lock.mkdir()
+        res = self.gate.deploy(expected=3)
+        self.assertIn("部署目录被锁定", res.stderr)
+        self.assertTrue(lock.is_dir())
+
+    def test_live_process_holding_deploy_lock_reports_refusal_on_stderr(self) -> None:
+        lock = self.gate.dest / ".deploy-lock"
+        lock.mkdir()
+        (lock / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        # 1. Held via exclusive flock on DEST_ROOT (exercises flock refusal path).
+        dest_fd = os.open(self.gate.dest, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(dest_fd, fcntl.LOCK_EX)
+            res_flock = self.gate.deploy(expected=3)
+            self.assertIn("部署目录被锁定", res_flock.stderr)
+        finally:
+            os.close(dest_fd)
+        # 2. Held via live PID in .deploy-lock/pid without flock (exercises stale-check refusal path).
+        res_pid = self.gate.deploy(expected=3)
+        self.assertIn("部署目录被锁定", res_pid.stderr)
+        self.assertTrue((lock / "pid").exists())
+
     def test_cleanup_unconditionally_releases_lock_even_when_rollback_fails(self) -> None:
         self.gate.deploy(expected=0)
         (self.gate.src / "bin" / "sample").write_text("broken\n", encoding="utf-8")

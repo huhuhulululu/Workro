@@ -134,7 +134,7 @@ release_deploy_lock() {
     rmdir "$dest_root/.deploy-lock" 2>/dev/null || true
     deploy_lock_held=0
   fi
-  exec 9<&- 2>/dev/null || true
+  { exec 9<&-; } 2>/dev/null || true
 }
 exec 9<"$dest_root" || refuse "部署目录被锁定"
 python3 -I -B -c '
@@ -143,9 +143,9 @@ try:
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError:
     sys.exit(1)
-' || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+' || { { exec 9<&-; } 2>/dev/null || true; refuse "部署目录被锁定"; }
 if ! mkdir "$dest_root/.deploy-lock" 2>/dev/null; then
-  python3 -I -B - "$dest_root" <<'PY' || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+  python3 -I -B - "$dest_root" <<'PY' || { { exec 9<&-; } 2>/dev/null || true; refuse "部署目录被锁定"; }
 import os, re, stat, subprocess, sys
 
 dest = sys.argv[1]
@@ -190,7 +190,7 @@ try:
 except OSError:
     sys.exit(1)
 PY
-  mkdir "$dest_root/.deploy-lock" 2>/dev/null || { exec 9<&- 2>/dev/null || true; refuse "部署目录被锁定"; }
+  mkdir "$dest_root/.deploy-lock" 2>/dev/null || { { exec 9<&-; } 2>/dev/null || true; refuse "部署目录被锁定"; }
 fi
 deploy_lock_held=1
 trap release_deploy_lock EXIT
