@@ -10,15 +10,20 @@ fixtures cannot silently drift apart.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
+from . import sys_io
+
 WORKER_START_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-start")
 WORKER_RELEASE_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-release")
 WORKER_SHOW_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-show")
+WORKTREE_CREATE_SUBCOMMAND: Tuple[str, str] = ("worktree", "create")
+WORKTREE_RM_SUBCOMMAND: Tuple[str, str] = ("worktree", "rm")
 REPO_LIST_SUBCOMMAND: Tuple[str, str] = ("repo", "list")
 ACCOUNT_LIST_SUBCOMMAND: Tuple[str, str] = ("account", "list")
 ACCOUNT_SELECT_SUBCOMMAND: Tuple[str, str] = ("account", "select")
@@ -54,6 +59,7 @@ VALID_ORCA_AGENTS: FrozenSet[str] = frozenset({
     "antigravity",
     "claude",
     "grok",
+    "opencode",
 })
 
 # Pre-submit refusal codes returned by Orca before any dispatchId exists.
@@ -92,8 +98,15 @@ REPO_SELECTOR_PREFIX = "id:"
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DISPATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_REMOTE_REPO_NAME_SELECTOR_RE = re.compile(r"^name:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_ENVIRONMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _BASE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _KV_START_RE = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=")
+_MAX_WORKTREE_CREATE_JSON_BYTES = 1024 * 1024
+_PRECREATED_WORKTREE_DIR = "orca-worktrees"
+_PRECREATED_WORKTREE_MAX_BYTES = 8192
+_UNSET: Any = object()
 
 
 def _is_canonical_str(val: Any) -> bool:
@@ -138,6 +151,246 @@ def extract_repo_project_id(selector: Any) -> Optional[str]:
 
 def is_valid_repo_selector(selector: Any) -> bool:
     return extract_repo_project_id(selector) is not None
+
+
+def _is_valid_worktree_environment(environment: Any) -> bool:
+    return (
+        _is_canonical_str(environment)
+        and ".." not in environment
+        and not environment.startswith("-")
+        and not any(ch.isspace() for ch in environment)
+        and bool(_ENVIRONMENT_RE.fullmatch(environment))
+    )
+
+
+def _is_valid_worktree_name(name: Any) -> bool:
+    return (
+        _is_canonical_str(name)
+        and ".." not in name
+        and not name.startswith("-")
+        and bool(_WORKTREE_NAME_RE.fullmatch(name))
+    )
+
+
+def is_valid_worktree_id(raw: Any) -> bool:
+    """Validate an Orca worktree id such as ``<repoId>::<abs_path>`` or a safe token id."""
+    if not _is_canonical_str(raw) or len(raw) > 1024:
+        return False
+    if raw.startswith("-") or "\\" in raw:
+        return False
+    if "::" in raw:
+        repo_id, path_part = raw.split("::", 1)
+        if not _is_canonical_str(repo_id) or any(ch.isspace() for ch in repo_id) or ".." in repo_id:
+            return False
+        if (
+            not _is_canonical_str(path_part)
+            or not os.path.isabs(path_part)
+            or any(seg == ".." for seg in path_part.split("/"))
+        ):
+            return False
+        return True
+    if any(ch.isspace() for ch in raw) or ".." in raw or "/" in raw:
+        return False
+    return True
+
+
+def is_valid_existing_worktree_selector(val: Any) -> bool:
+    """Validate an existing Orca worktree selector ``id:<worktree_id>`` (no control/leading whitespace)."""
+    if not _is_canonical_str(val) or not val.startswith(REPO_SELECTOR_PREFIX):
+        return False
+    body = val[len(REPO_SELECTOR_PREFIX):]
+    if not body or body[0].isspace():
+        return False
+    return is_valid_worktree_id(body)
+
+
+def build_opencode_worktree_name(
+    task_id: str,
+    node_id: str,
+    attempt_id: int,
+    *,
+    prefix: str = "workro-oc",
+) -> str:
+    """Build a deterministic, safe worktree name for pre-created OpenCode worktrees."""
+    if not _is_canonical_str(prefix) or not _is_valid_worktree_name(prefix):
+        raise ValueError(f"invalid worktree name prefix: {prefix!r}")
+    if not _is_canonical_str(task_id) or not _is_canonical_str(node_id):
+        raise ValueError("task_id and node_id must be canonical non-empty strings")
+    if not _is_strict_int(attempt_id) or attempt_id < 1:
+        raise ValueError(f"attempt_id must be a positive integer: {attempt_id!r}")
+    digest = hashlib.sha256(
+        json.dumps([task_id, node_id, attempt_id], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:10]
+    name = f"{prefix}-{digest}-a{attempt_id}"
+    if not _is_valid_worktree_name(name):
+        raise ValueError(f"invalid generated worktree name: {name!r}")
+    return name
+
+
+def build_worktree_create_argv(
+    orca_cmd: str,
+    *,
+    environment: str,
+    name: str,
+    repo_selector: str,
+    base_sha: str,
+) -> List[str]:
+    """Build exact contract argv for ``orca worktree create ... --setup skip --json``."""
+    if not _is_canonical_str(orca_cmd):
+        raise ValueError("orca_cmd must be a canonical non-empty string")
+    if not _is_valid_worktree_environment(environment):
+        raise ValueError(f"invalid Orca environment: {environment!r}")
+    if not _is_valid_worktree_name(name):
+        raise ValueError(f"invalid worktree name: {name!r}")
+    repo_ok = is_valid_repo_selector(repo_selector) or (
+        environment != LOCAL_ENVIRONMENT
+        and _is_canonical_str(repo_selector)
+        and ".." not in repo_selector
+        and "//" not in repo_selector
+        and bool(_REMOTE_REPO_NAME_SELECTOR_RE.fullmatch(repo_selector))
+    )
+    if not repo_ok:
+        raise ValueError(f"invalid repo_selector: {repo_selector!r}")
+    if not is_valid_base_sha(base_sha):
+        raise ValueError(f"base_sha must be a lowercase 40-hex commit SHA: {base_sha!r}")
+    return [
+        orca_cmd,
+        *WORKTREE_CREATE_SUBCOMMAND,
+        "--environment",
+        environment,
+        "--name",
+        name,
+        "--repo",
+        repo_selector,
+        "--base-branch",
+        base_sha,
+        "--setup",
+        "skip",
+        "--json",
+    ]
+
+
+def parse_worktree_create_result(stdout: str) -> Optional[Dict[str, str]]:
+    """Parse ``orca worktree create --json`` fail-closed and return ``{"id": ..., "path": ...}``."""
+    if not isinstance(stdout, str) or not stdout.strip():
+        return None
+    if len(stdout.encode("utf-8", errors="replace")) > _MAX_WORKTREE_CREATE_JSON_BYTES:
+        return None
+    try:
+        doc = json.loads(stdout.strip())
+    except (ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    if type(doc) is not dict or doc.get("ok") is not True:
+        return None
+    result = doc.get("result")
+    if type(result) is not dict:
+        return None
+    wt = result.get("worktree")
+    if type(wt) is not dict:
+        return None
+    wt_id = wt.get("id")
+    wt_path = wt.get("path")
+    if not is_valid_worktree_id(wt_id):
+        return None
+    if parse_workspace_path(wt_path) is None:
+        return None
+    return {"id": wt_id, "path": wt_path}
+
+
+def build_worktree_rm_argv(
+    orca_cmd: str,
+    *,
+    environment: str,
+    worktree_selector: str,
+) -> List[str]:
+    """Build exact contract argv for ``orca worktree rm ... --force --delete-branch``."""
+    if not _is_canonical_str(orca_cmd):
+        raise ValueError("orca_cmd must be a canonical non-empty string")
+    if not _is_valid_worktree_environment(environment):
+        raise ValueError(f"invalid Orca environment: {environment!r}")
+    if not is_valid_existing_worktree_selector(worktree_selector):
+        raise ValueError(f"invalid existing worktree selector: {worktree_selector!r}")
+    return [
+        orca_cmd,
+        *WORKTREE_RM_SUBCOMMAND,
+        "--environment",
+        environment,
+        "--worktree",
+        worktree_selector,
+        "--force",
+        "--delete-branch",
+    ]
+
+
+def _precreated_worktree_record_path(state_dir: str, environment: str, dispatch_id: str) -> Optional[str]:
+    if (
+        not _is_canonical_str(state_dir)
+        or not _is_valid_worktree_environment(environment)
+        or not is_valid_dispatch_id(dispatch_id)
+    ):
+        return None
+    key = hashlib.sha256(f"{environment}:{dispatch_id}".encode("utf-8")).hexdigest()[:24]
+    state_real = os.path.realpath(state_dir)
+    dest = os.path.join(state_real, _PRECREATED_WORKTREE_DIR, f"{key}.json")
+    if not dest.startswith(state_real + os.sep):
+        return None
+    return dest
+
+
+def register_precreated_worktree(
+    state_dir: str,
+    environment: str,
+    dispatch_id: str,
+    worktree_id: str,
+) -> bool:
+    """Persist ``(environment, dispatch_id) -> worktree_id`` safely under ``state_dir``."""
+    if not is_valid_worktree_id(worktree_id):
+        return False
+    dest = _precreated_worktree_record_path(state_dir, environment, dispatch_id)
+    if dest is None:
+        return False
+    payload = (
+        json.dumps(
+            {"environment": environment, "dispatch_id": dispatch_id, "worktree_id": worktree_id},
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    try:
+        sys_io.atomic_write_bytes(dest, payload, mode=0o600, dir_mode=0o700, mkdir=True)
+    except OSError:
+        return False
+    return True
+
+
+def load_precreated_worktree(state_dir: str, environment: str, dispatch_id: str) -> Optional[str]:
+    """Load and validate a pre-created ``worktree_id`` recorded for ``(environment, dispatch_id)``."""
+    dest = _precreated_worktree_record_path(state_dir, environment, dispatch_id)
+    if dest is None:
+        return None
+    try:
+        raw = sys_io.read_regular_nofollow(dest, max_bytes=_PRECREATED_WORKTREE_MAX_BYTES)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
+        return None
+    if type(doc) is not dict:
+        return None
+    if doc.get("environment") != environment or doc.get("dispatch_id") != dispatch_id:
+        return None
+    wt_id = doc.get("worktree_id")
+    return wt_id if is_valid_worktree_id(wt_id) else None
+
+
+def clear_precreated_worktree(state_dir: str, environment: str, dispatch_id: str) -> None:
+    """Remove a pre-created worktree registry entry if present."""
+    dest = _precreated_worktree_record_path(state_dir, environment, dispatch_id)
+    if dest is None:
+        return
+    try:
+        os.unlink(dest)
+    except OSError:
+        pass
 
 
 def parse_workspace_path(raw_workspace: Any) -> Optional[str]:
@@ -189,24 +442,19 @@ def worker_start_effort_args(model: str, effort: Optional[str]) -> List[str]:
 def build_worker_start_argv(
     orca_cmd: str,
     *,
-    repo_selector: str,
+    repo_selector: Optional[str] = None,
     agent: str,
     model: str,
     spec_file: str,
-    base_sha: str,
-    worktree_mode: str = DEFAULT_WORKTREE_MODE,
+    base_sha: Optional[str] = None,
+    worktree_mode: Any = _UNSET,
+    existing_worktree: Optional[str] = None,
     item: Optional[int] = None,
     effort: Optional[str] = None,
 ) -> List[str]:
     """Build exact contract argv for `orca orchestration worker-start`."""
     if not _is_canonical_str(orca_cmd):
         raise ValueError("orca_cmd must be a canonical non-empty string")
-    if worktree_mode not in VALID_WORKTREE_MODES:
-        raise ValueError(f"invalid worktree mode: {worktree_mode!r}")
-    if not is_valid_base_sha(base_sha):
-        raise ValueError(f"base_sha must be a lowercase 40-hex commit SHA: {base_sha!r}")
-    if not is_valid_repo_selector(repo_selector):
-        raise ValueError(f"repo_selector must use id:<project_id> format: {repo_selector!r}")
     if not is_valid_orca_agent(agent):
         raise ValueError(f"invalid Orca agent: {agent!r}")
     if not _is_canonical_str(model) or any(ch.isspace() for ch in model):
@@ -214,25 +462,62 @@ def build_worker_start_argv(
     effort_args = worker_start_effort_args(model, effort)
     if not _is_canonical_str(spec_file) or not os.path.isabs(spec_file):
         raise ValueError(f"spec_file must be an absolute path: {spec_file!r}")
-    argv = [
-        orca_cmd,
-        *WORKER_START_SUBCOMMAND,
-        "--environment",
-        LOCAL_ENVIRONMENT,
-        "--worktree",
-        worktree_mode,
-        "--base-branch",
-        base_sha,
-        "--repo",
-        repo_selector,
-        "--agent",
-        agent,
-        "--model",
-        model,
-        *effort_args,
-        "--spec-file",
-        spec_file,
-    ]
+    if existing_worktree is not None:
+        if (
+            (worktree_mode is not _UNSET and worktree_mode is not None)
+            or repo_selector is not None
+            or base_sha is not None
+        ):
+            raise ValueError(
+                "existing_worktree is mutually exclusive with worktree_mode, repo_selector, and base_sha"
+            )
+        if not is_valid_existing_worktree_selector(existing_worktree):
+            raise ValueError(f"invalid existing_worktree selector: {existing_worktree!r}")
+        argv = [
+            orca_cmd,
+            *WORKER_START_SUBCOMMAND,
+            "--environment",
+            LOCAL_ENVIRONMENT,
+            "--worktree",
+            existing_worktree,
+            "--agent",
+            agent,
+            "--model",
+            model,
+            *effort_args,
+            "--spec-file",
+            spec_file,
+        ]
+    else:
+        if agent == "opencode":
+            raise ValueError("opencode with model requires existing_worktree selector")
+        eff_worktree_mode = DEFAULT_WORKTREE_MODE if worktree_mode is _UNSET else worktree_mode
+        if eff_worktree_mode not in VALID_WORKTREE_MODES:
+            raise ValueError(f"invalid worktree mode: {eff_worktree_mode!r}")
+        if not is_valid_base_sha(base_sha):
+            raise ValueError(f"base_sha must be a lowercase 40-hex commit SHA: {base_sha!r}")
+        if not is_valid_repo_selector(repo_selector):
+            raise ValueError(f"repo_selector must use id:<project_id> format: {repo_selector!r}")
+        assert base_sha is not None and repo_selector is not None
+        argv = [
+            orca_cmd,
+            *WORKER_START_SUBCOMMAND,
+            "--environment",
+            LOCAL_ENVIRONMENT,
+            "--worktree",
+            eff_worktree_mode,
+            "--base-branch",
+            base_sha,
+            "--repo",
+            repo_selector,
+            "--agent",
+            agent,
+            "--model",
+            model,
+            *effort_args,
+            "--spec-file",
+            spec_file,
+        ]
     if item is not None:
         if not _is_strict_int(item) or item < 1:
             raise ValueError(f"item must be a positive integer: {item!r}")
@@ -407,17 +692,27 @@ def validate_worker_start_argv(
             return None, "invalid_arguments"
         parsed[flag] = items[idx + 1]
         idx += 2
-    for req in REQUIRED_WORKER_START_FLAGS:
+    for req in ("--environment", "--worktree", "--agent", "--model", "--spec-file"):
         if req not in parsed:
             return None, "missing_required_arg"
     if parsed["--environment"] != LOCAL_ENVIRONMENT:
         return None, "invalid_arguments"
-    if parsed["--worktree"] not in VALID_WORKTREE_MODES:
+    worktree_val = parsed["--worktree"]
+    if worktree_val in VALID_WORKTREE_MODES:
+        for req in ("--base-branch", "--repo"):
+            if req not in parsed:
+                return None, "missing_required_arg"
+        if not is_valid_base_sha(parsed["--base-branch"]):
+            return None, "invalid_arguments"
+        if not is_valid_repo_selector(parsed["--repo"]):
+            return None, "invalid_selector"
+        if parsed["--agent"] == "opencode":
+            return None, "invalid_worktree"
+    elif is_valid_existing_worktree_selector(worktree_val):
+        if "--base-branch" in parsed or "--repo" in parsed:
+            return None, "invalid_arguments"
+    else:
         return None, "invalid_worktree"
-    if not is_valid_base_sha(parsed["--base-branch"]):
-        return None, "invalid_arguments"
-    if not is_valid_repo_selector(parsed["--repo"]):
-        return None, "invalid_selector"
     if not is_valid_orca_agent(parsed["--agent"]):
         return None, "agent_unconfigured"
     if not _is_canonical_str(parsed["--model"]):

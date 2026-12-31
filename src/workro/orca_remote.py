@@ -1,4 +1,4 @@
-"""Orca supervised-worker adapter helpers for remote-a Codex and Grok execution."""
+"""Orca supervised-worker adapter helpers for remote-a Codex, Grok, and OpenCode execution."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -16,7 +16,7 @@ from . import exec_local, exec_local_support, orca_probe, policy, remote_adapter
 from .accept_core import diff_digest_args
 
 PLACEMENT = "remote-a"
-SUPPORTED_AGENTS: FrozenSet[str] = frozenset({"codex", "grok"})
+SUPPORTED_AGENTS: FrozenSet[str] = frozenset({"codex", "grok", "opencode"})
 SUBMIT_POINT = "orca_remote_worker_start_invoked"
 REVIEW_VERDICT_FILE = ".workro-review-verdict.json"
 ENV_RECORD_PREFIX = "orca_env:"
@@ -708,15 +708,153 @@ def _assert_safe_argv(argv: Sequence[str]) -> List[str]:
     return out
 
 
-def build_worker_start_argv(
+def resolve_remote_orca_agent(
+    lane_id: Optional[str],
+    declared_agent: str,
+    config_dir: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve remote-a Orca ``--agent`` from ``lanes.json`` ``orca_agent``, else ``declared_agent``."""
+    try:
+        lanes_map = exec_local.load_lanes_config(config_dir=config_dir)
+    except exec_local.ExecLocalError as exc:
+        if exc.code != "missing_lanes_config":
+            return None, exc.code
+        lanes_map = None
+    if lanes_map is not None and isinstance(lane_id, str):
+        lane_cfg = lanes_map.get(lane_id)
+        if lane_cfg is not None and lane_cfg.orca_agent is not None:
+            if lane_cfg.orca_agent not in SUPPORTED_AGENTS:
+                return None, "remote_a_orca_unconfigured"
+            return lane_cfg.orca_agent, None
+    return declared_agent, None
+
+
+def build_worktree_create_argv(
     cfg: OrcaRemoteConfig,
     *,
     repo_key: str,
+    name: str,
+    base_sha: str,
+) -> List[str]:
+    """Build exact argv list (no shell) for remote-a ``orca worktree create``."""
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
+    env_val, env_err = validate_environment(cfg.environment)
+    if env_err or env_val is None:
+        raise ValueError(env_err or "invalid_orca_environment")
+    repo_selector = cfg.resolve_repo_selector(repo_key)
+    if not repo_selector or not is_valid_repo_selector(repo_selector):
+        raise ValueError("missing_orca_repo_selector")
+    return _assert_safe_argv(
+        orca_probe.build_worktree_create_argv(
+            cfg.command,
+            environment=env_val,
+            name=name,
+            repo_selector=repo_selector,
+            base_sha=base_sha,
+        )
+    )
+
+
+def build_worktree_rm_argv(cfg: OrcaRemoteConfig, worktree_selector: str) -> List[str]:
+    """Build exact argv list (no shell) for remote-a ``orca worktree rm``."""
+    if not cfg.enabled:
+        raise ValueError("remote_a_orca_unconfigured")
+    env_val, env_err = validate_environment(cfg.environment)
+    if env_err or env_val is None:
+        raise ValueError(env_err or "invalid_orca_environment")
+    return _assert_safe_argv(
+        orca_probe.build_worktree_rm_argv(
+            cfg.command,
+            environment=env_val,
+            worktree_selector=worktree_selector,
+        )
+    )
+
+
+def precreate_remote_worktree(
+    cfg: OrcaRemoteConfig,
+    *,
+    repo_key: str,
+    task_id: str,
+    node_id: str,
+    attempt_id: int,
+    base_sha: str,
+    spawn_fn: Callable[..., Tuple[Optional[int], str, str, Optional[str]]],
+    runner: Any,
+    timeout_s: float,
+    deadline: Optional[float],
+    monotonic: Callable[[], float],
+    pre_spawn_gate: Optional[Callable[[], Optional[str]]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Pre-create a remote worktree pinned to ``base_sha``; returns ``(worktree_id, error_reason)``."""
+    try:
+        wt_name = orca_probe.build_opencode_worktree_name(task_id, node_id, attempt_id)
+        create_argv = build_worktree_create_argv(cfg, repo_key=repo_key, name=wt_name, base_sha=base_sha)
+    except ValueError as exc:
+        msg = str(exc)
+        return None, msg if msg in ("missing_orca_repo_selector", "secret_in_argv") else "orca_worktree_create_failed"
+    rc, stdout, _stderr, run_err = spawn_fn(
+        create_argv,
+        runner=runner,
+        timeout_s=float(timeout_s),
+        deadline=deadline,
+        monotonic=monotonic,
+        require_complete_stderr=False,
+        pre_spawn_gate=pre_spawn_gate,
+    )
+    if isinstance(run_err, str) and run_err.startswith("pre_spawn_gate:"):
+        return None, run_err.split(":", 1)[1]
+    if run_err in ("deadline_exceeded", "timeout"):
+        return None, "orca_submit_timeout"
+    if run_err is not None or rc != 0:
+        return None, "orca_worktree_create_failed"
+    parsed = orca_probe.parse_worktree_create_result(stdout)
+    if parsed is None:
+        return None, "orca_worktree_create_failed"
+    return parsed["id"], None
+
+
+def remove_remote_worktree_best_effort(
+    cfg: OrcaRemoteConfig,
+    worktree_id: Optional[str],
+    *,
+    spawn_fn: Callable[..., Tuple[Optional[int], str, str, Optional[str]]],
+    runner: Any,
+    timeout_s: Optional[float] = None,
+    deadline: Optional[float] = None,
+    monotonic: Optional[Callable[[], float]] = None,
+    pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None,
+) -> None:
+    """Best-effort remove a pre-created remote worktree (never raises)."""
+    if not isinstance(worktree_id, str) or not orca_probe.is_valid_worktree_id(worktree_id):
+        return
+    try:
+        rm_argv = build_worktree_rm_argv(cfg, f"id:{worktree_id}")
+        eff_t = min(float(cfg.timeouts.release_s), 15.0) if timeout_s is None else float(timeout_s)
+        spawn_fn(
+            rm_argv,
+            runner=runner,
+            timeout_s=eff_t,
+            deadline=deadline,
+            monotonic=monotonic,
+            require_complete_stderr=False,
+            pre_spawn_gate=pre_spawn_gate,
+        )
+    except Exception:
+        pass
+
+
+def build_worker_start_argv(
+    cfg: OrcaRemoteConfig,
+    *,
+    repo_key: Optional[str] = None,
     agent: str,
     task_title: str,
     spec_file: str,
     model: Optional[str] = None,
     base_sha: Optional[str] = None,
+    existing_worktree: Optional[str] = None,
     effort: Optional[str] = None,
 ) -> List[str]:
     """Build exact argv list (no shell) for remote-a ``orca orchestration worker-start``."""
@@ -724,9 +862,6 @@ def build_worker_start_argv(
         raise ValueError("remote_a_orca_unconfigured")
     if agent not in SUPPORTED_AGENTS or agent not in cfg.agents:
         raise ValueError(f"unsupported or unconfigured remote-a Orca agent: {agent!r}")
-    repo_selector = cfg.resolve_repo_selector(repo_key)
-    if not repo_selector or not is_valid_repo_selector(repo_selector):
-        raise ValueError("missing_orca_repo_selector")
     if (not exec_local._is_canonical_str(task_title) or task_title.startswith("-")
             or any(ch in task_title for ch in ("\n", "\r", "\x00"))):
         raise ValueError("invalid task_title")
@@ -738,15 +873,30 @@ def build_worker_start_argv(
     if effort is not None and model is None:
         raise ValueError("effort requires model")
     effort_args = orca_probe.worker_start_effort_args(model, effort) if model is not None else []
-    if base_sha is not None and not orca_probe.is_valid_base_sha(base_sha):
-        raise ValueError(f"invalid base_sha: {base_sha!r}")
-    argv = [
-        cfg.command, "orchestration", "worker-start", "--on", cfg.environment,
-        "--worktree", "new-child",
-    ]
-    if base_sha is not None:
-        argv.extend(("--base-branch", base_sha))
-    argv.extend(("--repo", repo_selector, "--agent", agent))
+    if existing_worktree is not None:
+        if repo_key is not None or base_sha is not None:
+            raise ValueError("existing_worktree is mutually exclusive with repo_key and base_sha")
+        if not orca_probe.is_valid_existing_worktree_selector(existing_worktree):
+            raise ValueError(f"invalid existing_worktree selector: {existing_worktree!r}")
+        argv = [
+            cfg.command, "orchestration", "worker-start", "--on", cfg.environment,
+            "--worktree", existing_worktree, "--agent", agent,
+        ]
+    else:
+        if agent == "opencode" and model is not None:
+            raise ValueError("opencode with model requires existing_worktree selector")
+        repo_selector = cfg.resolve_repo_selector(repo_key)
+        if not repo_selector or not is_valid_repo_selector(repo_selector):
+            raise ValueError("missing_orca_repo_selector")
+        if base_sha is not None and not orca_probe.is_valid_base_sha(base_sha):
+            raise ValueError(f"invalid base_sha: {base_sha!r}")
+        argv = [
+            cfg.command, "orchestration", "worker-start", "--on", cfg.environment,
+            "--worktree", "new-child",
+        ]
+        if base_sha is not None:
+            argv.extend(("--base-branch", base_sha))
+        argv.extend(("--repo", repo_selector, "--agent", agent))
     if model is not None:
         argv.extend(("--model", model, *effort_args))
     argv.extend(("--task-title", task_title, "--spec-file", spec_file, "--json"))

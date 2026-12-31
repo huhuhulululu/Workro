@@ -304,6 +304,7 @@ class _OrcaSubmitGateSnapshot:
     orca_agents: frozenset
     orca_command: str
     repo_selector: str
+    orca_agent: Optional[str] = None
     oauth_remote_account_id: Optional[str] = None
     oauth_select_ssh_host: Optional[str] = None
 
@@ -320,13 +321,18 @@ def _recheck_orca_egress_policy(
 ) -> Optional[str]:
     """Re-read every other input first; repo policy read and comparison are the VERY LAST operation before spawn."""
     def _orca_backend() -> Optional[str]:
-        cur, err = _rd_attr("orca_remote").load_orca_remote_config(config_dir=config_dir, check_exec=False)
+        orca_mod = _rd_attr("orca_remote")
+        cur, err = orca_mod.load_orca_remote_config(config_dir=config_dir, check_exec=False)
         if err or cur is None or not cur.enabled:
             return "remote_a_orca_unconfigured"
         if cur.environment != snapshot.orca_environment:
             return "orca_environment_changed"
+        expected_agent = snapshot.orca_agent or dispatch.agent
+        cur_agent, cur_agent_err = orca_mod.resolve_remote_orca_agent(dispatch.lane, dispatch.agent, config_dir)
         if (
-            dispatch.agent not in cur.agents
+            cur_agent_err
+            or cur_agent != expected_agent
+            or expected_agent not in cur.agents
             or cur.agents != snapshot.orca_agents
             or cur.command != snapshot.orca_command
             or cur.resolve_repo_selector(dispatch.target_repo_key) != snapshot.repo_selector
@@ -590,10 +596,16 @@ def _execute_orca_remote(
     orca_cfg, orca_err = orca_mod.load_orca_remote_config(config_dir=config_dir, check_exec=(runner is None))
     if orca_err == "orca_command_not_executable":
         return done_fn(dispatch, "rejected", orca_err)
-    if reason := _rd_attr("remote_dispatch_exclusion")(dispatch.agent, placement, orca_config=orca_cfg):
+    orca_agent, orca_agent_err = orca_mod.resolve_remote_orca_agent(dispatch.lane, dispatch.agent, config_dir)
+    if orca_agent_err or not orca_agent:
+        return done_fn(dispatch, "rejected", orca_agent_err or "remote_a_orca_unconfigured")
+    excl_agent = orca_agent if placement == orca_mod.PLACEMENT else dispatch.agent
+    if reason := _rd_attr("remote_dispatch_exclusion")(excl_agent, placement, orca_config=orca_cfg):
         return done_fn(dispatch, "rejected", reason)
     if orca_err or orca_cfg is None or not orca_cfg.enabled:
         return done_fn(dispatch, "rejected", orca_err or "remote_a_orca_unconfigured")
+    if orca_agent not in orca_mod.SUPPORTED_AGENTS or orca_agent not in orca_cfg.agents:
+        return done_fn(dispatch, "rejected", "remote_a_orca_unconfigured")
     if (lm := _rd_attr("_launch_model_err")(dispatch, config_dir)):
         return done_fn(dispatch, "rejected", lm)
     eff_timeout = orca_cfg.timeouts.submit_s if timeout_s is None else timeout_s
@@ -605,19 +617,10 @@ def _execute_orca_remote(
         repo_selector = orca_cfg.resolve_repo_selector(dispatch.target_repo_key)
         policy_err, initial_policy_snap = _rd_attr("_remote_placement_policy_error")(dispatch, placement, handover, node, config_dir)
         err = _rd_attr("_remote_pre_gate")(
-            dispatch,
-            placement=placement,
-            block=block,
-            handover=handover,
-            node=node,
-            events=events,
-            eff_timeout=eff_timeout,
-            eff_base=eff_base,
-            eff_purpose=eff_purpose,
-            policy_err=policy_err,
+            dispatch, placement=placement, block=block, handover=handover, node=node, events=events,
+            eff_timeout=eff_timeout, eff_base=eff_base, eff_purpose=eff_purpose, policy_err=policy_err,
             before_files=("missing_orca_repo_selector" if not repo_selector else None),
-            terminal_reason="orca_submit_unknown",
-            pre_submit_check=pre_submit_check,
+            terminal_reason="orca_submit_unknown", pre_submit_check=pre_submit_check,
         )
         if err:
             return done_fn(dispatch, "rejected", err, slot_kept=(err == block and block != "ledger_unreadable"))
@@ -640,57 +643,33 @@ def _execute_orca_remote(
             return done_fn(dispatch, "rejected", "missing_verify_commands")
         assert initial_policy_snap is not None and repo_selector is not None
         gate_snapshot = _rd_attr("_OrcaSubmitGateSnapshot")(
-            repo_policy_snap=initial_policy_snap,
-            orca_environment=orca_cfg.environment,
-            orca_agents=orca_cfg.agents,
-            orca_command=orca_cfg.command,
-            repo_selector=repo_selector,
-            oauth_remote_account_id=remote_oauth_account_id,
+            repo_policy_snap=initial_policy_snap, orca_environment=orca_cfg.environment,
+            orca_agents=orca_cfg.agents, orca_command=orca_cfg.command, repo_selector=repo_selector,
+            orca_agent=orca_agent, oauth_remote_account_id=remote_oauth_account_id,
             oauth_select_ssh_host=oauth_ssh_host,
         )
         final_gate = _rd_attr("_safe_final_gate")(
             lambda: _rd_attr("_recheck_orca_egress_policy")(
-                dispatch,
-                handover=handover,
-                node=node,
-                ledger=ledger,
-                config_dir=config_dir,
-                snapshot=gate_snapshot,
-                placement=placement,
+                dispatch, handover=handover, node=node, ledger=ledger,
+                config_dir=config_dir, snapshot=gate_snapshot, placement=placement,
             )
         )
-        mono = monotonic or time_mod.monotonic
-        slp = sleep or time_mod.sleep
+        mono, slp = monotonic or time_mod.monotonic, sleep or time_mod.sleep
         submit_deadline = mono() + float(eff_timeout)
         review, expected_branch = None, f"workro/{_rd_attr('_cloud_task')(dispatch.task_id, dispatch.attempt_id)}"
         if dispatch.node_type == "review":
             expected_branch = _rd_attr("_orca_review_branch")(dispatch.node_id, dispatch.attempt_id)
             tip, writer_branch, reason = _rd_attr("_review_target")(
-                dispatch,
-                events,
-                ledger.state_dir,
-                expected_branch,
-                config_dir,
-                git_runner,
-                branch_collision="invalid",
-                deadline=submit_deadline,
-                monotonic=mono,
+                dispatch, events, ledger.state_dir, expected_branch, config_dir, git_runner,
+                branch_collision="invalid", deadline=submit_deadline, monotonic=mono,
             )
             if reason:
                 return done_fn(dispatch, "before_submit_point", reason)
             review = (dispatch.target_repo_key, writer_branch, tip)
             dispatch = dc_mod.replace(dispatch, tip_sha=tip)
         dispatch, eff_base, remote_digest, rules_fail = _rd_attr("_resolve_remote_base_and_rules")(
-            dispatch,
-            events,
-            eff_base,
-            ledger=ledger,
-            config_dir=config_dir,
-            git_runner=git_runner,
-            eff_timeout=float(eff_timeout),
-            submit_deadline=submit_deadline,
-            mono=mono,
-            timeout_reason="orca_submit_timeout",
+            dispatch, events, eff_base, ledger=ledger, config_dir=config_dir, git_runner=git_runner,
+            eff_timeout=float(eff_timeout), submit_deadline=submit_deadline, mono=mono, timeout_reason="orca_submit_timeout",
         )
         if rules_fail:
             return done_fn(dispatch, "rejected", rules_fail)
@@ -698,16 +677,8 @@ def _execute_orca_remote(
             assert review is not None
             r_repo, r_writer_branch, r_tip = review[:3]
             review_diff_sha256, diff_err = _rd_attr("_compute_remote_review_diff_sha256")(
-                r_repo,
-                r_writer_branch,
-                eff_base,
-                r_tip,
-                state_dir=ledger.state_dir,
-                config_dir=config_dir,
-                git_runner=git_runner,
-                expected_diff_sha256=dispatch.diff_sha256,
-                deadline=submit_deadline,
-                monotonic=mono,
+                r_repo, r_writer_branch, eff_base, r_tip, state_dir=ledger.state_dir, config_dir=config_dir,
+                git_runner=git_runner, expected_diff_sha256=dispatch.diff_sha256, deadline=submit_deadline, monotonic=mono,
             )
             if diff_err == "deadline_exceeded":
                 return done_fn(dispatch, "rejected", "orca_submit_timeout")
@@ -723,12 +694,8 @@ def _execute_orca_remote(
             return done_fn(dispatch, "rejected", "invalid_base_sha")
         try:
             ts = _rd_attr("_resolve_clock_ts")(now, clock)
-            base_prompt = (
-                dispatch.spec_text
-                if review
-                else _rd_attr("_compose_remote_prompt")(
-                    dispatch, handover, node, events, orca_cfg.timeouts.collect_s, now=ts, verify_commands=verify
-                )
+            base_prompt = dispatch.spec_text if review else _rd_attr("_compose_remote_prompt")(
+                dispatch, handover, node, events, orca_cfg.timeouts.collect_s, now=ts, verify_commands=verify
             )
             worker_spec = orca_mod.compose_worker_spec(
                 base_prompt, branch=expected_branch, base_ref=eff_base, identity=orca_cfg.worker_identity, review=review
@@ -740,24 +707,40 @@ def _execute_orca_remote(
         )
         if spec_err or spec_file is None:
             return done_fn(dispatch, "rejected", spec_err or "spec_setup_failed")
-        try:
-            argv = orca_mod.build_worker_start_argv(
-                orca_cfg,
-                repo_key=dispatch.target_repo_key,
-                agent=dispatch.agent,
-                task_title=orca_mod.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id),
-                spec_file=spec_file,
-                model=dispatch.launch_model or dispatch.model,
-                base_sha=eff_base,
-                effort=dispatch.effort,
-            )
-        except (exec_mod.ExecLocalError, ledger_mod.LedgerError, OSError, ValueError) as exc:
-            return _rd_attr("_reject_unlinking")(dispatch, _rd_attr("_spec_setup_reason")(exc), spec_file)
         binding = orca_mod.format_environment_binding(orca_cfg.environment, attempt_id=dispatch.attempt_id)
         before_load = load_mod.sample_local_load()
-        # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before write-ahead claim.
+        # Re-check policy, data_level, Orca enabled/agents, and deadline after spec/telemetry I/O and before worktree/claim.
         if pre_claim_err := _rd_attr("_gate_and_deadline")(final_gate, submit_deadline, mono, "orca_submit_timeout"):
             return _rd_attr("_reject_unlinking")(dispatch, pre_claim_err, spec_file)
+        created_wt_id: Optional[str] = None
+        spawn_fn = _rd_attr("_spawn_orca_subprocess")
+        if orca_agent == "opencode":
+            assert dispatch.target_repo_key is not None
+            created_wt_id, wt_err = orca_mod.precreate_remote_worktree(
+                orca_cfg, repo_key=dispatch.target_repo_key, task_id=dispatch.task_id, node_id=dispatch.node_id,
+                attempt_id=dispatch.attempt_id, base_sha=eff_base, spawn_fn=spawn_fn, runner=runner,
+                timeout_s=float(eff_timeout), deadline=submit_deadline, monotonic=mono, pre_spawn_gate=final_gate,
+            )
+            if wt_err or not created_wt_id:
+                return _rd_attr("_reject_unlinking")(dispatch, wt_err or "orca_worktree_create_failed", spec_file)
+        try:
+            task_title = orca_mod.build_task_title(dispatch.task_id, dispatch.node_id, dispatch.attempt_id)
+            if created_wt_id is not None:
+                argv = orca_mod.build_worker_start_argv(
+                    orca_cfg, agent=orca_agent, task_title=task_title, spec_file=spec_file,
+                    model=dispatch.launch_model or dispatch.model, existing_worktree=f"id:{created_wt_id}",
+                    effort=dispatch.effort,
+                )
+            else:
+                argv = orca_mod.build_worker_start_argv(
+                    orca_cfg, repo_key=dispatch.target_repo_key, agent=orca_agent, task_title=task_title,
+                    spec_file=spec_file, model=dispatch.launch_model or dispatch.model,
+                    base_sha=eff_base, effort=dispatch.effort,
+                )
+        except (exec_mod.ExecLocalError, ledger_mod.LedgerError, OSError, ValueError) as exc:
+            if created_wt_id is not None:
+                orca_mod.remove_remote_worktree_best_effort(orca_cfg, created_wt_id, spawn_fn=spawn_fn, runner=runner)
+            return _rd_attr("_reject_unlinking")(dispatch, _rd_attr("_spec_setup_reason")(exc), spec_file)
         # Lock order is ledger.exclusive_lock() -> remote_orca_oauth_select_lock; inside the selector lock
         # we check the pending guard, run remote account select, persist the write-ahead pending guard,
         # record the ledger write_ahead claim, spawn worker-start, and confirm binding (or persist pending)
@@ -768,11 +751,7 @@ def _execute_orca_remote(
             resolved_oauth_cfg_dir = policy_mod.resolve_config_dir(config_dir)
             try:
                 select_lock_cm = _rd_attr("_remote_orca_oauth_select_lock")(
-                    resolved_oauth_cfg_dir,
-                    orca_cfg.environment,
-                    deadline=submit_deadline,
-                    monotonic=mono,
-                    sleep=slp,
+                    resolved_oauth_cfg_dir, orca_cfg.environment, deadline=submit_deadline, monotonic=mono, sleep=slp,
                 )
                 select_lock_cm.__enter__()
             except _rd_attr("_RemoteOAuthLockTimeout"):
@@ -789,23 +768,14 @@ def _execute_orca_remote(
                 if post_lock_err := _rd_attr("_gate_and_deadline")(final_gate, submit_deadline, mono, "orca_submit_timeout"):
                     return _rd_attr("_reject_unlinking")(dispatch, post_lock_err, spec_file)
                 pending_err = _rd_attr("_check_remote_orca_oauth_pending_before_select")(
-                    resolved_oauth_cfg_dir,
-                    orca_cfg,
-                    runner=runner,
-                    submit_deadline=submit_deadline,
-                    monotonic=mono,
+                    resolved_oauth_cfg_dir, orca_cfg, runner=runner, submit_deadline=submit_deadline, monotonic=mono,
                 )
                 if pending_err is not None:
                     return _rd_attr("_reject_unlinking")(dispatch, pending_err, spec_file)
                 sel_runner = account_select_runner if account_select_runner is not None else runner
-                sel_rc, sel_stdout, _sel_stderr, sel_run_err = _rd_attr("_spawn_orca_subprocess")(
-                    select_argv,
-                    runner=sel_runner,
-                    timeout_s=float(eff_timeout),
-                    deadline=submit_deadline,
-                    monotonic=mono,
-                    require_complete_stderr=False,
-                    pre_spawn_gate=final_gate,
+                sel_rc, sel_stdout, _sel_stderr, sel_run_err = spawn_fn(
+                    select_argv, runner=sel_runner, timeout_s=float(eff_timeout), deadline=submit_deadline,
+                    monotonic=mono, require_complete_stderr=False, pre_spawn_gate=final_gate,
                 )
                 if isinstance(sel_run_err, str) and sel_run_err.startswith("pre_spawn_gate:"):
                     return _rd_attr("_reject_unlinking")(dispatch, sel_run_err.split(":", 1)[1], spec_file)
@@ -820,12 +790,8 @@ def _execute_orca_remote(
                     return _rd_attr("_reject_unlinking")(dispatch, post_select_err, spec_file)
                 try:
                     _rd_attr("_write_remote_orca_oauth_pending")(
-                        resolved_oauth_cfg_dir,
-                        orca_cfg.environment,
-                        dispatch_id=None,
-                        account_handle=dispatch.account_handle,
-                        reason="remote_oauth_launch_in_progress",
-                        recorded_at=ts,
+                        resolved_oauth_cfg_dir, orca_cfg.environment, dispatch_id=None,
+                        account_handle=dispatch.account_handle, reason="remote_oauth_launch_in_progress", recorded_at=ts,
                     )
                     oauth_guard_written = True
                 except (OSError, exec_mod.ExecLocalError):
@@ -833,14 +799,9 @@ def _execute_orca_remote(
             _rd_attr("_append_write_ahead_claim")(ledger, dispatch, placement, ts, orca_cfg.command)
             worker_start_entered = True
             # Spawn builds scrubbed env, then runs final_gate and the deadline check as the last step before Popen.
-            rc, stdout, stderr, run_err = _rd_attr("_spawn_orca_subprocess")(
-                argv,
-                runner=runner,
-                timeout_s=float(eff_timeout),
-                deadline=submit_deadline,
-                monotonic=mono,
-                require_complete_stderr=True,
-                pre_spawn_gate=final_gate,
+            rc, stdout, stderr, run_err = spawn_fn(
+                argv, runner=runner, timeout_s=float(eff_timeout), deadline=submit_deadline,
+                monotonic=mono, require_complete_stderr=True, pre_spawn_gate=final_gate,
             )
 
             def _finalize_oauth(status: str, *, submitted: Optional[bool], dispatch_id: Optional[str], out: str = "") -> None:
@@ -849,21 +810,14 @@ def _execute_orca_remote(
                     assert resolved_oauth_cfg_dir is not None
                     oauth_finalized = True
                     _rd_attr("_finalize_remote_orca_oauth_codex_launch")(
-                        resolved_oauth_cfg_dir,
-                        orca_cfg,
-                        runner=runner,
-                        status=status,
-                        submitted=submitted,
-                        dispatch_id=dispatch_id,
-                        stdout=out,
-                        account_handle=dispatch.account_handle,
-                        recorded_at=ts,
-                        submit_deadline=submit_deadline,
-                        monotonic=mono,
-                        sleep=slp,
+                        resolved_oauth_cfg_dir, orca_cfg, runner=runner, status=status, submitted=submitted,
+                        dispatch_id=dispatch_id, stdout=out, account_handle=dispatch.account_handle,
+                        recorded_at=ts, submit_deadline=submit_deadline, monotonic=mono, sleep=slp,
                     )
 
             def _gate_reject(reason, *, exit_code=None, oauth_status="rejected"):
+                if created_wt_id is not None:
+                    orca_mod.remove_remote_worktree_best_effort(orca_cfg, created_wt_id, spawn_fn=spawn_fn, runner=runner)
                 _finalize_oauth(oauth_status, submitted=False, dispatch_id=None)
                 extra = {} if exit_code is None else {"exit_code": exit_code}
                 _rd_attr("_append_terminal_rows")(
@@ -881,52 +835,41 @@ def _execute_orca_remote(
             if verdict.outcome == "rejected":
                 return _gate_reject(verdict.reason or "orca_submit_rejected", exit_code=rc, oauth_status="rejected")
             if verdict.outcome == "submitted" and verdict.dispatch_id:
+                if created_wt_id is not None:
+                    probe_mod.register_precreated_worktree(
+                        ledger.state_dir, orca_cfg.environment, verdict.dispatch_id, created_wt_id,
+                    )
                 sub = _rd_attr("_append_submit")(
-                    ledger,
-                    dispatch,
-                    placement,
-                    ts,
-                    sample_ref=verdict.dispatch_id,
-                    branch=expected_branch,
-                    binding=binding,
-                    before_load=before_load,
+                    ledger, dispatch, placement, ts, sample_ref=verdict.dispatch_id,
+                    branch=expected_branch, binding=binding, before_load=before_load,
                 )
                 _finalize_oauth("submitted", submitted=True, dispatch_id=verdict.dispatch_id, out=stdout)
                 return done_fn(
-                    sub,
-                    "submitted",
-                    dispatch_id=verdict.dispatch_id,
-                    spec_file=spec_file,
-                    submit_point=orca_mod.SUBMIT_POINT,
-                    exit_code=0,
+                    sub, "submitted", dispatch_id=verdict.dispatch_id, spec_file=spec_file,
+                    submit_point=orca_mod.SUBMIT_POINT, exit_code=0,
                 )
             # Terminal failure: record dispatch_id (if seen) and Orca environment, never resubmit, release the slot.
+            if created_wt_id is not None and verdict.dispatch_id and orca_mod.is_valid_dispatch_id(verdict.dispatch_id):
+                probe_mod.register_precreated_worktree(
+                    ledger.state_dir, orca_cfg.environment, verdict.dispatch_id, created_wt_id,
+                )
             unk_ledger_reason, fail_rc = f"orca_submit_unknown:env={orca_cfg.environment}", (rc if (isinstance(rc, int) and rc != 0) else 1)
             failed_disp = dc_mod.replace(dispatch, branch=expected_branch)
             _rd_attr("_append_terminal_rows")(
                 ledger,
                 _rd_attr("_failed_terminal_rows")(
-                    failed_disp,
-                    placement,
-                    ts,
-                    unk_ledger_reason,
-                    sample_ref=verdict.dispatch_id,
-                    branch=expected_branch,
-                    exit_code=fail_rc,
-                    before_submit=True,
+                    failed_disp, placement, ts, unk_ledger_reason, sample_ref=verdict.dispatch_id,
+                    branch=expected_branch, exit_code=fail_rc, before_submit=True,
                 ),
             )
             _finalize_oauth("unknown_submitted", submitted=None, dispatch_id=verdict.dispatch_id, out=stdout)
             return done_fn(
-                failed_disp,
-                "failed",
-                "orca_submit_unknown",
-                dispatch_id=verdict.dispatch_id,
-                spec_file=spec_file,
-                submit_point=orca_mod.SUBMIT_POINT,
-                exit_code=rc,
+                failed_disp, "failed", "orca_submit_unknown", dispatch_id=verdict.dispatch_id,
+                spec_file=spec_file, submit_point=orca_mod.SUBMIT_POINT, exit_code=rc,
             )
         except BaseException:
+            if created_wt_id is not None and not worker_start_entered:
+                orca_mod.remove_remote_worktree_best_effort(orca_cfg, created_wt_id, spawn_fn=spawn_fn, runner=runner)
             if remote_oauth_account_id is not None and oauth_guard_written and not oauth_finalized:
                 assert resolved_oauth_cfg_dir is not None
                 if not worker_start_entered:
@@ -937,12 +880,8 @@ def _execute_orca_remote(
                 else:
                     try:
                         _rd_attr("_write_remote_orca_oauth_pending")(
-                            resolved_oauth_cfg_dir,
-                            orca_cfg.environment,
-                            dispatch_id=observed_dispatch_id,
-                            account_handle=dispatch.account_handle,
-                            reason="remote_oauth_binding_unconfirmed",
-                            recorded_at=ts,
+                            resolved_oauth_cfg_dir, orca_cfg.environment, dispatch_id=observed_dispatch_id,
+                            account_handle=dispatch.account_handle, reason="remote_oauth_binding_unconfirmed", recorded_at=ts,
                         )
                     except (OSError, exec_mod.ExecLocalError):
                         pass
@@ -1034,6 +973,15 @@ def _release_orca_worker(
             )
         )
     _rd_attr("_append_terminal_rows")(ledger, rows)
+    if rel_status == "released":
+        probe_mod = _rd_attr("orca_probe")
+        wt_id = probe_mod.load_precreated_worktree(ledger.state_dir, orca_cfg.environment, dispatch_id)
+        if wt_id is not None:
+            orca_mod.remove_remote_worktree_best_effort(
+                orca_cfg, wt_id, spawn_fn=_rd_attr("_spawn_orca_subprocess"), runner=runner,
+                timeout_s=eff_timeout, deadline=deadline, monotonic=monotonic, pre_spawn_gate=_release_gate,
+            )
+            probe_mod.clear_precreated_worktree(ledger.state_dir, orca_cfg.environment, dispatch_id)
     return ev
 
 

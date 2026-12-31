@@ -628,6 +628,29 @@ def record_worker_report(
     else:
         ledger.append_many(following)
 
+    # Remove a pre-created OpenCode worktree once the worker is released, EXCEPT for a completed
+    # implement writer whose worktree must stay intact for accept.py to inspect.
+    if (
+        release_status in ("released", "stopped_and_released")
+        and (execution.node_type == "review" or outcome_status == "failed")
+    ):
+        precreated_wt_id = orca_probe.load_precreated_worktree(
+            ledger.state_dir, orca_probe.LOCAL_ENVIRONMENT, execution.dispatch_id,
+        )
+        if precreated_wt_id is not None:
+            try:
+                rm_argv = orca_probe.build_worktree_rm_argv(
+                    orca_cmd,
+                    environment=orca_probe.LOCAL_ENVIRONMENT,
+                    worktree_selector=f"id:{precreated_wt_id}",
+                )
+                _invoke_cleanup_cmd(active_runner, rm_argv)
+            except ValueError:
+                pass
+            orca_probe.clear_precreated_worktree(
+                ledger.state_dir, orca_probe.LOCAL_ENVIRONMENT, execution.dispatch_id,
+            )
+
     cleanup_elapsed = max(0.0, time.monotonic() - cleanup_t0)
     if sub_ev is None and execution.agent == "codex" and execution.fence is not None:
         # A late report may supply the dispatch ID for the first time. Reuse the CLI's

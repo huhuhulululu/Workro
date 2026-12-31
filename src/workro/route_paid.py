@@ -143,7 +143,8 @@ def _review_placement_deliverable(lane, orca_config, cursor_environments=None):
         return False
     if placement in ("local", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"):
         return True
-    return orca_config is not None and lane.get("agent") in orca_config.agents
+    eff_agent = lane.get("orca_agent") or lane.get("agent")
+    return orca_config is not None and eff_agent in orca_config.agents
 
 
 def _placement_banned(agent, placement, routing):

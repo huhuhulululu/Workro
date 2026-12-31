@@ -1355,8 +1355,13 @@ def _route_core(node, config, snapshot, now, inflight_by_lane=None, *, excluded_
                 cap_reason = "lane_inflight_cap" if lane_capped else "plane_inflight_cap" if plane_capped else None
                 if _capped_only and cap_reason is None:
                     continue
+                excl_agent = (
+                    lane.get("orca_agent") or rating_agent
+                    if lane.get("placement") == "remote-a"
+                    else rating_agent
+                )
                 reason = ((None if _capped_only else cap_reason)
-                          or remote_dispatch_exclusion(rating_agent, lane.get("placement"), orca_config=orca_remote_cfg)
+                          or remote_dispatch_exclusion(excl_agent, lane.get("placement"), orca_config=orca_remote_cfg)
                           or ("below_min_tier" if below_min_tier else None))
             if reason is None and is_deepseek_pair:
                 reason = _or_reason(

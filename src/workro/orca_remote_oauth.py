@@ -486,6 +486,7 @@ def _resolve_remote_codex_oauth_account(
     if dispatch.agent != "codex" or dispatch.launch_model is not None:
         return None, None
     lane_key: Optional[str] = None
+    lane_orca_agent: Optional[str] = None
     try:
         lanes_map = exec_mod.load_lanes_config(config_dir=config_dir)
     except exec_mod.ExecLocalError as exc:
@@ -496,6 +497,11 @@ def _resolve_remote_codex_oauth_account(
         lane_entry = lanes_map.get(dispatch.lane)
         if lane_entry is not None:
             lane_key = lane_entry.key
+            lane_orca_agent = lane_entry.orca_agent
+    if lane_orca_agent is not None and lane_orca_agent != "codex":
+        if lane_key == "oauth":
+            return None, "invalid_lanes_config"
+        return None, None
     is_oauth_handle = orca_mod.is_valid_oauth_account_handle(dispatch.account_handle)
     if lane_key != "oauth" and not is_oauth_handle:
         return None, None
