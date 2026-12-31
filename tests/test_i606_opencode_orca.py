@@ -81,7 +81,7 @@ def _remote_orca_cfg_dict(**overrides):
     doc = {
         "enabled": True,
         "command": "orca",
-        "environment": "aanao",
+        "environment": "remote-host",
         "repo_selectors": {"org-x/repo-y": "id:proj-remote-1"},
         "agents": ["opencode"],
         "worker_identity": {"name": "Workro", "email": _TEST_EMAIL},
@@ -166,14 +166,14 @@ class OpencodeContractTests(unittest.TestCase):
 
         rm_argv = orca_probe.build_worktree_rm_argv(
             "orca",
-            environment="aanao",
+            environment="remote-host",
             worktree_selector=f"id:{_WT_ID_REMOTE}",
         )
         self.assertEqual(
             rm_argv,
             [
                 "orca", "worktree", "rm",
-                "--environment", "aanao",
+                "--environment", "remote-host",
                 "--worktree", f"id:{_WT_ID_REMOTE}",
                 "--force",
                 "--delete-branch",
@@ -332,7 +332,7 @@ class OpencodeContractTests(unittest.TestCase):
             remote_argv,
             [
                 "orca", "orchestration", "worker-start",
-                "--on", "aanao",
+                "--on", "remote-host",
                 "--worktree", f"id:{_WT_ID_REMOTE}",
                 "--agent", "opencode",
                 "--model", "gpt-5.4",
@@ -857,17 +857,17 @@ class RemoteAOpencodeTests(unittest.TestCase):
 
             self.assertEqual((res.status, res.submitted, res.dispatch_id), ("submitted", True, "ctx_remoc001"), res)
             self.assertEqual(len(calls), 2)
-            # Step 1: worktree create on aanao
+            # Step 1: worktree create on remote-host
             self.assertEqual(
                 calls[0][:5],
-                ["orca", "worktree", "create", "--environment", "aanao"],
+                ["orca", "worktree", "create", "--environment", "remote-host"],
             )
             self.assertEqual(calls[0][calls[0].index("--base-branch") + 1], _BASE_SHA)
             self.assertEqual(calls[0][calls[0].index("--repo") + 1], "id:proj-remote-1")
-            # Step 2: worker-start --on aanao --worktree id:... --agent opencode --model ... --effort ...
+            # Step 2: worker-start --on remote-host --worktree id:... --agent opencode --model ... --effort ...
             ws_cmd = calls[1]
             self.assertEqual(ws_cmd[:7], [
-                "orca", "orchestration", "worker-start", "--on", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}",
+                "orca", "orchestration", "worker-start", "--on", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}",
             ])
             self.assertEqual(ws_cmd[ws_cmd.index("--agent") + 1], "opencode")
             self.assertEqual(ws_cmd[ws_cmd.index("--model") + 1], "gpt-5.4")
@@ -881,7 +881,7 @@ class RemoteAOpencodeTests(unittest.TestCase):
             self.assertEqual(sub_ev["agent"], "codex")
             self.assertEqual(sub_ev["family"], "openai")
             self.assertEqual(
-                orca_probe.load_precreated_worktree(str(state_dir), "aanao", "ctx_remoc001"),
+                orca_probe.load_precreated_worktree(str(state_dir), "remote-host", "ctx_remoc001"),
                 _WT_ID_REMOTE,
             )
 
@@ -902,9 +902,9 @@ class RemoteAOpencodeTests(unittest.TestCase):
             self.assertEqual(calls[0][:3], ["orca", "orchestration", "worker-release"])
             self.assertEqual(
                 calls[1],
-                ["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
+                ["orca", "worktree", "rm", "--environment", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
             )
-            self.assertIsNone(orca_probe.load_precreated_worktree(str(state_dir), "aanao", "ctx_remoc001"))
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(state_dir), "remote-host", "ctx_remoc001"))
 
     def test_remote_a_opencode_cleans_up_on_presubmit_failure_and_operator_stop(self) -> None:
         with tempfile.TemporaryDirectory(prefix="i606-rem-fail-") as raw_tmp:
@@ -943,13 +943,13 @@ class RemoteAOpencodeTests(unittest.TestCase):
             self.assertEqual(len(rm_calls), 1)
             self.assertEqual(
                 rm_calls[0],
-                ["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
+                ["orca", "worktree", "rm", "--environment", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
             )
 
             # Operator stop cleanup path (cli._stop_node) also cleans up registered remote worktree.
             stop_state = root / "state-stop"
             stop_ledger = Ledger(str(stop_state))
-            orca_probe.register_precreated_worktree(str(stop_state), "aanao", "ctx_stopoc01", _WT_ID_REMOTE)
+            orca_probe.register_precreated_worktree(str(stop_state), "remote-host", "ctx_stopoc01", _WT_ID_REMOTE)
             sub_ev = {
                 "type": "submit",
                 "node": "n-stop-1",
@@ -967,7 +967,7 @@ class RemoteAOpencodeTests(unittest.TestCase):
                 "fence": 1,
                 "sample_ref": "ctx_stopoc01",
                 "branch": "workro/t-stop-1",
-                "reason": orca_remote.format_environment_binding("aanao", attempt_id=1),
+                "reason": orca_remote.format_environment_binding("remote-host", attempt_id=1),
                 "state": "submitted",
                 "status": "submitted",
                 "timestamp": 1700000000.0,
@@ -1006,9 +1006,9 @@ class RemoteAOpencodeTests(unittest.TestCase):
             self.assertEqual(stop_calls[0][:3], ["orca", "orchestration", "worker-stop"])
             self.assertEqual(
                 stop_calls[1],
-                ["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
+                ["orca", "worktree", "rm", "--environment", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
             )
-            self.assertIsNone(orca_probe.load_precreated_worktree(str(stop_state), "aanao", "ctx_stopoc01"))
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(stop_state), "remote-host", "ctx_stopoc01"))
 
     def test_remote_a_presubmit_gate_fails_closed_when_opencode_dropped_before_submit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="i606-rem-gate-") as raw_tmp:
@@ -1456,7 +1456,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             )
             self.assertEqual(
                 rem_calls[1],
-                ["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
+                ["orca", "worktree", "rm", "--environment", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
             )
 
     def test_precreated_worktree_registry_preserved_on_rm_failure_and_cleared_on_retry(self) -> None:
@@ -1560,7 +1560,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             st_dir = root / "state-rem"
             ledger = Ledger(str(st_dir))
             did = "ctx_remrm001"
-            orca_probe.register_precreated_worktree(str(st_dir), "aanao", did, _WT_ID_REMOTE)
+            orca_probe.register_precreated_worktree(str(st_dir), "remote-host", did, _WT_ID_REMOTE)
             sub_ev = {
                 "type": "submit",
                 "node": "n-remrm-1",
@@ -1578,7 +1578,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
                 "fence": 1,
                 "sample_ref": did,
                 "branch": "workro/t-remrm-1",
-                "reason": orca_remote.format_environment_binding("aanao", attempt_id=1),
+                "reason": orca_remote.format_environment_binding("remote-host", attempt_id=1),
                 "state": "submitted",
                 "status": "submitted",
                 "timestamp": 1700000000.0,
@@ -1618,7 +1618,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
                 runner=rm_fail_runner, rec_ts=1700000100.0, config_dir=cfg_dir,
             )
             self.assertEqual(rel["status"], "released")
-            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "remote-host", did), _WT_ID_REMOTE)
 
             # Retry via cli._stop_node with timeout -> STILL PRESERVED; then retry with rc=0 -> CLEARED.
             fake_ctx = {
@@ -1652,13 +1652,13 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
                     ledger, "n-remrm-1", "operator_stop", runner=stop_timeout_runner, config_dir=cfg_dir,
                 )
                 self.assertEqual(code1, 0, payload1)
-                self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+                self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "remote-host", did), _WT_ID_REMOTE)
 
                 code2, payload2 = cli._stop_node(
                     ledger, "n-remrm-1", "operator_stop", runner=stop_ok_runner, config_dir=cfg_dir,
                 )
                 self.assertEqual(code2, 0, payload2)
-                self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did))
+                self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "remote-host", did))
 
     def test_precreated_worktree_registry_symlink_and_poisoned_json_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="i606-r4-reg-sec-") as raw_tmp:
@@ -1698,7 +1698,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             poisoned_payloads = (
                 "{not valid json",
                 json.dumps(["not", "a", "dict"]),
-                json.dumps({"environment": "aanao", "dispatch_id": did, "worktree_id": _WT_ID_LOCAL}),
+                json.dumps({"environment": "remote-host", "dispatch_id": did, "worktree_id": _WT_ID_LOCAL}),
                 json.dumps({"environment": "local", "dispatch_id": "ctx_other", "worktree_id": _WT_ID_LOCAL}),
                 json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": "proj::/tmp/../escape"}),
                 json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": "-leading-dash"}),
@@ -1761,7 +1761,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             st_dir = root / "state-enoent"
             ledger = Ledger(str(st_dir))
             did = "ctx_r5enoent1"
-            orca_probe.register_precreated_worktree(str(st_dir), "aanao", did, _WT_ID_REMOTE)
+            orca_probe.register_precreated_worktree(str(st_dir), "remote-host", did, _WT_ID_REMOTE)
             ledger.append({
                 "type": "submit",
                 "node": "n-r5-enoent",
@@ -1779,7 +1779,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
                 "fence": 1,
                 "sample_ref": did,
                 "branch": "workro/t-r5-enoent",
-                "reason": orca_remote.format_environment_binding("aanao", attempt_id=1),
+                "reason": orca_remote.format_environment_binding("remote-host", attempt_id=1),
                 "state": "submitted",
                 "status": "submitted",
                 "timestamp": 1700000000.0,
@@ -1819,14 +1819,14 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
                 runner=make_rm_runner(enoent_payload), rec_ts=1700000100.0, config_dir=cfg_dir,
             )
             self.assertEqual(rel1["status"], "released")
-            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "remote-host", did), _WT_ID_REMOTE)
 
             rel2 = orca_remote_exec._release_orca_worker(
                 orca_cfg, exec_res, did, eff_placement="remote-a", ledger=ledger,
                 runner=make_rm_runner(wt_not_found_payload), rec_ts=1700000200.0, config_dir=cfg_dir,
             )
             self.assertEqual(rel2["status"], "released")
-            self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did))
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "remote-host", did))
 
     def test_worktree_create_nonzero_rc_with_valid_id_triggers_best_effort_rm(self) -> None:
         valid_local_stdout = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_LOCAL, "path": _WT_PATH_LOCAL}}})
@@ -1964,7 +1964,7 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             self.assertEqual((wt_id, wt_err), (None, "orca_worktree_create_failed"))
             self.assertEqual(
                 rem_calls[1:],
-                [["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"]],
+                [["orca", "worktree", "rm", "--environment", "remote-host", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"]],
             )
 
     def test_split_worker_recover_existing_retries_unremoved_worktree_when_finished(self) -> None:
