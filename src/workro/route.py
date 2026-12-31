@@ -29,6 +29,152 @@ from .schema import (valid_object, validate, ALLOWED_WORK_KINDS, NATIVE_CLOUD_LO
                      GROUPS, MEMBERS, PAID_REGISTER, WINDOWS, ACCOUNT, LANE, LANES,
                      STAGE, ROUTING, RATING, RISK_EFFORT, NODE, STAGE_CONFIG, REPO_POLICY,
                      LEGACY_POLICY, EFFORT, INTEGER, TEXT, unique_object)
+from .route_complexity import (  # noqa: F401
+    BANNED_MODEL_EFFORT,
+    CATALOG_RATING_SOURCE_PREFIX,
+    COMPLEXITY_CLASSES,
+    COMPLEXITY_ORDER,
+    TRUSTED_VERIFICATION_SOURCES,
+    _CATALOG_TIER_CACHE,
+    _CLASS_BY_ORDER,
+    _EXTENDED_NODE,
+    _EXTENDED_RATING,
+    _EXTENDED_ROUTING,
+    _LANE,
+    _LANES,
+    _NULLABLE_TEXT,
+    _ROUTE_RISK_TO_EFFORT,
+    _SMALL_FIX_HEALTH_WINDOWS,
+    _SMALL_FIX_KIND,
+    _SMALL_FIX_MAX_FILES,
+    _SMALL_FIX_MAX_LINES,
+    _SMALL_FIX_MIN_WINDOW,
+    _SMALL_FIX_RISKS,
+    _STAGE_CONFIG,
+    _STICKINESS_OBJ,
+    _TEST_FILE_PATTERNS,
+    _TIER_ENUM,
+    _UNQUALIFIED_PROVIDER_TOKENS,
+    _auto_launch,
+    _catalog_bounded_fix_fit,
+    _catalog_effort_tier,
+    _deepseek_group_launch_ok,
+    _deepseek_in_paid_accounts,
+    _disabled_model_set,
+    _effective_rating_tier,
+    _evidence_has_1214,
+    _expiring_first_key,
+    _extract_est_lines,
+    _extract_state_machine_paths,
+    _has_duplicate_lane_ids,
+    _has_provider_prefix,
+    _index_stage_register,
+    _invalid_launch_models,
+    _is_test_path,
+    _launch_model_banned,
+    _load_catalog_data,
+    _load_catalog_model_tiers,
+    _norm_rel_path,
+    _normalize_model,
+    _parse_stickiness_obj,
+    _parse_tier,
+    _parse_writer_family_list,
+    _partition_launch_models,
+    _path_matches_pattern,
+    _rating_launch_unqualified,
+    _resolve_catalog_entries,
+    _resolve_forbidden_families,
+    _resolve_model_tiers_map,
+    _resolve_node_writer_stickiness,
+    _resolve_rating_effort,
+    _resolve_run_constraint_lanes,
+    _resolve_stage_constraint,
+    _seen_duplicate,
+    _small_fix_account_healthy,
+    _small_fix_task,
+    _stage_name_from,
+    _tier_from_catalog_entry,
+    _tiers_from_catalog_entries,
+    _unqualified_for_node,
+    _unqualified_launch_models,
+    _valid_constraint_token,
+    _valid_lanes_config,
+    _validate_constraint_value,
+    _validate_work_kinds,
+    _weekly_band,
+    _work_kind_rank,
+    _writer_actual_verified,
+    check_route_satisfies_constraint,
+    classify_complexity,
+    deepseek_1214_version_evidence_ok,
+    escalate_min_tier_for_substantive_failures,
+    model_tier_from_catalog,
+    parse_run_placement_constraint,
+    update_writer_stickiness,
+)
+from .route_paid import (  # noqa: F401
+    BASE_AGENT_ALLOWED_PLACEMENTS,
+    DEFAULT_ACCOUNT_WINDOWS,
+    DELIVERABLE_REVIEW_PLACEMENTS,
+    AccountReading,
+    NodeEgressFacts,
+    PaidRegister,
+    RepoPolicy,
+    StageRegister,
+    _EXTENDED_SUBSCRIPTION_WINDOWS,
+    _ORCA_OAUTH_ACCOUNT_SOURCE,
+    _PAID_UNKNOWN_FALLBACK_GROUPS,
+    _UNSET,
+    _WINDOW_STORAGE_ALIASES,
+    _account_family_for_model,
+    _account_source_matches_lane,
+    _agy_window_value,
+    _denied_placements_for_repo,
+    _exhausted_empty_paid,
+    _exhausted_empty_reading,
+    _index_raw_reading_rows,
+    _invalid_lanes_excluded,
+    _is_invalid_oauth_lane,
+    _is_oauth_shadow_row,
+    _is_trusted_local_oauth_lane,
+    _key_allow_match,
+    _key_allowed,
+    _key_exclusion_reason,
+    _lane_requires_balance,
+    _lane_subscription_spec,
+    _lane_subscription_windows,
+    _oauth_shadow_lanes,
+    _paid_allow_matches,
+    _paid_gate_blocked,
+    _paid_lane_launch_model,
+    _parse_accounts_by_row,
+    _placement_banned,
+    _remaining_window,
+    _repo_denied_placements,
+    _repo_egress,
+    _resolve_orca_remote_config,
+    _review_placement_deliverable,
+    _routing_window_spec,
+    _schema_view,
+    _subscription_windows_without_nulls,
+    _trusted_group_members,
+    _unknown_subscription_allowed_windows,
+    _unknown_subscription_reading,
+    _window_allowed,
+    _window_spec_for_account,
+    _window_storage_key,
+    _window_value,
+    may_choose_paid,
+    may_egress,
+    parse_accounts,
+    parse_node_egress,
+    parse_paid_register,
+    parse_repo_policy,
+    parse_stage_register,
+    parse_windows_spec,
+    preflight_lanes_config,
+    remote_dispatch_exclusion,
+)
 
 NATIVE_CLOUD_LOCAL_BAN_REASON = "native_cloud_local_ban"
 INVALID_NATIVE_CLOUD_LOCAL_BAN_REASON = "invalid_native_cloud_local_ban"
@@ -95,16 +241,6 @@ def native_cloud_local_ban_applies(
     return False
 
 ALLOWED_RISKS = frozenset(RISK_EFFORT["keys"])
-COMPLEXITY_CLASSES = ("S", "M", "L")
-COMPLEXITY_ORDER = {"S": 0, "M": 1, "L": 2}
-_CLASS_BY_ORDER = {0: "S", 1: "M", 2: "L"}
-_ROUTE_RISK_TO_EFFORT = {
-    "small": "small",
-    "low": "small",
-    "normal": "normal",
-    "medium": "normal",
-    "high": "high",
-}
 LANE_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_lane"
 PLACEMENT_INFLIGHT_CAP_KEY = "max_inflight_dispatches_by_placement"
 PLANE_CAP_KEY = "plane_caps"
@@ -269,9 +405,6 @@ def remote_host_load_blocked(snapshot, limits, now_dt, freshness, node_type):
     threshold = thresholds["review" if node_type == "review" else "writer"]
     return (load is None or load >= threshold), None
 
-_UNSET = object()
-
-
 def _data_level_is_invalid(node):
     return "data_level" in node and node["data_level"] is None
 
@@ -298,9 +431,7 @@ def _apply_local_only_node_data(node):
     node["data"]["task_local_only"] = True
     return node
 
-BANNED_MODEL_EFFORT = frozenset({"auto", "fast", "default", "inherit"})
 ALLOWED_RATING_SOURCES = frozenset({"owner line", "benchmark"})
-CATALOG_RATING_SOURCE_PREFIX = "catalog/model-info.json#"
 
 def is_allowed_rating_source(source, model=None, effort=None):
     if not isinstance(source, str) or not source or source != source.strip():
@@ -316,74 +447,11 @@ def is_allowed_rating_source(source, model=None, effort=None):
         return ref == f"{model}/{effort}"
     parts = ref.split("/")
     return len(parts) == 2 and all(parts)
-TRUSTED_VERIFICATION_SOURCES = frozenset({"gateway_usage", "ledger", "audit"})
-BASE_AGENT_ALLOWED_PLACEMENTS = { "claude": frozenset({"claude_cloud", "agy_cloud", "local"}),
-    "agy": frozenset({"agy_cloud", "agy_native_cloud", "remote-a", "local"}), "cursor": frozenset({"cursor_cloud", "local"}), }
-# Placements that can deliver a review verdict; A2 lifts non-local lanes here one by one.
-DELIVERABLE_REVIEW_PLACEMENTS = frozenset({"local", "remote-a", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"})
 # Backup review placement: chosen only when every higher-priority review candidate is gone.
 REVIEW_BACKUP_PLACEMENT = "claude_cloud"
 VM_IMPLEMENT_EXCLUSION = "vm_implement_not_supported"
-DEFAULT_ACCOUNT_WINDOWS = {
-    "subscription": {"required": ("5h", "7d"), "optional": ("30d", "total_credits", "credits", "extra_credits")},
-    "paid": {"required": (), "optional": ("5h", "7d", "30d")},
-}
 ROUTE_ITEM_KEYS = ( "placement", "agent", "family", "model", "effort", "account", "lane_id", "entry", "submit_point",
     "reject_codes", "decided_by", )
-
-_NULLABLE_TEXT = {"any_of": [{"type": "str"}, {"type": "null"}]}
-_TIER_ENUM = {"type": "str", "enum": frozenset(COMPLEXITY_CLASSES)}
-_STICKINESS_OBJ = {
-    "type": "dict",
-    "keys": {},
-    "optional": {
-        "spec_revision": TEXT,
-        "excluded_writer_families": {"type": "list", "item": TEXT},
-        "min_tier": _TIER_ENUM,
-        "min_model_tier": _TIER_ENUM,
-    },
-}
-_EXTENDED_RATING = {
-    **RATING,
-    "optional": {
-        **RATING.get("optional", {}),
-        "tier": _TIER_ENUM,
-        "model_tier": _TIER_ENUM,
-        "last_resort": {"type": "bool"},
-    },
-}
-_EXTENDED_ROUTING = {
-    **ROUTING,
-    "keys": {
-        **ROUTING["keys"],
-        "ratings": {**ROUTING["keys"]["ratings"], "item": _EXTENDED_RATING},
-    },
-    "optional": {
-        **ROUTING.get("optional", {}),
-        "state_machine_paths": {"type": "list", "item": TEXT},
-        "model_tiers": {"type": "map", "key": TEXT, "value": _TIER_ENUM},
-    },
-}
-_EXTENDED_NODE = {
-    **NODE,
-    "optional": {
-        **NODE.get("optional", {}),
-        "owned_files": {"type": "list", "item": TEXT},
-        "est_lines": INTEGER,
-        "kind": {"any_of": [TEXT, {"type": "list", "item": TEXT, "min": 1}]},
-        "excluded_writer_families": {"type": "list", "item": TEXT},
-        "min_tier": _TIER_ENUM,
-        "min_model_tier": _TIER_ENUM,
-        "spec_revision": TEXT,
-        "writer_stickiness": _STICKINESS_OBJ,
-        "prior_writer_stickiness": _STICKINESS_OBJ,
-        "placement_constraint": {"type": "str", "enum": {"host:local"}},
-    },
-}
-_LANE = { "any_of": [ {**branch, "optional": {**branch.get("optional", {}), "paused_until": _NULLABLE_TEXT, "image": TEXT}}
-        for branch in LANE["any_of"] ] }
-_LANES = { **LANES, "keys": { **LANES["keys"], "lanes": {**LANES["keys"]["lanes"], "item": _LANE}, }, }
-_STAGE_CONFIG = { **STAGE_CONFIG, "optional": { **STAGE_CONFIG["optional"], "lanes": _LANES["keys"]["lanes"], }, }
 
 def _time(value):
     if not isinstance(value, str) or not value.strip():
@@ -567,640 +635,6 @@ def _plane_of(placement):
             return name
     return low
 
-def _weekly_band(account, readings_map=None):
-    """Return (weekly_low_or_unknown, weekly_unknown) from the 7d window.
-
-    A subscription without one uses the lowest of its lane's required windows.
-    """
-    windows = account.get("windows") if isinstance(account, dict) else None
-    weekly = windows.get("7d") if isinstance(windows, dict) else None
-    if weekly is None and isinstance(windows, dict) and account.get("paid") is False:
-        from .readings import subscription_required_windows
-
-        values = [_window_value(account, windows, key)
-                  for key in subscription_required_windows(account.get("lane"), readings_map, windows=windows) or ()]
-        if values and all(_is_nonneg_finite_number(value) for value in values):
-            weekly = min(values)
-    if not _is_nonneg_finite_number(weekly):
-        return True, True
-    return weekly < 20, False
-
-def _weekly_behind(account):
-    return _weekly_band(account)[0]
-
-def _expiring_first_key(account, now_dt, readings_map, weekly_low_or_unk):
-    """Order healthy subscription pools by expiry cadence, then nearest future reset_at.
-
-    Returns ``(cadence_rank, reset_horizon_s)`` where:
-    - ``cadence_rank`` is 0 for healthy subscriptions (``paid is False`` and
-      ``not weekly_low_or_unk``) with a valid non-negative ``7d`` window,
-    - 1 for healthy subscriptions without ``7d`` that carry a valid non-negative
-      ``cursor_models`` or ``30d`` window,
-    - 2 otherwise.
-    - ``reset_horizon_s`` is ``(reset_dt - now_dt).total_seconds()`` when ``reset_at``
-      is strictly in the future relative to ``now_dt``, else ``math.inf``.
-    """
-    if not isinstance(account, dict) or account.get("paid") is not False or weekly_low_or_unk:
-        return (2, math.inf)
-    windows = account.get("windows")
-    if not isinstance(windows, dict):
-        return (2, math.inf)
-    if _is_nonneg_finite_number(_window_value(account, windows, "7d")):
-        cadence_rank = 0
-    elif any(
-        _is_nonneg_finite_number(_window_value(account, windows, key))
-        for key in ("cursor_models", "30d", "total_credits", "credits")
-    ):
-        cadence_rank = 1
-    else:
-        cadence_rank = 2
-    reset_dt = _time(account.get("reset_at"))
-    if reset_dt is not None and now_dt is not None:
-        horizon_s = (reset_dt - now_dt).total_seconds()
-        if horizon_s > 0:
-            return (cadence_rank, horizon_s)
-    return (cadence_rank, math.inf)
-
-_CATALOG_TIER_CACHE = {}
-
-def _parse_tier(value):
-    if type(value) is str and value in COMPLEXITY_ORDER:
-        return COMPLEXITY_ORDER[value]
-    return None
-
-def _norm_rel_path(path):
-    cleaned = _norm_str(path)
-    if cleaned is None:
-        return None
-    norm = cleaned.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm
-
-def _path_matches_pattern(owned, pattern):
-    owned_norm = _norm_rel_path(owned)
-    pat_norm = _norm_rel_path(pattern)
-    if owned_norm is None or pat_norm is None:
-        return False
-    owned_clean = owned_norm.rstrip("/")
-    pat_clean = pat_norm.rstrip("/")
-    if not owned_clean or not pat_clean:
-        return False
-    if owned_clean == pat_clean:
-        return True
-    if pat_norm.endswith("/") and (owned_clean == pat_clean or owned_clean.startswith(pat_clean + "/")):
-        return True
-    if pat_clean.endswith("/**"):
-        prefix = pat_clean[:-3].rstrip("/")
-        if not prefix or owned_clean == prefix or owned_clean.startswith(prefix + "/"):
-            return True
-    if owned_clean.endswith("/**"):
-        prefix = owned_clean[:-3].rstrip("/")
-        if not prefix or pat_clean == prefix or pat_clean.startswith(prefix + "/"):
-            return True
-    return fnmatch.fnmatchcase(owned_clean, pat_clean) or fnmatch.fnmatchcase(pat_clean, owned_clean)
-
-def _extract_state_machine_paths(config, explicit_paths=None):
-    raw = explicit_paths
-    if raw is None and isinstance(config, Mapping):
-        routing = config.get("routing") if isinstance(config.get("routing"), Mapping) else config
-        if isinstance(routing, Mapping) and "state_machine_paths" in routing:
-            raw = routing["state_machine_paths"]
-    if raw is None:
-        return (), True
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return None, False
-    out = []
-    for item in raw:
-        norm = _norm_str(item)
-        if norm is None:
-            return None, False
-        out.append(norm)
-    return tuple(out), True
-
-def _extract_est_lines(node):
-    has_direct = "est_lines" in node
-    direct = node.get("est_lines")
-    if has_direct and not _count_ok(direct):
-        return None, False
-    size_val = None
-    has_size_est = False
-    if "size" in node:
-        size = node.get("size")
-        if not isinstance(size, Mapping):
-            return None, False
-        if "estimate_lines" in size:
-            has_size_est = True
-            size_val = size.get("estimate_lines")
-            if not _count_ok(size_val):
-                return None, False
-        elif "est_lines" in size:
-            has_size_est = True
-            size_val = size.get("est_lines")
-            if not _count_ok(size_val):
-                return None, False
-    if has_direct and has_size_est:
-        return (direct, True) if direct == size_val else (None, False)
-    if has_direct:
-        return direct, True
-    if has_size_est:
-        return size_val, True
-    return None, False
-
-def classify_complexity(node, config=None, *, state_machine_paths=None):
-    """Closed S/M/L complexity classifier for a node (missing/invalid inputs mean L)."""
-    if not isinstance(node, Mapping):
-        return "L"
-    sm_paths, sm_ok = _extract_state_machine_paths(config, state_machine_paths)
-    if not sm_ok:
-        return "L"
-    raw_risk = node.get("risk") if "risk" in node else None
-    if type(raw_risk) is not str or raw_risk not in _ROUTE_RISK_TO_EFFORT:
-        return "L"
-    if raw_risk == "high":
-        return "L"
-    if "kind" in node:
-        raw_kind = node.get("kind")
-        if type(raw_kind) is str:
-            if _norm_str(raw_kind) is None or raw_kind == "multi_file":
-                return "L"
-        elif isinstance(raw_kind, (list, tuple, set, frozenset)):
-            if not raw_kind or any(_norm_str(item) is None for item in raw_kind) or "multi_file" in raw_kind:
-                return "L"
-        else:
-            return "L"
-    if "work_kinds" in node:
-        wk_err, wk_set = _validate_work_kinds(node)
-        if wk_err is not None or "multi_file" in wk_set:
-            return "L"
-    est_lines, est_ok = _extract_est_lines(node)
-    if not est_ok or est_lines is None or est_lines > 350:
-        return "L"
-    if "owned_files" not in node:
-        return "L"
-    raw_files = node.get("owned_files")
-    if not isinstance(raw_files, (list, tuple)) or not raw_files:
-        return "L"
-    owned_files = []
-    for item in raw_files:
-        norm = _norm_str(item)
-        if norm is None:
-            return "L"
-        owned_files.append(norm)
-
-    def _owned_is_test_file(path):
-        first, separator, _ = _norm_rel_path(path).partition("/")
-        return separator == "/" and first.casefold() == "tests"
-
-    source_count = sum(1 for path in owned_files if not _owned_is_test_file(path))
-    only_test_owned = source_count == 0
-    if not only_test_owned and source_count >= 3:
-        return "L"
-    if sm_paths and any(_path_matches_pattern(path, pat) for path in owned_files for pat in sm_paths):
-        return "L"
-    if only_test_owned:
-        return "M"
-    if raw_risk == "medium" or source_count == 2 or est_lines > 100:
-        return "M"
-    return "S"
-
-def _tier_from_catalog_entry(entry, avoid_for):
-    if "tier" in entry and entry["tier"] is not None:
-        return _parse_tier(entry["tier"])
-    best_for = entry.get("best_for")
-    evidence = entry.get("evidence", [])
-    if (not isinstance(best_for, list) or any(_norm_str(kind) is None for kind in best_for)
-            or "avoid_for" not in entry or not isinstance(evidence, list)):
-        return None
-    if "block_impl" in best_for and "block_impl" not in avoid_for:
-        return COMPLEXITY_ORDER["L"]
-    if "implement" in best_for and "implement" not in avoid_for:
-        return COMPLEXITY_ORDER["M"]
-    if "implement" not in avoid_for and "block_impl" in avoid_for:
-        aa_vals = [
-            ev.get("value") for ev in evidence
-            if isinstance(ev, Mapping)
-            and ev.get("benchmark") == "Artificial Analysis Intelligence Index"
-            and _is_finite_number(ev.get("value"))
-        ]
-        if aa_vals and max(aa_vals) >= 50:
-            return COMPLEXITY_ORDER["M"]
-    return COMPLEXITY_ORDER["S"]
-
-def _tiers_from_catalog_entries(entries):
-    if not isinstance(entries, list) or not entries:
-        return None
-    tiers = {}
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            return None
-        model = _norm_str(entry.get("model"))
-        effort = entry.get("effort")
-        avoid_for = entry.get("avoid_for", [])
-        if (model is None or not validate(effort, EFFORT) or not isinstance(avoid_for, list)
-                or any(_norm_str(kind) is None for kind in avoid_for)):
-            return None
-        avoided_kinds = frozenset(avoid_for)
-        tier = _tier_from_catalog_entry(entry, avoided_kinds)
-        by_effort = tiers.setdefault(model, {})
-        if tier is None or effort in by_effort:
-            return None
-        by_effort[effort] = (tier, avoided_kinds, frozenset(entry.get("best_for") or ()))
-    return tiers
-
-def _load_catalog_data(catalog_path=None):
-    path = Path(catalog_path) if catalog_path is not None else default_catalog_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        cache_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
-        cached = _CATALOG_TIER_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        with os.fdopen(fd, "r", encoding="utf-8") as stream:
-            fd = None
-            data = json.load(stream, object_pairs_hook=unique_object)
-    except (OSError, ValueError, RecursionError):
-        return None
-    finally:
-        if fd is not None:
-            os.close(fd)
-    tiers = _tiers_from_catalog_entries(data)
-    if tiers is None:
-        return None
-    pair = (tiers, data)
-    _CATALOG_TIER_CACHE.clear()
-    _CATALOG_TIER_CACHE[cache_key] = pair
-    return pair
-
-def _load_catalog_model_tiers(catalog_path=None):
-    loaded = _load_catalog_data(catalog_path)
-    return None if loaded is None else loaded[0]
-
-def _resolve_catalog_entries(config, catalog_path=None):
-    if isinstance(config, Mapping) and "catalog" in config:
-        raw = config.get("catalog")
-        return raw if isinstance(raw, list) else None
-    loaded = _load_catalog_data(catalog_path)
-    return None if loaded is None else loaded[1]
-
-def _evidence_has_1214(entry):
-    evidence = entry.get("evidence")
-    if not isinstance(evidence, list):
-        return False
-    for ev in evidence:
-        if (
-            isinstance(ev, Mapping)
-            and ev.get("checkpoint") == "1214"
-            and _norm_str(ev.get("benchmark")) is not None
-            and _norm_str(ev.get("metric")) is not None
-            and _is_finite_number(ev.get("value"))
-            and _norm_str(ev.get("url")) is not None
-            and _norm_str(ev.get("checked")) is not None
-        ):
-            return True
-    return False
-
-def deepseek_1214_version_evidence_ok(catalog_entries, model, effort=None):
-    """Verify DeepSeek model has current 1214 catalog entry and 1214 evidence (rejects 1017)."""
-    norm_model = _norm_str(model)
-    if norm_model is None or "1017" in norm_model.lower():
-        return False
-    if infer_family_from_model(norm_model) != "deepseek":
-        return False
-    if effort is not None and not validate(effort, EFFORT):
-        return False
-    if not isinstance(catalog_entries, (list, tuple)) or not catalog_entries:
-        return False
-    target_matched = False
-    evidence_matched = False
-    for entry in catalog_entries:
-        if not isinstance(entry, Mapping):
-            continue
-        if _norm_str(entry.get("model")) != norm_model:
-            continue
-        entry_effort = entry.get("effort")
-        if not validate(entry_effort, EFFORT) or not is_allowed_rating_source(
-                f"{CATALOG_RATING_SOURCE_PREFIX}{norm_model}/{entry_effort}", norm_model, entry_effort):
-            continue
-        entry_checkpoint = entry.get("checkpoint")
-        if type(entry_checkpoint) is str and "1017" in entry_checkpoint:
-            return False
-        is_current_1214 = (
-            entry.get("family") == "deepseek"
-            and entry.get("status") == "current"
-            and entry_checkpoint == "1214"
-        )
-        if effort is not None:
-            if entry_effort == effort:
-                if not is_current_1214:
-                    return False
-                target_matched = True
-        else:
-            if entry.get("status") == "current" and not is_current_1214:
-                return False
-            if is_current_1214:
-                target_matched = True
-        if is_current_1214 and _evidence_has_1214(entry):
-            evidence_matched = True
-    return target_matched and evidence_matched
-
-def _deepseek_group_launch_ok(lane, rating, norm_model, disabled_models):
-    if not isinstance(lane, Mapping) or not isinstance(rating, Mapping):
-        return False
-    if "launch_model" not in lane or "launch_model" not in rating:
-        return False
-    lane_lm = lane.get("launch_model")
-    rating_lm = rating.get("launch_model")
-    if not is_group_launch_model(lane_lm) or _launch_model_banned(lane_lm, disabled_models):
-        return False
-    return (
-        valid_launch_model(rating_lm, norm_model, allowed_groups=frozenset({lane_lm}))
-        and group_launch_model_matches(rating_lm, lane_lm)
-    )
-
-def _deepseek_in_paid_accounts(routing, rating_group, acct_name=None):
-    if not isinstance(routing, Mapping) or "paid_accounts" not in routing:
-        return False
-    raw = routing.get("paid_accounts")
-    if raw is None:
-        return False
-    if not isinstance(raw, Mapping):
-        return True
-    if rating_group in raw:
-        return True
-    if acct_name is not None:
-        for members in raw.values():
-            if not isinstance(members, (list, tuple, set, frozenset)):
-                return True
-            if acct_name in members:
-                return True
-    return False
-
-def _resolve_model_tiers_map(config, catalog_path=None):
-    if isinstance(config, Mapping) and "catalog" in config:
-        cat_tiers = _tiers_from_catalog_entries(config.get("catalog"))
-    else:
-        cat_tiers = _load_catalog_model_tiers(catalog_path)
-    if cat_tiers is None:
-        return None, None, False
-    configured = {}
-    routing = (config.get("routing") if isinstance(config, Mapping) and isinstance(config.get("routing"), Mapping)
-               else (config if isinstance(config, Mapping) else {}))
-    explicit = False
-    if isinstance(routing, Mapping) and "model_tiers" in routing:
-        raw_map = routing.get("model_tiers")
-        if not isinstance(raw_map, Mapping):
-            return None, None, False
-        explicit = True
-        for model_name, raw_tier in raw_map.items():
-            norm_m, parsed_t = _norm_str(model_name), _parse_tier(raw_tier)
-            if norm_m is None or parsed_t is None:
-                return None, None, False
-            configured[norm_m] = parsed_t
-    return cat_tiers, configured, explicit
-
-def _effective_rating_tier(catalog_tier, rating_override_tier):
-    """Apply an optional rating tier override strictly: a rating may only lower, never raise, the catalog tier."""
-    if catalog_tier is None:
-        return None
-    if rating_override_tier is None:
-        return catalog_tier
-    return min(catalog_tier, rating_override_tier)
-
-def _catalog_effort_tier(by_effort, effort, task_type, configured_tier):
-    # A model-wide configuration supplies a tier for unlisted models and caps known catalog rows.
-    if by_effort is None:
-        return configured_tier, False
-    tier, avoided_kinds = by_effort.get(effort, (None, ()))[:2]
-    return _effective_rating_tier(tier, configured_tier), task_type in avoided_kinds
-
-_SMALL_FIX_KIND = "bounded_fix"
-_SMALL_FIX_MAX_LINES = 40
-_SMALL_FIX_MAX_FILES = 2  # files that are no tests
-_TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*.test.*", "*.spec.*")
-_SMALL_FIX_MIN_WINDOW = 20
-# Only the literal small/normal risks qualify; aliases such as "low" or "medium" do not.
-_SMALL_FIX_RISKS = frozenset({"small", "normal"})
-_SMALL_FIX_HEALTH_WINDOWS = ("7d", "cursor_models", "30d", "total_credits", "credits")
-
-def _small_fix_account_healthy(account):
-    """True when the weekly (7d) window or the model window (cursor_models) is at or above 20%."""
-    windows = account.get("windows")
-    if not isinstance(windows, dict):
-        return False
-    return any(
-        _is_nonneg_finite_number(val := _window_value(account, windows, key)) and val >= _SMALL_FIX_MIN_WINDOW
-        for key in _SMALL_FIX_HEALTH_WINDOWS
-    )
-
-def _catalog_bounded_fix_fit(by_effort, effort):
-    """True when the catalog lists bounded_fix in best_for and not in avoid_for for this model/effort.
-
-    An effort missing from the catalog falls back to the model's listed efforts, which must all agree."""
-    if not by_effort:
-        return False
-    rows = [by_effort[effort]] if effort in by_effort else list(by_effort.values())
-    return all(len(row) > 2 and _SMALL_FIX_KIND in row[2] and _SMALL_FIX_KIND not in row[1] for row in rows)
-
-def _is_test_path(path):
-    """True for a path below a folder ``tests`` or a file with a common test file name."""
-    *folders, name = _norm_rel_path(path).split("/")
-    return any(folder.casefold() == "tests" for folder in folders) or any(
-        fnmatch.fnmatchcase(name, pattern) for pattern in _TEST_FILE_PATTERNS)
-
-def _small_fix_task(node, risk, base_class):
-    """Task-side gate for the implement small-fix preference (bounded size, not high risk, S/M class)."""
-    if risk not in _SMALL_FIX_RISKS or base_class not in ("S", "M"):
-        return False
-    est_lines, est_ok = _extract_est_lines(node)
-    files = node.get("owned_files")
-    if not isinstance(files, (list, tuple)) or any(_norm_str(path) is None for path in files):
-        return False
-    source_count = sum(1 for path in files if not _is_test_path(path))
-    return (est_ok and est_lines is not None and est_lines <= _SMALL_FIX_MAX_LINES
-            and 0 < source_count <= _SMALL_FIX_MAX_FILES)
-
-def model_tier_from_catalog(model, config=None, *, effort=None, task_type=None, rating=None, catalog_path=None):
-    """Return the tier for an effort, or the common tier if the model's efforts agree."""
-    norm_model = _norm_str(model)
-    if norm_model is None or (task_type is not None and _norm_str(task_type) is None):
-        return None
-    rating_override = None
-    if isinstance(rating, Mapping):
-        if effort is None:
-            effort = _norm_str(rating.get("effort"))
-        if task_type is None:
-            task_type = _norm_str(rating.get("task_type"))
-        for field in ("tier", "model_tier"):
-            if field in rating and rating[field] is not None:
-                parsed = _parse_tier(rating[field])
-                if parsed is None:
-                    return None
-                rating_override = parsed if rating_override is None else min(rating_override, parsed)
-    tier_map, configured_tiers, _ = _resolve_model_tiers_map(config, catalog_path=catalog_path)
-    if tier_map is None or (effort is not None and not validate(effort, EFFORT)):
-        return None
-    by_effort = tier_map.get(norm_model)
-    configured_tier = configured_tiers.get(norm_model)
-    efforts = by_effort if effort is None and by_effort is not None else (effort,)
-    tiers = set()
-    for selected_effort in efforts:
-        tier, avoided = _catalog_effort_tier(by_effort, selected_effort, task_type, configured_tier)
-        tiers.add(None if avoided else tier)
-    if len(tiers) != 1:
-        return None
-    tier = _effective_rating_tier(tiers.pop(), rating_override)
-    return _CLASS_BY_ORDER[tier] if tier is not None else None
-
-def _parse_writer_family_list(raw):
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return None
-    if any(not _valid_family(item) for item in raw):
-        return None
-    return frozenset(raw)
-
-def _parse_stickiness_obj(raw):
-    if raw is None:
-        return {"spec_revision": None, "excluded_writer_families": frozenset(), "min_tier": None}, True
-    if not isinstance(raw, Mapping):
-        return None, False
-    if not set(raw).issubset({"spec_revision", "excluded_writer_families", "min_tier", "min_model_tier"}):
-        return None, False
-    rev = None
-    if "spec_revision" in raw and raw["spec_revision"] is not None:
-        rev = _norm_str(raw["spec_revision"])
-        if rev is None:
-            return None, False
-    excluded = frozenset()
-    if "excluded_writer_families" in raw:
-        parsed_fams = _parse_writer_family_list(raw["excluded_writer_families"])
-        if parsed_fams is None:
-            return None, False
-        excluded = parsed_fams
-    min_tier = None
-    for field in ("min_tier", "min_model_tier"):
-        if field in raw and raw[field] is not None:
-            parsed_t = _parse_tier(raw[field])
-            if parsed_t is None:
-                return None, False
-            min_tier = parsed_t if min_tier is None else max(min_tier, parsed_t)
-    return {"spec_revision": rev, "excluded_writer_families": excluded, "min_tier": min_tier}, True
-
-def update_writer_stickiness(
-    prior=None,
-    *,
-    spec_revision=None,
-    block_family=None,
-    substantive_block=False,
-    raised_min_tier=None,
-    excluded_writer_families=(),
-):
-    """Monotonically update writer family exclusions and raised min_tier within a spec revision."""
-    prior_parsed, ok = _parse_stickiness_obj(prior)
-    if not ok:
-        raise ValueError("invalid prior writer stickiness")
-    rev = None
-    if spec_revision is not None:
-        rev = _norm_str(spec_revision)
-        if rev is None:
-            raise ValueError("invalid spec_revision")
-    extra_fams = _parse_writer_family_list(excluded_writer_families)
-    if extra_fams is None:
-        raise ValueError("invalid excluded_writer_families")
-    inc_tier = None
-    if raised_min_tier is not None:
-        inc_tier = _parse_tier(raised_min_tier)
-        if inc_tier is None:
-            raise ValueError("invalid raised_min_tier")
-    if block_family is not None and not _valid_family(block_family):
-        raise ValueError("invalid block_family")
-    if type(substantive_block) is not bool:
-        raise ValueError("invalid substantive_block")
-
-    revision_changed = (
-        prior_parsed["spec_revision"] is not None
-        and rev is not None
-        and prior_parsed["spec_revision"] != rev
-    )
-    if revision_changed:
-        eff_rev, fams, eff_tier = rev, set(), None
-    else:
-        eff_rev = rev if rev is not None else prior_parsed["spec_revision"]
-        fams = set(prior_parsed["excluded_writer_families"])
-        eff_tier = prior_parsed["min_tier"]
-
-    fams.update(extra_fams)
-    if substantive_block and block_family is not None:
-        fams.add(block_family)
-    if inc_tier is not None:
-        eff_tier = inc_tier if eff_tier is None else max(eff_tier, inc_tier)
-
-    out = {"excluded_writer_families": sorted(fams)}
-    if eff_rev is not None:
-        out["spec_revision"] = eff_rev
-    if eff_tier is not None:
-        out["min_tier"] = _CLASS_BY_ORDER[eff_tier]
-    return out
-
-def escalate_min_tier_for_substantive_failures(base_tier, substantive_failure_count, prior=None):
-    """Raise the writer floor one tier per substantive failure, up to L; a prior floor never drops."""
-    base = _parse_tier(base_tier)
-    if base is None:
-        raise ValueError("invalid base_tier")
-    if type(substantive_failure_count) is not int or substantive_failure_count < 0:
-        raise ValueError("invalid substantive_failure_count")
-    if substantive_failure_count == 0:
-        return update_writer_stickiness(prior)
-    raised = _CLASS_BY_ORDER[min(base + substantive_failure_count, COMPLEXITY_ORDER["L"])]
-    return update_writer_stickiness(prior, raised_min_tier=raised)
-
-def _resolve_node_writer_stickiness(node, extra_stickiness=None):
-    """Extract and monotonically merge writer stickiness from node and optional extra state."""
-    node_rev = None
-    if "spec_revision" in node:
-        node_rev = _norm_str(node.get("spec_revision"))
-        if node_rev is None:
-            return "invalid_writer_stickiness", frozenset(), None
-    node_excl = frozenset()
-    if "excluded_writer_families" in node:
-        parsed_excl = _parse_writer_family_list(node.get("excluded_writer_families"))
-        if parsed_excl is None:
-            return "invalid_excluded_writer_families", frozenset(), None
-        node_excl = parsed_excl
-    node_min_tier = None
-    for field in ("min_tier", "min_model_tier"):
-        if field in node:
-            parsed_t = _parse_tier(node.get(field))
-            if parsed_t is None:
-                return "invalid_min_tier", frozenset(), None
-            node_min_tier = parsed_t if node_min_tier is None else max(node_min_tier, parsed_t)
-
-    sources = []
-    for raw_src in (node.get("prior_writer_stickiness"), node.get("writer_stickiness"), extra_stickiness):
-        if raw_src is None:
-            continue
-        parsed_src, ok = _parse_stickiness_obj(raw_src)
-        if not ok:
-            return "invalid_writer_stickiness", frozenset(), None
-        sources.append(parsed_src)
-
-    eff_excl = set(node_excl)
-    eff_tier = node_min_tier
-    for src in sources:
-        src_rev = src["spec_revision"]
-        if src_rev is not None and node_rev is not None and src_rev != node_rev:
-            continue
-        eff_excl.update(src["excluded_writer_families"])
-        if src["min_tier"] is not None:
-            eff_tier = src["min_tier"] if eff_tier is None else max(eff_tier, src["min_tier"])
-    return None, frozenset(eff_excl), eff_tier
-
 def _positive_count(mapping, key):
     val = mapping.get(key, 0) if isinstance(mapping, Mapping) else 0
     return val if type(val) is int and val > 0 else 0
@@ -1216,369 +650,6 @@ def _limit_number(config, key):
         return None
     val = entry.get("value")
     return val if _is_finite_number(val) and val >= 0 else None
-
-def _disabled_model_set(routing):
-    raw = routing.get("disabled_models")
-    if raw is None:
-        return frozenset()
-    if not isinstance(raw, list):
-        return None
-    disabled = set()
-    for item in raw:
-        source = item if isinstance(item, str) else item.get("model") if isinstance(item, dict) else None
-        norm = _norm_str(source)
-        if norm is None:
-            return None
-        disabled.add(norm.lower())
-    return frozenset(disabled)
-
-def _normalize_model(model, disabled_models):
-    norm = _norm_str(model)
-    if norm is None:
-        return None
-    low = norm.lower()
-    if low in BANNED_MODEL_EFFORT or "fast" in low or low in disabled_models:
-        return None
-    return norm
-
-def _resolve_rating_effort(effort, risk):
-    if isinstance(effort, dict):
-        mapped = _ROUTE_RISK_TO_EFFORT.get(risk) if isinstance(risk, str) else None
-        if mapped is not None and validate(effort, RISK_EFFORT):
-            return effort[mapped], effort["normal"]
-        return None, None
-    normalized = _normalize_model(effort, ())
-    return normalized, normalized
-
-def _validate_work_kinds(obj):
-    if "work_kinds" not in obj:
-        return None, frozenset()
-    raw = obj["work_kinds"]
-    if not validate(raw, WORK_KINDS):
-        return "invalid_work_kinds", None
-    return None, frozenset(raw)
-
-def _work_kind_rank(rating, node_work_kinds):
-    if not node_work_kinds:
-        return 0
-    raw = rating.get("work_kinds")
-    return 0 if raw and not node_work_kinds.isdisjoint(raw) else 1
-
-def _validate_constraint_value(constraint):
-    if isinstance(constraint, str) and constraint in ("any", "local_only"):
-        return None, constraint
-    alias = constraint[5:] if isinstance(constraint, str) and constraint.startswith("host:") else ""
-    if alias and alias == alias.strip() and not any(ch.isspace() for ch in alias) and _local_token_ok(alias):
-        return None, constraint
-    return "invalid_placement_constraint", None
-
-def _valid_constraint_token(token):
-    return (isinstance(token, str) and bool(token) and token == token.strip() and not token.startswith("-")
-            and not _space_or_ctrl(token) and ":" not in token and "@" not in token)
-
-def parse_run_placement_constraint(constraint):
-    """Validate and parse a per-run placement or lane constraint (fail-closed)."""
-    if (not isinstance(constraint, str) or not constraint or constraint != constraint.strip()
-            or _space_or_ctrl(constraint)):
-        return "invalid_placement_constraint", None
-    if constraint == "any":
-        return None, ("any", None)
-    if constraint == "local_only":
-        return None, ("placement", "local")
-    for prefix, kind in (("host:", "placement"), ("lane:", "lane")):
-        if constraint.startswith(prefix):
-            token = constraint[len(prefix):]
-            if _valid_constraint_token(token) and (kind == "lane" or _local_token_ok(token)):
-                return None, (kind, token)
-            return "invalid_placement_constraint", None
-    if ":" in constraint:
-        return "invalid_placement_constraint", None
-    if "@" in constraint:
-        parts = constraint.split("@")
-        if len(parts) == 2 and all(_valid_constraint_token(part) for part in parts) and _local_token_ok(parts[1]):
-            return None, ("agent_placement", tuple(parts))
-        return "invalid_placement_constraint", None
-    if (_valid_constraint_token(constraint) and _local_token_ok(constraint)
-            and constraint.lower() not in ("any", "local_only")):
-        return None, ("auto", constraint)
-    return "invalid_placement_constraint", None
-
-def _resolve_run_constraint_lanes(parsed, raw_lanes):
-    kind, val = parsed
-    if kind == "any":
-        return None, None
-    lanes = [lane for lane in (raw_lanes or ()) if isinstance(lane, dict)]
-    field = {"placement": "placement", "lane": "id"}.get(kind)
-    if field is not None:
-        matched = [lane for lane in lanes if _norm_str(lane.get(field)) == val]
-    elif kind == "agent_placement":
-        agent, place = val
-        matched = [lane for lane in lanes if _norm_str(lane.get("agent")) == agent and _norm_str(lane.get("placement")) == place]
-    elif kind == "auto":
-        by_place = [lane for lane in lanes if _norm_str(lane.get("placement")) == val]
-        by_id = [lane for lane in lanes if _norm_str(lane.get("id")) == val]
-        if by_place and by_id and {_norm_str(lane.get("id")) for lane in by_place} != {_norm_str(lane.get("id")) for lane in by_id}:
-            return "ambiguous_placement_constraint", None
-        matched = by_place or by_id
-    else:
-        return "invalid_placement_constraint", None
-    return (None, matched) if matched else ("unknown_placement_constraint", None)
-
-def check_route_satisfies_constraint(consumed, placement_constraint, lanes_cfg):
-    """Verify a consumed route decision satisfies placement_constraint against lanes_cfg (fail-closed)."""
-    err, parsed = parse_run_placement_constraint(placement_constraint)
-    if err is not None:
-        return err
-    if parsed[0] == "any":
-        return None
-    if not _valid_lanes_config(lanes_cfg):
-        return "invalid_lanes_config"
-    res_err, matched = _resolve_run_constraint_lanes(parsed, lanes_cfg.get("lanes"))
-    if res_err is not None:
-        return res_err
-    lane_id = consumed.get("lane") if isinstance(consumed, Mapping) else None
-    placement = consumed.get("placement") if isinstance(consumed, Mapping) else None
-    agent = consumed.get("agent") if isinstance(consumed, Mapping) else None
-    for lane in matched:
-        if ( _norm_str(lane.get("id")) == lane_id and _norm_str(lane.get("placement")) == placement
-            and _norm_str(lane.get("agent")) == agent ):
-            return None
-    return "route_placement_constraint_mismatch"
-
-def _index_stage_register(entries):
-    if not isinstance(entries, list):
-        return None
-    by_name = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            return None
-        name = _norm_str(entry.get("name"))
-        if name is None or name in by_name:
-            return None
-        err, _ = _validate_constraint_value(entry.get("placement_constraint"))
-        if err is not None:
-            return None
-        by_name[name] = entry
-    return by_name
-
-def _seen_duplicate(items, field):
-    seen = set()
-    for item in items if isinstance(items, list) else ():
-        if not isinstance(item, dict):
-            continue
-        item_id = _norm_str(item.get(field))
-        if item_id is None:
-            continue
-        if item_id in seen:
-            return True
-        seen.add(item_id)
-    return False
-
-def _has_duplicate_lane_ids(lanes_cfg):
-    lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
-    return _seen_duplicate(lanes, "id")
-
-def _valid_lanes_config(lanes_cfg):
-    return validate(lanes_cfg, _LANES) and not _has_duplicate_lane_ids(lanes_cfg)
-
-def _stage_name_from(explicit):
-    if isinstance(explicit, str):
-        return _norm_str(explicit)
-    if isinstance(explicit, dict):
-        return _norm_str(explicit.get("name"))
-    return None
-
-def _resolve_stage_constraint(node, lanes_cfg):
-    """Allow-list gate: resolve stage placement constraint strictly from trusted stage register."""
-    lane_register = None
-    if isinstance(lanes_cfg, dict) and "stages" in lanes_cfg:
-        raw_lane_stages = lanes_cfg["stages"]
-        if not isinstance(raw_lane_stages, list):
-            return "invalid_stage", None
-        lane_register = _index_stage_register(raw_lane_stages)
-        if lane_register is None:
-            return "invalid_stage", None
-    if not lane_register:
-        return "stage_required", None
-    node_stage_names = None
-    if "stages" in node:
-        raw_node_stages = node["stages"]
-        if not isinstance(raw_node_stages, list) or not raw_node_stages:
-            return "invalid_stage", None
-        node_stage_names, seen_names = [], set()
-        for entry in raw_node_stages:
-            if isinstance(entry, dict) and "placement_constraint" in entry:
-                return "invalid_placement_constraint", None
-            name = _norm_str(entry.get("name")) if isinstance(entry, dict) else None
-            if name is None or name in seen_names:
-                return "invalid_stage", None
-            if name not in lane_register:
-                return "unregistered_stage", None
-            seen_names.add(name)
-            node_stage_names.append(name)
-    if "stage" in node:
-        explicit = node["stage"]
-        if isinstance(explicit, dict) and "placement_constraint" in explicit:
-            return "invalid_placement_constraint", None
-        stage_name = _stage_name_from(explicit)
-        if stage_name is None or (node_stage_names is not None and stage_name not in node_stage_names):
-            return "invalid_stage", None
-    elif node_stage_names is None:
-        return "stage_required", None
-    elif len(node_stage_names) > 1:
-        return "ambiguous_stage", None
-    else:
-        stage_name = node_stage_names[0]
-    if stage_name not in lane_register:
-        return "unregistered_stage", None
-    return None, lane_register[stage_name]["placement_constraint"]
-
-def _writer_actual_verified(writer):
-    """Allow-list gate: return True ONLY when actual_family carries an explicit trusted non-conflicting verified marker."""
-    has_marker = writer.get("verified") is True or writer.get("actual_verified") is True
-    if not has_marker:
-        return False
-    if "verified" in writer and writer["verified"] is not True:
-        return False
-    if "actual_verified" in writer and writer["actual_verified"] is not True:
-        return False
-    if "status" in writer:
-        status = _norm_str(writer.get("status"))
-        if status is None or status.lower() != "verified":
-            return False
-    source = _norm_str(writer.get("verified_by"))
-    if source is None or source.lower() not in TRUSTED_VERIFICATION_SOURCES:
-        return False
-    return True
-
-def _resolve_forbidden_families(writer, routing):
-    if not isinstance(writer, dict):
-        return "writer_group_unknown", None
-    actual, families, inferred = writer.get("actual_family"), writer.get("actual_families", ()), None
-    if "actual_families" in writer and not _family_seq_ok(families):
-        return "writer_group_unknown", None
-    if "served_model" in writer or "model" in writer:
-        inferred, error = _resolve_claimed_and_model(actual, writer.get("served_model", writer.get("model")))
-        if error is not None:
-            return error, None
-        actual = inferred
-    if actual is not None and not _valid_family(actual):
-        return "writer_group_unknown", None
-    if actual is not None and families and actual not in families:
-        return "contradictory_writer_family", None
-    if _writer_actual_verified(writer) and (families or actual is not None):
-        return None, frozenset(families if families else {actual})
-    group, groups = writer.get("group"), routing.get("groups")
-    if not isinstance(group, str) or not group.strip() or not isinstance(groups, dict) or group not in groups:
-        return "writer_group_unknown", None
-    group_families = groups[group]
-    if not _family_seq_ok(group_families, (list,)):
-        return "writer_group_unknown", None
-    forbidden = set(group_families)
-    if inferred is not None:
-        forbidden.add(inferred)
-    requested = writer.get("requested_family")
-    if requested not in (None, ""):
-        if _valid_family(requested):
-            forbidden.add(requested)
-        elif not (isinstance(requested, str) and requested.strip().lower() in ("unknown", "unverified")):
-            return "writer_group_unknown", None
-    return None, frozenset(forbidden)
-
-def _launch_model_banned(value, disabled):
-    if disabled is None:
-        return False
-    if _normalize_model(value, disabled) is None:
-        return True
-    qualified = parse_qualified_launch_model(value)
-    return qualified is not None and _normalize_model(qualified[2], disabled) is None
-
-# Bare names and auto/... have no provider segment, so Codex sends them to a paid gateway group.
-_UNQUALIFIED_PROVIDER_TOKENS = frozenset({"auto", "fast", "default", "inherit", "group"})
-
-def _auto_launch(value):
-    return type(value) is str and (value == "auto" or value.startswith("auto/"))
-
-def _has_provider_prefix(value):
-    if type(value) is not str or _auto_launch(value):
-        return False
-    parsed = parse_qualified_launch_model(value)
-    if parsed is not None:
-        prefix, provider, launch = parsed
-        if not prefix or not provider or not launch:
-            return False
-        if prefix in _UNQUALIFIED_PROVIDER_TOKENS or provider in _UNQUALIFIED_PROVIDER_TOKENS:
-            return False
-        if "fast" in prefix or "fast" in provider:
-            return False
-        return True
-    return bool(value.startswith("group/") and valid_launch_model(value, "model"))
-
-def _partition_launch_models(routing, lanes=None):
-    """Split bad launch_model entries into invalid vs codex-unqualified ids."""
-    disabled = _disabled_model_set(routing) if isinstance(routing, dict) else None
-    invalid, unqualified = [], []
-    ratings = routing.get("ratings") if isinstance(routing, dict) else None
-    for index, rating in enumerate(ratings if isinstance(ratings, list) else ()):
-        if not isinstance(rating, dict) or "launch_model" not in rating:
-            continue
-        value = rating["launch_model"]
-        name = _norm_str(rating.get("id")) or f"ratings[{index}]"
-        codex = rating.get("agent") == "codex"
-        invalid_shape = (
-            not valid_launch_model(value, rating.get("model"))
-            or _launch_model_banned(value, disabled)
-        )
-        if codex and _auto_launch(value):
-            unqualified.append(name)
-        elif invalid_shape:
-            invalid.append(name)
-        elif codex and not _has_provider_prefix(value):
-            unqualified.append(name)
-    lane_items = lanes.get("lanes") if isinstance(lanes, dict) else None
-    for index, lane in enumerate(lane_items if isinstance(lane_items, list) else ()):
-        if not isinstance(lane, dict) or lane.get("agent") != "codex" or "launch_model" not in lane:
-            continue
-        if _has_provider_prefix(lane["launch_model"]):
-            continue
-        unqualified.append(_norm_str(lane.get("id")) or f"lanes[{index}]")
-    return invalid, unqualified
-
-def _invalid_launch_models(routing):
-    return _partition_launch_models(routing)[0]
-
-def _unqualified_launch_models(routing, lanes=None):
-    return _partition_launch_models(routing, lanes)[1]
-
-def _rating_launch_unqualified(rating):
-    """True when this codex rating's own launch_model has no provider prefix."""
-    if not isinstance(rating, Mapping) or rating.get("agent") != "codex" or "launch_model" not in rating:
-        return False
-    value = rating.get("launch_model")
-    if _auto_launch(value):
-        return True
-    if not valid_launch_model(value, rating.get("model")):
-        return False
-    return not _has_provider_prefix(value)
-
-def _unqualified_for_node(routing, lanes, node_type):
-    """Unqualified codex launch ids for this node's ratings and the lanes those ratings use."""
-    ratings = routing.get("ratings") if isinstance(routing, dict) else None
-    scoped, agents = [], set()
-    for rating in ratings if isinstance(ratings, list) else ():
-        if isinstance(rating, dict) and rating.get("task_type") == node_type:
-            scoped.append(rating)
-            if isinstance(rating.get("agent"), str):
-                agents.add(rating["agent"])
-    lane_items = lanes.get("lanes") if isinstance(lanes, dict) else None
-    if isinstance(lane_items, list):
-        scoped_lanes = {"lanes": [
-            lane for lane in lane_items
-            if isinstance(lane, dict) and isinstance(lane.get("agent"), str) and lane.get("agent") in agents
-        ]}
-    else:
-        scoped_lanes = None
-    return _partition_launch_models({"ratings": scoped}, scoped_lanes)[1]
 
 def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_qualification=True, model_free=False, _repo_policy=_UNSET):
     """Load operator routing config and expose the first unreadable required file.
@@ -1647,721 +718,6 @@ def load_config(config_dir=None, example_dir=None, env=None, *, enforce_launch_q
     orca_cfg, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
     config["orca_remote"] = orca_cfg
     return config
-
-def _resolve_orca_remote_config(config):
-    if not isinstance(config, Mapping):
-        return None
-    from . import orca_remote
-
-    raw = config.get("orca_remote")
-    if raw is None and isinstance(config.get("local_exec"), Mapping):
-        raw = config["local_exec"].get("orca")
-    return orca_remote.coerce_valid_config(raw)
-
-def remote_dispatch_exclusion(agent, placement, orca_config=None):
-    if placement == "agy_native_cloud":
-        return None if agent == "agy" else "agy_native_cloud_requires_agy"
-    if placement == "codex_cloud":
-        return None if agent == "codex" else "codex_cloud_requires_codex"
-    if placement != "remote-a":
-        return None
-    if agent == "agy":
-        return None
-    from . import orca_remote
-
-    if agent in orca_remote.SUPPORTED_AGENTS:
-        cfg = orca_remote.coerce_valid_config(orca_config)
-        if cfg is not None and agent in cfg.agents:
-            return None
-        return "remote_a_orca_unconfigured"
-    return "remote_a_requires_agy"
-
-def _review_placement_deliverable(lane, orca_config, cursor_environments=None):
-    placement = lane.get("placement")
-    if placement == "cursor_cloud":
-        # A named environment starts at its own checkout, so only a lane without one can review a branch.
-        return (lane.get("agent") == "cursor" and isinstance(cursor_environments, Mapping)
-                and lane.get("id") not in cursor_environments)
-    if placement not in DELIVERABLE_REVIEW_PLACEMENTS:
-        return False
-    if placement in ("local", "agy_cloud", "agy_native_cloud", "claude_cloud", "codex_cloud"):
-        return True
-    return orca_config is not None and lane.get("agent") in orca_config.agents
-
-def _placement_banned(agent, placement, routing):
-    norm_agent, norm_placement = _norm_str(agent), _norm_str(placement)
-    if norm_agent is None or norm_placement is None:
-        return False
-    low_agent, low_placement = norm_agent.lower(), norm_placement.lower()
-    allowed = BASE_AGENT_ALLOWED_PLACEMENTS.get(low_agent)
-    if allowed is not None and low_placement not in allowed:
-        return True
-    extra = routing.get("agent_placement_bans")
-    if not isinstance(extra, list):
-        return False
-    for entry in extra:
-        ban_agent = _norm_str(entry.get("agent")) if isinstance(entry, dict) else None
-        ban_place = _norm_str(entry.get("placement")) if isinstance(entry, dict) else None
-        if ban_agent and ban_place and ban_agent.lower() == low_agent and ban_place.lower() == low_placement:
-            return True
-    return False
-
-def _routing_window_spec(routing, acct_type):
-    custom = routing.get("account_windows") if isinstance(routing, dict) else None
-    if isinstance(routing, dict) and "account_windows" in routing:
-        if not isinstance(custom, dict) or not isinstance(custom.get(acct_type), dict):
-            return None
-        spec = custom[acct_type]
-        if not valid_object(spec, ("required", "optional"), ("source",)):
-            return None
-        req = spec.get("required")
-        opt = spec.get("optional")
-        if ( isinstance(req, (list, tuple)) and isinstance(opt, (list, tuple))
-            and all(_norm_str(k) is not None for k in req) and all(_norm_str(k) is not None for k in opt) ):
-            return tuple(req), tuple(opt)
-        return None
-    default = DEFAULT_ACCOUNT_WINDOWS[acct_type]
-    return default["required"], default["optional"]
-
-_WINDOW_STORAGE_ALIASES = {
-    "5h": "5h",
-    "5 hour": "5h",
-    "5 hours": "5h",
-    "7d": "7d",
-    "7 day": "7d",
-    "7 days": "7d",
-    "weekly": "7d",
-    "30d": "30d",
-    "30 day": "30d",
-    "30 days": "30d",
-    "cursor_models": "cursor_models",
-    "cursor models": "cursor_models",
-    "total_credits": "total_credits",
-    "total credits": "total_credits",
-    "credits": "credits",
-    "extra_credits": "extra_credits",
-    "extra credits": "extra_credits",
-    "balance": "balance",
-}
-
-def _window_storage_key(req_key: str) -> str:
-    if type(req_key) is str:
-        mapped = _WINDOW_STORAGE_ALIASES.get(req_key.strip().lower())
-        if mapped is not None:
-            return mapped
-    return req_key
-
-def _agy_window_value(account, windows, req_key: str):
-    if "/" not in req_key:
-        return None
-    group, win = req_key.rsplit("/", 1)
-    if _norm_str(account.get("group")) != group:
-        return None
-    win_low = win.lower()
-    if win_low in ("5h", "5 hours"):
-        return windows.get("5h")
-    if win_low in ("weekly", "7d", "7 days"):
-        return windows.get("7d")
-    return None
-
-def _window_value(account, windows, req_key: str):
-    if req_key in STANDARD_ACCOUNT_WINDOW_KEYS:
-        return windows.get(req_key)
-    if req_key == "weekly":
-        return windows.get("7d")
-    if "/" in req_key:
-        return _agy_window_value(account, windows, req_key)
-    return windows.get(_window_storage_key(req_key))
-
-def _window_allowed(required, optional):
-    allowed = set(STANDARD_ACCOUNT_WINDOW_KEYS)
-    allowed.update(_window_storage_key(key) for key in required + optional)
-    return allowed
-
-def _account_family_for_model(account, model, readings_map):
-    lane = _norm_str(account.get("lane"))
-    if lane is not None and isinstance(readings_map, dict) and readings_map.get("valid"):
-        lanes_cfg = readings_map.get("lanes")
-        lcfg = lanes_cfg.get(lane) if isinstance(lanes_cfg, dict) else None
-        if isinstance(lcfg, dict) and "model_families" in lcfg:
-            mf = lcfg["model_families"]
-            if not isinstance(mf, dict):
-                return None
-            if model in mf:
-                return mf[model]
-    return account.get("family")
-
-_EXTENDED_SUBSCRIPTION_WINDOWS = frozenset({"30d", "total_credits", "credits", "extra_credits"})
-
-def _window_spec_for_account(account, routing, readings_map=None):
-    paid = account.get("paid")
-    if paid is False:
-        lane = _norm_str(account.get("lane"))
-        if lane is None:
-            return _routing_window_spec(routing, "subscription")
-        if isinstance(readings_map, dict) and not readings_map.get("valid"):
-            return None
-        from .readings import subscription_required_windows
-
-        global_spec = _routing_window_spec(routing, "subscription")
-        if global_spec is None:
-            return None
-        windows = account.get("windows")
-        req = subscription_required_windows(lane, readings_map=readings_map, windows=windows)
-        if (isinstance(routing, dict) and "account_windows" in routing
-                and (lane == "deepseek"
-                     or (req and any(_window_storage_key(key) in _EXTENDED_SUBSCRIPTION_WINDOWS for key in req)))):
-            spec = _lane_subscription_spec(lane, global_spec, readings_map, windows)
-            if spec is None or not isinstance(windows, dict) or not windows.keys() <= set(spec[0] + spec[1]):
-                return None
-            return spec
-        return (req, global_spec[1]) if req else None
-    return _routing_window_spec(routing, "paid") if paid is True else None
-
-def _lane_subscription_spec(lane, global_spec, readings_map, windows=None):
-    """Per-lane subscription window spec, or None to fall back to the global spec.
-
-    The lane's required windows must be a non-empty subset of the keys the global subscription spec
-    allows; the remaining global keys become optional for the lane.
-    """
-    if (_norm_str(lane) is None or not isinstance(readings_map, dict) or readings_map.get("valid") is not True
-            or type(global_spec) is not tuple or len(global_spec) != 2):
-        return None
-    from .readings import subscription_required_windows
-
-    req = subscription_required_windows(lane, readings_map, windows=windows)
-    g_req, g_opt = global_spec
-    if (type(req) is not tuple or not req or any(_norm_str(key) is None for key in req)
-            or type(g_req) is not tuple or type(g_opt) is not tuple
-            or any(_norm_str(key) is None for key in g_req + g_opt)):
-        return None
-    # Only the global subscription keys themselves count, exactly as returned (before any alias
-    # normalization); the standard keys (e.g. balance) do not. Repeated keys collapse to one.
-    if not set(req).issubset(set(g_req + g_opt)):
-        return None
-    global_keys = tuple(dict.fromkeys(_window_storage_key(key) for key in g_req + g_opt))
-    req = tuple(dict.fromkeys(_window_storage_key(key) for key in req))
-    return req, tuple(key for key in global_keys if key not in req)
-
-def _lane_subscription_windows(raw, windows, spec):
-    """Validate subscription windows against a lane spec; return the kept windows or None (fail closed)."""
-    required, optional = spec
-    if not isinstance(windows, dict) or not windows:
-        return None
-    if any(key not in required and key not in optional for key in windows):
-        return None
-    if any(not _is_nonneg_finite_number(windows.get(key)) for key in required):
-        return None
-    kept = {}
-    for key, value in windows.items():
-        if value is None:
-            if key in required:
-                return None
-            continue
-        if not _is_nonneg_finite_number(value):
-            return None
-        kept[key] = value
-    return kept or None
-
-def _exhausted_empty_paid(raw, windows, required):
-    return raw.get("paid") is True and raw.get("state") == "exhausted" and not required and type(windows) is dict and not windows
-
-def _remaining_window(account, routing=None, readings_map=None, *, recovering_from_bad_identity=False):
-    """Allow-list gate: every required window must be valid finite non-negative; optional windows may be None or valid; unknown keys rejected."""
-    if account.get("state") == "unknown":
-        return None
-    windows = account.get("windows")
-    spec = _window_spec_for_account(account, routing, readings_map=readings_map)
-    if not isinstance(windows, dict) or not windows or spec is None:
-        return None
-    required, optional = spec
-    if (account.get("paid") is True and "balance" in optional
-            and _lane_requires_balance(account.get("lane"), readings_map)):
-        required += ("balance",)
-    # Recovering rows from a previously unusable snapshot must not admit a corrupt observation.
-    if recovering_from_bad_identity and account.get("paid") is False and any(
-            value is not None and not _is_nonneg_finite_number(value) for value in windows.values()):
-        return None
-    if any(key not in _window_allowed(required, optional) for key in windows):
-        return None
-    found = []
-    for key, required_key in [(key, True) for key in required] + [(key, False) for key in optional]:
-        val = _window_value(account, windows, key)
-        if val is None and not required_key:
-            continue
-        if not _is_nonneg_finite_number(val):
-            return None
-        if not required_key and _window_storage_key(key) == "extra_credits":
-            continue
-        found.append(val)
-    return min(found) if found else None
-
-def _lane_requires_balance(lane, readings_map):
-    from .readings import _lookup_lane_required_windows
-
-    return "balance" in (_lookup_lane_required_windows(lane, readings_map, paid=True) or ())
-
-def _trusted_group_members(routing, group):
-    """Allow-list gate: return authoritative subscription members ONLY from trusted routing config."""
-    if not isinstance(routing, dict):
-        return None
-    raw_map = routing.get("group_members")
-    if _norm_str(group) is None or not validate(raw_map, MEMBERS) or group not in raw_map:
-        return None
-    entry = raw_map[group]
-    if isinstance(entry, dict):
-        entry = entry.get("accounts")
-    if not isinstance(entry, list) or not entry:
-        return None
-    members = []
-    seen = set()
-    for item in entry:
-        norm = _norm_str(item)
-        if norm is None or norm in seen:
-            return None
-        seen.add(norm)
-        members.append(norm)
-    return tuple(members)
-
-@dataclass(frozen=True)
-class AccountReading:
-    lane: str
-    account: str
-    family: str
-    group: str
-    paid: bool
-    state: str
-    windows: tuple
-
-@dataclass(frozen=True)
-class PaidRegister:
-    groups: tuple
-
-def parse_paid_register(routing):
-    if not validate(routing, _EXTENDED_ROUTING) or not isinstance(routing.get("paid_accounts"), dict):
-        return None
-    if not validate(routing["paid_accounts"], PAID_REGISTER):
-        return None
-    if any(group not in routing["groups"] for group in routing["paid_accounts"]):
-        return None
-    groups = []
-    for group, names in routing["paid_accounts"].items():
-        if _norm_str(group) is None or not isinstance(names, list) or not names:
-            return None
-        if any(_norm_str(name) is None for name in names) or len(set(names)) != len(names):
-            return None
-        groups.append((group, tuple(names)))
-    return PaidRegister(tuple(groups)) if groups else None
-
-def parse_windows_spec(routing):
-    if not validate(routing, _EXTENDED_ROUTING):
-        return None
-    if "account_windows" in routing:
-        specs = routing["account_windows"]
-        if not validate(specs, WINDOWS):
-            return None
-    result = []
-    for paid in (False, True):
-        spec = _window_spec_for_account({"paid": paid}, routing)
-        if spec is None or (not paid and not spec[0]) or len(set(spec[0] + spec[1])) != len(spec[0] + spec[1]):
-            return None
-        result.append(spec)
-    return tuple(result)
-
-def _unknown_subscription_allowed_windows(raw, global_spec, readings_map):
-    lane_spec = _lane_subscription_spec(raw.get("lane"), global_spec, readings_map, windows=raw.get("windows"))
-    if lane_spec is not None:
-        return lane_spec[0] + lane_spec[1]
-    return tuple(dict.fromkeys(_window_storage_key(key) for key in global_spec[0] + global_spec[1]))
-
-def _subscription_windows_without_nulls(windows, allowed_keys):
-    """Drop missing values and reject unrecognized keys or invalid observations."""
-    if type(windows) is not dict:
-        return None
-    kept = {}
-    for key, value in windows.items():
-        if key not in allowed_keys:
-            return None
-        if value is None:
-            continue
-        if not _is_nonneg_finite_number(value):
-            return None
-        kept[key] = value
-    return kept
-
-_ORCA_OAUTH_ACCOUNT_SOURCE = "orca_oauth"
-
-def _is_trusted_local_oauth_lane(lane):
-    return (isinstance(lane, Mapping) and lane.get("agent") == "codex"
-            and lane.get("key") == "oauth" and lane.get("placement") in ("local", "codex_cloud", "remote-a"))
-
-def _is_invalid_oauth_lane(lane):
-    return isinstance(lane, Mapping) and lane.get("key") == "oauth" and not _is_trusted_local_oauth_lane(lane)
-
-def _account_source_matches_lane(trusted_oauth_lane, account):
-    is_oauth_row = isinstance(account, Mapping) and account.get("account_source") == _ORCA_OAUTH_ACCOUNT_SOURCE
-    return is_oauth_row if trusted_oauth_lane else not is_oauth_row
-
-def _index_raw_reading_rows(accounts):
-    """Map unique valid-identity (lane, account, group) keys to raw rows (None on duplicates)."""
-    indexed = {}
-    for row in accounts:
-        if _valid_reading_identity(row):
-            rkey = (row["lane"], row["account"], row["group"])
-            indexed[rkey] = None if rkey in indexed else row
-    return indexed
-
-def _oauth_shadow_lanes(rating_group, members, lane_list, parsed_accounts, raw_rows_by_key):
-    if not members or not parsed_accounts:
-        return frozenset()
-    trusted_oauth_lanes = frozenset(
-        lane_name
-        for lane in lane_list
-        if _is_trusted_local_oauth_lane(lane)
-        and lane.get("status") == "live"
-        and (lane_name := _norm_str(lane.get("account_lane", lane.get("agent")))) is not None
-    )
-    if not trusted_oauth_lanes:
-        return frozenset()
-    member_set = frozenset(members)
-    active = set()
-    for item in parsed_accounts:
-        if (item.group == rating_group and item.paid is False
-                and item.account in member_set and item.lane in trusted_oauth_lanes):
-            raw = raw_rows_by_key.get((item.lane, item.account, item.group))
-            if raw is not None and raw.get("account_source") == _ORCA_OAUTH_ACCOUNT_SOURCE:
-                active.add(item.lane)
-    return frozenset(active)
-
-def _is_oauth_shadow_row(row, rating_group, member_set, invalid_accounts, active_lanes):
-    return (bool(active_lanes) and _valid_reading_identity(row)
-            and row.get("group") == rating_group and row.get("paid") is False
-            and "account_source" not in row and row.get("lane") in active_lanes
-            and row.get("account") not in member_set and row.get("account") not in invalid_accounts)
-
-def _paid_gate_blocked(
-    paid_item, parsed_accounts, unread_rows, rating_group,
-    routing, paid_register, windows_spec, readings_map,
-    lane_list, invalid_accounts, raw_rows_by_key,
-):
-    members = _trusted_group_members(routing, rating_group)
-    active_lanes = _oauth_shadow_lanes(rating_group, members, lane_list, parsed_accounts, raw_rows_by_key)
-    if active_lanes:
-        member_set = frozenset(members)
-        eff_unread = tuple(
-            row for row in unread_rows
-            if not _is_oauth_shadow_row(row, rating_group, member_set, invalid_accounts, active_lanes)
-        )
-        eff_accounts = tuple(
-            item for item in parsed_accounts
-            if not ((raw := raw_rows_by_key.get((item.lane, item.account, item.group))) is not None
-                    and _is_oauth_shadow_row(raw, rating_group, member_set, invalid_accounts, active_lanes))
-        )
-    else:
-        eff_accounts, eff_unread = parsed_accounts, unread_rows
-    return (
-        any(_may_be_unread_subscription(row, rating_group) for row in eff_unread)
-        or not may_choose_paid(
-            paid_item, eff_accounts, members, paid_register, windows_spec,
-            routing.get("groups"), readings_map=readings_map,
-        )
-    )
-
-def _schema_view(raw, routing, readings_map):
-    """Row as checked by the ACCOUNT schema: lane-allowed None windows and valid account_source are dropped, everything else as-is."""
-    if not isinstance(raw, dict):
-        return raw
-    view = raw
-    if "account_source" in view and view["account_source"] == _ORCA_OAUTH_ACCOUNT_SOURCE:
-        view = {key: value for key, value in view.items() if key != "account_source"}
-    if view.get("paid") is not False or not isinstance(view.get("windows"), dict):
-        return view
-    global_spec = _window_spec_for_account({"paid": False}, routing)
-    if global_spec is None:
-        return view
-    if view.get("state") == "unknown":
-        droppable = _unknown_subscription_allowed_windows(view, global_spec, readings_map)
-    else:
-        lane_spec = _lane_subscription_spec(view.get("lane"), global_spec, readings_map, windows=view.get("windows"))
-        if lane_spec is None:
-            return view
-        droppable = lane_spec[1]
-    kept = {key: value for key, value in view["windows"].items() if value is not None or key not in droppable}
-    return dict(view, windows=kept)
-
-def parse_accounts(raw_list, routing, lanes_cfg=None, now=None, readings_map=None):
-    if (not isinstance(raw_list, list) or not raw_list
-            or not validate([_schema_view(raw, routing, readings_map) for raw in raw_list],
-                            {"type": "list", "item": ACCOUNT, "unique": True, "min": 1})
-            or not _valid_lanes_config(lanes_cfg)):
-        return None
-    now_dt = _time(now) if now is not None else None
-    if now is not None and now_dt is None:
-        return None
-    specs = parse_windows_spec(routing)
-    lanes = lanes_cfg.get("lanes") if isinstance(lanes_cfg, dict) else None
-    groups = routing.get("groups") if isinstance(routing, dict) else None
-    if (specs is None or not isinstance(raw_list, list) or not raw_list
-            or not isinstance(lanes, list) or not lanes or not validate(groups, GROUPS) or not groups):
-        return None
-    if any(_norm_str(group) is None or not isinstance(families, list) or not families
-           or any(not _valid_family(family) for family in families)
-           or len(set(families)) != len(families) for group, families in groups.items()):
-        return None
-    account_lanes = {entry.get("account_lane", entry.get("agent")) for entry in lanes
-                     if isinstance(entry, dict) and _norm_str(entry.get("account_lane", entry.get("agent"))) is not None}
-    readings = []
-    for raw in raw_list:
-        windows = raw.get("windows") if isinstance(raw, dict) else None
-        required, optional = specs[raw["paid"]] if isinstance(raw, dict) and _is_exact_bool(raw.get("paid")) else ((), ())
-        lane_spec = (_lane_subscription_spec(raw.get("lane"), specs[False], readings_map, windows=windows)
-                     if isinstance(raw, dict) and raw.get("paid") is False else None)
-        if (not validate(_schema_view(raw, routing, readings_map), ACCOUNT) or _reading_identity_bad(raw)
-                or raw["lane"] not in account_lanes or raw.get("family") not in groups.get(raw["group"], ())
-                or not _valid_family(raw.get("family")) or not _is_exact_bool(raw.get("paid"))
-                or raw.get("state") not in ("enough", "exhausted", "unknown")):
-            return None
-        if raw["paid"] is False and raw["state"] == "unknown":
-            allowed_keys = _unknown_subscription_allowed_windows(raw, specs[False], readings_map)
-            kept = _subscription_windows_without_nulls(windows, allowed_keys)
-            if kept is None:
-                return None
-        elif lane_spec is not None:
-            kept = _lane_subscription_windows(raw, windows, lane_spec)
-            if kept is None:
-                return None
-        elif _exhausted_empty_paid(raw, windows, required):
-            kept = {}
-        elif (not isinstance(windows, dict) or not windows
-                or any(key not in _window_allowed(required, optional) for key in windows)
-                or any(not _is_nonneg_finite_number(_window_value(raw, windows, key)) for key in required)
-                or any(not _is_nonneg_finite_number(value) for value in windows.values())):
-            return None
-        else:
-            kept = windows
-        eff_state = "unknown" if now_dt is not None and _reading_reset_stale(raw, now_dt) else raw["state"]
-        if not kept and eff_state != "exhausted" and not (raw["paid"] is False and eff_state == "unknown"):
-            return None
-        readings.append(AccountReading(raw["lane"], raw["account"], raw["family"], raw["group"],
-                                       raw["paid"], eff_state, tuple(sorted(kept.items()))))
-    valid, invalid = _reading_violations(raw_list)
-    if not valid or invalid:
-        return None
-    return tuple(readings)
-
-def _parse_accounts_by_row(rows, invalid_accounts, routing, lanes_cfg, now, readings_map):
-    """Return (readings, unreadable rows): a row parse_accounts refuses is left out, not the others."""
-    parsed = parse_accounts(rows, routing, lanes_cfg, now=now, readings_map=readings_map)
-    if parsed is not None:
-        return parsed, ()
-    readings, unread = [], []
-    for row in rows:
-        single = parse_accounts([row], routing, lanes_cfg, now=now, readings_map=readings_map)
-        if single is None or row["account"] in invalid_accounts:
-            unread.append(row)
-        else:
-            readings.extend(single)
-    return tuple(readings), tuple(unread)
-
-@dataclass(frozen=True)
-class RepoPolicy:
-    repos: tuple
-    denied_placements: tuple = ()
-    repo_provenance: tuple = ()
-
-@dataclass(frozen=True)
-class StageRegister:
-    stages: tuple
-
-@dataclass(frozen=True)
-class NodeEgressFacts:
-    repo: str
-    stage: str
-    repo_class: str
-    task_local_only: bool
-    no_model_read: tuple
-
-def parse_repo_policy(policy, legacy_policy=None):
-    if not _valid_repo_policy_schema(policy) or (legacy_policy is not None and not _valid_legacy_policy_schema(legacy_policy)):
-        return None
-    embedded = policy.get("legacy_policy")
-    if legacy_policy is not None and "legacy_policy" in policy and legacy_policy != embedded:
-        return None
-    legacy = legacy_policy if legacy_policy is not None else embedded
-    merged = merge_repo_policies(policy, legacy)
-    if merged is None:
-        return None
-    repos = []
-    denied = []
-    for name, entry in merged["repos"].items():
-        if _norm_str(name) is None:
-            return None
-        repos.append((name, not _entry_explicitly_allows_egress(entry)))
-        denied_for_repo = policy_denied_placements(name, merged, legacy)
-        if denied_for_repo:
-            denied.append((name, tuple(sorted(denied_for_repo))))
-    raw_prov = merged.get(REPO_PROVENANCE_KEY)
-    provenance = (
-        tuple(sorted((name, tag) for name, tag in raw_prov.items()
-                     if _norm_str(name) is not None and type(tag) is str))
-        if isinstance(raw_prov, dict)
-        else ()
-    )
-    return RepoPolicy(tuple(sorted(repos)), tuple(sorted(denied)), provenance)
-
-def _denied_placements_for_repo(effective_policy, repo, limits):
-    name = _norm_str(repo)
-    if effective_policy is None or name is None:
-        return frozenset()
-    hosts = limits.get("hosts", HOSTS_ABSENT) if isinstance(limits, Mapping) else HOSTS_ABSENT
-    return deny_whole_hosts(dict(effective_policy.denied_placements).get(name, ()), hosts)
-
-def parse_stage_register(lanes):
-    if not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
-        return None
-    indexed = _index_stage_register(lanes.get("stages"))
-    if not indexed:
-        return None
-    return StageRegister(tuple((name, entry["placement_constraint"]) for name, entry in indexed.items()))
-
-def parse_node_egress(node, lanes):
-    if not validate(node, _EXTENDED_NODE) or not validate(lanes, _STAGE_CONFIG) or _has_duplicate_lane_ids(lanes):
-        return None
-    data = node.get("data")
-    if not isinstance(data, dict) or data.get("no_model_read") != []:
-        return None
-    repo = _norm_str(node.get("repo"))
-    if repo is None:
-        return None
-    for field in ("remote_repo", "target_repo"):
-        value = node.get(field)
-        if value is not None and value != "" and _norm_str(value) != repo:
-            return None
-    if "data_level" in node and node["data_level"] != "normal":
-        return None
-    if "host_verify" in (node.get("work_kinds") or ()):
-        return None
-    if data.get("repo_class") != "normal" or data.get("task_local_only") is not False:
-        return None
-    error, _ = _resolve_stage_constraint(node, lanes)
-    if error is not None:
-        return None
-    stage = node.get("stage")
-    if isinstance(stage, dict):
-        stage = stage.get("name")
-    elif stage is None:
-        stage = node["stages"][0]["name"]
-    return NodeEgressFacts(repo, stage, "normal", False, ())
-
-_PAID_UNKNOWN_FALLBACK_GROUPS = frozenset()
-
-def _unknown_subscription_reading(item):
-    return item.paid is False and item.state == "unknown"
-
-def may_choose_paid(account, accounts, members, paid_register, windows_spec, groups, readings_map=None):
-    if (type(account) is not AccountReading or type(accounts) is not tuple
-            or not accounts or any(type(item) is not AccountReading for item in accounts)
-            or type(members) is not tuple or not members or any(_norm_str(name) is None for name in members)
-            or len(set(members)) != len(members)
-            or type(paid_register) is not PaidRegister or type(windows_spec) is not tuple or len(windows_spec) != 2):
-        return False
-    if any( _norm_str(item.lane) is None or _norm_str(item.account) is None
-        or _norm_str(item.group) is None or not _valid_family(item.family)
-        or not _is_exact_bool(item.paid) or item.state not in ("enough", "exhausted", "unknown")
-        or type(item.windows) is not tuple
-        or (not item.windows and not _exhausted_empty_reading(item, windows_spec)
-            and not _unknown_subscription_reading(item))
-        or any(type(window) is not tuple or len(window) != 2
-               or _norm_str(window[0]) is None or not _is_nonneg_finite_number(window[1]) for window in item.windows)
-        for item in (account,) + accounts ):
-        return False
-    if (type(paid_register.groups) is not tuple
-            or any(type(entry) is not tuple or len(entry) != 2 or _norm_str(entry[0]) is None
-                   or type(entry[1]) is not tuple or not entry[1] or any(_norm_str(name) is None for name in entry[1])
-                   for entry in paid_register.groups)):
-        return False
-    if any(type(spec) is not tuple or len(spec) != 2
-           or any(type(part) is not tuple or any(_norm_str(name) is None for name in part)
-                  for part in spec) for spec in windows_spec):
-        return False
-    if account.lane == "deepseek" or account.family == "deepseek":
-        return False
-    if _lane_requires_balance(account.lane, readings_map) and "balance" not in dict(account.windows):
-        return False
-    for item in accounts:
-        if not item.windows or item.group != account.group or (item.paid and item != account):
-            continue
-        lane_spec = (
-            _lane_subscription_spec(item.lane, windows_spec[False], readings_map, windows=dict(item.windows))
-            if item.paid is False else None
-        )
-        required, optional = lane_spec if lane_spec is not None else windows_spec[item.paid]
-        names = tuple(name for name, _ in item.windows)
-        if (len(set(names)) != len(names)
-                or (not _unknown_subscription_reading(item) and not set(required).issubset(names))
-                or any(name not in required + optional for name in names)):
-            return False
-    valid, invalid = _reading_violations(
-        [{"lane": item.lane, "account": item.account, "group": item.group, "paid": item.paid} for item in accounts] )
-    if not valid or invalid:
-        return False
-    if (not validate(groups, GROUPS) or account.group not in groups
-            or any(item.family not in groups[account.group] for item in accounts if item.group == account.group)):
-        return False
-    if account not in accounts or account.paid is not True or account.state != "enough":
-        return False
-    if not account.windows or min(value for _, value in account.windows) <= 0:
-        return False
-    registered = dict(paid_register.groups).get(account.group, ())
-    if account.account not in registered:
-        return False
-    subscriptions = [item for item in accounts if item.group == account.group and item.paid is False]
-    unavailable_states = ("exhausted", "unknown") if account.group in _PAID_UNKNOWN_FALLBACK_GROUPS else ("exhausted",)
-    return (set(members) == {item.account for item in subscriptions}
-            and all(item.state in unavailable_states for item in subscriptions))
-
-def _exhausted_empty_reading(item, windows_spec):
-    spec = windows_spec[True] if type(windows_spec) is tuple and len(windows_spec) == 2 else None
-    return (item.paid is True and item.state == "exhausted" and type(spec) is tuple and len(spec) == 2
-            and spec[0] == ())
-
-def may_egress(node, policy, stages):
-    if type(node) is not NodeEgressFacts or type(policy) is not RepoPolicy or type(stages) is not StageRegister:
-        return False
-    if (_norm_str(node.repo) is None or _norm_str(node.stage) is None
-            or node.repo_class != "normal" or node.task_local_only is not False or node.no_model_read != ()):
-        return False
-    if (type(policy.repos) is not tuple or type(stages.stages) is not tuple
-            or any(type(entry) is not tuple or len(entry) != 2 or _norm_str(entry[0]) is None
-                   or not _is_exact_bool(entry[1]) for entry in policy.repos)
-            or any(type(entry) is not tuple or len(entry) != 2 or _norm_str(entry[0]) is None
-                   or _validate_constraint_value(entry[1])[0] is not None for entry in stages.stages)):
-        return False
-    repos = dict(policy.repos)
-    registered_stages = dict(stages.stages)
-    if len(repos) != len(policy.repos) or len(registered_stages) != len(stages.stages):
-        return False
-    constraint = registered_stages.get(node.stage)
-    return (repos.get(node.repo) is False and constraint is not None and constraint not in ("local_only", "host:local"))
-
-def _key_allow_match(allowed_list, key, account_name, model):
-    if _norm_str(key) is None or key == "none" or account_name is None or _norm_str(model) is None:
-        return None
-    if not all(isinstance(entry, dict) for entry in allowed_list):
-        return None
-    matches = [ entry for entry in allowed_list if entry.get("key") == key and entry.get("account") == account_name
-        and entry.get("model") == model ]
-    return matches[0] if len(matches) == 1 else None
-
-def _key_allowed(allowed_list, key, account_name, model):
-    match = _key_allow_match(allowed_list, key, account_name, model)
-    return match is not None and match.get("allowed") is True
-
-def _key_exclusion_reason(match):
-    if (match is not None and match.get("allowed") is False and type(match.get("why")) is str
-            and match.get("why") == "not_in_catalog"):
-        return "model_not_in_catalog"
-    return "key_not_allowed"
 
 def _local_capacity_ok(snapshot, config, fresh):
     if not fresh:
@@ -2440,16 +796,6 @@ def _agy_claude_5h_ok(account, config):
         return False
     return w5h > threshold
 
-def _paid_lane_launch_model(lane, model, disabled_models):
-    """Lane launch_model usable for a paid account, or None when absent or failing lane validation."""
-    if not isinstance(lane, Mapping) or "launch_model" not in lane:
-        return None
-    value = lane.get("launch_model")
-    if (type(value) is not str or not valid_launch_model(value, model) or not _has_provider_prefix(value)
-            or _launch_model_banned(value, disabled_models)):
-        return None
-    return value
-
 def _build_item(candidate, disabled_models=frozenset()):
     rating, lane, account, _, norm_model, norm_effort = candidate[:6]
     paid = account.get("paid") is True
@@ -2469,27 +815,6 @@ def _build_item(candidate, disabled_models=frozenset()):
         "lane_id": lane["id"], "entry": lane["entry"],
         "submit_point": lane["submit_point"], "reject_codes": list(lane["reject_codes"]), "decided_by": {
             "capability_rating": rating["id"], "source": rating["source"], }, }
-
-def _paid_allow_matches(family, model, quota_group, paid_allow):
-    if not isinstance(paid_allow, list):
-        return False
-    model_str = _norm_str(model)
-    quota = _norm_str(quota_group)
-    if model_str is None or quota is None or not _valid_family(family):
-        return False
-    if family == "deepseek" or infer_family_from_model(model_str) == "deepseek":
-        return False
-    for entry in paid_allow:
-        if not isinstance(entry, dict):
-            continue
-        entry_family = _norm_str(entry.get("family"))
-        entry_group = _norm_str(entry.get("quota_group"))
-        prefix = _norm_str(entry.get("model_prefix"))
-        if entry_family is None or entry_group is None or prefix is None:
-            continue
-        if entry_family == family and entry_group == quota and model_str.startswith(prefix):
-            return True
-    return False
 
 def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset(), first_seat_ok=None):
     primary = second = None
@@ -2517,149 +842,6 @@ def _partition_high_risk(candidates, task_id=None, disabled_models=frozenset(), 
     second_item["task_id"] = task_id
     chosen["second_reviewer"] = second_item
     return chosen
-
-def _invalid_lanes_excluded(lanes_cfg):
-    """Collect offending lane/stage identifiers when lanes_cfg fails schema.LANES."""
-    if not isinstance(lanes_cfg, dict):
-        return [_row("lanes", "invalid_lanes_config")]
-    out = []
-    for key, item_schema, id_field in (("lanes", _LANE, "id"), ("stages", STAGE, "name")):
-        items = lanes_cfg.get(key)
-        if not isinstance(items, list) or not items:
-            out.append(_row(key, "invalid_lanes_config"))
-            continue
-        seen, seen_ids = [], set()
-        for idx, item in enumerate(items):
-            item_id = _norm_str(item.get(id_field)) if isinstance(item, dict) else None
-            bad_stage = (key == "stages" and isinstance(item, dict)
-                         and _validate_constraint_value(item.get("placement_constraint"))[0] is not None)
-            if not validate(item, item_schema) or item in seen or (item_id is not None and item_id in seen_ids) or bad_stage:
-                out.append(_row(item_id or f"{key}[{idx}]", "invalid_lanes_config"))
-            if item_id is not None:
-                seen_ids.add(item_id)
-            seen.append(item)
-    out.extend(_row(f"lanes.{key}", "invalid_lanes_config") for key in sorted(set(lanes_cfg) - {"stages", "lanes"}, key=str))
-    return _dedupe_excluded(out) or [_row("lanes", "invalid_lanes_config")]
-
-def _repo_egress(repo, config_dir, *, repo_policy=_UNSET):
-    name = _norm_str(repo)
-    raw = load_repo_policy(config_dir=config_dir) if repo_policy is _UNSET else repo_policy
-    policy = parse_repo_policy(raw)
-    return name, name is not None and policy is not None and dict(policy.repos).get(name) is False
-
-def _repo_denied_placements(repo, config_dir, *, repo_policy=_UNSET):
-    raw = load_repo_policy(config_dir=config_dir) if repo_policy is _UNSET else repo_policy
-    try:
-        limits = read_config_object(Path(config_dir) / "limits.json")
-    except ConfigFileError as exc:
-        # An unreadable file may hold a hosts map: treat it like a map of a wrong form.
-        limits = {} if exc.kind == "missing" else {"hosts": None}
-    return _denied_placements_for_repo(parse_repo_policy(raw), repo, limits)
-
-def preflight_lanes_config(config_dir, *, repo=None, catalog_path=None, placement_constraint=None, data_level=None, repo_policy=_UNSET):
-    """Read-only startup check of lanes, rated catalog models, live status, and repo policy."""
-    cfg_dir = Path(config_dir)
-    if data_level == NO_MODEL_LEVEL:
-        return DATA_LEVEL_NO_MODEL_REASON
-    loaded_policy = (load_repo_policy(config_dir=cfg_dir) if (repo is not None and repo_policy is _UNSET) else repo_policy)
-    if repo is not None and policy_repo_is_phi(repo, None if loaded_policy is _UNSET else loaded_policy):
-        return DATA_LEVEL_NO_MODEL_REASON
-    try:
-        lanes_doc = read_config_object(cfg_dir / "lanes.json")
-    except ConfigFileError as exc:
-        if exc.kind != "missing":
-            return f"invalid_lanes_config: {exc}"
-        lanes_doc = None
-    if lanes_doc is not None and not (_valid_lanes_config(lanes_doc) and parse_stage_register(lanes_doc) is not None):
-        bad = ", ".join(item["cand"] for item in _invalid_lanes_excluded(lanes_doc))
-        return f"invalid_lanes_config ({bad})"
-    if placement_constraint is not None:
-        rc_err, parsed = parse_run_placement_constraint(placement_constraint)
-        if rc_err is not None:
-            return f"{rc_err} ({placement_constraint!r})"
-        if parsed[0] != "any":
-            if lanes_doc is None:
-                return f"unknown_placement_constraint ({placement_constraint})"
-            res_err, matched = _resolve_run_constraint_lanes(parsed, lanes_doc.get("lanes"))
-            if res_err is not None:
-                return f"{res_err} ({placement_constraint})"
-            if data_level == "local_only" and not any(lane.get("placement") == "local" for lane in matched):
-                cands = ", ".join(f"{lane['id']}: data_level_local_only" for lane in matched)
-                return f"data_level_local_only ({cands})"
-            if repo is not None and not any(lane.get("placement") == "local" for lane in matched):
-                _repo_name, allows_egress = _repo_egress(repo, cfg_dir, repo_policy=loaded_policy)
-                if allows_egress:
-                    denied = _repo_denied_placements(repo, cfg_dir, repo_policy=loaded_policy)
-                    if denied and all(lane.get("placement") in denied for lane in matched):
-                        cands = ", ".join(f"{lane['id']}: {PLACEMENT_DENIED_BY_POLICY_REASON}" for lane in matched)
-                        return f"{PLACEMENT_DENIED_BY_POLICY_REASON} ({cands})"
-            now_dt = datetime.now(timezone.utc)
-            live_matched = [lane for lane in matched if not _lane_paused(lane, now_dt) and not _lane_not_live(lane)]
-            if not live_matched:
-                reasons = [
-                    f"{lane['id']}: {'lane_paused' if _lane_paused(lane, now_dt) else ('lane_forbidden' if lane.get('status') == 'forbidden' else 'lane_not_live')}"
-                    for lane in matched ]
-                return f"no_legal_candidate ({', '.join(reasons)})"
-            if repo is not None and not any(lane.get("placement") == "local" for lane in live_matched):
-                _repo_name, allows_egress = _repo_egress(repo, cfg_dir, repo_policy=loaded_policy)
-                if not allows_egress:
-                    cands = ", ".join(f"{lane['id']}: local_only" for lane in live_matched)
-                    return f"no_legal_candidate ({cands})"
-    try:
-        routing_doc = read_config_object(cfg_dir / "routing.json")
-    except ConfigFileError as exc:
-        return None if exc.kind == "missing" else f"invalid_routing_config: {exc}"
-    _, ban_err = parse_native_cloud_local_ban(routing_doc, default_when_missing=True)
-    if ban_err is not None:
-        return ban_err
-    if invalid := _invalid_launch_models(routing_doc):
-        return f"invalid_launch_model ({', '.join(invalid)})"
-    if unqualified := _unqualified_launch_models(routing_doc, lanes_doc):
-        return f"launch_model_unqualified ({', '.join(unqualified)})"
-    catalog_err = validate_routing_catalog(routing_doc, catalog_path=catalog_path)
-    if catalog_err is not None:
-        return catalog_err
-    ratings = routing_doc.get("ratings") or []
-    if lanes_doc is None or not ratings:
-        return None
-    lanes_list = lanes_doc.get("lanes") or []
-    not_live, rated_live, seen_live = [], [], set()
-    for idx, rating in enumerate(ratings):
-        if not isinstance(rating, dict):
-            continue
-        agent = _norm_str(rating.get("agent"))
-        matching = [lane for lane in lanes_list if _norm_str(lane.get("agent")) == agent] if agent else []
-        if rating.get("family") == "deepseek":
-            matching = [lane for lane in matching if lane.get("account_lane", agent) == "deepseek"]
-            # The public pool has neither registered accounts nor a dedicated lane.
-            if (not matching and routing_doc.get("group_members") == {}
-                    and is_group_launch_model(rating.get("launch_model"))
-                    and infer_family_from_model(rating.get("model")) == "deepseek"):
-                continue
-        live_matching = [lane for lane in matching if lane.get("status") == "live"]
-        if not live_matching:
-            if matching:
-                not_live.extend(f"{lane['id']}:{lane['status']}" for lane in matching)
-            else:
-                not_live.append(_norm_str(rating.get("id")) or agent or f"ratings[{idx}]")
-            continue
-        for lane in live_matching:
-            if lane["id"] not in seen_live:
-                seen_live.add(lane["id"])
-                rated_live.append(lane)
-    if not_live:
-        return f"rated_lane_not_live ({', '.join(dict.fromkeys(not_live))})"
-    if repo is not None:
-        repo_name, allows_egress = _repo_egress(repo, cfg_dir, repo_policy=loaded_policy)
-        if not allows_egress and rated_live and not any(lane.get("placement") == "local" for lane in rated_live):
-            non_local = ", ".join(lane["id"] for lane in rated_live)
-            return f"repo_local_only_no_local_lane ({repo_name or repo}: {non_local})"
-        if allows_egress and rated_live:
-            denied = _repo_denied_placements(repo, cfg_dir, repo_policy=loaded_policy)
-            if denied and all(lane.get("placement") != "local" and lane.get("placement") in denied for lane in rated_live):
-                cands = ", ".join(f"{lane['id']}: {PLACEMENT_DENIED_BY_POLICY_REASON}" for lane in rated_live)
-                return f"{PLACEMENT_DENIED_BY_POLICY_REASON} ({cands})"
-    return None
 
 def _route_vm_accept(node, config, snapshot, now, constraint, excluded_lanes, lane_loads, plane_loads, stop):
     lanes = config.get("lanes")
