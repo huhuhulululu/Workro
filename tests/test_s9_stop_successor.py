@@ -302,7 +302,7 @@ class StopSuccessorTests(_StopSuccessorCase):
                 self._assert_unconfirmed(code, rows, "orca_worker_list_identity_missing")
 
     def test_local_stop_origin_calls_ignore_paired_selector_and_keep_session(self) -> None:
-        node, did = stop_verb.StopVerbTests.NODE_ID, stop_verb.StopVerbTests.LOCAL_DID
+        node, did = _StopVerbBase.NODE_ID, _StopVerbBase.LOCAL_DID
         self._setup_open_local_submit(node_id=node, dispatch_id=did)
         orca = ScenarioOrca(did)
         orca.dest_run = ORIGIN_RUN
