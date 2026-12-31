@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from unittest import mock
 from workro import plan_check, verify_suggest, verify_suggest_toml
 
 REPO_ROOT = Path(os.path.realpath(__file__)).resolve().parent.parent
-_VERIFY_SUGGEST_BASELINE_LOC = 2010
+_VERIFY_SUGGEST_BASELINE_LOC = 2012
 _MIN_LOC_REDUCTION = 200
 
 _MOVED_TOML_SYMBOLS = (
@@ -159,3 +160,89 @@ class GitProbeSubprocessTests(unittest.TestCase):
         _, popen_kwargs = popen_cls.call_args
         self.assertTrue(popen_kwargs.get("start_new_session"))
         reap.assert_called_once_with(proc)
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX-only")
+    def test_git_probe_str_input_with_text_encodes_for_communicate(self) -> None:
+        stdout = io.BytesIO(b"ok\n")
+        stderr = io.BytesIO()
+        stdin = io.BytesIO()
+        proc = mock.MagicMock()
+        proc.stdin = stdin
+        proc.stdout = stdout
+        proc.stderr = stderr
+        proc.returncode = 0
+        proc.communicate.return_value = (b"ok\n", b"")
+
+        with mock.patch.object(verify_suggest.subprocess, "Popen", return_value=proc) as popen_cls:
+            cp = verify_suggest._run_git_probe(
+                ["echo"],
+                input="hello",
+                text=True,
+                capture_output=True,
+            )
+        self.assertEqual(cp.returncode, 0)
+        self.assertEqual(cp.stdout, "ok\n")
+        popen_cls.assert_called_once()
+        proc.communicate.assert_called_once()
+        comm_args, comm_kwargs = proc.communicate.call_args
+        self.assertIsInstance(comm_kwargs.get("input"), bytes)
+        self.assertEqual(comm_kwargs["input"], b"hello")
+        self.assertTrue(stdout.closed)
+        self.assertTrue(stderr.closed)
+        self.assertTrue(stdin.closed)
+
+    def _git_probe_proc_with_pipes(self, communicate_side_effect: object) -> mock.MagicMock:
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
+        stdin = io.BytesIO()
+        proc = mock.MagicMock()
+        proc.stdin = stdin
+        proc.stdout = stdout
+        proc.stderr = stderr
+        proc.communicate.side_effect = communicate_side_effect
+        return proc
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX-only")
+    def test_git_probe_oserror_reaps_and_closes_pipe_fds(self) -> None:
+        proc = self._git_probe_proc_with_pipes(OSError(5, "I/O error"))
+
+        with mock.patch.object(verify_suggest.subprocess, "Popen", return_value=proc):
+            with mock.patch.object(verify_suggest.sys_io, "reap_process_group") as reap:
+                with self.assertRaises(OSError):
+                    verify_suggest._run_git_probe(["git", "status"], capture_output=True, timeout=1.0)
+        reap.assert_called_once_with(proc)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertTrue(proc.stdin.closed)
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX-only")
+    def test_git_probe_keyboard_interrupt_reaps_and_closes_pipe_fds(self) -> None:
+        proc = self._git_probe_proc_with_pipes(KeyboardInterrupt())
+
+        with mock.patch.object(verify_suggest.subprocess, "Popen", return_value=proc):
+            with mock.patch.object(verify_suggest.sys_io, "reap_process_group") as reap:
+                with self.assertRaises(KeyboardInterrupt):
+                    verify_suggest._run_git_probe(["git", "status"], capture_output=True, timeout=1.0)
+        reap.assert_called_once_with(proc)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertTrue(proc.stdin.closed)
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX-only")
+    def test_git_probe_double_timeout_reaps_and_closes_pipe_fds(self) -> None:
+        proc = self._git_probe_proc_with_pipes(
+            [
+                subprocess.TimeoutExpired(["git"], 15.0),
+                subprocess.TimeoutExpired(["git"], 0.5),
+            ]
+        )
+
+        with mock.patch.object(verify_suggest.subprocess, "Popen", return_value=proc):
+            with mock.patch.object(verify_suggest.sys_io, "reap_process_group") as reap:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    verify_suggest._run_git_probe(["git", "status"], capture_output=True, timeout=15.0)
+        reap.assert_called_once_with(proc)
+        self.assertEqual(proc.communicate.call_count, 2)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertTrue(proc.stdin.closed)

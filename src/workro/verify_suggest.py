@@ -328,7 +328,11 @@ def _run_git_probe(
         **popen_kwargs,
     )
     try:
-        stdout_b, stderr_b = proc.communicate(input=input, timeout=timeout)
+        comm_input = input
+        if isinstance(input, str) and (text or encoding is not None):
+            enc = encoding or (locale.getpreferredencoding(False) if text else "utf-8")
+            comm_input = input.encode(enc, errors or "strict")
+        stdout_b, stderr_b = proc.communicate(input=comm_input, timeout=timeout)
     except subprocess.TimeoutExpired:
         sys_io.reap_process_group(proc)
         try:
@@ -339,6 +343,13 @@ def _run_git_probe(
     except BaseException:
         sys_io.reap_process_group(proc)
         raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream not in (None, subprocess.DEVNULL):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     stdout, stderr = _decode_subprocess_output(stdout_b, stderr_b, text=text, encoding=encoding, errors=errors)
     cp = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
     if check and proc.returncode:
