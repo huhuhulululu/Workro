@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -15,6 +16,17 @@ PathLikeStr = Union[str, "os.PathLike[str]"]
 _OPEN_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _OPEN_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _OPEN_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def is_strict_int(value: Any) -> bool:
+    """Return True iff ``value`` is an exact ``int`` (rejects ``bool`` and other ``int`` subclasses)."""
+    return type(value) is int
+
+
+def has_control_chars(text: str) -> bool:
+    """Return True iff ``text`` contains any ASCII C0 control character (0x00-0x1F) or DEL (0x7F)."""
+    return _CONTROL_CHAR_RE.search(text) is not None
 
 
 def _fsync_dir(dir_path: str) -> None:
@@ -70,7 +82,7 @@ def atomic_write_bytes(
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError("payload must be bytes-like")
     if dir_fd is not None:
-        if isinstance(dir_fd, bool) or not isinstance(dir_fd, int) or dir_fd < 0:
+        if not is_strict_int(dir_fd) or dir_fd < 0:
             raise ValueError("dir_fd must be a non-negative file descriptor")
         if not dest_path or "/" in dest_path or "\\" in dest_path or dest_path in (".", ".."):
             raise ValueError("dest must be a single filename when dir_fd is provided")
@@ -187,7 +199,7 @@ def read_regular_nofollow(
     path_str = os.fspath(path)
     if not isinstance(path_str, str):
         raise TypeError("path must be a str or str PathLike")
-    if max_bytes is not None and (isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0):
+    if max_bytes is not None and (not is_strict_int(max_bytes) or max_bytes < 0):
         raise ValueError("max_bytes must be a non-negative int or None")
 
     flags = os.O_RDONLY | _OPEN_NOFOLLOW | _OPEN_NONBLOCK
@@ -247,7 +259,7 @@ def reap_process_group(
     if isinstance(pgid_or_proc, subprocess.Popen):
         proc = pgid_or_proc
         pgid = proc.pid
-    elif isinstance(pgid_or_proc, int) and not isinstance(pgid_or_proc, bool):
+    elif is_strict_int(pgid_or_proc):
         pgid = pgid_or_proc
     else:
         raise TypeError("pgid_or_proc must be an int pgid or subprocess.Popen")
@@ -298,6 +310,8 @@ def reap_process_group(
 __all__ = [
     "atomic_write_bytes",
     "atomic_write_text",
+    "has_control_chars",
+    "is_strict_int",
     "read_regular_nofollow",
     "reap_process_group",
 ]

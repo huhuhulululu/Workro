@@ -21,6 +21,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
+from workro import sys_io
 from workro.ledger import ALLOWED_KEYS, Ledger, LedgerError, _SENSITIVE_PATTERNS as _LEDGER_SENSITIVE_PATTERNS, validate_event
 from workro.model_lineage import _FAMILY_ALIASES, infer_family_from_model
 from workro.readings import VALID_FAMILIES
@@ -239,9 +240,7 @@ class OpenPRResult:
     pr_url: Optional[str] = None
     ledger_event: Optional[Dict[str, Any]] = None
 
-def _is_strict_int(val: Any) -> bool:
-    """Return True iff val is an exact int (rejects bool and float such as 0.0)."""
-    return type(val) is int
+_is_strict_int = sys_io.is_strict_int
 
 def _is_strict_bool(val: Any) -> bool:
     return type(val) is bool
@@ -573,8 +572,7 @@ def _resolve_now_safe(now: Optional[float]) -> Tuple[Optional[float], Optional[s
         return None, "now must be a finite non-negative number"
     return val, None
 
-def _has_control_chars(text: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+_has_control_chars = sys_io.has_control_chars
 
 def _copy_stripped(dest: Dict[str, Any], items: Mapping[str, Any]) -> None:
     for key, val in items.items():
