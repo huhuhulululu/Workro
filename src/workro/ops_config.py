@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import gateway_snapshot, keyallow, policy
@@ -656,22 +657,78 @@ def _live_board_hosts(raw: Any, *, filename: str, field: str, suffix: bool) -> L
     return out
 
 
+_VALID_OPS_HOST_ROLES = ("primary", "secondary")
+
+
+def _resolve_ops_host_role(
+    config_dir: Optional[Union[str, Path]],
+    env: Optional[Mapping[str, str]],
+    host_role: Optional[str],
+    *,
+    filename: str = "live-board.json",
+) -> str:
+    if host_role is not None:
+        if type(host_role) is not str or host_role not in _VALID_OPS_HOST_ROLES:
+            raise OpsConfigError("invalid_host_role", filename=filename, field="host_role")
+        return host_role
+    probe_env: Mapping[str, str] = os.environ if env is None else env
+    raw_env = probe_env.get("WORKRO_DOCTOR_ROLE")
+    if type(raw_env) is str and raw_env.strip():
+        norm = raw_env.strip()
+        if norm not in _VALID_OPS_HOST_ROLES:
+            raise ValueError("WORKRO_DOCTOR_ROLE must be 'primary' or 'secondary'")
+        return norm
+    try:
+        cfg_dir = policy.resolve_config_dir(config_dir=config_dir, env=env)
+        deploy_doc = policy.read_config_object(cfg_dir / "deploy.json")
+    except policy.ConfigFileError:
+        return "primary"
+    raw_role = deploy_doc.get("role")
+    if type(raw_role) is str and raw_role in _VALID_OPS_HOST_ROLES:
+        return raw_role
+    return "primary"
+
+
 def validate_live_board_config(
     doc: Any,
     *,
     check_exec: bool = True,
     filename: str = "live-board.json",
+    require_launchd_label: Optional[bool] = None,
+    host_role: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate live-board.json strictly and return normalized config + deterministic config_digest.
 
     Errors name only the file, the field, and a machine reason; no config value is echoed.
+    On Linux or secondary hosts, macOS `launchd_label` may be omitted (when loaded on Linux/secondary
+    or explicitly relaxed via `host_role="secondary"`, non-darwin `platform`, or
+    `require_launchd_label=False`) or set to `null`; primary/macOS configs keep strict validation.
     """
+    if host_role is not None and (type(host_role) is not str or host_role not in _VALID_OPS_HOST_ROLES):
+        raise OpsConfigError("invalid_host_role", filename=filename, field="host_role")
     if type(doc) is not dict:
         raise OpsConfigError("expected_json_object", filename=filename)
     keys = set(doc.keys())
     if keys - ALLOWED_LIVE_BOARD_KEYS:
         raise OpsConfigError("unknown_key", filename=filename, field="top_level")
-    missing = sorted(ALLOWED_LIVE_BOARD_KEYS - keys)
+
+    eff_platform = sys.platform if platform is None else platform
+    if require_launchd_label is not None:
+        launchd_required = bool(require_launchd_label)
+    elif host_role == "secondary":
+        launchd_required = False
+    elif platform is not None:
+        launchd_required = eff_platform == "darwin"
+    else:
+        launchd_required = True
+
+    required_keys = (
+        ALLOWED_LIVE_BOARD_KEYS
+        if launchd_required
+        else (ALLOWED_LIVE_BOARD_KEYS - {"launchd_label"})
+    )
+    missing = sorted(required_keys - keys)
     if missing:
         raise OpsConfigError("missing_key", filename=filename, field=missing[0])
 
@@ -697,9 +754,17 @@ def validate_live_board_config(
     state_dir = _live_board_text(doc["state_dir"], filename=filename, field="state_dir")
     _check_no_symlink_ancestors_and_target(state_dir, filename=filename, field="state_dir", require_dir_if_exists=True)
 
-    launchd_label = _live_board_alias(
-        doc["launchd_label"], filename=filename, field="launchd_label", reason="invalid_launchd_label",
+    raw_launchd = doc.get("launchd_label")
+    allow_null_launchd = (
+        not launchd_required
+        or (require_launchd_label is None and eff_platform != "darwin")
     )
+    if raw_launchd is None and allow_null_launchd:
+        launchd_label: Optional[str] = None
+    else:
+        launchd_label = _live_board_alias(
+            raw_launchd, filename=filename, field="launchd_label", reason="invalid_launchd_label",
+        )
     workro_bin = _live_board_command(doc["workro_bin"], check_exec=check_exec, filename=filename, field="workro_bin")
     orca_cmd = _live_board_command(doc["orca_cmd"], check_exec=check_exec, filename=filename, field="orca_cmd")
 
@@ -797,7 +862,24 @@ def load_live_board_config(
     *,
     check_exec: bool = True,
     allow_checkout: bool = False,
+    require_launchd_label: Optional[bool] = None,
+    host_role: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Load and validate WORKRO_CONFIG_DIR/live-board.json strictly."""
     doc = load_ops_json("live-board.json", config_dir=config_dir, env=env, allow_checkout=allow_checkout)
-    return validate_live_board_config(doc, check_exec=check_exec, filename="live-board.json")
+    eff_role = _resolve_ops_host_role(config_dir, env, host_role, filename="live-board.json")
+    eff_platform = sys.platform if platform is None else platform
+    eff_require_launchd = (
+        bool(require_launchd_label)
+        if require_launchd_label is not None
+        else (eff_role == "primary" and eff_platform == "darwin")
+    )
+    return validate_live_board_config(
+        doc,
+        check_exec=check_exec,
+        filename="live-board.json",
+        require_launchd_label=eff_require_launchd,
+        host_role=eff_role,
+        platform=eff_platform,
+    )

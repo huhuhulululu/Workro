@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import argparse
+import errno
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from . import engine_checkout
 from . import engine_pin
 from . import exec_local_config
 from . import keyallow
@@ -315,11 +317,18 @@ def _nonempty_str(env: Mapping[str, str], key: str) -> Optional[str]:
 
 
 def _regular_nonempty(raw: Any) -> bool:
-    if type(raw) is not str or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+    if (
+        type(raw) is not str
+        or not raw
+        or "\x00" in raw
+        or raw != raw.strip()
+        or not os.path.isabs(raw)
+        or ".." in Path(raw).parts
+    ):
         return False
     try:
         st = os.lstat(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return stat.S_ISREG(st.st_mode) and st.st_size > 0
 
@@ -383,24 +392,24 @@ def _instabox_key_ready(env: Mapping[str, str]) -> bool:
             if lookup.returncode == 0:
                 return True
     raw = _nonempty_str(env, "WORKRO_INSTABOX_KEY_DIR")
-    if raw is None or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
+    if raw is None or "\x00" in raw or raw != raw.strip() or not os.path.isabs(raw) or ".." in Path(raw).parts:
         return False
     try:
         st = os.lstat(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
         return False
     try:
         names = os.listdir(raw)
-    except OSError:
+    except (OSError, ValueError):
         return False
     for name in names:
         if not _acct_file_name(name):
             continue
         try:
             child = os.lstat(os.path.join(raw, name))
-        except OSError:
+        except (OSError, ValueError):
             continue
         if stat.S_ISREG(child.st_mode) and stat.S_IMODE(child.st_mode) == 0o600 and child.st_uid == os.geteuid():
             return True
@@ -739,8 +748,15 @@ _AGENT_SEAT_COMMANDS = {
 def _command_is_runnable(command: str, env: Mapping[str, str]) -> bool:
     """True for an absolute path or a bare name on PATH that ends at a regular executable file."""
     def executable(path: str) -> bool:
-        return os.path.isfile(path) and os.access(path, os.X_OK)
+        if "\x00" in path:
+            return False
+        try:
+            return os.path.isfile(path) and os.access(path, os.X_OK)
+        except (OSError, ValueError):
+            return False
 
+    if not command or "\x00" in command:
+        return False
     if os.path.isabs(command):
         return executable(command)
     search_path = env.get("PATH")
@@ -784,61 +800,432 @@ def _check_agent_commands(
     ]
 
 
+# Planes whose dispatch adapters enforce a cloud lane table:
+# - cursor_cloud: cursor_cloud.py reads local-exec.json cursor_cloud.cloud_lane_file
+# - agy_cloud / agy_native_cloud: remote_dispatch.py invokes agy-dispatch.sh, which reads WORKRO_CLOUD_LANE_FILE
+# claude_cloud (scripts/cloud/claude-cloud-dispatch.sh) and codex_cloud (codex_cloud.py)
+# enforce repo-policy.json directly and do not read a cloud lane table file.
+_CLOUD_TABLE_PLACEMENTS: Tuple[str, ...] = (
+    "cursor_cloud",
+    "agy_cloud",
+    "agy_native_cloud",
+)
+
+_ORCA_REMOTE_IGNORED_ERRORS = frozenset({
+    "missing_exec_config",
+    "invalid_exec_config",
+    "missing_orca_config",
+    "remote_a_orca_unconfigured",
+})
+
+
+_CURSOR_CLOUD_TABLE_REASONS: Mapping[str, str] = {
+    "cursor_cloud_lane_file_missing": "missing",
+    "cursor_cloud_lane_file_symlink": "symlink",
+    "cursor_cloud_lane_file_unreadable": "unreadable",
+    "cursor_cloud_lane_file_is_dir": "is_dir",
+    "cursor_cloud_lane_file_not_regular": "not_regular",
+    "cursor_cloud_lane_file_not_absolute": "not_absolute",
+    "cursor_cloud_lane_file_in_repo": "in_repo",
+    "cursor_cloud_lane_file_in_state_dir": "in_state_dir",
+}
+
+
+def _validate_env_cloud_table_path(raw: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Validate an env-configured cloud table path without following symlinks or crashing on NUL/surrogates."""
+    if type(raw) is not str or not raw or "\x00" in raw or raw != raw.strip():
+        return None, "invalid_path"
+    try:
+        raw.encode("utf-8")
+        os.fsencode(raw)
+    except (UnicodeEncodeError, ValueError):
+        return None, "invalid_path"
+    if not os.path.isabs(raw):
+        return None, "not_absolute"
+    if ".." in Path(raw).parts:
+        return None, "invalid_path"
+    try:
+        st = os.lstat(raw)
+    except FileNotFoundError:
+        return None, "missing"
+    except ValueError:
+        return None, "invalid_path"
+    except OSError:
+        return None, "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return None, "is_dir"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_regular"
+    return raw, None
+
+
+def _regular_no_symlink_file(raw: Any) -> bool:
+    valid_path, err = _validate_env_cloud_table_path(raw)
+    return valid_path is not None and err is None
+
+
+def _read_cloud_table_text(table: str) -> Tuple[Optional[str], Optional[str]]:
+    """Read a validated regular non-symlink cloud table without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(table, flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except ValueError:
+        return None, "invalid_path"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        return None, "unreadable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "is_dir" if stat.S_ISDIR(st.st_mode) else "not_regular"
+        chunks: List[bytes] = []
+        total = 0
+        max_bytes = 8 << 20
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, "unreadable"
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace"), None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _cloud_table_path_finding(source_desc: str, planes: Sequence[str], reason: str) -> Dict[str, str]:
+    planes_text = ", ".join(planes)
+    if reason == "not_configured":
+        return _finding(
+            "cloud_table_missing",
+            "warn",
+            f"{source_desc} for {planes_text} is not configured; the dispatch gate refuses cloud repos",
+        )
+    if reason == "missing":
+        return _finding(
+            "cloud_table_missing",
+            "warn",
+            f"{source_desc} for {planes_text} points to a missing file; the dispatch gate refuses cloud repos",
+        )
+    return _finding(
+        "cloud_table_unreadable",
+        "error",
+        f"{source_desc} for {planes_text} is invalid or unreadable ({reason}); the dispatch gate refuses cloud repos",
+    )
+
+
+def _read_vendor_env_var(config_dir: Path, name: str) -> Optional[str]:
+    """Read one env var from deploy.json's vendor_env_file via engine_checkout's safe parser."""
+    try:
+        deploy_doc = _load_optional_json_object(config_dir / "deploy.json")
+    except (ConfigFileError, OSError, ValueError):
+        return None
+    if not isinstance(deploy_doc, Mapping):
+        return None
+    vendor_env_file = deploy_doc.get("vendor_env_file")
+    if type(vendor_env_file) is not str or not vendor_env_file:
+        return None
+    try:
+        vendor_env = engine_checkout.load_vendor_env(vendor_env_file)
+    except (engine_checkout.EngineCheckoutRefused, OSError, ValueError, TypeError):
+        return None
+    value = vendor_env.get(name)
+    return value if type(value) is str and value != "" else None
+
+
 def _check_cloud_table(
-    routing: Mapping[str, Any], lanes_cfg: Mapping[str, Any], *, config_dir: Path,
+    routing: Mapping[str, Any],
+    lanes_cfg: Mapping[str, Any],
+    *,
+    config_dir: Path,
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, str]]:
-    """Name each repo that the policy allows on cursor_cloud but the dispatch gate's table does not list."""
-    if not any(
-        lane.get("placement") == "cursor_cloud" and lane.get("status") == "live"
-        and not route._placement_banned(lane.get("agent"), "cursor_cloud", routing)
+    """Verify configured cloud tables and name allowed repos missing from each dispatch gate table."""
+    active_planes = sorted({
+        placement
         for lane in lanes_cfg.get("lanes", ())
-    ):
+        if isinstance(lane, Mapping)
+        and (placement := route._norm_str(lane.get("placement"))) in _CLOUD_TABLE_PLACEMENTS
+        and lane.get("status") == "live"
+        and (placement != "cursor_cloud" or (route._norm_str(lane.get("agent")) or "").lower() == "cursor")
+        and not route._placement_banned(lane.get("agent"), placement, routing)
+        and not route.remote_dispatch_exclusion(lane.get("agent"), placement)
+    })
+    if not active_planes:
         return []
     from . import cursor_cloud
 
     try:
         parsed_policy = route.parse_repo_policy(load_repo_policy(config_dir=config_dir))
-        if parsed_policy is None:
-            return []
-        cloud_cfg, _ = cursor_cloud.load_cursor_cloud_config(config_dir, require_script=False)
     except (OverflowError, UnicodeError):
         # Out-of-range numbers and unencodable paths can raise during config validation.
         return []
-    table = cloud_cfg.get("cloud_lane_file") if cloud_cfg else None
-    if table is None:
+
+    probe_env: Mapping[str, str] = os.environ if env is None else env
+    findings: List[Dict[str, str]] = []
+    by_table: Dict[Tuple[str, str], List[str]] = {}
+
+    # cursor_cloud dispatch (cursor_cloud.py) reads ONLY local-exec.json cursor_cloud.cloud_lane_file
+    # and injects it as WORKRO_CLOUD_LANE_FILE after stripping ambient env vars.
+    if "cursor_cloud" in active_planes:
+        source_desc = "local-exec.json cursor_cloud.cloud_lane_file"
+        try:
+            local_exec_doc: Optional[Dict[str, Any]] = read_config_object(config_dir / "local-exec.json")
+            local_exec_err: Optional[str] = None
+        except ConfigFileError as exc:
+            local_exec_doc = None
+            local_exec_err = exc.kind
+        if local_exec_err is not None and local_exec_err != "missing":
+            # Corrupt/unreadable local-exec.json is already surfaced by _check_local_exec_json.
+            pass
+        elif (
+            not isinstance(local_exec_doc, Mapping)
+            or "cursor_cloud" not in local_exec_doc
+            or local_exec_doc["cursor_cloud"] is None
+        ):
+            findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "not_configured"))
+        else:
+            cc = local_exec_doc["cursor_cloud"]
+            if not isinstance(cc, Mapping):
+                findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "invalid_config"))
+            elif "cloud_lane_file" not in cc or cc["cloud_lane_file"] is None or cc["cloud_lane_file"] == "":
+                findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "not_configured"))
+            else:
+                raw_repos = local_exec_doc.get("repos")
+                repo_roots = (
+                    tuple(v for v in raw_repos.values() if cursor_cloud._is_encodable_path_str(v) and v)
+                    if isinstance(raw_repos, Mapping)
+                    else ()
+                )
+                state_roots = cursor_cloud._state_dir_roots(probe_env.get("WORKRO_STATE_DIR"))
+                try:
+                    val_p, perr = cursor_cloud._valid_cursor_path(
+                        cc["cloud_lane_file"],
+                        field="cloud_lane_file",
+                        require_private=False,
+                        repo_roots=repo_roots,
+                        state_roots=state_roots,
+                    )
+                except (OSError, ValueError, OverflowError, UnicodeError):
+                    val_p, perr = None, "invalid_cursor_cloud_lane_file"
+                if perr is not None or val_p is None:
+                    reason = _CURSOR_CLOUD_TABLE_REASONS.get(perr or "", "invalid_path")
+                    findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), reason))
+                else:
+                    by_table.setdefault((val_p, source_desc), []).append("cursor_cloud")
+
+    # agy_cloud / agy_native_cloud dispatch via agy-dispatch.sh:210, which reads ONLY WORKRO_CLOUD_LANE_FILE
+    # (never LEGION_CLOUD_LANE_FILE and never local-exec.json). At engine launch, engine_checkout loads
+    # deploy.json's vendor_env_file into the environment, so fall back to that file when unset/empty in env.
+    agy_planes = [plane for plane in active_planes if plane != "cursor_cloud"]
+    if agy_planes:
+        workro_raw = probe_env.get("WORKRO_CLOUD_LANE_FILE")
+        if workro_raw is None or (type(workro_raw) is str and workro_raw == ""):
+            workro_raw = _read_vendor_env_var(config_dir, "WORKRO_CLOUD_LANE_FILE")
+        if workro_raw is None or (type(workro_raw) is str and workro_raw == ""):
+            findings.append(_cloud_table_path_finding("WORKRO_CLOUD_LANE_FILE", agy_planes, "not_configured"))
+        else:
+            valid_env_path, env_err = _validate_env_cloud_table_path(workro_raw)
+            if env_err is not None or valid_env_path is None:
+                findings.append(
+                    _cloud_table_path_finding("WORKRO_CLOUD_LANE_FILE", agy_planes, env_err or "invalid_path")
+                )
+            else:
+                by_table.setdefault((valid_env_path, "WORKRO_CLOUD_LANE_FILE"), []).extend(agy_planes)
+
+    if not by_table:
+        return findings
+
+    denied = dict(parsed_policy.denied_placements) if parsed_policy is not None else {}
+    for (table, source_desc), group_planes in by_table.items():
+        text, read_err = _read_cloud_table_text(table)
+        if read_err is not None or text is None:
+            findings.append(_cloud_table_path_finding(source_desc, group_planes, read_err or "unreadable"))
+            continue
+        if parsed_policy is None:
+            continue
+        # Same rule as repo_slug_listed in policy.sh: awk lines end at "\n" only.
+        listed = {line.split("|")[1].strip(" \t").lower() for line in text.split("\n") if "|" in line}
+        for repo, local_only in parsed_policy.repos:
+            if local_only or repo.lower() in listed:
+                continue
+            repo_denied = denied.get(repo, ())
+            allowed_planes = [plane for plane in group_planes if plane not in repo_denied]
+            if not allowed_planes:
+                continue
+            planes_text = ", ".join(allowed_planes)
+            findings.append(
+                _finding(
+                    "cloud_table_repo_missing",
+                    "warn",
+                    f"repo {repo} may run on {planes_text} but has no row in the table that {source_desc} "
+                    "names; the dispatch gate refuses it",
+                )
+            )
+    return findings
+
+
+def _validate_ssh_bin_entry(
+    raw_ssh: Any,
+    *,
+    source_name: str,
+    env: Mapping[str, str],
+) -> List[Dict[str, str]]:
+    if raw_ssh is None:
         return []
+    if (
+        type(raw_ssh) is not str
+        or not raw_ssh.strip()
+        or raw_ssh != raw_ssh.strip()
+        or "\x00" in raw_ssh
+        or any(ch.isspace() for ch in raw_ssh)
+        or keyallow._has_control_chars(raw_ssh)
+    ):
+        return [_finding("ssh_bin_invalid", "error", f"{source_name} ssh_bin is invalid")]
     try:
-        text = Path(table).read_bytes().decode("utf-8", errors="replace")
-    except OSError:
-        text = ""  # The gate treats an unreadable table as listing nothing.
-    # Same rule as repo_slug_listed in policy.sh: awk lines end at "\n" only.
-    listed = {line.split("|")[1].strip(" \t").lower() for line in text.split("\n") if "|" in line}
-    denied = dict(parsed_policy.denied_placements)
-    return [
-        _finding(
-            "cloud_table_repo_missing", "warn",
-            f"repo {repo} may run on cursor_cloud but has no row in the table that local-exec.json "
-            "cursor_cloud.cloud_lane_file names; the dispatch gate refuses it",
+        raw_ssh.encode("utf-8")
+    except UnicodeEncodeError:
+        return [_finding("ssh_bin_invalid", "error", f"{source_name} ssh_bin contains invalid UTF-8 surrogate data")]
+    parts = Path(raw_ssh).parts
+    name = Path(raw_ssh).name
+    if (
+        ".." in parts
+        or ("/" in raw_ssh and not os.path.isabs(raw_ssh))
+        or "\\" in raw_ssh
+        or not name
+        or keyallow._FORBIDDEN_COMMAND_RE.fullmatch(name) is not None
+    ):
+        return [_finding("ssh_bin_invalid", "error", f"{source_name} ssh_bin is invalid")]
+    if not _command_is_runnable(raw_ssh, env):
+        return [
+            _finding(
+                "ssh_bin_not_executable",
+                "error",
+                f"{source_name} ssh_bin is not executable ({name})",
+            )
+        ]
+    if os.path.isabs(raw_ssh):
+        resolved_name = Path(os.path.realpath(raw_ssh)).name
+        if resolved_name and keyallow._FORBIDDEN_COMMAND_RE.fullmatch(resolved_name) is not None:
+            return [_finding("ssh_bin_invalid", "error", f"{source_name} ssh_bin is invalid")]
+    return []
+
+
+def _check_orca_remote_config(
+    config_dir: Path,
+    *,
+    orca_err: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, str]]:
+    """Surface orca-remote.json / local-exec orca load errors and verify configured ssh_bin executability."""
+    probe_env: Mapping[str, str] = os.environ if env is None else env
+    findings: List[Dict[str, str]] = []
+
+    if orca_err is not None and orca_err not in _ORCA_REMOTE_IGNORED_ERRORS:
+        findings.append(
+            _finding(
+                "orca_remote_config_invalid",
+                "error",
+                f"local-exec.json orca config is invalid ({orca_err})",
+            )
         )
-        for repo, local_only in parsed_policy.repos
-        if not local_only and "cursor_cloud" not in denied.get(repo, ()) and repo.lower() not in listed
-    ]
+
+    orca_remote_path = config_dir / "orca-remote.json"
+    try:
+        doc = read_config_object(orca_remote_path)
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            findings.append(
+                _finding(
+                    "orca_remote_config_invalid",
+                    "error",
+                    f"orca-remote.json is unreadable or invalid ({exc.kind})",
+                )
+            )
+    else:
+        if _has_unpaired_surrogate(doc):
+            findings.append(
+                _finding(
+                    "orca_remote_config_invalid",
+                    "error",
+                    "orca-remote.json contains invalid UTF-8 surrogate data",
+                )
+            )
+        else:
+            if "ssh_bin" in doc:
+                findings.extend(
+                    _validate_ssh_bin_entry(doc["ssh_bin"], source_name="orca-remote.json", env=probe_env)
+                )
+            if "remote" in doc and doc["remote"] is not None:
+                if isinstance(doc["remote"], Mapping):
+                    if "ssh_bin" in doc["remote"]:
+                        findings.extend(
+                            _validate_ssh_bin_entry(
+                                doc["remote"]["ssh_bin"], source_name="orca-remote.json remote", env=probe_env
+                            )
+                        )
+                else:
+                    findings.append(
+                        _finding(
+                            "orca_remote_config_invalid",
+                            "error",
+                            "orca-remote.json remote must be an object",
+                        )
+                    )
+
+    try:
+        cap_doc = read_config_object(config_dir / "capacity.json")
+    except ConfigFileError:
+        cap_doc = None
+    if isinstance(cap_doc, Mapping) and isinstance(cap_doc.get("remote"), Mapping) and "ssh_bin" in cap_doc["remote"]:
+        findings.extend(
+            _validate_ssh_bin_entry(cap_doc["remote"]["ssh_bin"], source_name="capacity.json remote", env=probe_env)
+        )
+
+    try:
+        le_doc = read_config_object(config_dir / "local-exec.json")
+    except ConfigFileError:
+        le_doc = None
+    if isinstance(le_doc, Mapping) and isinstance(le_doc.get("entries"), Mapping) and "ssh_bin" in le_doc["entries"]:
+        findings.extend(
+            _validate_ssh_bin_entry(le_doc["entries"]["ssh_bin"], source_name="local-exec.json entries", env=probe_env)
+        )
+
+    return findings
 
 
 def _check_secondary_host_commands(
     *, config_dir: Path, env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, str]]:
-    """Verify configured host CLI commands on secondary hosts without lanes.json."""
+    """Verify configured host CLI commands on secondary hosts even when local-exec.json is absent."""
     probe_env: Mapping[str, str] = os.environ if env is None else env
     try:
         doc = read_config_object(config_dir / "local-exec.json")
-        config = exec_local_config._parse_local_exec_config_doc(doc)
-        orca_cmd = config.orca_cmd
-        if doc.get("entries", {}).get("orca_cmd") is None:
-            orca_cmd = (probe_env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
-        orca_cmd.encode("utf-8")
-    except (ConfigFileError, exec_local_config.ExecLocalError, UnicodeError):
-        return []
+    except ConfigFileError as exc:
+        if exc.kind != "missing":
+            return []
+        orca_cmd = (probe_env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+        try:
+            orca_cmd.encode("utf-8")
+        except UnicodeError:
+            return []
+    else:
+        try:
+            config = exec_local_config._parse_local_exec_config_doc(doc)
+            orca_cmd = config.orca_cmd
+            if doc.get("entries", {}).get("orca_cmd") is None:
+                orca_cmd = (probe_env.get("ORCA_CLI_COMMAND") or "").strip() or "orca"
+            orca_cmd.encode("utf-8")
+        except (exec_local_config.ExecLocalError, UnicodeError):
+            return []
     if not _command_is_runnable(orca_cmd, probe_env):
         return [_finding("agent_command_missing", "error", f"orca missing {Path(orca_cmd).name or '(no name)'}")]
     return []
@@ -1068,7 +1455,13 @@ def run_doctor(
     skip_gateway_exec = (
         bool(no_gateway_exec)
         if no_gateway_exec is not None
-        else (not check_gateway and _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV))
+        else (
+            not check_gateway
+            and (
+                _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV)
+                or (effective_role == "secondary" and gateway_runner is None)
+            )
+        )
     )
 
     if effective_role == "secondary":
@@ -1085,7 +1478,7 @@ def run_doctor(
         lanes_cfg = config["lanes"]
         limits = config["limits"]
 
-    orca_config, _ = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
+    orca_config, orca_err = orca_remote.load_orca_remote_config(config_dir=local_dir, check_exec=False)
 
     findings: List[Dict[str, str]] = []
     start_check: Optional[Dict[str, Any]] = None
@@ -1116,13 +1509,23 @@ def run_doctor(
         cap_findings = [item for item in cap_findings if item["check"] != "capacity_source_missing"]
     findings.extend(cap_findings)
     findings.extend(_check_local_exec_json(local_dir, capacity_findings=cap_findings))
+    findings.extend(_check_orca_remote_config(local_dir, orca_err=orca_err, env=env))
     if lanes_cfg is not None:
         findings.extend(_check_grok_vm_prerequisites(lanes_cfg, config_dir=config_dir, env=env))
     if routing is not None and lanes_cfg is not None:
         findings.extend(_check_paid_config(routing, lanes_cfg, config_dir=local_dir))
-        findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir))
+        findings.extend(_check_cloud_table(routing, lanes_cfg, config_dir=local_dir, env=env))
     if lanes_cfg is not None:
         findings.extend(_check_agent_commands(lanes_cfg, config_dir=local_dir, env=env))
+        if effective_role == "secondary":
+            has_live_local = any(
+                isinstance(lane, Mapping)
+                and lane.get("status") == "live"
+                and route._norm_str(lane.get("placement")) == "local"
+                for lane in lanes_cfg.get("lanes", ())
+            )
+            if not has_live_local or not (local_dir / "local-exec.json").exists():
+                findings.extend(_check_secondary_host_commands(config_dir=local_dir, env=env))
     elif effective_role == "secondary":
         findings.extend(_check_secondary_host_commands(config_dir=local_dir, env=env))
     if not skip_gateway_exec:
@@ -1156,6 +1559,21 @@ def run_doctor(
             probe_key_paths=probe_key_paths,
         )
         findings.extend(probe_findings)
+    elif probe:
+        findings.append(
+            _finding(
+                "lane_probe_skipped",
+                "warn",
+                "lane probes skipped: lanes.json is absent",
+            )
+        )
+        probe_report = {
+            "ok": True,
+            "applied": False,
+            "skipped": True,
+            "reason": "lanes_config_missing",
+            "results": [],
+        }
 
     sorted_findings = _sort_findings(findings)
     has_error = any(item["severity"] == "error" for item in sorted_findings)
