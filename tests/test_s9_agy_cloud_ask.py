@@ -19,6 +19,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_fake_cli import write_fake_ssh, write_sh_script
 from tests.cli_harness import CliFlowMixin
 from workro import exec_local, orca_probe, remote_dispatch
 from workro.ledger import Ledger, validate_event
@@ -206,36 +207,20 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
         fake_orca.chmod(0o755)
 
         # The load probe accepts only the load command. Keep dispatch forwarding local.
-        fake_ssh = self.fake_bin / "ssh"
-        fake_ssh.write_text(
-            "#!/bin/sh\n"
-            '[ "$#" -ge 2 ] || exit 64\n'
-            "for arg do host=$command; command=$arg; done\n"
-            'case "$host" in\n'
-            f"  {_LOAD_PROBE_HOST})\n"
-            '    [ "$command" = "cat /proc/loadavg" ] || exit 64\n'
-            "    printf '0.10 0.20 0.30 1/2 3\\n' ;;\n"
-            f'  {_DISPATCH_HOST}) exec /bin/sh -c "$command" ;;\n'
-            "  *) exit 64 ;;\n"
-            "esac\n",
-            encoding="utf-8",
+        write_fake_ssh(
+            self.fake_bin / "ssh",
+            load_host=_LOAD_PROBE_HOST,
+            dispatch_host=_DISPATCH_HOST,
+            loadavg_line="0.10 0.20 0.30 1/2 3",
         )
-        fake_ssh.chmod(0o755)
-
-        fake_expect = self.fake_bin / "expect"
-        fake_expect.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        fake_expect.chmod(0o755)
-
-        self.cap_script = self.root_real / "fake_cap.sh"
-        self.cap_script.write_text(
-            "#!/bin/sh\n"
+        write_sh_script(self.fake_bin / "expect", "exit 1")
+        self.cap_script = write_sh_script(
+            self.root_real / "fake_cap.sh",
             'now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")\n'
             "printf '实时余量（阈值 10%%，生成于 %s）\\n' \"$now\"\n"
             "printf '通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\\n'\n"
             "printf 'agy      acct-g1   Gemini Models/weekly 85%% · Gemini Models/5h 90%% · 够用的组：Gemini Models 可用     -                 实测/agy\\n'\n",
-            encoding="utf-8",
         )
-        self.cap_script.chmod(0o755)
 
     def tearDown(self) -> None:
         try:
@@ -266,16 +251,13 @@ class AgyCloudAskSurfacingTests(CliFlowMixin, unittest.TestCase):
             time.sleep(0.02)
 
     def _write_fake_agy(self, body: str) -> None:
-        fake_agy = self.fake_bin / "agy"
-        fake_agy.write_text(
-            "#!/bin/sh\n"
+        write_sh_script(
+            self.fake_bin / "agy",
             'case "$1" in models) printf "gemini-4-neon\\tfixture model\\n"; exit 0 ;; esac\n'
             '[ "$1 $2" != "-p /usage" ] || { printf "{}\\n"; exit 0; }\n'
             '[ "$1" = "-p" ] || exit 64\n'
             f"{body}\n",
-            encoding="utf-8",
         )
-        fake_agy.chmod(0o755)
 
     def _clean_git_env(self) -> dict[str, str]:
         """Return an env stripped of caller Git config/repo overrides with file:// allowed."""

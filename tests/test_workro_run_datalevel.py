@@ -17,7 +17,15 @@ DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
-from tests._helpers_cli_run import SSH_STUB  # noqa: E402
+from tests._helpers_fake_cli import (  # noqa: E402
+    make_real_e2e_orca_template,
+    make_stub_orca_template,
+    make_stub_workro_template,
+    write_exec as _write_exec,
+    write_fake_capacity_script,
+    write_fake_gh_pr_view,
+    write_fake_ssh,
+)
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
 from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
@@ -27,11 +35,6 @@ from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST  # noqa: E402
 REPO_KEY = "org-x/repo-y"
 PROJ_ID = "proj_dl_0001"
 TIP_SHA = "d" * 40
-
-
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _init_git_repo(repo_dir: Path) -> str:
@@ -53,234 +56,17 @@ def _init_git_repo(repo_dir: Path) -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, text=True).strip()
 
 
-STUB_ORCA_TEMPLATE = '''#!{python}
-import json, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(cfg["help_text"])
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(json.dumps({{"id": "req_1", "ok": True, "result": {{"repos": [{{"id": cfg["proj_id"], "path": cfg["repo_path"]}}], "repoIconIds": {{}}}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_dl_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    inbox_dir = Path(cfg["inbox_dir"])
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
-
-STUB_WORKRO_TEMPLATE = '''#!{python}
-import json, os, sys
-from pathlib import Path
-
-sys.path.insert(0, {src_dir!r})
-from workro import cli, exec_local, schema
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-state_dir = None
-if len(args) >= 2 and args[0] == "--state-dir":
-    state_dir = args[1]
-    args = args[2:]
-
-cmd = args[0] if args else ""
-fail_at = cfg.get("fail_at")
-if fail_at and cmd == fail_at.get("cmd") and (not fail_at.get("node") or (len(args) > 1 and args[1] == fail_at["node"])):
-    print(json.dumps({{"ok": False, "reason": "injected_failure"}}))
-    raise SystemExit(1)
-
-ho_dir = Path(state_dir) / "stub-ho"
-ho_dir.mkdir(parents=True, exist_ok=True)
-inbox_dir = Path(cfg["inbox_dir"])
-inbox_dir.mkdir(parents=True, exist_ok=True)
-
-def append_ledger(ev):
-    lp = Path(state_dir) / "ledger.jsonl"
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    with lp.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(ev) + "\\n")
-
-if cmd == "intake-handover":
-    doc = json.loads(Path(args[1]).read_text(encoding="utf-8"))
-    if not schema.validate(doc, cli.HANDOVER):
-        print(json.dumps({{"error": "invalid handover"}}))
-        raise SystemExit(2)
-    nid = doc["item_ref"]
-    (ho_dir / f"{{nid}}.json").write_text(json.dumps(doc), encoding="utf-8")
-    print(json.dumps({{"accepted": True, "handover_id": nid}}))
-elif cmd == "plan":
-    nid = args[1]
-    print(json.dumps({{"accepted": True, "nodes": [nid]}}))
-elif cmd == "next":
-    nid = os.environ.get("WORKRO_NEXT_NODE", "")
-    print(json.dumps({{"claimable": True, "node": nid, "attempt": 1, "fence": 1}}))
-elif cmd == "route":
-    nid = args[1]
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    family = "fam-b" if ho["kind"] == "review" else "fam-a"
-    print(json.dumps({{"routed": True, "decision": {{"placement": "local", "family": family, "agent": "agy", "model": "m1", "lane_id": "l1"}}}}))
-elif cmd == "dispatch":
-    nid = args[1]
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    is_rev = ho["kind"] == "review"
-    did = f"ctx_{{nid.replace('-', '_')}}"
-    wt = cfg["review_wt"] if is_rev else cfg["writer_wt"]
-    fam = "fam-b" if is_rev else "fam-a"
-    append_ledger({{"type": "submit", "node": nid, "status": "submitted", "worktree_path": wt, "sha": ho["base_sha"], "family": fam, "risk": ho["risk_tier"], "sample_ref": did}})
-    payload = {{"taskId": "task_" + did, "dispatchId": did, "outcome": "succeeded"}}
-    if is_rev:
-        vp = exec_local.verdict_path_for(state_dir, nid, nid, 1)
-        Path(vp).parent.mkdir(parents=True, exist_ok=True)
-        Path(vp).write_text(json.dumps({{"repo": ho["repo"], "base": ho["base_sha"], "tip": cfg["tip_sha"], "diff_sha256": "c" * 64, "verdict": "approve"}}), encoding="utf-8")
-        payload["reportPath"] = vp
-    (inbox_dir / f"{{did}}.json").write_text(json.dumps(payload), encoding="utf-8")
-    print(json.dumps({{"dispatched": True, "dispatch_outcome": "dispatched", "status": "submitted", "dispatch_id": did, "worktree_path": wt}}))
-elif cmd == "report":
-    nid = args[1]
-    rep = json.loads(Path(args[args.index("--file") + 1]).read_text(encoding="utf-8"))
-    ho = json.loads((ho_dir / f"{{nid}}.json").read_text(encoding="utf-8"))
-    fam = "fam-b" if ho["kind"] == "review" else "fam-a"
-    ev = {{"type": "receipt", "node": nid, "status": "completed", "sha": ho["base_sha"], "family": fam, "exit_code": 0}}
-    if ho["kind"] == "implement":
-        ev["commit"] = cfg["tip_sha"]
-    else:
-        rel_rp = "reports/" + nid + "/attempt-1.json"
-        dest_rp = Path(state_dir) / rel_rp
-        dest_rp.parent.mkdir(parents=True, exist_ok=True)
-        dest_rp.write_bytes(Path(rep["reportPath"]).read_bytes())
-        ev["report_path"] = rel_rp
-    append_ledger(ev)
-    print(json.dumps({{"reported": True, "status": "completed", "node_id": nid}}))
-elif cmd == "accept":
-    print(json.dumps({{"accepted": True, "ok": True, "node": args[1]}}))
-elif cmd == "open-pr":
-    print(json.dumps({{"opened": True, "ok": True, "node": args[1]}}))
-else:
-    print(json.dumps({{"error": "unknown cmd " + cmd}}))
-    raise SystemExit(2)
-'''
-
-REAL_E2E_ORCA_TEMPLATE = '''#!{python}
-import json, re, subprocess, sys
-from pathlib import Path
-
-sys.path.insert(0, {src_dir!r})
-from workro import accept, orca_probe
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-inbox_dir = Path(cfg["inbox_dir"])
-inbox_dir.mkdir(parents=True, exist_ok=True)
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(orca_probe.build_fake_worker_start_help())
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(orca_probe.build_fake_repo_list_json([{{"id": cfg["proj_id"], "path": cfg["repo_path"], "displayName": "repo-y"}}]))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-list"]:
-    print(json.dumps({{"ok": True, "result": {{"workers": []}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-start"]:
-    parsed, err = orca_probe.validate_worker_start_argv(["orca", *args], orca_cmd="orca")
-    if err or parsed is None:
-        print(f"error_code={{err or 'invalid_arguments'}}", file=sys.stderr)
-        raise SystemExit(1)
-    spec_text = Path(parsed["--spec-file"]).read_text(encoding="utf-8")
-    m_vp = re.search(r"verdict json to (\\S+\\.verdict\\.json)", spec_text)
-    if not m_vp:
-        wt = Path(cfg["local_writer_wt"])
-        subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(wt)], check=True)
-        fname = re.search(r"Allowed files: ([^,\\n]+)", spec_text).group(1).strip()
-        (wt / fname).write_text("local only change\\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(wt), "add", fname], check=True)
-        subprocess.run(["git", "-C", str(wt), "-c", "user.name=workro-test", "-c", "user.email=workro-test.invalid", "commit", "-qm", "local change"], check=True)
-        did = "ctx_local_impl"
-        (inbox_dir / f"{{did}}.json").write_text(json.dumps({{"dispatchId": did, "taskId": "task_local_impl", "outcome": "succeeded"}}), encoding="utf-8")
-        print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
-        raise SystemExit(0)
-    vp = Path(m_vp.group(1))
-    vp.parent.mkdir(parents=True, exist_ok=True)
-    if str(cfg["local_writer_wt"]) in spec_text:
-        writer = Path(cfg["local_writer_wt"])
-        tip = subprocess.check_output(["git", "-C", str(writer), "rev-parse", "HEAD"], text=True).strip()
-        diff_sha, _, err = accept.compute_diff_sha256(writer, cfg["base_sha"], tip)
-        if err:
-            print(f"diff error: {{err}}", file=sys.stderr)
-            raise SystemExit(2)
-        doc = {{"repo": cfg["repo"], "base": cfg["base_sha"], "tip": tip, "diff_sha256": diff_sha, "verdict": "approve"}}
-    else:
-        doc = {{"repo": cfg["repo"], "base": cfg["base_sha"], "tip": cfg["cloud_tip_sha"], "diff_sha256": cfg["cloud_diff_sha256"], "verdict": "approve"}}
-    vp.write_text(json.dumps(doc), encoding="utf-8")
-    wt = Path(cfg["review_wt"])
-    if not wt.exists():
-        subprocess.run(["git", "clone", "-q", cfg["repo_path"], str(wt)], check=True)
-    did = "ctx_" + vp.parent.name.replace("-", "_") + "_" + vp.stem.replace("-", "_").replace(".", "_")
-    (inbox_dir / f"{{did}}.json").write_text(json.dumps({{"taskId": "task_" + did, "dispatchId": did, "outcome": "succeeded", "reportPath": str(vp)}}), encoding="utf-8")
-    print(orca_probe.format_receipt_line(did, agent=parsed["--agent"], model=parsed["--model"], workspace=f"{{cfg['proj_id']}}::{{wt}}"))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_mix_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-release"]:
-    print("released")
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
-
-FAKE_GH_TEMPLATE = '''#!{python}
-import json, subprocess, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-args = sys.argv[1:]
-with Path({log_file!r}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"argv": args}}) + "\\n")
-if args[:2] == ["pr", "view"]:
-    repo = args[args.index("--repo") + 1]
-    owner, name = repo.split("/")
-    # Like real gh: headRefOid is the head of the named branch (the cloud branch has its own tip).
-    tip = cfg["cloud_tip_sha"] if args[2] == cfg.get("cloud_branch") else subprocess.check_output(["git", "-C", cfg["local_writer_wt"], "rev-parse", "HEAD"], text=True).strip()
-    print(json.dumps({{
-        "number": 99, "url": cfg["pr_url"], "state": "OPEN", "headRefName": args[2], "headRefOid": tip,
-        "baseRefName": "main", "isCrossRepository": False,
-        "headRepository": {{"name": name}}, "headRepositoryOwner": {{"login": owner}},
-    }}))
-    raise SystemExit(0)
-print(cfg["pr_url"])
-raise SystemExit(0)
-'''
-
-FAKE_CAPACITY_SCRIPT = '''#!/bin/sh
-now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-printf '实时余量（阈值 10%%，生成于 %s）\\n' "$now"
-printf '通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\\n'
-printf 'codex    acct-a1   5 hours 100%% · 7 days 80%%                可用     -                 实测/remote\\n'
-printf 'claude   acct-d1   5 hours 90%% · 7 days 85%%                 可用     -                 实测/claude\\n'
-'''
+STUB_ORCA_TEMPLATE = make_stub_orca_template("run_dl_1")
+STUB_WORKRO_TEMPLATE = make_stub_workro_template()
+REAL_E2E_ORCA_TEMPLATE = make_real_e2e_orca_template(
+    writer_wt_key="local_writer_wt",
+    impl_file_content="local only change\n",
+    impl_dispatch_id="ctx_local_impl",
+    review_dispatch_id=None,
+    run_id="run_mix_1",
+    cloud_fallback=True,
+    support_verdict_modes=False,
+)
 
 
 class WorkroRunTaskSpecDataLevelStubTests(unittest.TestCase):
@@ -514,7 +300,7 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
         self.orca_state = self.tmp / "orca-state.json"
         self.gh_state = self.tmp / "gh-state.json"
         self.cap_script = self.tmp / "fake_capacity.sh"
-        _write_exec(self.cap_script, FAKE_CAPACITY_SCRIPT)
+        write_fake_capacity_script(self.cap_script)
         (self.tmp / "task.txt").write_text("Synthetic mixed data_level task.\n", encoding="utf-8")
 
     def _init_remote_branch(self, branch: str) -> tuple[str, str, Path]:
@@ -624,11 +410,16 @@ class WorkroRunMixedDataLevelEndToEndTests(unittest.TestCase):
             self.stub_bin / "orca",
             REAL_E2E_ORCA_TEMPLATE.format(python=sys.executable, src_dir=str(SRC_DIR), state_file=str(self.orca_state), log_file=str(self.orca_log)),
         )
-        _write_exec(
+        write_fake_gh_pr_view(
             self.stub_bin / "gh",
-            FAKE_GH_TEMPLATE.format(python=sys.executable, state_file=str(self.gh_state), log_file=str(self.gh_log)),
+            state_file=self.gh_state,
+            log_file=self.gh_log,
+            pr_number=99,
+            writer_wt_key="local_writer_wt",
+            cloud_branch_key="cloud_branch",
+            cloud_tip_key="cloud_tip_sha",
         )
-        _write_exec(self.stub_bin / "ssh", SSH_STUB)
+        write_fake_ssh(self.stub_bin / "ssh")
         return tip_sha, diff_sha
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:

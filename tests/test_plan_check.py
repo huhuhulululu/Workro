@@ -15,6 +15,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
+from tests._helpers_fake_cli import write_fake_gh
 from workro import plan_check
 from workro.dispatch import validate_batch_specs
 from workro.ledger import Ledger
@@ -895,10 +896,7 @@ class PlanCheckCliTests(unittest.TestCase):
 
 class PrCiObservationTests(unittest.TestCase):
     def _write_fake_gh(self, bin_dir: Path, script_body: str) -> Path:
-        gh_path = bin_dir / "gh"
-        gh_path.write_text(f"#!{sys.executable}\n{script_body}\n", encoding="utf-8")
-        gh_path.chmod(0o755)
-        return gh_path
+        return write_fake_gh(bin_dir / "gh", script_body)
 
     def test_observe_pr_ci_run_polls_fake_gh_and_records_its_shape(self) -> None:
         from functools import partial

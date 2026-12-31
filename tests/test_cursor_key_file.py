@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest.mock import patch
 
+from tests._helpers_fake_cli import write_fake_claude_cli, write_py_script
 from tests.cli_harness import CliFlowMixin
 from workro import cursor_cloud, dispatch, exec_local
 from workro.ledger import Ledger
@@ -107,9 +108,8 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         exit_code: int = 0,
         echo_env_on_stderr: bool = False,
     ) -> Path:
-        script = self.root / name
-        body = (
-            f"#!{sys.executable}\n"
+        return write_py_script(
+            self.root / name,
             "import json, os, sys\n"
             f"env_dump = {str(self.env_dump)!r}\n"
             f"marker = {str(self.call_marker)!r}\n"
@@ -137,11 +137,9 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
             "        sys.exit(2)\n"
             f"if {int(exit_code)!r} != 0:\n"
             f"    sys.exit({int(exit_code)!r})\n"
-            "print(f'agent=bc_synth_001 branch=workro/{task} url=https://cursor.example/agents/bc_synth_001')\n"
+            "print(f'agent=bc_synth_001 branch=workro/{task} url=https://cursor.example/agents/bc_synth_001')\n",
+            mode=0o700,
         )
-        script.write_text(body, encoding="utf-8")
-        script.chmod(0o700)
-        return script
 
     def _write_configs(
         self,
@@ -863,9 +861,7 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
     # K5: claude_cloud behaviour is unchanged and never receives cursor vars
     # ------------------------------------------------------------------
     def test_k5_claude_cloud_config_and_env_unchanged(self) -> None:
-        claude_script = self.root / "fake_claude_k5.py"
-        claude_script.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
-        claude_script.chmod(0o700)
+        claude_script = write_fake_claude_cli(self.root / "fake_claude_k5.py", session_id=None, mode=0o700)
         self._write_configs(
             cursor_cloud_extra={
                 "key_file": str(self.dummy_key),
@@ -944,9 +940,7 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(seen_env, expected_env)
 
     def test_r2_k5_claude_collect_without_placement_ignores_broken_cursor_key_file(self) -> None:
-        claude_script = self.root / "fake_claude_r2.py"
-        claude_script.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
-        claude_script.chmod(0o700)
+        claude_script = write_fake_claude_cli(self.root / "fake_claude_r2.py", session_id=None, mode=0o700)
         self._write_configs(
             cursor_cloud_extra={"key_file": str(self.dummy_key)},
             claude_cloud_block={
@@ -1337,9 +1331,7 @@ class CursorKeyFileTests(CliFlowMixin, unittest.TestCase):
                 self.assertEqual(e, f"cursor_{field}_in_state_dir")
 
     def test_f4_k5_claude_collect_without_placement_preserves_base_timing(self) -> None:
-        claude_script = self.root / "fake_claude_f4.py"
-        claude_script.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
-        claude_script.chmod(0o700)
+        claude_script = write_fake_claude_cli(self.root / "fake_claude_f4.py", session_id=None, mode=0o700)
         self._write_configs(
             claude_cloud_block={
                 "dispatch_script": str(claude_script),

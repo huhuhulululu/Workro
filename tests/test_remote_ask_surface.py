@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests._helpers_cli_run import SSH_STUB
+from tests._helpers_fake_cli import install_fake_ssh_dir, write_sh_script
 from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import macos_home_path, mail_address, tailnet_host, tilde_home_path
 from workro import exec_local, orca_probe, remote_dispatch
@@ -43,10 +43,7 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         self.root_real = Path(os.path.realpath(str(self.root)))
         self.fake_log = self.root_real / "fake_calls.log"
         self.ssh_bin = self.root_real / "fake_ssh_bin"
-        self.ssh_bin.mkdir(exist_ok=True)
-        fake_ssh = self.ssh_bin / "ssh"
-        fake_ssh.write_text(SSH_STUB, encoding="utf-8")
-        fake_ssh.chmod(0o700)
+        install_fake_ssh_dir(self.ssh_bin, mode=0o700)
         path_patch = patch.dict(os.environ, {"PATH": f"{self.ssh_bin}{os.pathsep}{os.environ.get('PATH', '')}"})
         path_patch.start()
         self.addCleanup(path_patch.stop)
@@ -124,17 +121,11 @@ class RemoteAskSurfaceTests(CliFlowMixin, unittest.TestCase):
         return exec_local.ExecutionResult(**fields)
 
     def _write_wait_stub(self, name: str, wait_body: str) -> Path:
-        script = self.root_real / name
-        script.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "wait" ]; then\n'
-            f"{wait_body}\n"
-            "fi\n"
-            f'exec "{FAKE_SCRIPT}" "$@"\n',
-            encoding="utf-8",
+        return write_sh_script(
+            self.root_real / name,
+            'if [ "$1" = "wait" ]; then\n' f"{wait_body}\n" "fi\n" f'exec "{FAKE_SCRIPT}" "$@"\n',
+            mode=0o700,
         )
-        script.chmod(0o700)
-        return script
 
     def test_exit_20_extracts_ask_preserves_path_host_email_scrubs_secrets_and_holds_writer(self) -> None:
         ex = self._prepare_and_dispatch()

@@ -10,15 +10,13 @@ import stat
 import unittest
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_sh_script
 from workro import remote_adapter as ra
 from workro.policy import ConfigFileError
 
 
 def _write_script(directory: Path, name: str, body: str, *, executable: bool = True) -> str:
-    path = directory / name
-    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
-    path.chmod(0o755 if executable else 0o644)
-    return str(path)
+    return str(write_sh_script(directory / name, body, mode=0o755 if executable else 0o644))
 
 
 class TestEntryAndHandleValidation(unittest.TestCase):

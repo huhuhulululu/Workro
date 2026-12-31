@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+from tests._helpers_fake_cli import write_sh_script
 from workro import plan_check
 from workro.scheduler_graph import GraphError
 
@@ -64,8 +65,7 @@ def _skill_direct_plan_example() -> dict:
 
 
 def _write_stub_executable(path: Path) -> None:
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    write_sh_script(path, "exit 0")
 
 
 class PlanReadsPolyglotTests(unittest.TestCase):

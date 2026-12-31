@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_sh_script
 from workro import remote_suite as rs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -61,10 +62,7 @@ def _write_cfg(cfg_dir: Path, payload: dict) -> Path:
 
 
 def _write_script(directory: Path, name: str, body: str, *, mode: int = 0o755) -> Path:
-    script = directory / name
-    script.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8")
-    script.chmod(mode)
-    return script
+    return write_sh_script(directory / name, body, strict=True, mode=mode)
 
 
 def _write_env_dump_entry(directory: Path, name: str, dump_path: Path) -> Path:

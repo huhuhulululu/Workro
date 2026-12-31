@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests._helpers_cli_run import SSH_STUB
+from tests._helpers_fake_cli import write_fake_ssh, write_sh_script
 from tests.cli_harness import write_synthetic_repo_policy
 from tests.replay_helpers import REPLAY_READINGS_MAP, load_replay_fixture
 from workro import cli, dispatch, ledger, orca_remote, policy, rework_writer, route
@@ -667,13 +667,10 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
         self.cfg_dir.mkdir()
         self.stub_bin = self.tmp / "bin"
         self.stub_bin.mkdir()
-        ssh_stub = self.stub_bin / "ssh"
-        ssh_stub.write_text(SSH_STUB, encoding="utf-8")
-        ssh_stub.chmod(ssh_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        write_fake_ssh(self.stub_bin / "ssh")
         self.launch_log = self.tmp / "launch.log"
-        self.fake_launch = self.tmp / "fake_launch.sh"
-        self.fake_launch.write_text(
-            "#!/bin/sh\n"
+        self.fake_launch = write_sh_script(
+            self.tmp / "fake_launch.sh",
             f'echo "LAUNCHED" >> "{self.launch_log}"\n'
             'task=""\n'
             'prev=""\n'
@@ -683,9 +680,7 @@ class DeniedPlacementsDispatchTests(unittest.TestCase):
             'done\n'
             'printf "terminal=term_00000000-0000-4000-8000-000000000001 branch=workro/%s\\n" "$task"\n'
             "exit 0\n",
-            encoding="utf-8",
         )
-        self.fake_launch.chmod(self.fake_launch.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         routing = {
             "ratings": [

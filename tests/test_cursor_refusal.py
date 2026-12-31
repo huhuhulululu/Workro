@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_cursor_cloud as tc
+from tests._helpers_fake_cli import make_cursor_dispatch_copy
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
 from tests._helpers_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
 from workro import accept, cursor_cloud, dispatch as workro_dispatch, exec_local, ledger as workro_ledger, rule_bundle
@@ -576,48 +577,18 @@ class CursorDriverRefusalFallbackTests(_WorkroRunRealEndToEndBase, unittest.Test
     """Acceptance D: driver routes a 400-refused Cursor rework to another lane and reaches PR."""
 
     def _make_cursor_dispatch_copy(self, port: int, bare_remote: Path) -> Tuple[Path, Path, Path, Path]:
-        repo_root = Path(__file__).resolve().parents[1]
-        vendor_root = repo_root / "vendor" / "legacy"
-        layout = self.tmp / "cursor_vendor_layout"
-        cloud = layout / "scripts" / "cloud"
-        lib = layout / "scripts" / "lib"
-        legion = layout / "scripts" / "legion"
-        for d in (cloud, lib, legion):
-            d.mkdir(parents=True, exist_ok=True)
-        key_file = layout / "cursor-api-key"
-        key_file.write_text(_SYNTH_KEY + "\n", encoding="utf-8")
-        key_file.chmod(0o600)
-        policy_file = layout / "policy.json"
-        lane_file = layout / "lane.md"
-        policy_file.write_text(json.dumps({REPO_KEY: {"local_only": False}}) + "\n", encoding="utf-8")
-        lane_file.write_text(f"|{REPO_KEY}|\n", encoding="utf-8")
-        fake_git = layout / "fake-git.sh"
-        fake_git.write_text(
-            "#!/bin/sh\n"
+        fake_git_body = (
             f'if [ "$1" = ls-remote ]; then exec git ls-remote --symref -- {shlex.quote(bare_remote.as_uri())}; fi\n'
-            "exit 1\n",
-            encoding="utf-8",
+            "exit 1\n"
         )
-        fake_git.chmod(0o700)
-        refs_dir = layout / "refs"
-        refs_dir.mkdir(parents=True, exist_ok=True)
-        text = (vendor_root / "scripts" / "cloud" / "cursor-dispatch.sh").read_text(encoding="utf-8")
-        for old, new in (
-            ('C_API_BASE="https://api.cursor.com"', f'C_API_BASE="http://127.0.0.1:{port}"'),
-            ('C_API_SCHEME="https"', 'C_API_SCHEME="http"'),
-            ('C_API_HOST="api.cursor.com"', 'C_API_HOST="127.0.0.1"'),
-            ('C_GIT="git"', f'C_GIT="{fake_git}"'),
-            ('REFS_DIR=".claude-state/cloud"', f'REFS_DIR="{refs_dir}"'),
-        ):
-            self.assertIn(old, text)
-            text = text.replace(old, new, 1)
-        script = cloud / "cursor-dispatch.sh"
-        script.write_text(text, encoding="utf-8")
-        script.chmod(0o700)
-        shutil.copyfile(vendor_root / "scripts" / "cloud" / "prompt-tail.md", cloud / "prompt-tail.md")
-        shutil.copyfile(vendor_root / "scripts" / "lib" / "egress-gate.sh", lib / "egress-gate.sh")
-        shutil.copyfile(vendor_root / "scripts" / "legion" / "policy.sh", legion / "policy.sh")
-        return script, key_file, policy_file, lane_file
+        return make_cursor_dispatch_copy(
+            self.tmp / "cursor_vendor_layout",
+            port=port,
+            repo_key=REPO_KEY,
+            synth_key=_SYNTH_KEY,
+            fake_git_body=fake_git_body,
+            mode=0o700,
+        )
 
     def _patch_throwaway_workro_virtual_sleep(self) -> None:
         """Replace real sleeps inside the throwaway bin/workro copy with a virtual monotonic clock."""

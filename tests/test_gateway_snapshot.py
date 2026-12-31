@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_py_script
 from tests.synthetic_shapes import mail_address
 from workro import gateway_snapshot as gs
 
@@ -37,10 +38,7 @@ def _load_legacy_capacity():
 
 
 def _write_fake_gateway(directory: Path, body: str, name: str = "fake-gw") -> Path:
-    script = directory / name
-    script.write_text("#!" + sys.executable + "\n" + body, encoding="utf-8")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return script
+    return write_py_script(directory / name, body)
 
 
 class ParityTests(unittest.TestCase):

@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
+from tests._helpers_fake_cli import write_fake_claude_cli, write_fake_claude_dispatch, write_sh_script
 from tests.cli_harness import CliFlowMixin
 from workro import accept, cursor_cloud, exec_local, lane_contract
 from workro.ledger import Ledger
@@ -114,26 +115,13 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         super().tearDown()
 
     def _write_fake_script(self) -> Path:
-        script = self.root / "fake_claude_dispatch.py"
-        script.write_text(
-            "#!/usr/bin/python3\n"
-            "import json, os, sys\n"
-            f"log, env_log = {str(self.fake_log)!r}, {str(self.fake_env_log)!r}\n"
-            "argv = sys.argv[1:]\n"
-            "with open(log, 'a', encoding='utf-8') as fh:\n"
-            "    fh.write('CALL\\n')\n"
-            "    for arg in argv:\n"
-            "        fh.write('ARG=%s\\n' % arg)\n"
-            "spec = argv[argv.index('--spec-file') + 1]\n"
-            "doc = json.load(open(spec, encoding='utf-8'))\n"
-            "with open(env_log, 'w', encoding='utf-8') as fh:\n"
-            "    for key in sorted(os.environ):\n"
-            "        fh.write(key + '=\\n')\n"
-            "print(json.dumps({'ok': True, 'lane': 'claude-cloud', 'dispatch_id': 'sess_synth_01', 'branch': doc['branch_out'], 'url': None}, separators=(',', ':')))\n",
-            encoding="utf-8",
+        return write_fake_claude_dispatch(
+            self.root / "fake_claude_dispatch.py",
+            dispatch_id="sess_synth_01",
+            log_file=self.fake_log,
+            env_log_file=self.fake_env_log,
+            mode=0o700,
         )
-        script.chmod(0o700)
-        return script
 
     def _configure(self, *, model: str = _MODEL, extra_disabled: Optional[List[Any]] = None) -> None:
         routing: Dict[str, Any] = {
@@ -1286,16 +1274,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_bin = self.root / "fake_claude_bin"
         fake_bin.mkdir()
         record_path = self.root / "real_script_claude_record.json"
-        fake_claude = fake_bin / "claude"
-        fake_claude.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            f"open({str(record_path)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
-            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m\\x1b[32m')\n"
-            "sys.stderr.flush()\n",
-            encoding="utf-8",
-        )
-        fake_claude.chmod(0o700)
+        write_fake_claude_cli(fake_bin / "claude", record_path=record_path, ansi_tail="\x1b[32m", mode=0o700)
 
         wrong_checkout = self.root / "wrong_checkout"
         wrong_checkout.mkdir()
@@ -1357,15 +1336,13 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_bin = self.root / "fake_claude_drop_bin"
         fake_bin.mkdir()
         submits = self.root / "drop_id_submits.log"
-        fake_claude = fake_bin / "claude"
-        fake_claude.write_text(
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            f"open({str(submits)!r}, 'a', encoding='utf-8').write('submit\\n')\n"
-            "sys.stderr.write('Submitted cloud task\\n')\n",
-            encoding="utf-8",
+        write_fake_claude_cli(
+            fake_bin / "claude",
+            session_id=None,
+            submit_log=submits,
+            stderr_text="Submitted cloud task\n",
+            mode=0o700,
         )
-        fake_claude.chmod(0o700)
         op_cfg = self.root / "operator_cfg_drop_id"
         op_cfg.mkdir()
         for name in ("routing.json", "lanes.json", "local-exec.json", "legacy-policy.json", "config.json", "repo-policy.json"):
@@ -1415,16 +1392,14 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_bin = self.root / "fake_claude_lease_bin"
         fake_bin.mkdir()
         submits = self.root / "lease_submits.log"
-        fake_claude = fake_bin / "claude"
         # Stub CLI: accepts the cloud task, then exits without printing a session id.
-        fake_claude.write_text(
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            f"open({str(submits)!r}, 'a', encoding='utf-8').write('submit\\n')\n"
-            "sys.stderr.write('Submitted cloud task\\n')\n",
-            encoding="utf-8",
+        write_fake_claude_cli(
+            fake_bin / "claude",
+            session_id=None,
+            submit_log=submits,
+            stderr_text="Submitted cloud task\n",
+            mode=0o700,
         )
-        fake_claude.chmod(0o700)
         le = json.loads((self.config_dir / "local-exec.json").read_text(encoding="utf-8"))
         le["claude_cloud"]["dispatch_script"] = str(real_script)
         (self.config_dir / "local-exec.json").write_text(json.dumps(le), encoding="utf-8")
@@ -1511,16 +1486,7 @@ class ClaudeCloudAdapterTests(CliFlowMixin, unittest.TestCase):
         fake_bin = self.root / "fake_claude_space_bin"
         fake_bin.mkdir()
         record_path = self.root / "space_cfg_claude_record.json"
-        fake_claude = fake_bin / "claude"
-        fake_claude.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            f"open({str(record_path)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': os.getcwd()}}))\n"
-            "sys.stderr.write('\\x1b[32mhttps://claude.' + 'ai/code/session-fixture\\x1b[0m')\n"
-            "sys.stderr.flush()\n",
-            encoding="utf-8",
-        )
-        fake_claude.chmod(0o700)
+        write_fake_claude_cli(fake_bin / "claude", record_path=record_path, mode=0o700)
 
         wrong_checkout = self.root / "wrong_sibling_checkout"
         wrong_checkout.mkdir()

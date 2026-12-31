@@ -21,6 +21,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_py_wrapper as _write_py_stub, write_sh_script as _write_exec_stub
 from tests.synthetic_shapes import (
     linux_home_path,
     macos_home_path,
@@ -51,19 +52,6 @@ USAGE_ROW_ALLOWLIST = frozenset({"id", "t", "p", "m", "rp", "ok", "c", "auto"})
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _write_exec_stub(path: Path, body: str, mode: int = 0o755) -> Path:
-    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
-    path.chmod(mode)
-    return path
-
-
-def _write_py_stub(path: Path, py_code: str, mode: int = 0o755) -> Path:
-    script_py = path.with_suffix(".stub_impl")
-    script_py.write_text(py_code, encoding="utf-8")
-    script_py.chmod(0o644)
-    return _write_exec_stub(path, f'exec "{sys.executable}" -I -B "{script_py}" "$@"\n', mode=mode)
 
 
 class _CapacityFixtureBase(unittest.TestCase):

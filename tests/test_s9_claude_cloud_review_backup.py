@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
 from tests import test_cursor_cloud, test_cursor_refusal
+from tests._helpers_fake_cli import write_fake_claude_dispatch, write_fake_cursor_dispatch
 from tests.cli_harness import CliFlowMixin
 from tests._helpers_route import account, digested_policy, lane, limits, orca_remote, rating, review_delivery_env, verified_writer
 from workro import accept_policy, cursor_cloud, dispatch as workro_dispatch, exec_local, route as workro_route
@@ -655,42 +656,21 @@ class ClaudeCloudReviewDispatchAndCollectTests(CliFlowMixin, unittest.TestCase):
         super().tearDown()
 
     def _write_fake_claude_script(self) -> Path:
-        script = self.root / "fake_claude_review_dispatch.py"
-        script.write_text(
-            "#!/usr/bin/python3\n"
-            "import json, os, sys\n"
-            f"spec_out = {str(self.captured_spec)!r}\n"
-            f"argv_out = {str(self.captured_argv)!r}\n"
-            f"env_out = {str(self.captured_env)!r}\n"
-            "argv = sys.argv[1:]\n"
-            "with open(argv_out, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump(argv, fh)\n"
-            "spec_path = argv[argv.index('--spec-file') + 1]\n"
-            "doc = json.load(open(spec_path, encoding='utf-8'))\n"
-            "with open(spec_out, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump(doc, fh, ensure_ascii=False)\n"
-            "with open(env_out, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump(sorted(os.environ.keys()), fh)\n"
-            "print(json.dumps({'ok': True, 'lane': 'claude-cloud', 'dispatch_id': 'sess_rev_001', 'branch': doc['branch_out'], 'url': None}, separators=(',', ':')))\n",
-            encoding="utf-8",
+        return write_fake_claude_dispatch(
+            self.root / "fake_claude_review_dispatch.py",
+            dispatch_id="sess_rev_001",
+            spec_out=self.captured_spec,
+            argv_out=self.captured_argv,
+            env_json_out=self.captured_env,
+            mode=0o700,
         )
-        script.chmod(0o700)
-        return script
 
     def _write_fake_cursor_script(self) -> Path:
-        script = self.root / "fake_cursor_dispatch.sh"
-        script.write_text(
-            "#!/bin/sh\nset -eu\n"
-            'TASK=""\n'
-            'while [ "$#" -gt 0 ]; do\n'
-            '  if [ "$1" = "--task" ] && [ "$#" -ge 2 ]; then TASK="$2"; shift 2\n'
-            '  else shift; fi\n'
-            "done\n"
-            'printf "agent=bc_cur_001 branch=workro/%s url=https://cursor.example/agents/bc_cur_001\\n" "$TASK"\n',
-            encoding="utf-8",
+        return write_fake_cursor_dispatch(
+            self.root / "fake_cursor_dispatch.sh",
+            agent_id="bc_cur_001",
+            mode=0o700,
         )
-        script.chmod(0o700)
-        return script
 
     def _configure_operator_files(self, *, wait_timeout_s: float = 30.0, poll_s: float = 1.0) -> None:
         routing = {

@@ -25,9 +25,9 @@ from tests._helpers_cli_run import (  # noqa: E402
     plane_limits,
     policy_docs,
     readings_without_valid,
-    write_exec as _write_exec,
     write_json_docs,
 )
+from tests._helpers_fake_cli import make_stub_orca_template, write_exec as _write_exec  # noqa: E402
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests._helpers_workro_run import _init_git_repo, _isolated_checkout  # noqa: E402
 from workro import orca_probe  # noqa: E402
@@ -37,30 +37,7 @@ PROJ_ID = "proj_m2_serial_0001"
 TIP_SHA = "e" * 40
 
 
-STUB_ORCA_TEMPLATE = '''#!{python}
-import json, sys
-from pathlib import Path
-
-cfg = json.loads(Path({state_file!r}).read_text(encoding="utf-8"))
-args = sys.argv[1:]
-if args[:3] == ["orchestration", "worker-start", "--help"]:
-    print(cfg["help_text"])
-    raise SystemExit(0)
-if args[:2] == ["repo", "list"]:
-    print(json.dumps({{"id": "req_1", "ok": True, "result": {{"repos": [{{"id": cfg["proj_id"], "path": cfg["repo_path"]}}], "repoIconIds": {{}}}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "worker-show"]:
-    did = args[args.index("--dispatch") + 1]
-    print(json.dumps({{"ok": True, "result": {{"dispatchId": did, "taskId": "task_" + did, "runId": "run_m2_1", "state": "succeeded"}}}}))
-    raise SystemExit(0)
-if args[:2] == ["orchestration", "inbox"]:
-    inbox_dir = Path(cfg["inbox_dir"])
-    msgs = [{{"type": "worker_done", "payload": p.read_text(encoding="utf-8")}} for p in sorted(inbox_dir.glob("*.json"))]
-    print(json.dumps({{"ok": True, "result": {{"messages": msgs, "count": len(msgs)}}}}))
-    raise SystemExit(0)
-print(f"unexpected orca args: {{args}}", file=sys.stderr)
-raise SystemExit(2)
-'''
+STUB_ORCA_TEMPLATE = make_stub_orca_template("run_m2_1", log_calls=False)
 
 
 STUB_WORKRO_TEMPLATE = '''#!{python}

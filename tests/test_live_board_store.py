@@ -14,6 +14,7 @@ import sys
 import unittest
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_sh_script as _stub
 from tests.synthetic_shapes import mail_address, private_host, tailnet_host
 from workro import ops_config
 
@@ -34,12 +35,6 @@ def _load_store_module():
 
 store_mod = _load_store_module()
 RoutingConfigError = store_mod.RoutingConfigError
-
-
-def _stub(path: Path, body: str, mode: int = 0o755) -> Path:
-    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
-    path.chmod(mode)
-    return path
 
 
 def _write_private(path: Path, data, mode: int = 0o600) -> None:

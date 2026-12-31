@@ -22,7 +22,11 @@ WORKRO_BIN = REPO_ROOT / "bin" / "workro"
 SRC_DIR = REPO_ROOT / "src"
 FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake_agy_dispatch.sh"
 
-from tests._helpers_cli_run import SSH_STUB  # noqa: E402
+from tests._helpers_fake_cli import (  # noqa: E402
+    write_exec as _write_exec,
+    write_fake_capacity_script,
+    write_fake_ssh,
+)
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP, load_replay_fixture  # noqa: E402
 from workro import accept, cli, dispatch, exec_local, host_reservations, ledger, orca_probe, policy, remote_dispatch, route, slots, vm_adapter  # noqa: E402
@@ -32,11 +36,6 @@ REPO_KEY = "org-s358/synth-repo"
 PROJ_ID = "proj_s358_0001"
 TIP_SHA = "b" * 40
 DIFF_SHA = "c" * 64
-
-
-def _write_exec(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _git_env(home: Path) -> dict[str, str]:
@@ -62,14 +61,6 @@ def _init_git_repo(repo_dir: Path) -> str:
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, env=env, check=True)
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, env=env, text=True).strip()
 
-
-FAKE_CAPACITY_SCRIPT = '''#!/bin/sh
-now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-printf '实时余量（阈值 10%%，生成于 %s）\\n' "$now"
-printf '通道       账户      关键窗口剩余                                   状态     重置/恢复             来源\\n'
-printf 'codex    acct-a1   5 hours 100%% · 7 days 80%%                可用     -                 实测/remote\\n'
-printf 'claude   acct-d1   5 hours 90%% · 7 days 85%%                 可用     -                 实测/claude\\n'
-'''
 
 FAKE_ORCA_TEMPLATE = '''#!{python}
 import json, sys
@@ -145,7 +136,7 @@ class _S358Harness(unittest.TestCase):
         self.orca_state = self.tmp / "orca-state.json"
         self.cap_script = self.tmp / "fake_capacity.sh"
         self.fake_remote = self.tmp / "fake_remote_dispatch.sh"
-        _write_exec(self.cap_script, FAKE_CAPACITY_SCRIPT)
+        write_fake_capacity_script(self.cap_script)
         _write_exec(self.fake_remote, STOP_ON_LAUNCH_DISPATCH)
         self.task_file = self.tmp / "task.txt"
         self.task_file.write_text("Synthetic s358 task.\n", encoding="utf-8")
@@ -219,7 +210,7 @@ class _S358Harness(unittest.TestCase):
                 launch_log=str(self.orca_launch_log),
             ),
         )
-        _write_exec(self.stub_bin / "ssh", SSH_STUB)
+        write_fake_ssh(self.stub_bin / "ssh")
 
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("ORCA_CLI_COMMAND", "WORKRO_CONFIG_DIR", "WORKRO_STATE_DIR")}

@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 import unittest
 
 from tests import config_test_dir
+from tests._helpers_fake_cli import write_sh_script as _stub
 from workro import policy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,12 +46,6 @@ def _write_private(path: Path, data: Any, mode: int = 0o600) -> None:
         raw = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     path.write_bytes(raw)
     path.chmod(mode)
-
-
-def _stub(path: Path, body: str, mode: int = 0o755) -> Path:
-    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
-    path.chmod(mode)
-    return path
 
 
 def _sealed_repo_policy(
