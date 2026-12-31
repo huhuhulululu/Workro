@@ -4,6 +4,21 @@
 
 > 公开版：内部主机、PHI 仓名与本机路径已替换为占位符；实际配置在本机 WORKRO_CONFIG_DIR，不入库。
 
+## English Quickstart (3-minute local smoke)
+
+**aro** is the public brand and CLI name; **Workro** is the pure Python 3.9+ standard-library deterministic multi-agent orchestration engine (routing, dispatch, review, acceptance, PR). The Python package is `workro`; `aro` and `workro` are equivalent entrypoints and `workro` subcommands stay backward compatible.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install .
+.venv/bin/aro --version    # prints: workro 1.0.0 (intentional for script/CLI compatibility)
+.venv/bin/workro --version # same output as aro --version
+.venv/bin/aro init --config-dir /tmp/aro-cfg
+.venv/bin/aro doctor --config-dir /tmp/aro-cfg
+```
+
+Offline wheel smoke installs need a build backend already on the path: `setuptools>=61` (see [release checklist](docs/release-checklist.md)). After `init`, edit the operator-supplied files **`local-exec.json`** (repo paths, Orca selectors, push URLs, dispatch hooks) and **`accept-policy.json`** (`verify_commands` / `verify_groups`) before live dispatch; `init` only copies generic JSON templates from the package (details in [quickstart](docs/quickstart.md)). Then run `aro doctor --config-dir /tmp/aro-cfg` until it reports no blocking findings.
+
 任务路由、与 bot 的结合、凝练的原则经验总册。
 
 - 任务路由：读任务描述、策略与当下读数，给出执行者、运行位置（本机、自有云端、VM）、回退链与审查者；派单只有一个入口。

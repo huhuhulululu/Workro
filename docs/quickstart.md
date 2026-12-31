@@ -14,6 +14,7 @@
   # 次级主机（无本机网关命令时）自检：
   workro doctor --config-dir /path/to/workro-config --role secondary --no-gateway-exec
   ```
+- **`workro init` 写入的模板 vs 操作者自备文件**：`init` 只会把打包目录 `config/*.json` 里的**六个**通用模板复制到运维配置目录（现有版本为 `lanes.json`、`limits.json`、`routing.json`、`repo-policy.json`、`live-board.example.json`、`capacity.example.json`）；**不会**生成带本机仓库路径或验收命令的 `local-exec.json` 与 `accept-policy.json`，也不会自动写出 `legacy-repo-policy.json`。后两者须操作者按本机路径与目标仓自行创建或从现有运维备份拷贝；`repo-policy.json` 可通过 `legacy_policy_path` 引用同目录下的可选 `legacy-repo-policy.json`（见下文最小示例）。初次 `doctor` 报错缺文件是预期行为，补齐后再自检。
 - 运维配置目录：由 `--config-dir` 或 `WORKRO_CONFIG_DIR` 指定，默认 `~/.config/workro`。所有配置文件须为常规文件，禁止符号链接与 `..`，且目录不得落在 Workro 仓检出内；运行时**不会**回退到仓内 `config/`。
 - 状态目录：由 `--state-dir` 或 `WORKRO_STATE_DIR` 指定，默认 `<config_dir>/state`，且**必须在任意 git 工作树之外**。
 
