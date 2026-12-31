@@ -977,11 +977,12 @@ def _release_orca_worker(
         probe_mod = _rd_attr("orca_probe")
         wt_id = probe_mod.load_precreated_worktree(ledger.state_dir, orca_cfg.environment, dispatch_id)
         if wt_id is not None:
-            orca_mod.remove_remote_worktree_best_effort(
+            removed = orca_mod.remove_remote_worktree_best_effort(
                 orca_cfg, wt_id, spawn_fn=_rd_attr("_spawn_orca_subprocess"), runner=runner,
                 timeout_s=eff_timeout, deadline=deadline, monotonic=monotonic, pre_spawn_gate=_release_gate,
             )
-            probe_mod.clear_precreated_worktree(ledger.state_dir, orca_cfg.environment, dispatch_id)
+            if removed:
+                probe_mod.clear_precreated_worktree(ledger.state_dir, orca_cfg.environment, dispatch_id)
     return ev
 
 

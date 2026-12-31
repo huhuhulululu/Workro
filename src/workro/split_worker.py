@@ -221,17 +221,24 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
         and orca_probe.is_valid_worktree_id(precreated_wt_id)
         and not state.get("worktree_removed")
     ):
+        removed = False
         try:
             rm_argv = orca_probe.build_worktree_rm_argv(
                 cfg.orca_cmd,
                 environment=orca_probe.LOCAL_ENVIRONMENT,
                 worktree_selector=f"id:{precreated_wt_id}",
             )
-            command(rm_argv)
-        except ValueError:
-            pass
-        state["worktree_removed"] = True
-        _save_state(work_dir, state)
+            rm_res = runner(rm_argv, cwd=None, env=env, timeout=15.0)
+            removed = orca_probe.is_worktree_rm_confirmed(
+                getattr(rm_res, "returncode", None),
+                getattr(rm_res, "stdout", "") or "",
+                getattr(rm_res, "stderr", "") or "",
+            )
+        except Exception:
+            removed = False
+        if removed:
+            state["worktree_removed"] = True
+            _save_state(work_dir, state)
     try:
         if state["failure"]:
             raise SplitRefused(state["failure"], f"worker {did} did not complete successfully in {work_dir}")
@@ -452,14 +459,15 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                         raise refusal from exc
                     created_wt_id: Optional[str] = None
 
-                    def _cleanup_split_worktree() -> None:
-                        if created_wt_id is None:
+                    def _cleanup_split_worktree(wt_id: Optional[str] = None) -> None:
+                        target_wt_id = created_wt_id if wt_id is None else wt_id
+                        if target_wt_id is None:
                             return
                         try:
                             rm_cmd = orca_probe.build_worktree_rm_argv(
                                 cfg.orca_cmd,
                                 environment=orca_probe.LOCAL_ENVIRONMENT,
-                                worktree_selector=f"id:{created_wt_id}",
+                                worktree_selector=f"id:{target_wt_id}",
                             )
                             runner(rm_cmd, cwd=None, env=env, timeout=15.0)
                         except Exception:
@@ -472,15 +480,18 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             state.update(status="closed", closed_reason="split_worktree_create_failed")
                             _save_state(work_dir, state)
                             raise SplitRefused("split_worktree_create_failed", f"worktree create failed: {exc}") from exc
-                        wt_parsed = (
-                            orca_probe.parse_worktree_create_result(wt_res.stdout)
-                            if wt_res.returncode == 0
-                            else None
-                        )
-                        if wt_parsed is None:
+                        if wt_res.returncode != 0:
                             state.update(status="closed", closed_reason="split_worktree_create_failed")
                             _save_state(work_dir, state)
-                            raise SplitRefused("split_worktree_create_failed", "worktree create returned invalid output")
+                            raise SplitRefused("split_worktree_create_failed", "worktree create failed")
+                        wt_parsed = orca_probe.parse_worktree_create_result(wt_res.stdout)
+                        if wt_parsed is None:
+                            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(wt_res.stdout)
+                            if leaked_wt_id is not None:
+                                _cleanup_split_worktree(leaked_wt_id)
+                            state.update(status="closed", closed_reason="worktree_create_invalid_output")
+                            _save_state(work_dir, state)
+                            raise SplitRefused("worktree_create_invalid_output", "worktree create returned invalid output")
                         created_wt_id = wt_parsed["id"]
                         state["worktree_id"] = created_wt_id
                         try:

@@ -638,18 +638,21 @@ def record_worker_report(
             ledger.state_dir, orca_probe.LOCAL_ENVIRONMENT, execution.dispatch_id,
         )
         if precreated_wt_id is not None:
+            removed = False
             try:
                 rm_argv = orca_probe.build_worktree_rm_argv(
                     orca_cmd,
                     environment=orca_probe.LOCAL_ENVIRONMENT,
                     worktree_selector=f"id:{precreated_wt_id}",
                 )
-                _invoke_cleanup_cmd(active_runner, rm_argv)
-            except ValueError:
-                pass
-            orca_probe.clear_precreated_worktree(
-                ledger.state_dir, orca_probe.LOCAL_ENVIRONMENT, execution.dispatch_id,
-            )
+                rm_res = _invoke_runner(active_runner, rm_argv, cwd=None, env=_scrubbed_worker_env(), timeout=15.0)
+                removed = orca_probe.is_worktree_rm_confirmed(rm_res.returncode, rm_res.stdout, rm_res.stderr)
+            except Exception:
+                removed = False
+            if removed:
+                orca_probe.clear_precreated_worktree(
+                    ledger.state_dir, orca_probe.LOCAL_ENVIRONMENT, execution.dispatch_id,
+                )
 
     cleanup_elapsed = max(0.0, time.monotonic() - cleanup_t0)
     if sub_ev is None and execution.agent == "codex" and execution.fence is not None:

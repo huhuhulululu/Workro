@@ -687,7 +687,15 @@ def _execute_local_locked(
                     submit_point=lane_cfg.submit_point, readings_state=sat["state"], saturation=sat, exit_code=exit_code,
                 )
 
-            resolved_orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
+            try:
+                resolved_orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
+                if lane_cfg.key == "oauth" and resolved_orca_agent != "codex":
+                    raise ExecLocalError(
+                        f"OAuth lane {lane_cfg.lane_id!r} cannot run non-codex orca_agent {resolved_orca_agent!r}",
+                        code="invalid_lanes_config",
+                    )
+            except ExecLocalError as exc:
+                return _fail_before_submit(exc.code)
             if lane_cfg.placement != "local" or resolved_orca_agent != "codex":
                 return _launch_worker()
 

@@ -73,6 +73,11 @@ def _execute_local_orca_worker(
             raise ExecLocalError("missing or invalid Orca id:<project_id> repo selector", code="missing_repo_selector")
         assert repo_selector is not None
         orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
+        if lane_cfg.key == "oauth" and orca_agent != "codex":
+            raise ExecLocalError(
+                f"OAuth lane {lane_cfg.lane_id!r} cannot run non-codex orca_agent {orca_agent!r}",
+                code="invalid_lanes_config",
+            )
     except ExecLocalError as exc:
         return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, exc.code)
 
@@ -118,14 +123,15 @@ def _execute_local_orca_worker(
     created_worktree_id: Optional[str] = None
     existing_worktree_selector: Optional[str] = None
 
-    def _cleanup_precreated_worktree() -> None:
-        if existing_worktree_selector is None:
+    def _cleanup_precreated_worktree(selector: Optional[str] = None) -> None:
+        target_sel = existing_worktree_selector if selector is None else selector
+        if target_sel is None:
             return
         try:
             rm_argv = orca_probe.build_worktree_rm_argv(
                 cfg.orca_cmd,
                 environment=orca_probe.LOCAL_ENVIRONMENT,
-                worktree_selector=existing_worktree_selector,
+                worktree_selector=target_sel,
             )
             _invoke_runner(runner, rm_argv, cwd=None, env=_scrubbed_worker_env(), timeout=15.0)
         except Exception:
@@ -154,6 +160,9 @@ def _execute_local_orca_worker(
             )
         created_wt = orca_probe.parse_worktree_create_result(create_res.stdout)
         if created_wt is None:
+            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(create_res.stdout)
+            if leaked_wt_id is not None:
+                _cleanup_precreated_worktree(f"id:{leaked_wt_id}")
             return _emit_pre(
                 ledger,
                 dispatch,

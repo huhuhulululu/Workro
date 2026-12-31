@@ -811,7 +811,10 @@ def precreate_remote_worktree(
         return None, "orca_worktree_create_failed"
     parsed = orca_probe.parse_worktree_create_result(stdout)
     if parsed is None:
-        return None, "orca_worktree_create_failed"
+        leaked_wt_id = orca_probe.extract_worktree_id_best_effort(stdout)
+        if leaked_wt_id is not None:
+            remove_remote_worktree_best_effort(cfg, leaked_wt_id, spawn_fn=spawn_fn, runner=runner)
+        return None, "worktree_create_invalid_output"
     return parsed["id"], None
 
 
@@ -825,14 +828,17 @@ def remove_remote_worktree_best_effort(
     deadline: Optional[float] = None,
     monotonic: Optional[Callable[[], float]] = None,
     pre_spawn_gate: Optional[Callable[[], Optional[str]]] = None,
-) -> None:
-    """Best-effort remove a pre-created remote worktree (never raises)."""
+) -> bool:
+    """Best-effort remove a pre-created remote worktree (never raises).
+
+    Returns True iff removal succeeded or Orca explicitly reported the worktree is already gone.
+    """
     if not isinstance(worktree_id, str) or not orca_probe.is_valid_worktree_id(worktree_id):
-        return
+        return False
     try:
         rm_argv = build_worktree_rm_argv(cfg, f"id:{worktree_id}")
         eff_t = min(float(cfg.timeouts.release_s), 15.0) if timeout_s is None else float(timeout_s)
-        spawn_fn(
+        rc, stdout, stderr, run_err = spawn_fn(
             rm_argv,
             runner=runner,
             timeout_s=eff_t,
@@ -841,8 +847,9 @@ def remove_remote_worktree_best_effort(
             require_complete_stderr=False,
             pre_spawn_gate=pre_spawn_gate,
         )
+        return orca_probe.is_worktree_rm_confirmed(rc, stdout, stderr, run_err)
     except Exception:
-        pass
+        return False
 
 
 def build_worker_start_argv(

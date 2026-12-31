@@ -28,6 +28,7 @@ from tests.synthetic_shapes import mail_address
 from workro import (
     cli,
     exec_local,
+    keyallow,
     orca_probe,
     orca_remote,
     orca_remote_exec,
@@ -1199,6 +1200,521 @@ class OrcaProbeCompatAndLazyImportTests(unittest.TestCase):
             rc_ok, data_ok = _run_probe(cfg_lanes, orca_6)
             self.assertEqual((rc_ok, data_ok["ok"]), (0, True), data_ok)
             self.assertIn("opencode", data_ok["checked_agents"])
+
+
+class Round4SecurityAndRegressionTests(unittest.TestCase):
+    def test_local_oauth_and_non_codex_orca_agent_conflict_fails_closed(self) -> None:
+        # 1) _is_trusted_local_oauth_lane / _is_invalid_oauth_lane / keyallow reject non-codex orca_agent.
+        for placement in ("local", "remote-a", "codex_cloud"):
+            ok_default = {"agent": "codex", "key": "oauth", "placement": placement}
+            ok_codex = {"agent": "codex", "key": "oauth", "placement": placement, "orca_agent": "codex"}
+            bad_opencode = {"agent": "codex", "key": "oauth", "placement": placement, "orca_agent": "opencode"}
+            bad_empty = {"agent": "codex", "key": "oauth", "placement": placement, "orca_agent": ""}
+            self.assertTrue(route_paid._is_trusted_local_oauth_lane(ok_default))
+            self.assertTrue(route_paid._is_trusted_local_oauth_lane(ok_codex))
+            self.assertFalse(route_paid._is_trusted_local_oauth_lane(bad_opencode))
+            self.assertFalse(route_paid._is_trusted_local_oauth_lane(bad_empty))
+            self.assertTrue(route_paid._is_invalid_oauth_lane(bad_opencode))
+            self.assertTrue(route_paid._is_invalid_oauth_lane(bad_empty))
+            self.assertTrue(keyallow._is_trusted_local_oauth_lane(ok_default))
+            self.assertTrue(keyallow._is_trusted_local_oauth_lane(ok_codex))
+            self.assertFalse(keyallow._is_trusted_local_oauth_lane(bad_opencode))
+
+        # 2) execute_local fails closed with invalid_lanes_config (both explicit lane orca_agent and local-exec agents map).
+        with tempfile.TemporaryDirectory(prefix="i606-r4-oauth-conflict-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir = root / "cfg"
+            repo_dir = root / "repo"
+            cfg_dir.mkdir(mode=0o700)
+            base_sha, rules_digest = _init_git_repo_with_rules(repo_dir)
+            _write_json(cfg_dir / "limits.json", {
+                "freshness_s": {"value": 600},
+                "local_workers": {"value": [2, 3]},
+                "external_procs": {"value": 12},
+            })
+            _write_json(cfg_dir / "readings-map.json", {"lanes": {"codex": "grp-codex"}})
+            _write_json(cfg_dir / "routing.json", {
+                "ratings": [
+                    {
+                        "id": "r-codex-oauth",
+                        "source": "benchmark",
+                        "task_type": "implement",
+                        "agent": "codex",
+                        "family": "openai",
+                        "group": "grp-codex",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "priority": 1,
+                    }
+                ],
+                "groups": {"grp-codex": ["openai"]},
+                "group_members": {},
+            })
+            _write_json(cfg_dir / "lanes.json", {
+                "stages": [{"name": "implement", "placement_constraint": "local"}],
+                "lanes": [
+                    {
+                        "id": "local_oauth_conflict_direct",
+                        "agent": "codex",
+                        "orca_agent": "opencode",
+                        "key": "oauth",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                        "reject_codes": ["selector_not_found"],
+                        "probe": "orca orchestration worker-start --help",
+                    },
+                    {
+                        "id": "local_oauth_conflict_via_agents",
+                        "agent": "codex",
+                        "key": "oauth",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                        "reject_codes": ["selector_not_found"],
+                        "probe": "orca orchestration worker-start --help",
+                    },
+                ],
+            })
+            _write_json(cfg_dir / "local-exec.json", {
+                "repos": {"owner/demo": str(repo_dir)},
+                "repo_selectors": {"owner/demo": "id:proj_demo_1"},
+                "agents": {"codex": "opencode"},
+                "entries": {"orca_cmd": "orca", "git_cmd": "git"},
+            })
+
+            def forbid_runner(argv, **_kw):
+                raise AssertionError(f"subprocess must not run on invalid_lanes_config: {argv}")
+
+            for idx, lane_id in enumerate(("local_oauth_conflict_direct", "local_oauth_conflict_via_agents"), start=1):
+                with self.subTest(lane_id=lane_id):
+                    ledger = Ledger(str(root / f"state-{idx}"))
+                    dispatch_in = {
+                        "node_id": f"n-oauth-bad-{idx}",
+                        "task_id": f"t-oauth-bad-{idx}",
+                        "attempt_id": 1,
+                        "lane": lane_id,
+                        "agent": "codex",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "account_handle": "acct-a1b2c3",
+                        "target_repo_key": "owner/demo",
+                        "base_sha": base_sha,
+                        "owned_files": ["README.md"],
+                        "spec_text": "Implement change",
+                        "node_type": "implement",
+                        "family": "openai",
+                        "fence": 1,
+                        "rules_digest": rules_digest,
+                    }
+                    res = exec_local.execute_local(
+                        dispatch_in, ledger=ledger, runner=forbid_runner, config_dir=cfg_dir, now=1700000000.0,
+                    )
+                    self.assertEqual((res.status, res.submitted, res.reason), ("before_submit_point", False, "invalid_lanes_config"))
+
+    def test_worktree_create_invalid_output_cleans_up_valid_id_local_split_remote(self) -> None:
+        # Unit check on extract_worktree_id_best_effort.
+        missing_path_local = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_LOCAL}}})
+        bad_path_local = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_LOCAL, "path": "relative/path"}}})
+        self.assertIsNone(orca_probe.parse_worktree_create_result(missing_path_local))
+        self.assertEqual(orca_probe.extract_worktree_id_best_effort(missing_path_local), _WT_ID_LOCAL)
+        self.assertEqual(orca_probe.extract_worktree_id_best_effort(bad_path_local), _WT_ID_LOCAL)
+        self.assertIsNone(orca_probe.extract_worktree_id_best_effort(json.dumps({"ok": False, "result": {"worktree": {"id": _WT_ID_LOCAL}}})))
+        self.assertIsNone(orca_probe.extract_worktree_id_best_effort(json.dumps({"ok": True, "result": {"worktree": {"id": "proj::/tmp/../escape"}}})))
+
+        # 1) Local execute_local path
+        with tempfile.TemporaryDirectory(prefix="i606-r4-wt-local-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir, state_dir, _repo_dir, base_sha, rules_digest = LocalOpencodeWorkerTests()._setup_local_env(root)
+            ledger = Ledger(str(state_dir))
+            calls: list[list[str]] = []
+
+            def local_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                calls.append(cmd)
+                if cmd[0] == "git":
+                    return exec_local.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+                if cmd[:4] == ["orca", "orchestration", "worker-start", "--help"]:
+                    return (0, orca_probe.build_fake_worker_start_help(), "")
+                if cmd[:3] == ["orca", "repo", "list"]:
+                    return (0, orca_probe.build_fake_repo_list_json([{"id": "proj_demo_1"}]), "")
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (0, missing_path_local, "")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return (0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                    raise AssertionError("worker-start must not run on invalid worktree create output")
+                return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+
+            sat_ok = {"ok": True, "saturated": False, "reason": None, "active_workers": 0, "external_procs": 0,
+                      "state": "enough", "max_active_workers": 2, "max_external_procs": 12}
+            dispatch_in = {
+                "node_id": "n-wt-inv-1",
+                "task_id": "t-wt-inv-1",
+                "attempt_id": 1,
+                "lane": "local_opencode_bob",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account_handle": "bob",
+                "target_repo_key": "owner/demo",
+                "base_sha": base_sha,
+                "owned_files": ["README.md"],
+                "spec_text": "Implement change",
+                "node_type": "implement",
+                "family": "openai",
+                "fence": 1,
+                "rules_digest": rules_digest,
+            }
+            with patch.object(exec_local, "check_local_saturation", return_value=sat_ok):
+                res = exec_local.execute_local(
+                    dispatch_in, ledger=ledger, runner=local_runner, config_dir=cfg_dir, now=1700000000.0,
+                )
+            self.assertEqual((res.status, res.submitted, res.reason), ("before_submit_point", False, "worktree_create_invalid_output"))
+            rm_calls = [c for c in calls if c[:3] == ["orca", "worktree", "rm"]]
+            self.assertEqual(
+                rm_calls,
+                [["orca", "worktree", "rm", "--environment", "local", "--worktree", f"id:{_WT_ID_LOCAL}", "--force", "--delete-branch"]],
+            )
+
+        # 2) Split worker path
+        with tempfile.TemporaryDirectory(prefix="i606-r4-wt-split-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir = SplitWorkerOpencodeTests()._setup_split_env(root)
+            state_root = root / "state"
+            state_root.mkdir(mode=0o700)
+            brief = f"Repo: owner/demo\nBase commit: {_BASE_SHA}\n# Goal\nSplit task\n"
+            node = {"repo": "owner/demo", "data_level": "normal"}
+            decision = {
+                "placement": "local",
+                "lane_id": "local_opencode_split",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "bob",
+            }
+            split_calls: list[list[str]] = []
+
+            def split_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                split_calls.append(cmd)
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (0, missing_path_local, "")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return (0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                    raise AssertionError("split worker-start must not run on invalid worktree create output")
+                return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+
+            src = split_worker.worker_reply_source(
+                state_root, config_dir=cfg_dir, runner=split_runner, timeout_s=30.0, poll_s=0.0,
+                clock=lambda: 100.0, sleep=lambda _s: None,
+            )
+            with patch.object(split_worker, "_derive_split_data_level", return_value=("normal", {"repos": {}})):
+                with self.assertRaises(split_worker.SplitRefused) as ctx:
+                    src(brief, node, decision)
+            self.assertEqual(ctx.exception.kind, "worktree_create_invalid_output")
+            rm_calls = [c for c in split_calls if c[:3] == ["orca", "worktree", "rm"]]
+            self.assertEqual(
+                rm_calls,
+                [["orca", "worktree", "rm", "--environment", "local", "--worktree", f"id:{_WT_ID_LOCAL}", "--force", "--delete-branch"]],
+            )
+
+        # 3) Remote-A path
+        with tempfile.TemporaryDirectory(prefix="i606-r4-wt-remote-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            rem_helper = RemoteAOpencodeTests()
+            cfg_dir = rem_helper._setup_remote_env(root, orca_agents=["opencode"])
+            ledger = Ledger(str(root / "state"))
+            dispatch = rem_helper._make_remote_dispatch()
+            missing_path_remote = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_REMOTE}}})
+            rem_calls: list[list[str]] = []
+
+            def rem_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                rem_calls.append(cmd)
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return exec_local.CommandResult(0, missing_path_remote, "")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return exec_local.CommandResult(0, json.dumps({"ok": True}), "")
+                raise AssertionError(f"unexpected remote argv: {cmd}")
+
+            with (
+                patch.object(remote_dispatch, "_remote_placement_policy_error", return_value=(None, (("org-x/repo-y", False),))),
+                patch.object(remote_dispatch, "_resolve_remote_base_and_rules", return_value=(dispatch, _BASE_SHA, "a" * 64, None)),
+                patch.object(remote_dispatch, "_recheck_remote_egress_policy", side_effect=lambda *a, backend_check=None, **kw: backend_check() if backend_check else None),
+            ):
+                res = remote_dispatch.execute_remote(
+                    dispatch, placement="remote-a", ledger=ledger, config_dir=cfg_dir, runner=rem_runner, now=1700000000.0,
+                )
+            self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "worktree_create_invalid_output"))
+            self.assertEqual(
+                [c[:3] for c in rem_calls],
+                [["orca", "worktree", "create"], ["orca", "worktree", "rm"]],
+            )
+            self.assertEqual(
+                rem_calls[1],
+                ["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"],
+            )
+
+    def test_precreated_worktree_registry_preserved_on_rm_failure_and_cleared_on_retry(self) -> None:
+        # Unit checks on is_worktree_rm_confirmed.
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(0, '{"ok": true}', ""))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(0, '{"ok": false, "error": {"code": "busy"}}', ""))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, "", "transient daemon error"))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, "", "bash: orca: command not found"))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(None, "", "", "timeout"))
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, "", "Error: worktree not found"))
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, '{"ok": false, "error": {"code": "worktree_not_found"}}', ""))
+
+        # 1) Local review report: rm fails (rc=1) -> preserved; timeout -> preserved; retry (rc=0) -> cleared.
+        with tempfile.TemporaryDirectory(prefix="i606-r4-rm-local-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir, _state_dir, _repo_dir, base_sha, rules_digest = LocalOpencodeWorkerTests()._setup_local_env(root)
+            sat_ok = {"ok": True, "saturated": False, "reason": None, "active_workers": 0, "external_procs": 0,
+                      "state": "enough", "max_active_workers": 2, "max_external_procs": 12}
+
+            for mode in ("nonzero", "timeout"):
+                with self.subTest(local_rm_failure=mode):
+                    st_dir = root / f"state-local-{mode}"
+                    ledger = Ledger(str(st_dir))
+                    wt_dir = root / f"wt-{mode}"
+                    wt_dir.mkdir()
+                    wt_id = f"proj_demo_1::{wt_dir}"
+                    did = f"ctx_rmloc_{mode}"
+
+                    def make_runner(rm_behavior: str):
+                        def _run(argv, *, cwd=None, env=None, timeout=None):
+                            cmd = list(argv)
+                            if cmd[0] == "git":
+                                return exec_local.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+                            if cmd[:4] == ["orca", "orchestration", "worker-start", "--help"]:
+                                return (0, orca_probe.build_fake_worker_start_help(), "")
+                            if cmd[:3] == ["orca", "repo", "list"]:
+                                return (0, orca_probe.build_fake_repo_list_json([{"id": "proj_demo_1"}]), "")
+                            if cmd[:3] == ["orca", "worktree", "create"]:
+                                return (0, json.dumps({"ok": True, "result": {"worktree": {"id": wt_id, "path": str(wt_dir)}}}), "")
+                            if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                                return (0, orca_probe.format_receipt_line(
+                                    did, agent="opencode", model="gpt-5.4", workspace=wt_id, terminal="term_1",
+                                ) + "\n", "")
+                            if cmd[:3] == ["orca", "orchestration", "worker-release"]:
+                                return (0, json.dumps({"ok": True}), "")
+                            if cmd[:3] == ["orca", "worktree", "rm"]:
+                                if rm_behavior == "nonzero":
+                                    return (1, "", "daemon busy")
+                                if rm_behavior == "timeout":
+                                    raise subprocess.TimeoutExpired(cmd, 15.0)
+                                return (0, json.dumps({"ok": True}), "")
+                            return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+                        return _run
+
+                    dispatch_in = {
+                        "node_id": f"n-rm-{mode}",
+                        "task_id": f"t-rm-{mode}",
+                        "attempt_id": 1,
+                        "lane": "local_opencode_bob",
+                        "agent": "codex",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "account_handle": "bob",
+                        "target_repo_key": "owner/demo",
+                        "base_sha": base_sha,
+                        "owned_files": [],
+                        "spec_text": "Review change",
+                        "node_type": "review",
+                        "family": "openai",
+                        "fence": 1,
+                        "rules_digest": rules_digest,
+                    }
+                    with patch.object(exec_local, "check_local_saturation", return_value=sat_ok):
+                        sub_res = exec_local.execute_local(
+                            dispatch_in, ledger=ledger, runner=make_runner("ok"), config_dir=cfg_dir, now=1700000000.0,
+                        )
+                    self.assertEqual(sub_res.status, "submitted")
+                    self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "local", did), wt_id)
+
+                    rep = exec_local.record_worker_report(
+                        sub_res,
+                        {"dispatch_id": did, "exit_code": 0},
+                        ledger=ledger,
+                        runner=make_runner(mode),
+                        config_dir=cfg_dir,
+                        now=1700000100.0,
+                    )
+                    self.assertEqual((rep.status, rep.release_status), ("completed", "released"))
+                    # Registry record MUST remain intact after failed/timed-out worktree rm.
+                    self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "local", did), wt_id)
+
+        # 2) Remote-A release + cli._stop_node: rm fails (rc=1 / timeout) -> preserved; retry (rc=0) -> cleared.
+        with tempfile.TemporaryDirectory(prefix="i606-r4-rm-remote-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            rem_helper = RemoteAOpencodeTests()
+            cfg_dir = rem_helper._setup_remote_env(root, orca_agents=["opencode"])
+            orca_cfg, cfg_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg_err)
+            assert orca_cfg is not None
+
+            st_dir = root / "state-rem"
+            ledger = Ledger(str(st_dir))
+            did = "ctx_remrm001"
+            orca_probe.register_precreated_worktree(str(st_dir), "aanao", did, _WT_ID_REMOTE)
+            sub_ev = {
+                "type": "submit",
+                "node": "n-remrm-1",
+                "graph": "t-remrm-1",
+                "feature": "t-remrm-1",
+                "node_type": "implement",
+                "placement": "remote-a",
+                "lane": "codex-remote-opencode",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "bob",
+                "family": "openai",
+                "attempt": 1,
+                "fence": 1,
+                "sample_ref": did,
+                "branch": "workro/t-remrm-1",
+                "reason": orca_remote.format_environment_binding("aanao", attempt_id=1),
+                "state": "submitted",
+                "status": "submitted",
+                "timestamp": 1700000000.0,
+            }
+            ledger.append(sub_ev)
+            exec_res = exec_local.ExecutionResult(
+                status="submitted",
+                submitted=True,
+                retryable=False,
+                slot_kept=True,
+                lane="codex-remote-opencode",
+                node_id="n-remrm-1",
+                task_id="t-remrm-1",
+                attempt_id=1,
+                node_type="implement",
+                agent="codex",
+                model="gpt-5.4",
+                effort="high",
+                account_handle="bob",
+                family="openai",
+                fence=1,
+                dispatch_id=did,
+                branch="workro/t-remrm-1",
+            )
+
+            # Release where worktree rm fails with rc=1 -> record PRESERVED.
+            def rm_fail_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                if cmd[:3] == ["orca", "orchestration", "worker-release"]:
+                    return exec_local.CommandResult(0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return exec_local.CommandResult(1, "", "remote host unreachable")
+                raise AssertionError(f"unexpected argv: {cmd}")
+
+            rel = orca_remote_exec._release_orca_worker(
+                orca_cfg, exec_res, did, eff_placement="remote-a", ledger=ledger,
+                runner=rm_fail_runner, rec_ts=1700000100.0, config_dir=cfg_dir,
+            )
+            self.assertEqual(rel["status"], "released")
+            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+
+            # Retry via cli._stop_node with timeout -> STILL PRESERVED; then retry with rc=0 -> CLEARED.
+            fake_ctx = {
+                "events": ledger.read_events(),
+                "state": {"active": True, "attempt": 1, "fence": 1},
+                "node": {"id": "n-remrm-1"},
+                "task_id": "t-remrm-1",
+            }
+            fake_inflight = [{
+                "node": "n-remrm-1", "attempt": 1, "fence": 1, "sample_ref": did, "resolved_placement": "remote-a",
+            }]
+
+            def stop_timeout_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    raise subprocess.TimeoutExpired(cmd, 15.0)
+                return exec_local.CommandResult(0, json.dumps({"ok": True}), "")
+
+            def stop_ok_runner(argv, *, cwd=None, env=None, timeout=None):
+                return exec_local.CommandResult(0, json.dumps({"ok": True}), "")
+
+            with (
+                patch("workro.dispatch.load_node_state", return_value=(fake_ctx, None)),
+                patch("workro.dispatch._resolve_inflight_entries", return_value=(fake_inflight, set())),
+                patch("workro.dispatch.unresolved_write_ahead", return_value=False),
+                patch("workro.cursor_cloud.has_inflight_claim", return_value=False),
+                patch.object(remote_dispatch, "reconcile_released_orca_failures", return_value=0),
+                patch.object(cli, "_release_verified_stopped", return_value=(0, {"dispatch_id": did, "reason": "operator_stopped"})),
+            ):
+                code1, payload1 = cli._stop_node(
+                    ledger, "n-remrm-1", "operator_stop", runner=stop_timeout_runner, config_dir=cfg_dir,
+                )
+                self.assertEqual(code1, 0, payload1)
+                self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+
+                code2, payload2 = cli._stop_node(
+                    ledger, "n-remrm-1", "operator_stop", runner=stop_ok_runner, config_dir=cfg_dir,
+                )
+                self.assertEqual(code2, 0, payload2)
+                self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did))
+
+    def test_precreated_worktree_registry_symlink_and_poisoned_json_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="i606-r4-reg-sec-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            outside = root / "outside"
+            outside.mkdir()
+            sentinel = outside / "sentinel.txt"
+            sentinel.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
+
+            # 1) Symlinked orca-worktrees directory is rejected by both register and load.
+            state_sym_dir = root / "state-sym-dir"
+            state_sym_dir.mkdir(mode=0o700)
+            os.symlink(str(outside), str(state_sym_dir / "orca-worktrees"))
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_sym_dir), "local", "ctx_symdir1", _WT_ID_LOCAL))
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(state_sym_dir), "local", "ctx_symdir1"))
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE\n")
+
+            # 2) Symlinked destination record file is rejected and sentinel target is untouched.
+            state_sym_file = root / "state-sym-file"
+            state_sym_file.mkdir(mode=0o700)
+            dest_path = orca_probe._precreated_worktree_record_path(str(state_sym_file), "local", "ctx_symfile1")
+            assert dest_path is not None
+            Path(dest_path).parent.mkdir(mode=0o700, exist_ok=True)
+            os.symlink(str(sentinel), dest_path)
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_sym_file), "local", "ctx_symfile1", _WT_ID_LOCAL))
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(state_sym_file), "local", "ctx_symfile1"))
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE\n")
+
+            # 3) Poisoned JSON records fail closed on load_precreated_worktree.
+            state_poison = root / "state-poison"
+            state_poison.mkdir(mode=0o700)
+            did = "ctx_poison1"
+            poison_path = orca_probe._precreated_worktree_record_path(str(state_poison), "local", did)
+            assert poison_path is not None
+            Path(poison_path).parent.mkdir(mode=0o700, exist_ok=True)
+
+            poisoned_payloads = (
+                "{not valid json",
+                json.dumps(["not", "a", "dict"]),
+                json.dumps({"environment": "aanao", "dispatch_id": did, "worktree_id": _WT_ID_LOCAL}),
+                json.dumps({"environment": "local", "dispatch_id": "ctx_other", "worktree_id": _WT_ID_LOCAL}),
+                json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": "proj::/tmp/../escape"}),
+                json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": "-leading-dash"}),
+                json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": "proj::/tmp/wt\x00nul"}),
+                json.dumps({"environment": "local", "dispatch_id": did, "worktree_id": _WT_ID_LOCAL, "pad": "x" * 9000}),
+            )
+            for idx, payload in enumerate(poisoned_payloads):
+                with self.subTest(poison_idx=idx):
+                    Path(poison_path).write_text(payload, encoding="utf-8")
+                    self.assertIsNone(orca_probe.load_precreated_worktree(str(state_poison), "local", did))
+
+            # 4) Invalid inputs to register_precreated_worktree fail closed.
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "local", did, "proj::/tmp/../escape"))
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "local", did, "-flag"))
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "bad..env", did, _WT_ID_LOCAL))
+            self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "local", "bad id", _WT_ID_LOCAL))
 
 
 if __name__ == "__main__":

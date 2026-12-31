@@ -470,7 +470,8 @@ def _subscription_windows_without_nulls(windows, allowed_keys):
 
 def _is_trusted_local_oauth_lane(lane):
     return (isinstance(lane, Mapping) and lane.get("agent") == "codex"
-            and lane.get("key") == "oauth" and lane.get("placement") in ("local", "codex_cloud", "remote-a"))
+            and lane.get("key") == "oauth" and lane.get("placement") in ("local", "codex_cloud", "remote-a")
+            and lane.get("orca_agent") in (None, "codex"))
 
 
 def _is_invalid_oauth_lane(lane):

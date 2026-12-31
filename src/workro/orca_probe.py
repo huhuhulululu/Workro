@@ -283,6 +283,28 @@ def build_worktree_create_argv(
     ]
 
 
+def extract_worktree_id_best_effort(stdout: str) -> Optional[str]:
+    """Extract a validated ``worktree.id`` from ``orca worktree create --json`` even if ``path`` is missing/invalid."""
+    if not isinstance(stdout, str) or not stdout.strip():
+        return None
+    if len(stdout.encode("utf-8", errors="replace")) > _MAX_WORKTREE_CREATE_JSON_BYTES:
+        return None
+    try:
+        doc = json.loads(stdout.strip())
+    except (ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    if type(doc) is not dict or doc.get("ok") is False:
+        return None
+    result = doc.get("result")
+    if type(result) is not dict:
+        return None
+    wt = result.get("worktree")
+    if type(wt) is not dict:
+        return None
+    wt_id = wt.get("id")
+    return wt_id if is_valid_worktree_id(wt_id) else None
+
+
 def parse_worktree_create_result(stdout: str) -> Optional[Dict[str, str]]:
     """Parse ``orca worktree create --json`` fail-closed and return ``{"id": ..., "path": ...}``."""
     if not isinstance(stdout, str) or not stdout.strip():
@@ -308,6 +330,68 @@ def parse_worktree_create_result(stdout: str) -> Optional[Dict[str, str]]:
     if parse_workspace_path(wt_path) is None:
         return None
     return {"id": wt_id, "path": wt_path}
+
+
+_WORKTREE_ALREADY_GONE_CODES: FrozenSet[str] = frozenset({
+    "worktree_not_found",
+    "not_found",
+    "selector_not_found",
+    "enoent",
+})
+_WORKTREE_ALREADY_GONE_RE = re.compile(
+    r"(?i)\b(?:worktree\s+(?:[^\s\n]{1,128}\s+)?(?:was\s+)?(?:not\s+found|does\s+not\s+exist|already\s+(?:removed|deleted))|"
+    r"(?:no\s+such|unknown)\s+worktree|"
+    r"not\s+a\s+working\s+tree)\b"
+)
+
+
+def _json_worktree_error_indicates_gone(text: str) -> Optional[bool]:
+    """Inspect a JSON payload for ``ok: false`` and whether its error explicitly reports the worktree is gone."""
+    stripped = text.strip()
+    if not stripped or len(stripped.encode("utf-8", errors="replace")) > _MAX_WORKTREE_CREATE_JSON_BYTES:
+        return None
+    try:
+        doc = json.loads(stripped)
+    except (ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    if type(doc) is not dict:
+        return None
+    if doc.get("ok") is True:
+        return None
+    err_obj = doc.get("error")
+    code = (
+        err_obj.get("code")
+        if isinstance(err_obj, Mapping)
+        else (err_obj if isinstance(err_obj, str) else doc.get("code"))
+    )
+    if isinstance(code, str) and code.strip().lower() in _WORKTREE_ALREADY_GONE_CODES:
+        return True
+    msg = err_obj.get("message") if isinstance(err_obj, Mapping) else ""
+    if isinstance(msg, str) and _WORKTREE_ALREADY_GONE_RE.search(msg):
+        return True
+    return False if doc.get("ok") is False else None
+
+
+def is_worktree_rm_confirmed(
+    returncode: Optional[int],
+    stdout: str = "",
+    stderr: str = "",
+    run_err: Optional[str] = None,
+) -> bool:
+    """Return True iff ``orca worktree rm`` confirmed removal or explicitly indicated the worktree is already gone."""
+    if run_err is not None or not _is_strict_int(returncode):
+        return False
+    out_text = stdout if isinstance(stdout, str) else ""
+    err_text = stderr if isinstance(stderr, str) else ""
+    if returncode == 0:
+        json_gone = _json_worktree_error_indicates_gone(out_text)
+        if json_gone is not None:
+            return json_gone or bool(_WORKTREE_ALREADY_GONE_RE.search(err_text))
+        return True
+    for text in (out_text, err_text):
+        if _json_worktree_error_indicates_gone(text) is True:
+            return True
+    return bool(_WORKTREE_ALREADY_GONE_RE.search(f"{out_text}\n{err_text}"))
 
 
 def build_worktree_rm_argv(

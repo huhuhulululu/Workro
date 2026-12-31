@@ -222,6 +222,7 @@ def _is_trusted_local_oauth_lane(entry: Any) -> bool:
         and entry.get("agent") == "codex"
         and entry.get("key") == "oauth"
         and entry.get("placement") in ("local", "codex_cloud", "remote-a")
+        and entry.get("orca_agent") in (None, "codex")
     )
 
 def extract_lane_keys(lanes_cfg: Any):
