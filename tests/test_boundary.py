@@ -1600,14 +1600,16 @@ def _check_ci_ubuntu_fanout(workflow_text: str) -> List[str]:
     plan_py312 = _extract_workflow_job(code_text, "plan-py312")
     part_py39 = _extract_workflow_job(code_text, "part-py39")
     part_py312 = _extract_workflow_job(code_text, "part-py312")
-    join_job = _extract_workflow_job(code_text, "test")
+    test_py39 = _extract_workflow_job(code_text, "test-py39")
+    test_py312 = _extract_workflow_job(code_text, "test-py312")
 
     for job_id, body in (
         ("plan-py39", plan_py39),
         ("plan-py312", plan_py312),
         ("part-py39", part_py39),
         ("part-py312", part_py312),
-        ("test", join_job),
+        ("test-py39", test_py39),
+        ("test-py312", test_py312),
     ):
         if not body:
             violations.append(f"ci.yml missing Ubuntu fan-out job: {job_id}")
@@ -1615,7 +1617,11 @@ def _check_ci_ubuntu_fanout(workflow_text: str) -> List[str]:
     if violations:
         return violations
 
-    for stage, first, second in (("plan", plan_py39, plan_py312), ("part", part_py39, part_py312)):
+    for stage, first, second in (
+        ("plan", plan_py39, plan_py312),
+        ("part", part_py39, part_py312),
+        ("join", test_py39, test_py312),
+    ):
         if f"steps: &ubuntu-{stage}-steps" not in first or f"steps: *ubuntu-{stage}-steps" not in second:
             violations.append(f"ci.yml both Ubuntu {stage} jobs must use the same steps")
 
@@ -1654,15 +1660,22 @@ def _check_ci_ubuntu_fanout(workflow_text: str) -> List[str]:
         violations.append("ci.yml Ubuntu part-py312 job missing: fail-fast: false")
 
     for token in (
-        "needs: [plan, plan-py39, plan-py312, part-py39, part-py312]",
+        "needs: [plan, plan-py39, part-py39]",
+        "name: test (ubuntu-latest, py3.9)",
         "if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
         "WORKRO_GATE_MODE: join",
         'WORKRO_GATE_CHECKOUT: "1"',
         "bash scripts/ci/merge_gate.sh",
-        "fail-fast: false",
     ):
-        if token not in join_job:
-            violations.append(f"ci.yml Ubuntu join job missing: {token}")
+        if token not in test_py39:
+            violations.append(f"ci.yml Ubuntu test-py39 job missing: {token}")
+    for token in (
+        "needs: [plan, plan-py312, part-py312]",
+        "name: test (ubuntu-latest, py3.12)",
+        "if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+    ):
+        if token not in test_py312:
+            violations.append(f"ci.yml Ubuntu test-py312 job missing: {token}")
 
     if "merge-gate-record" in code_text:
         violations.append("ci.yml must not upload or reference merge-gate-record")
@@ -1672,7 +1685,8 @@ def _check_ci_ubuntu_fanout(workflow_text: str) -> List[str]:
         ("plan-py312", plan_py312),
         ("part-py39", part_py39),
         ("part-py312", part_py312),
-        ("test", join_job),
+        ("test-py39", test_py39),
+        ("test-py312", test_py312),
     ):
         if "--deselect" in block:
             violations.append(f"ci.yml Ubuntu {label} job must not use --deselect")
@@ -2325,7 +2339,7 @@ class TestBoundaryRulesNegative(unittest.TestCase):
     def _synthetic_ci_workflow(self, matrix_yaml: str) -> str:
         base_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         replaced, count = re.subn(
-            r"(?ms)^      matrix:\n        include:\n.*?(?=^\n    steps:)",
+            r"(?ms)^      matrix:\n        os: \[macos-latest\]\n.*?(?=^    steps:)",
             matrix_yaml.rstrip("\n") + "\n",
             base_workflow,
             count=1,

@@ -25,12 +25,15 @@ jobs:
     timeout-minutes: 45
     outputs:
       started_at: ${{ steps.started.outputs.started_at }}
+      plan_attempt: ${{ steps.started.outputs.plan_attempt }}
       parts: ${{ steps.indexes.outputs.parts }}
     steps:
       - name: Record the start epoch
         id: started
         shell: bash
-        run: printf 'started_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+        run: |
+          printf 'started_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+          printf 'plan_attempt=%s\n' "${GITHUB_RUN_ATTEMPT:?missing GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -131,10 +134,10 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install pytest==8.4.2 pytest-xdist==3.8.0
 
-      - name: Download the plan of this attempt
+      - name: Download the plan
         uses: actions/download-artifact@v4
         with:
-          name: merge-gate-plan-${{ github.run_attempt }}
+          name: merge-gate-plan-${{ needs.plan.outputs.plan_attempt }}
           path: ${{ runner.temp }}/merge-gate-plan
 
       - name: Fetch, merge, and run one share
@@ -146,6 +149,7 @@ jobs:
           WORKRO_GATE_PLAN: ${{ runner.temp }}/merge-gate-plan/plan.json
           WORKRO_GATE_RUN_ID: ${{ github.run_id }}
           WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_PLAN_ATTEMPT: ${{ needs.plan.outputs.plan_attempt }}
           WORKRO_GATE_STARTED_AT: ${{ needs.plan.outputs.started_at }}
           WORKRO_GATE_RESULTS: ${{ runner.temp }}/merge-gate-results
           WORKRO_GATE_PART: ${{ matrix.part }}
@@ -175,7 +179,7 @@ jobs:
         with:
           name: merge-gate-part-${{ github.run_attempt }}-${{ matrix.part }}
           path: ${{ runner.temp }}/merge-gate-results/
-          if-no-files-found: error
+          if-no-files-found: warn
 
   join:
     needs: [plan, part]
@@ -194,18 +198,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download the plan of this attempt
+      - name: Download the plan
         uses: actions/download-artifact@v4
         with:
-          name: merge-gate-plan-${{ github.run_attempt }}
+          name: merge-gate-plan-${{ needs.plan.outputs.plan_attempt }}
           path: ${{ runner.temp }}/merge-gate-plan
 
-      - name: Download the part results of this attempt
+      - name: Download the part results
         uses: actions/download-artifact@v4
         with:
-          pattern: merge-gate-part-${{ github.run_attempt }}-*
+          pattern: merge-gate-part-*
           path: ${{ runner.temp }}/merge-gate-results
-          merge-multiple: true
 
       - name: Fetch, merge, and join the shares
         shell: bash
@@ -216,6 +219,7 @@ jobs:
           WORKRO_GATE_PLAN: ${{ runner.temp }}/merge-gate-plan/plan.json
           WORKRO_GATE_RUN_ID: ${{ github.run_id }}
           WORKRO_GATE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKRO_GATE_PLAN_ATTEMPT: ${{ needs.plan.outputs.plan_attempt }}
           WORKRO_GATE_STARTED_AT: ${{ needs.plan.outputs.started_at }}
           WORKRO_GATE_RESULTS: ${{ runner.temp }}/merge-gate-results
           WORKRO_GATE_RECORD: ${{ runner.temp }}/merge-gate-record
@@ -262,3 +266,4 @@ jobs:
           name: merge-gate-record
           path: ${{ runner.temp }}/merge-gate-record
           if-no-files-found: error
+          overwrite: true

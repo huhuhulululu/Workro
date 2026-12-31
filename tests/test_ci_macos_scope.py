@@ -341,10 +341,19 @@ class WorkflowScopeTests(unittest.TestCase):
         self.run_block = _step_run(self.workflow, PYTEST_STEP)
 
     def test_ubuntu_matrix_unchanged_and_macos_shares_the_test_steps(self):
-        test_job = _job_block(self.workflow, "test")
-        self.assertIn('os: ubuntu-24.04\n            label: ubuntu-latest\n            python-version: "3.9"', test_job)
-        self.assertIn('os: ubuntu-latest\n            label: ubuntu-latest\n            python-version: "3.12"', test_job)
-        self.assertNotIn("macos", test_job.split("steps:", 1)[0])
+        ubuntu_jobs = (
+            ("py39", "test (ubuntu-latest, py3.9)", "ubuntu-24.04", "3.9"),
+            ("py312", "test (ubuntu-latest, py3.12)", "ubuntu-latest", "3.12"),
+        )
+        for suffix, expected_name, expected_os, expected_py in ubuntu_jobs:
+            summary_job = _job_block(self.workflow, f"test-{suffix}")
+            self.assertIn(f"    name: {expected_name}", summary_job.splitlines())
+            for prefix in ("plan", "part", "test"):
+                job = _job_block(self.workflow, f"{prefix}-{suffix}")
+                job_lines = job.splitlines()
+                self.assertIn(f"    runs-on: {expected_os}", job_lines)
+                self.assertIn(f'      CI_PYTHON_VERSION: "{expected_py}"', job_lines)
+                self.assertNotIn("macos", job.split("steps:", 1)[0].lower())
         macos_job = _job_block(self.workflow, "test-macos")
         self.assertIn("os: [macos-latest]", macos_job)
         self.assertIn('python-version: ["3.12"]', macos_job)

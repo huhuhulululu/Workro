@@ -593,33 +593,144 @@ def module_dependents(changed_paths, repo_root, *, _ast_cache=None):
     return sorted(selected_tests)
 
 
+BARE_BASENAME_MAX_TESTS = 40
+
+GENERIC_BASENAMES = frozenset({
+    "workro",
+    "README.md",
+    "__init__.py",
+    "SKILL.md",
+    "pyproject.toml",
+})
+
+
+def non_py_guard_tests(rel, repo_root):
+    """Return repo-relative POSIX guard test paths for high-risk non-.py changes.
+
+    Only returns targets that exist as regular files inside `repo_root`.
+    """
+    parts = rel.parts
+    posix = rel.as_posix()
+    candidates = []
+
+    if len(parts) >= 2 and parts[0] == "config" and rel.suffix == ".json":
+        candidates.append("tests/test_config_boundary.py")
+    if posix == "pyproject.toml":
+        candidates.extend([
+            "tests/test_i593_w3_cli_packaging.py",
+            "tests/test_boundary.py",
+        ])
+    if len(parts) >= 3 and parts[:2] == (".github", "workflows") and rel.suffix in (".yml", ".yaml"):
+        candidates.extend([
+            "tests/test_merge_gate.py",
+            "tests/test_ci_pr_plan.py",
+            "tests/test_ci_select.py",
+            "tests/test_boundary.py",
+            "tests/test_i593_w2_ci_speed.py",
+            "tests/test_i593_w4_ci_hardening.py",
+        ])
+    if posix == "catalog/model-info.json" or (len(parts) >= 2 and parts[0] == "catalog" and rel.suffix == ".json"):
+        candidates.extend([
+            "tests/test_model_lineage.py",
+            "tests/test_model_info.py",
+        ])
+    if posix == ".leakscan-allow":
+        candidates.extend([
+            "tests/test_leak_scan.py",
+            "tests/test_boundary.py",
+        ])
+    if parts and parts[0] == "skills":
+        candidates.append("tests/test_s9_intake_split.py")
+    if posix in ("bin/workro", "bin/aro"):
+        candidates.extend([
+            "tests/test_cli.py",
+            "tests/test_aro_cli_alias.py",
+            "tests/test_i593_w3_cli_packaging.py",
+        ])
+
+    root = Path(os.path.realpath(os.fspath(repo_root)))
+    found = []
+    seen = set()
+    for target in candidates:
+        if target in seen:
+            continue
+        seen.add(target)
+        full = root / target
+        if full.is_file() and Path(os.path.realpath(full)).is_relative_to(root):
+            found.append(target)
+    return found
+
+
+def _bare_basename_eligible(path):
+    """Return True if a file's bare basename is specific enough for literal-string matching."""
+    name = path.name
+    return bool(name) and name not in GENERIC_BASENAMES
+
+
+def _matched_bare_basenames(tree, bare_refs):
+    """Return the set of bare basenames matched inside string literals of `tree`."""
+    matched = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if bare_refs.search(node.value):
+                matched.update(bare_refs.findall(node.value))
+    return matched
+
+
 def select_tests(paths, *, _ast_cache=None):
     ast_cache = {} if _ast_cache is None else _ast_cache
+    cwd = Path.cwd()
     changed = [Path(path) for path in paths]
     selected = set()
-    files = set()
+    exact_files = set()
+    bare_basenames = set()
     modules = set()
     for path in changed:
+        selected.update(Path(target) for target in non_py_guard_tests(path, cwd))
         parts = path.parts
         if parts[0] == "tests" and is_test(path):
             selected.add(path)
         elif parts[:2] == ("src", "workro") or parts[0] in {"scripts", "bin", "vendor"}:
-            files.update((path.as_posix(), path.name))
+            exact_files.add(path.as_posix())
+            if _bare_basename_eligible(path):
+                bare_basenames.add(path.name)
             if path.suffix == ".py":
                 module = path.with_suffix("")
                 if module.name == "__init__":
                     module = module.parent
                 modules.add(".".join(module.parts[1:] if parts[0] == "src" else module.parts))
 
-    selected.update(Path(test) for test in module_dependents(changed, Path.cwd(), _ast_cache=ast_cache))
+    selected.update(Path(test) for test in module_dependents(changed, cwd, _ast_cache=ast_cache))
 
-    if files:
+    if exact_files or bare_basenames:
         module_refs = re.compile(rf"(?<![\w.])(?:{alternatives(modules)})(?![\w-])")
-        file_refs = re.compile(rf"(?<![\w.-])(?:{alternatives(files)})(?![\w.-])")
+        exact_file_refs = re.compile(rf"(?<![\w.-])(?:{alternatives(exact_files)})(?![\w.-])")
+        bare_refs = (
+            re.compile(rf"(?<![\w.-])(?:{alternatives(bare_basenames)})(?![\w.-])")
+            if bare_basenames
+            else None
+        )
+        bare_hits = {name: set() for name in bare_basenames}
         for test in Path("tests").rglob("*.py"):
             if is_test(test) and test not in selected and test.is_file():
-                if references(test, module_refs, file_refs, _ast_cache=ast_cache):
+                text, tree = read_test(test, _ast_cache=ast_cache)
+                if (
+                    any(module_refs.search(name) for name in import_names(tree))
+                    or module_refs.search(text)
+                    or any(
+                        exact_file_refs.search(node.value)
+                        for node in ast.walk(tree)
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    )
+                ):
                     selected.add(test)
+                elif bare_refs is not None:
+                    for hit in _matched_bare_basenames(tree, bare_refs):
+                        if hit in bare_hits:
+                            bare_hits[hit].add(test)
+        for hits in bare_hits.values():
+            if len(hits) <= BARE_BASENAME_MAX_TESTS:
+                selected.update(hits)
 
     return {path.as_posix() for path in selected}
 

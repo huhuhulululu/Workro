@@ -818,9 +818,11 @@ class MergeGateWorkflowTests(unittest.TestCase):
         names = [value for _, value in lines]
         self.assertEqual(names.count("name: merge-gate-record"), 1)
         self.assertIn("name: merge-gate-record", [value for _, value in yaml_children(jobs, "join")])
-        self.assertEqual(names.count("name: merge-gate-plan-${{ github.run_attempt }}"), 3)
+        self.assertEqual(names.count("name: merge-gate-plan-${{ github.run_attempt }}"), 1)
+        self.assertEqual(names.count("name: merge-gate-plan-${{ needs.plan.outputs.plan_attempt }}"), 2)
         self.assertIn("name: merge-gate-part-${{ github.run_attempt }}-${{ matrix.part }}", names)
-        self.assertIn("pattern: merge-gate-part-${{ github.run_attempt }}-*", names)
+        self.assertIn("pattern: merge-gate-part-*", names)
+        self.assertIn("overwrite: true", [value for _, value in yaml_children(jobs, "join")])
         self.assertNotIn("continue-on-error", text)
         self.assertNotIn("secrets.", text)
 
@@ -1434,7 +1436,7 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
         job_names = set(yaml_mapping(jobs))
         self.assertEqual(
             job_names,
-            {"plan", "plan-py39", "plan-py312", "part-py39", "part-py312", "test", "test-macos"},
+            {"plan", "plan-py39", "plan-py312", "part-py39", "part-py312", "test-py39", "test-py312", "test-macos"},
         )
         for job_id in job_names:
             settings = yaml_mapping(yaml_children(jobs, job_id))
@@ -1459,24 +1461,22 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
                 self.assertEqual(settings["needs"], "plan" if stage == "plan" else f"[plan, plan-{suffix}]")
                 if stage == "part":
                     self.assertEqual(yaml_mapping(yaml_children(job, "strategy"))["fail-fast"], "false")
-        self.assertEqual(text.count('python-version: ${{ env.CI_PYTHON_VERSION }}'), 2)
-        join_block = text.split('\n  test:\n', 1)[1].split('\n  test-macos:\n', 1)[0]
-        self.assertIn('python-version: ${{ matrix.python-version }}', join_block)
-        self.assertIn("PART_RESULT: ${{ matrix.python-version == '3.9' && needs.part-py39.result || needs.part-py312.result }}",
-                      join_block)
-        self.assertIn("pattern: ci-part-py${{ matrix.python-version }}-${{ github.run_attempt }}-*", join_block)
+            join_job = yaml_children(jobs, f"test-{suffix}")
+            join_settings = yaml_mapping(join_job)
+            self.assertEqual(join_settings["runs-on"], runner)
+            self.assertEqual(join_settings["needs"], f"[plan, plan-{suffix}, part-{suffix}]")
+            self.assertEqual(
+                join_settings["if"],
+                "always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+            )
+            self.assertEqual(join_settings["name"], f"test (ubuntu-latest, py{version})")
+        self.assertEqual(text.count('python-version: ${{ env.CI_PYTHON_VERSION }}'), 3)
+        join_block = text.split('\n  test-py39:\n', 1)[1].split('\n  test-macos:\n', 1)[0]
+        self.assertIn("VERSION_PLAN_RESULT: ${{ env.CI_PLAN_RESULT }}", join_block)
+        self.assertIn("PART_RESULT: ${{ env.CI_PART_RESULT }}", join_block)
+        self.assertIn("name: ci-plan-py${{ env.CI_PYTHON_VERSION }}-${{ env.CI_PLAN_ATTEMPT }}", join_block)
+        self.assertIn("pattern: ci-part-py${{ env.CI_PYTHON_VERSION }}-*", join_block)
         self.assertNotIn("merge-gate-record", text)
-
-        join_settings = yaml_mapping(yaml_children(jobs, "test"))
-        self.assertEqual(join_settings["needs"], "[plan, plan-py39, plan-py312, part-py39, part-py312]")
-        self.assertEqual(
-            join_settings["if"],
-            "always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
-        )
-        self.assertEqual(
-            join_settings["name"],
-            "test (${{ matrix.label }}, py${{ matrix.python-version }})",
-        )
 
         # Execute the real upstream check step from ci.yml
         marker = "      - name: Check upstream job results\n"
@@ -1485,14 +1485,14 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
         import textwrap
         script = textwrap.dedent(run_block)
         for label, env, expected_rc in (
-            ("all_green", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "success"}, 0),
-            ("scope_plan_failed", {"PLAN_RESULT": "failure", "PLAN_PY39_RESULT": "skipped", "PLAN_PY312_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
-            ("scope_plan_cancelled", {"PLAN_RESULT": "cancelled", "PLAN_PY39_RESULT": "skipped", "PLAN_PY312_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
-            ("plan_py39_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "failure", "PLAN_PY312_RESULT": "success", "PART_RESULT": "success"}, 1),
-            ("plan_py312_cancelled", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "cancelled", "PART_RESULT": "success"}, 1),
-            ("own_part_failed", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "failure"}, 1),
-            ("own_part_cancelled", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "cancelled"}, 1),
-            ("own_part_skipped", {"PLAN_RESULT": "success", "PLAN_PY39_RESULT": "success", "PLAN_PY312_RESULT": "success", "PART_RESULT": "skipped"}, 1),
+            ("all_green", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "success", "PART_RESULT": "success"}, 0),
+            ("scope_plan_failed", {"PLAN_RESULT": "failure", "VERSION_PLAN_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
+            ("scope_plan_cancelled", {"PLAN_RESULT": "cancelled", "VERSION_PLAN_RESULT": "skipped", "PART_RESULT": "skipped"}, 1),
+            ("version_plan_failed", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "failure", "PART_RESULT": "success"}, 1),
+            ("version_plan_cancelled", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "cancelled", "PART_RESULT": "success"}, 1),
+            ("own_part_failed", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "success", "PART_RESULT": "failure"}, 1),
+            ("own_part_cancelled", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "success", "PART_RESULT": "cancelled"}, 1),
+            ("own_part_skipped", {"PLAN_RESULT": "success", "VERSION_PLAN_RESULT": "success", "PART_RESULT": "skipped"}, 1),
         ):
             with self.subTest(case=label):
                 res = subprocess.run(["bash", "-c", script], env={"PATH": os.defpath, **env}, capture_output=True, text=True)
@@ -1506,7 +1506,7 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
             ("plan", "fetch-depth: 2", 0),
             ("plan-py39", on_pull_request, 1),
             ("part-py39", "fetch-depth: 1", 1),
-            ("test", "fetch-depth: 1", 0),
+            ("test-py39", "fetch-depth: 1", 0),
             ("test-macos", "fetch-depth: 1", 1),
         ):
             with self.subTest(job=name):
@@ -1521,10 +1521,10 @@ class CIWorkflowAndClosedTests(unittest.TestCase):
                 else:
                     self.assertNotIn("uses: actions/cache@v4", lines)
         # Python 3.12 runs the steps of Python 3.9.
-        for stage in ("plan", "part"):
-            self.assertIn(f"steps: &ubuntu-{stage}-steps", job_lines(CI_WORKFLOW, f"{stage}-py39"))
-            self.assertEqual(job_lines(CI_WORKFLOW, f"{stage}-py312")[-1], f"steps: *ubuntu-{stage}-steps")
-            self.assertEqual(job_depths(CI_WORKFLOW, f"{stage}-py312"), [])
+        for stage, job_prefix in (("plan", "plan"), ("part", "part"), ("join", "test")):
+            self.assertIn(f"steps: &ubuntu-{stage}-steps", job_lines(CI_WORKFLOW, f"{job_prefix}-py39"))
+            self.assertEqual(job_lines(CI_WORKFLOW, f"{job_prefix}-py312")[-1], f"steps: *ubuntu-{stage}-steps")
+            self.assertEqual(job_depths(CI_WORKFLOW, f"{job_prefix}-py312"), [])
 
     def test_f_closed_pr_workflow_and_concurrency_groups(self):
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")

@@ -287,6 +287,17 @@ if [[ -n "$mode" ]]; then
   fi
   [[ "$run_id" =~ ^[0-9A-Za-z._-]+$ ]] || refuse_input "WORKRO_GATE_RUN_ID is not a run id"
   [[ "$run_attempt" =~ ^[1-9][0-9]*$ ]] || refuse_input "WORKRO_GATE_RUN_ATTEMPT is not a run attempt"
+  plan_attempt="$run_attempt"
+  if [[ -n "${WORKRO_GATE_PLAN_ATTEMPT+set}" ]]; then
+    plan_attempt="$WORKRO_GATE_PLAN_ATTEMPT"
+    [[ "$plan_attempt" =~ ^[1-9][0-9]*$ ]] || refuse_input "WORKRO_GATE_PLAN_ATTEMPT is not a run attempt"
+    if (( plan_attempt > run_attempt )); then
+      refuse_input "WORKRO_GATE_PLAN_ATTEMPT exceeds WORKRO_GATE_RUN_ATTEMPT"
+    fi
+    if [[ "$mode" == plan && "$plan_attempt" != "$run_attempt" ]]; then
+      refuse_input "WORKRO_GATE_PLAN_ATTEMPT must match WORKRO_GATE_RUN_ATTEMPT in plan mode"
+    fi
+  fi
 fi
 
 if [[ "$mode" == part ]]; then
@@ -728,10 +739,23 @@ def write_result(path, run_id, attempt, index, tree, status, suite, serial, leak
     write_atomic(path, payload)
 
 
-def check_result(result, part, run_id, attempt, tree, ids):
+FLAT_RESULT = re.compile(r'^(0|[1-9][0-9]*)\.json$')
+ARTIFACT_DIR = re.compile(
+    r'^(?:ci-part-py([0-9]+\.[0-9]+)|merge-gate-part)-([1-9][0-9]*)-(0|[1-9][0-9]*)$'
+)
+ATTEMPT_RE = re.compile(r'^[1-9][0-9]*$')
+
+
+def check_result(result, part, run_id, min_attempt, max_attempt, tree, ids):
     index = part['index']
     label = f'part {index}'
-    require((result['run_id'], result['run_attempt']) == (run_id, attempt), f'{label} is from another run or attempt')
+    require(
+        result['run_id'] == run_id
+        and type(result['run_attempt']) is str
+        and ATTEMPT_RE.fullmatch(result['run_attempt']) is not None
+        and min_attempt <= int(result['run_attempt']) <= max_attempt,
+        f'{label} is from another run or attempt',
+    )
     if PY_VERSION is not None:
         require(result['python_version'] == PY_VERSION, f'{label} ran another Python version')
     require(is_int(result['index']) and result['index'] == index, f'{label} carries another index')
@@ -760,6 +784,85 @@ def check_result(result, part, run_id, attempt, tree, ids):
             reason = f'{label} has a summary for an empty share' if not ids else f'{label} has an unexpected summary'
             require(result[key] is None, reason)
     return ran
+
+
+def load_part_results(results_dir, run_id, min_attempt, max_attempt):
+    try:
+        entries = sorted(os.listdir(results_dir))
+    except OSError:
+        raise Refused('the results directory is unreadable')
+    root = Path(results_dir)
+    # index -> {attempt_int: ('flat', result_dict) | ('dir', dir_path, entry_name)}
+    candidates = {}
+    unknown = []
+    for entry in entries:
+        full = root / entry
+        flat_match = FLAT_RESULT.fullmatch(entry)
+        if flat_match and not full.is_symlink() and full.is_file():
+            idx = int(flat_match.group(1))
+            if idx >= PART_COUNT:
+                unknown.append(entry)
+                continue
+            result = read_canonical(full, f'part {idx}', result_fields())
+            require(
+                result['run_id'] == run_id
+                and type(result['run_attempt']) is str
+                and ATTEMPT_RE.fullmatch(result['run_attempt']) is not None
+                and min_attempt <= int(result['run_attempt']) <= max_attempt,
+                f'part {idx} is from another run or attempt',
+            )
+            att = int(result['run_attempt'])
+            per_idx = candidates.setdefault(idx, {})
+            if att in per_idx:
+                raise Refused(f'repeated or unknown part result [{entry!r}]')
+            per_idx[att] = ('flat', result)
+            continue
+
+        dir_match = ARTIFACT_DIR.fullmatch(entry)
+        if dir_match and not full.is_symlink() and full.is_dir():
+            dir_py, dir_attempt_str, dir_idx_str = dir_match.groups()
+            dir_attempt = int(dir_attempt_str)
+            dir_idx = int(dir_idx_str)
+            if dir_idx >= PART_COUNT or dir_py != PY_VERSION:
+                unknown.append(entry)
+                continue
+            if dir_attempt < min_attempt or dir_attempt > max_attempt:
+                continue
+            per_idx = candidates.setdefault(dir_idx, {})
+            if dir_attempt in per_idx:
+                raise Refused(f'repeated or unknown part result [{entry!r}]')
+            per_idx[dir_attempt] = ('dir', full, entry)
+            continue
+
+        unknown.append(entry)
+
+    require(not unknown, f'repeated or unknown part result {sorted(unknown)}')
+    missing = [f'{index}.json' for index in range(PART_COUNT) if index not in candidates]
+    require(not missing, f'missing part result {missing}')
+
+    chosen = {}
+    for index in range(PART_COUNT):
+        best_attempt = max(candidates[index])
+        record = candidates[index][best_attempt]
+        if record[0] == 'flat':
+            chosen[index] = record[1]
+            continue
+        _, dir_path, entry_name = record
+        expected_file = f'{index}.json'
+        try:
+            inner = sorted(os.listdir(dir_path))
+        except OSError:
+            raise Refused(f'part {index} is missing or unreadable')
+        require(inner == [expected_file], f'repeated or unknown part result [{entry_name!r}]')
+        inner_path = dir_path / expected_file
+        require(not inner_path.is_symlink() and inner_path.is_file(), f'part {index} is missing or unreadable')
+        result = read_canonical(inner_path, f'part {index}', result_fields())
+        require(
+            (result['run_id'], result['run_attempt']) == (run_id, str(best_attempt)),
+            f'part {index} is from another run or attempt',
+        )
+        chosen[index] = result
+    return chosen
 
 
 def passing_count(summary):
@@ -791,27 +894,28 @@ def single_summary(summary):
     print(sum_summaries([summary], 'single-machine'))
 
 
-def join(path, run_id, attempt, tree, results):
-    plan = read_plan(path, run_id, attempt, tree)
+def join(path, run_id, attempt, plan_attempt, tree, results):
+    require(
+        ATTEMPT_RE.fullmatch(attempt) is not None
+        and ATTEMPT_RE.fullmatch(plan_attempt) is not None
+        and int(plan_attempt) <= int(attempt),
+        'plan attempt exceeds run attempt',
+    )
+    plan = read_plan(path, run_id, plan_attempt, tree)
     stamp = read_canonical(path + '.started', 'start stamp', ('run_id', 'run_attempt', 'started_at'))
-    require((stamp['run_id'], stamp['run_attempt']) == (run_id, attempt), 'start stamp is from another run or attempt')
+    require((stamp['run_id'], stamp['run_attempt']) == (run_id, plan_attempt), 'start stamp is from another run or attempt')
     require(is_int(stamp['started_at']), 'start stamp is not an integer')
-    expected = {f'{index}.json' for index in range(PART_COUNT)}
-    try:
-        present = set(os.listdir(results))
-    except OSError:
-        raise Refused('the results directory is unreadable')
-    require(not expected - present, f'missing part result {sorted(expected - present)}')
-    require(not present - expected, f'repeated or unknown part result {sorted(present - expected)}')
+    min_attempt, max_attempt = int(plan_attempt), int(attempt)
+    chosen = load_part_results(results, run_id, min_attempt, max_attempt)
     ids_by_file = {}
     for node_id in plan['collected']:
         ids_by_file.setdefault(file_of(node_id), []).append(node_id)
     ran, finished, summaries = Counter(), [], {'suite_summary': [], 'serial_summary': []}
     for part in plan['parts']:
         index = part['index']
-        result = read_canonical(Path(results) / f'{index}.json', f'part {index}', result_fields())
+        result = chosen[index]
         ids = part['cases'] + [node_id for name in part['files'] for node_id in ids_by_file[name]]
-        ran += check_result(result, part, run_id, attempt, tree, ids)
+        ran += check_result(result, part, run_id, min_attempt, max_attempt, tree, ids)
         finished.append(result['finished_at'])
         for kind, lines in summaries.items():
             if result[kind] is not None:
@@ -982,7 +1086,7 @@ fi
 
 if [[ "$mode" == part ]]; then
   status=failed
-  if gate_python share "$plan" "$run_id" "$run_attempt" "$tree" "$part" "$scratch"; then
+  if gate_python share "$plan" "$run_id" "$plan_attempt" "$tree" "$part" "$scratch"; then
     if [[ -s "$scratch/share-suite" ]]; then
       share_suite=()
       while IFS= read -r -d '' item; do share_suite+=("$item"); done < "$scratch/share-suite"
@@ -1014,7 +1118,7 @@ fi
 
 if [[ "$mode" == join ]]; then
   join_rc=0
-  gate_python join "$plan" "$run_id" "$run_attempt" "$tree" "$results" > "$scratch/verdict" || join_rc=$?
+  gate_python join "$plan" "$run_id" "$run_attempt" "$plan_attempt" "$tree" "$results" > "$scratch/verdict" || join_rc=$?
   if [[ "$join_rc" -ne 0 ]]; then
     if [[ -s "$scratch/verdict" ]]; then
       join_failure="$(< "$scratch/verdict")"
