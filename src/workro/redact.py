@@ -47,7 +47,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)(\bauthorization[ \t]*:[ \t]*(?:bearer|basic|token)[ \t]+|\bbearer[ \t]+)[^\s\"']+"
 )
 
-# Sensitive key names for key=value / key: value redaction (standalone or prefixed, e.g. foo_api_key=value).
+# Sensitive key names for key=value / key: value redaction (standalone or
+# underscore/hyphen-prefixed, e.g. foo_api_key=value, not arbitrary camelCase).
 _SENSITIVE_KEY_STEMS = (
     r"api[_-]?key"
     r"|access[_-]?token"
@@ -56,20 +57,21 @@ _SENSITIVE_KEY_STEMS = (
     r"|private[_-]?key"
     r"|access[_-]?key"
     r"|auth[_-]?key"
+    r"|bearer"
     r"|password"
     r"|passwd"
     r"|token"
     r"|secret"
 )
 _KV_PREFIX = (
-    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?:"
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]*[_-])?(?:"
     + _SENSITIVE_KEY_STEMS
-    + r")['\"]?[ \t]*(?::=|[:=])[ \t]*"
+    + r")['\"]?[ \t]*(?::=?[ \t]*|=)"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)("
     + _KV_PREFIX
-    + r')(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([\'"]?)([^\s"\',;})]+))'
+    + r')(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|\'((?:\\[^\r\n]|[^\'\\\r\n])+)\'|([\'"]?)((?:\[redacted\]|[^\s"\'&;,)\]}])+))'
 )
 
 # Deep-scrub patterns built from neutral fragments so static repo scanners stay clean.

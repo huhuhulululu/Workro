@@ -89,6 +89,13 @@ class RedactKeyValueAndParityTests(unittest.TestCase):
             ("SECRET_KEY: colon_val", "SECRET_KEY: [REDACTED]"),
             ("PRIVATE_KEY:=walrus_val", "PRIVATE_KEY:=[REDACTED]"),
             ("API_" + "KEY" + '="unterminated_secret', "API_" + "KEY" + '="[REDACTED]'),
+            (
+                '{"' + "API_" + 'KEY": "part\\"tail", "ok": true}',
+                '{"' + "API_" + 'KEY": "[REDACTED]", "ok": true}',
+            ),
+            ("AUTH_" + "TOKEN" + "='part\\'tail' ok", "AUTH_" + "TOKEN" + "='[REDACTED]' ok"),
+            ("API_" + "KEY=abc&status=ok", "API_" + "KEY=[REDACTED]&status=ok"),
+            ("[" + "API_" + "KEY=abc]", "[" + "API_" + "KEY=[REDACTED]]"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -97,12 +104,19 @@ class RedactKeyValueAndParityTests(unittest.TestCase):
                 # Idempotent on repeated calls.
                 self.assertEqual(redact.redact_error_text(out), expected)
 
+        escaped_json = '{"' + "API_" + 'KEY": "part\\"tail", "ok": true}'
+        escaped_out = redact.redact_error_text(escaped_json)
+        self.assertNotIn("tail", escaped_out)
+        self.assertEqual(escaped_out, '{"' + "API_" + 'KEY": "[REDACTED]", "ok": true}')
+
     def test_non_secret_text_is_not_corrupted(self) -> None:
         safe_samples = [
             "example/demo is waiting (checks_failed); next: sign off PR #7.",
             "input_tokens=42 output_tokens=17 public_key=ssh-ed25519 key=dispatch-1",
             "API_" + 'KEY="" ' + "ACCESS_" + "TOKEN=''",
             "API_" + "KEY=\nnext_line_is_safe",
+            "API_" + "KEY= status=ok",
+            "parser nextToken=IDENTIFIER",
             "auth_failed_401",
             "commit=1111111 drift=0 release_hash=hash-a",
         ]
@@ -337,6 +351,42 @@ class AdoptedModulesTests(unittest.TestCase):
         self.assertNotIn("tok456", rendered)
         self.assertIn("API_KEY=[REDACTED]", rendered)
         self.assertIn("ACCESS_TOKEN=[REDACTED]", rendered)
+
+    def test_lane_probe_atomic_write_best_effort_dir_fsync_and_strict_file_fsync(self) -> None:
+        probe_dir = self.root / "probe-dir-fsync"
+        probe_dir.mkdir(mode=0o700)
+        target = probe_dir / "lanes.json"
+        real_fsync = os.fsync
+        dir_fsync_calls: list[int] = []
+        file_fsync_calls: list[int] = []
+
+        def fail_dir_fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fsync_calls.append(fd)
+                raise OSError(errno.EIO, "simulated dir fsync EIO")
+            file_fsync_calls.append(fd)
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=fail_dir_fsync):
+            lane_probe._atomic_write_json(target, b'{"lanes":["ok"]}\n', 0o600)
+
+        self.assertEqual(len(file_fsync_calls), 1)
+        self.assertEqual(len(dir_fsync_calls), 1)
+        self.assertEqual(target.read_bytes(), b'{"lanes":["ok"]}\n')
+        self.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o600)
+        self.assertEqual(list(probe_dir.glob(".lanes.json.tmp.*")), [])
+
+        def fail_file_fsync(fd: int) -> None:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "simulated file fsync EIO")
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=fail_file_fsync):
+            with self.assertRaises(OSError) as ctx:
+                lane_probe._atomic_write_json(target, b'{"lanes":["new"]}\n', 0o600)
+        self.assertEqual(ctx.exception.errno, errno.EIO)
+        self.assertEqual(target.read_bytes(), b'{"lanes":["ok"]}\n')
+        self.assertEqual(list(probe_dir.glob(".lanes.json.tmp.*")), [])
 
     def test_notify_redacts_kv_secrets_and_rejects_symlink_destination(self) -> None:
         run_dir = self.root / "notify-run"

@@ -636,13 +636,21 @@ def _atomic_write_json(path: Path, payload_bytes: bytes, mode: int) -> None:
             payload_bytes,
             mode=mode or 0o600,
             mkdir=False,
-            dir_fsync=True,
+            dir_fsync=False,
             reject_symlink_dest=True,
         )
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise policy.ConfigFileError("symlink rejected", path) from exc
         raise
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def _valid_lanes_doc(doc: Mapping[str, Any], *, require_base_schema: bool) -> bool:
