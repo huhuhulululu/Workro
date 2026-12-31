@@ -1,7 +1,11 @@
 """One bad or slow account reading closes only its own account (synthetic data only)."""
 
 from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests._helpers_route import ROUTE_NOW, account, build_env, lane, make_node, rating
 from workro import readings
@@ -14,6 +18,53 @@ GATEWAY_MAP = {
               "openai": {"group": "openai", "family": "openai", "paid": True, "required_windows": ["balance"]}},
     "providers": {}, "valid": True,
 }
+_PRESERVED_ENV_KEYS = (
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SYSTEMROOT",
+    "PATHEXT",
+    "COMSPEC",
+)
+
+
+def _isolated_env(home_dir: Path, state_dir: Path) -> dict:
+    env = {}
+    for key in _PRESERVED_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env.setdefault("PATH", os.defpath)
+    xdg_config = home_dir / ".config"
+    env["HOME"] = str(home_dir)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
+    env["XDG_STATE_HOME"] = str(home_dir / ".local" / "state")
+    env["WORKRO_CONFIG_DIR"] = str(xdg_config / "workro")
+    env["WORKRO_STATE_DIR"] = str(state_dir)
+    return env
+
+
+class _IsolatedEnvMixin:
+    def setUp(self) -> None:
+        super().setUp()
+        self._iso_tmp = tempfile.TemporaryDirectory(prefix="workro-readings-iso-")
+        self.addCleanup(self._iso_tmp.cleanup)
+        iso_root = Path(os.path.realpath(self._iso_tmp.name))
+        iso_home = iso_root / "home"
+        iso_home.mkdir()
+        iso_state = iso_root / "state"
+        iso_state.mkdir()
+        env_patch = patch.dict(os.environ, _isolated_env(iso_home, iso_state), clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
 
 def ago(seconds):
@@ -32,7 +83,7 @@ def collect(*rows, **kwargs):
     return {row["account"]: row for row in rows}, taken, fresh
 
 
-class AccountTimeTests(unittest.TestCase):
+class AccountTimeTests(_IsolatedEnvMixin, unittest.TestCase):
     def test_only_the_stale_account_is_unknown(self):
         rows, taken, fresh = collect(quota("a1", 30), quota("a2", 601), quota("a3", 90, remaining=0.0))
         self.assertEqual({name: row["state"] for name, row in rows.items()},
@@ -90,7 +141,7 @@ def third_sub(**changes):
     return row
 
 
-class PaidGateTests(unittest.TestCase):
+class PaidGateTests(_IsolatedEnvMixin, unittest.TestCase):
     def pick(self, env):
         config, snapshot = env
         return route(make_node(), config, snapshot, ROUTE_NOW)
@@ -234,7 +285,7 @@ class PaidGateTests(unittest.TestCase):
         self.assertIn({"cand": "lane-other/model-m1/acct-o1", "reason": "invalid_account"}, result["excluded"])
 
 
-class WeeklyBandTests(unittest.TestCase):
+class WeeklyBandTests(_IsolatedEnvMixin, unittest.TestCase):
     MAP = {"lanes": {"lane-x": {"required_windows": ["cursor_models"]},
                      "lane-y": {"required_windows": ["5h", "30d"]}}, "providers": {}, "valid": True}
 

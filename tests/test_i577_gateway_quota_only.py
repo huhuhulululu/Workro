@@ -38,7 +38,36 @@ def _write_fake_gateway(directory: Path, body: str, name: str = "fake-gw") -> Pa
 
 
 class GatewayQuotaOnlyTests(unittest.TestCase):
+    _PRESERVED_ENV_KEYS = (
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SYSTEMROOT",
+        "PATHEXT",
+        "COMSPEC",
+    )
+
     def setUp(self) -> None:
+        self._base_env = {k: os.environ[k] for k in self._PRESERVED_ENV_KEYS if k in os.environ}
+        self._iso_tmp = config_test_dir()
+        self.addCleanup(self._iso_tmp.cleanup)
+        iso_root = Path(os.path.realpath(self._iso_tmp.name))
+        self.iso_home = iso_root / "home"
+        self.iso_home.mkdir()
+        self.iso_xdg_config = self.iso_home / ".config"
+        self.iso_cfg = self.iso_xdg_config / "workro"
+        self.iso_state = iso_root / "state"
+        self.iso_state.mkdir()
+        env_patch = patch.dict(os.environ, self._clean_env(self.iso_cfg), clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.quota_text = (FIXTURES_DIR / "quota.json").read_text(encoding="utf-8")
         self.models_text = (FIXTURES_DIR / "models.txt").read_text(encoding="utf-8")
         self.usage_text = (FIXTURES_DIR / "usage.csv").read_text(encoding="utf-8")
@@ -46,11 +75,15 @@ class GatewayQuotaOnlyTests(unittest.TestCase):
         self.fixture_now = datetime(2026, 11, 23, 12, 5, 0, tzinfo=timezone.utc)
 
     def _clean_env(self, cfg: Path) -> dict[str, str]:
-        return {
-            "PATH": os.environ.get("PATH", "/usr/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
-            "WORKRO_CONFIG_DIR": str(cfg),
-        }
+        env = dict(self._base_env)
+        env.setdefault("PATH", os.defpath)
+        env["HOME"] = str(self.iso_home)
+        env["XDG_CONFIG_HOME"] = str(self.iso_xdg_config)
+        env["XDG_CACHE_HOME"] = str(self.iso_home / ".cache")
+        env["XDG_STATE_HOME"] = str(self.iso_home / ".local" / "state")
+        env["WORKRO_CONFIG_DIR"] = str(cfg)
+        env["WORKRO_STATE_DIR"] = str(self.iso_state)
+        return env
 
     def _write_readings_config(
         self,
@@ -113,19 +146,19 @@ class GatewayQuotaOnlyTests(unittest.TestCase):
                     run_cmd=_local_cmd,
                     gateway_runner=strict_quota_only_runner,
                 )
-            self.assertEqual(seen_readings_argvs, [[GW_CMD, "quota", "--json"]])
-            self.assertNotIn("reason", snap)
-            self.assertTrue(snap["capacity_fresh"])
-            self.assertEqual(snap["taken_at"], "2026-12-09T17:47:29Z")
+                self.assertEqual(seen_readings_argvs, [[GW_CMD, "quota", "--json"]])
+                self.assertNotIn("reason", snap)
+                self.assertTrue(snap["capacity_fresh"])
+                self.assertEqual(snap["taken_at"], "2026-12-09T17:47:29Z")
 
-            full_gw = gs.fetch_snapshot(config_dir=cfg, now=self.now, runner=full_runner, quota_only=False)
-            rmap = readings.load_readings_map(cfg / "readings-map.json")
-            full_accounts, full_gen, full_fresh = readings._accounts_from_gateway_snapshot(
-                full_gw, rmap, self.now, 600,
-            )
-            self.assertEqual(snap["accounts"], full_accounts)
-            self.assertEqual(snap["capacity_fresh"], full_fresh)
-            self.assertEqual(snap["taken_at"], full_gen.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                full_gw = gs.fetch_snapshot(config_dir=cfg, now=self.now, runner=full_runner, quota_only=False)
+                rmap = readings.load_readings_map(cfg / "readings-map.json")
+                full_accounts, full_gen, full_fresh = readings._accounts_from_gateway_snapshot(
+                    full_gw, rmap, self.now, 600, config_dir=cfg,
+                )
+                self.assertEqual(snap["accounts"], full_accounts)
+                self.assertEqual(snap["capacity_fresh"], full_fresh)
+                self.assertEqual(snap["taken_at"], full_gen.strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     def test_readings_snapshot_quota_only_still_runs_configured_agy_quota(self) -> None:
         agy_doc = {
