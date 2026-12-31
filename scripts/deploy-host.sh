@@ -106,9 +106,22 @@ def deploy_lock_is_active(root):
                 return False
             except OSError:
                 return True
-            cp = run(["ps", "-o", "stat=", "-p", str(pid)], capture=True)
+            try:
+                cp = run(["ps", "-o", "stat=", "-p", str(pid)], capture=True)
+            except OSError as exc:
+                print(
+                    f"deploy-host: ps check failed for live lock pid={pid}: {exc}; refusing to treat lock as stale",
+                    file=sys.stderr,
+                )
+                return True
             status = (cp.stdout or b"").decode("ascii", errors="replace").strip()
-            return cp.returncode == 0 and bool(status) and not status.startswith("Z")
+            if cp.returncode != 0 or not re.fullmatch(r"[A-Za-z][A-Za-z+<>=-]*", status):
+                print(
+                    f"deploy-host: ps check failed for live lock pid={pid} rc={cp.returncode}; refusing to treat lock as stale",
+                    file=sys.stderr,
+                )
+                return True
+            return not status.startswith("Z")
         except (OSError, UnicodeDecodeError):
             return True
     finally:

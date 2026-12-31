@@ -194,8 +194,18 @@ elif entries == ["pid"]:
         except OSError:
             sys.exit(1)
         else:
-            cp = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-            if cp.returncode == 0 and cp.stdout.strip() and not cp.stdout.strip().startswith("Z"):
+            try:
+                cp = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            except OSError as exc:
+                sys.stderr.write(f"deploy-main: ps check failed for live lock pid={pid}: {exc}\n")
+                sys.exit(1)
+            status = (cp.stdout or "").strip()
+            if cp.returncode != 0 or not re.fullmatch(r"[A-Za-z][A-Za-z+<>=-]*", status):
+                sys.stderr.write(
+                    f"deploy-main: ps check failed for live lock pid={pid} rc={cp.returncode}; refusing to clear lock\n"
+                )
+                sys.exit(1)
+            if not status.startswith("Z"):
                 sys.exit(1)
         unlink_pid = True
     else:

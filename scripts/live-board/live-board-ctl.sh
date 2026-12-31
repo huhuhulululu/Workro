@@ -376,21 +376,20 @@ cmd_stop() {
   if launchd_label_loaded; then
     die "launchd service ${LABEL} still loaded after bootout"
   fi
+  if [ -n "$pid" ] && pid_alive "$pid"; then
+    die "launchd service ${LABEL} pid=${pid} still alive after bootout"
+  fi
   echo "stopped under launchd label=$LABEL"
 }
 
 cmd_restart() {
-  local pid uid target new_pid tries=0 old_alive=0 launchctl_bin
+  local pid uid target new_pid tries=0
   ensure_state_dir
   acquire_lock
   if ! verified_pid >/dev/null 2>&1 && { pid=$(detect_launchd_pid) || { pid=""; launchd_label_loaded; }; }; then
     rm -f "$PID_FILE"
     uid=$(id -u)
     target="gui/${uid}/${LABEL}"
-    launchctl_bin=$(command -v launchctl || true)
-    if [ -n "$pid" ] && pid_alive "$pid"; then
-      old_alive=1
-    fi
     launchctl kickstart -k "$target" 9<&- || die "launchctl kickstart -k failed for ${target}"
     new_pid=$(detect_launchd_pid || true)
     while [ "$tries" -lt 10 ] && { [ -z "$new_pid" ] || [ "$new_pid" = "$pid" ]; }; do
@@ -398,14 +397,11 @@ cmd_restart() {
       sleep 0.1
       new_pid=$(detect_launchd_pid || true)
     done
-    if [ -n "$new_pid" ] && pid_alive "$new_pid"; then
-      if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
+    if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
+      if [ -n "$new_pid" ]; then
         die "launchd server pid=$new_pid did not become healthy; see server.log in the state directory"
       fi
-    elif [ "$old_alive" = 1 ] || [ "$launchctl_bin" = "/bin/launchctl" ]; then
-      if ! wait_healthy "$new_pid" "$HOST" "$PORT"; then
-        die "launchd server label=$LABEL did not become healthy; see server.log in the state directory"
-      fi
+      die "launchd server label=$LABEL did not become healthy; see server.log in the state directory"
     fi
     if [ -n "$new_pid" ]; then
       echo "restarted under launchd pid=$new_pid"

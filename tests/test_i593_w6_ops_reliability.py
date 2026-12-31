@@ -194,6 +194,34 @@ sys.exit(subprocess.run([real_git, *args]).returncode)
         self.assertIn("部署目录被锁定", res_live.stderr)
         self.assertTrue((lock / "pid").exists())
 
+    def test_deploy_lock_fails_closed_when_kill_succeeds_and_ps_fails_or_empty(self) -> None:
+        lock = self.gate.dest / ".deploy-lock"
+        lock.mkdir()
+        live_pid = str(os.getpid())
+        (lock / "pid").write_text(f"{live_pid}\n", encoding="utf-8")
+        orig_path = self.gate.env["PATH"]
+        with tempfile.TemporaryDirectory(prefix="w6-fake-ps-main-") as tmp:
+            fake_bin = Path(os.path.realpath(tmp))
+            try:
+                # 1. ps exits 1 while kill -0 succeeds -> must refuse (exit 3) and preserve .deploy-lock.
+                _write_exec(fake_bin / "ps", "#!/bin/sh\nexit 1\n")
+                self.gate.env["PATH"] = str(fake_bin) + os.pathsep + orig_path
+                res_fail = self.gate.deploy(expected=3)
+                self.assertIn("部署目录被锁定", res_fail.stderr)
+                self.assertIn("ps check failed", res_fail.stderr)
+                self.assertTrue((lock / "pid").exists())
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), live_pid)
+
+                # 2. ps exits 0 with empty stdout while kill -0 succeeds -> must refuse and preserve .deploy-lock.
+                _write_exec(fake_bin / "ps", "#!/bin/sh\nexit 0\n")
+                res_empty = self.gate.deploy(expected=3)
+                self.assertIn("部署目录被锁定", res_empty.stderr)
+                self.assertIn("ps check failed", res_empty.stderr)
+                self.assertTrue((lock / "pid").exists())
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), live_pid)
+            finally:
+                self.gate.env["PATH"] = orig_path
+
 
 class DeployHostReliabilityTests(unittest.TestCase):
     @classmethod
@@ -391,6 +419,43 @@ sys.exit(subprocess.run([real_git, *args]).returncode)
             self.assertFalse(self.git_log.exists())
         finally:
             os.close(dest_fd)
+
+    def test_deploy_lock_fails_closed_when_kill_succeeds_and_ps_fails_or_empty(self) -> None:
+        lock = self.dest / ".deploy-lock"
+        lock.mkdir()
+        live_pid = str(os.getpid())
+        (lock / "pid").write_text(f"{live_pid}\n", encoding="utf-8")
+        base_path = str(self.bin) + os.pathsep + os.environ["PATH"]
+        with tempfile.TemporaryDirectory(prefix="w6-fake-ps-host-") as tmp:
+            fake_bin = Path(os.path.realpath(tmp))
+
+            # 1. ps exits 1 while kill -0 succeeds -> must return host_busy and preserve .deploy-lock.
+            _write_exec(fake_bin / "ps", "#!/bin/sh\nexit 1\n")
+            data_fail, cp_fail = self._invoke(
+                self.c0,
+                extra_env={"PATH": str(fake_bin) + os.pathsep + base_path},
+            )
+            self.assertNotEqual(cp_fail.returncode, 0)
+            self.assertFalse(data_fail["ok"])
+            self.assertEqual(data_fail["reason"], "host_busy")
+            self.assertIn("ps check failed", cp_fail.stderr)
+            self.assertTrue((lock / "pid").exists())
+            self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), live_pid)
+            self.assertFalse(self.git_log.exists())
+
+            # 2. ps exits 0 with empty stdout while kill -0 succeeds -> must return host_busy and preserve .deploy-lock.
+            _write_exec(fake_bin / "ps", "#!/bin/sh\nexit 0\n")
+            data_empty, cp_empty = self._invoke(
+                self.c0,
+                extra_env={"PATH": str(fake_bin) + os.pathsep + base_path},
+            )
+            self.assertNotEqual(cp_empty.returncode, 0)
+            self.assertFalse(data_empty["ok"])
+            self.assertEqual(data_empty["reason"], "host_busy")
+            self.assertIn("ps check failed", cp_empty.stderr)
+            self.assertTrue((lock / "pid").exists())
+            self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), live_pid)
+            self.assertFalse(self.git_log.exists())
 
     def test_clone_transient_rc128_retries_and_succeeds(self) -> None:
         data, cp = self._invoke(
@@ -697,6 +762,138 @@ exit 1
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertFalse(lock.exists())
+
+    def test_cmd_stop_fails_closed_when_launchd_label_disappears_but_pid_stays_alive(self) -> None:
+        loaded_state = self.root / "launchd-loaded"
+        lingering = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def _cleanup_lingering() -> None:
+            if lingering.poll() is None:
+                lingering.terminate()
+                try:
+                    lingering.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    lingering.kill()
+                    lingering.wait(timeout=3)
+
+        self.addCleanup(_cleanup_lingering)
+        loaded_state.write_text(f"{lingering.pid}\n", encoding="utf-8")
+
+        _write_exec(
+            self.bin_dir / "launchctl",
+            f"""#!/usr/bin/env bash
+set -eu
+if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
+  if [ ! -f {str(loaded_state)!r} ]; then
+    exit 113
+  fi
+  pid=$(cat {str(loaded_state)!r})
+  printf '{{\\n\\t"PID" = %s;\\n}}\\n' "$pid"
+  exit 0
+fi
+if [ "$1" = "bootout" ]; then
+  rm -f {str(loaded_state)!r}
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        res = subprocess.run(
+            ["bash", str(LIVE_BOARD_CTL), "stop", "--workro-config", str(self.cfg_dir)],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("still alive after bootout", res.stderr)
+        self.assertIn(str(lingering.pid), res.stderr)
+        self.assertIsNone(lingering.poll())
+
+    def test_cmd_restart_fails_closed_when_pid_unknown_and_launchctl_from_path_is_unhealthy(self) -> None:
+        _write_exec(
+            self.bin_dir / "launchctl",
+            f"""#!/usr/bin/env bash
+set -eu
+if [ "$1" = "list" ] && [ "$2" = "{self.label}" ]; then
+  printf '{{\\n\\t"Label" = "{self.label}";\\n}}\\n'
+  exit 0
+fi
+if [ "$1" = "kickstart" ] && [ "$2" = "-k" ]; then
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        # Case 1: Neither old nor new PID is parsed and launchctl resolves from PATH (not /bin/launchctl);
+        # unhealthy service must fail closed nonzero!
+        res_unhealthy = subprocess.run(
+            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
+            env=self._base_env(LIVE_BOARD_HEALTH_MAX_TRIES="2"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(res_unhealthy.returncode, 0)
+        self.assertIn("did not become healthy", res_unhealthy.stderr)
+        self.assertIn(self.label, res_unhealthy.stderr)
+
+        # Case 2: Same unknown-PID PATH launchctl succeeds once /api/health returns 200.
+        health_server = self.root / "health_server_nopid.py"
+        health_server.write_text(
+            """import http.server, json, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/health":
+            body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+""",
+            encoding="utf-8",
+        )
+        srv = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(health_server), str(self.port)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def _cleanup_srv() -> None:
+            if srv.poll() is None:
+                srv.terminate()
+                try:
+                    srv.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    srv.kill()
+                    srv.wait(timeout=3)
+
+        self.addCleanup(_cleanup_srv)
+        res_healthy = subprocess.run(
+            ["bash", str(LIVE_BOARD_CTL), "restart", "--workro-config", str(self.cfg_dir)],
+            env=self._base_env(LIVE_BOARD_HEALTH_MAX_TRIES="20"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res_healthy.returncode, 0, res_healthy.stderr)
+        self.assertIn(f"restarted under launchd label={self.label}", res_healthy.stdout)
 
 
 class MergePrReliabilityTests(unittest.TestCase):
