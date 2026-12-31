@@ -6,9 +6,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -154,13 +157,92 @@ class LeakScanGitTimeoutAndFailClosedTests(unittest.TestCase):
         with patch.object(self.scanner, "scan", return_value=0):
           with patch.object(self.scanner.subprocess, "Popen") as popen_mock:
             proc = popen_mock.return_value.__enter__.return_value
+            proc.pid = 4242
             proc.wait.side_effect = [
               self.scanner.subprocess.TimeoutExpired(cmd=["git"], timeout=0.01),
               0,
             ]
-            rc = self.scanner.main([])
+            with (
+              patch.object(self.scanner.os, "getpgid", return_value=4242),
+              patch.object(self.scanner.os, "killpg", side_effect=OSError()) as killpg_mock,
+            ):
+              rc = self.scanner.main([])
     self.assertEqual(rc, 2)
-    proc.kill.assert_called_once()
+    killpg_mock.assert_called()
+    proc.kill.assert_called()
+
+  def test_main_rev_parse_timeout_returns_exit_2_not_traceback(self) -> None:
+    self._write_tracked("probe.txt", "clean\n")
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    shim_dir = Path(self._tmp.name) / "git-shim-bin"
+    shim_dir.mkdir()
+    git_shim = shim_dir / "git"
+    git_shim.write_text(
+      textwrap.dedent(
+        f"""\
+        #!/bin/sh
+        if [ "$1" = "rev-parse" ] && [ "$2" = "--show-toplevel" ]; then
+          sleep 60
+        fi
+        exec {real_git} "$@"
+        """
+      ),
+      encoding="utf-8",
+    )
+    git_shim.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env["PATH"]
+    with patch.object(self.scanner, "_GIT_CMD_TIMEOUT_S", 0.2):
+      start = time.monotonic()
+      prev = os.getcwd()
+      try:
+        os.chdir(self.repo)
+        with patch.dict(os.environ, env, clear=False):
+          rc = self.scanner.main([])
+      finally:
+        os.chdir(prev)
+      elapsed = time.monotonic() - start
+    self.assertEqual(rc, 2)
+    self.assertLess(elapsed, 2.0)
+
+  def test_cat_file_batch_hang_unblocks_and_returns_exit_2(self) -> None:
+    self._write_tracked("probe.txt", "clean\n")
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    shim_dir = Path(self._tmp.name) / "git-batch-shim-bin"
+    shim_dir.mkdir()
+    git_shim = shim_dir / "git"
+    git_shim.write_text(
+      textwrap.dedent(
+        f"""\
+        #!/bin/sh
+        if [ "$1" = "--no-replace-objects" ] && [ "$2" = "cat-file" ] && [ "$3" = "--batch" ]; then
+          read -r _oid || exit 0
+          sleep 60
+        fi
+        exec {real_git} "$@"
+        """
+      ),
+      encoding="utf-8",
+    )
+    git_shim.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env["PATH"]
+    with patch.object(self.scanner, "_GIT_CMD_TIMEOUT_S", 0.3):
+      start = time.monotonic()
+      prev = os.getcwd()
+      try:
+        os.chdir(self.repo)
+        with patch.dict(os.environ, env, clear=False):
+          rc = self.scanner.main([])
+      finally:
+        os.chdir(prev)
+      elapsed = time.monotonic() - start
+    self.assertEqual(rc, 2)
+    self.assertLess(elapsed, 2.0)
 
   def test_symlink_index_mode_still_rejected(self) -> None:
     self._write_tracked("probe.txt", "clean\n")

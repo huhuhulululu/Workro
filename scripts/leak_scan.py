@@ -6,8 +6,10 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import threading
 
 
 _GIT_CMD_TIMEOUT_S = 300.0
@@ -438,23 +440,55 @@ def main(argv=None):
         with subprocess.Popen(
             ["git", "--no-replace-objects", "cat-file", "--batch"], cwd=root,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
         ) as process:
-            def read_blob(name):
-                return _read_blob(process, blobs[name])
+            timed_out = False
 
-            allowed = load_allowlist(root, read_blob=read_blob if ".leakscan-allow" in blobs else None)
-            result = scan(root, blobs, allowed, words, read_blob=read_blob)
-            process.stdin.close()
+            def _kill_batch():
+                nonlocal timed_out
+                timed_out = True
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+
+            timer = threading.Timer(_GIT_CMD_TIMEOUT_S, _kill_batch)
+            timer.start()
             try:
+                def read_blob(name):
+                    return _read_blob(process, blobs[name])
+
+                allowed = load_allowlist(
+                    root, read_blob=read_blob if ".leakscan-allow" in blobs else None,
+                )
+                result = scan(root, blobs, allowed, words, read_blob=read_blob)
+                process.stdin.close()
                 rc = process.wait(timeout=_GIT_CMD_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise ValueError("cannot read repository blobs") from None
-            if rc != 0:
-                raise ValueError("cannot read repository blobs")
-            return result
-    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
+                if rc != 0:
+                    raise ValueError("cannot read repository blobs")
+                return result
+            finally:
+                timer.cancel()
+                if timed_out or sys.exc_info()[0] is not None:
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if timed_out:
+                    raise subprocess.TimeoutExpired(
+                        ["git", "cat-file", "--batch"], _GIT_CMD_TIMEOUT_S,
+                    )
+    except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         # Exception messages may contain a local path, a denylist word, or regex text.
         print("leak-scan: cannot load repository files or scanner configuration", file=sys.stderr)
         return 2
