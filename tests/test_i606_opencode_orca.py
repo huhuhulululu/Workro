@@ -17,7 +17,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1042,6 +1044,161 @@ class RemoteAOpencodeTests(unittest.TestCase):
                 )
             self.assertEqual((res.status, res.submitted, res.reason), ("rejected", False, "remote_a_orca_unconfigured"))
             self.assertEqual([c[:3] for c in calls], [["orca", "worktree", "create"], ["orca", "worktree", "rm"]])
+
+
+class OrcaProbeCompatAndLazyImportTests(unittest.TestCase):
+    def test_orca_probe_imports_cleanly_without_sys_io(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        src_pkg = repo_root / "src" / "workro"
+        with tempfile.TemporaryDirectory(prefix="i606-min-pkg-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            pkg = root / "workro"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            for name in ("policy.py", "schema.py", "orca_probe.py"):
+                shutil.copyfile(src_pkg / name, pkg / name)
+            self.assertFalse((pkg / "sys_io.py").exists())
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env["PYTHONPATH"] = str(root)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        f"import sys; sys.path.insert(0, {str(root)!r}); "
+                        "import workro.schema as s, workro.orca_probe as p; "
+                        "assert 'opencode' in p.VALID_ORCA_AGENTS; "
+                        "assert 'opencode' not in p.DEFAULT_REQUIRED_ORCA_AGENTS; "
+                        "assert s.validate({'id': 'oc', 'agent': 'codex', 'orca_agent': 'opencode', "
+                        "'placement': 'local', 'status': 'live', 'entry': 'orca', 'submit_point': 'sp', "
+                        "'reject_codes': ['invalid_worktree'], 'probe': 'orca --help'}, s.LANE)"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+
+    def test_probe_orca_defaults_keep_5_agent_compat_and_require_opencode_when_configured(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        probe_script = repo_root / "scripts" / "probe_orca.py"
+
+        def _make_fake_orca(path: Path, agents: tuple[str, ...]) -> None:
+            help_text = orca_probe.build_fake_worker_start_help(agents=agents)
+            repo_json = orca_probe.build_fake_repo_list_json([{"id": "proj_demo_1", "path": "/tmp/demo"}])
+            path.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:3] == ['orchestration', 'worker-start', '--help']:\n"
+                f"    print({help_text!r})\n"
+                "    raise SystemExit(0)\n"
+                "if args[:2] == ['repo', 'list']:\n"
+                f"    print({repo_json!r})\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(2)\n",
+                encoding="utf-8",
+            )
+            path.chmod(0o755)
+
+        def _run_probe(cfg_dir: Path, orca_bin: Path):
+            env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+            proc = subprocess.run(
+                [sys.executable, str(probe_script), "--config-dir", str(cfg_dir), "--orca-cmd", str(orca_bin)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.returncode, json.loads(proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="i606-probe-compat-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            orca_5 = root / "orca-5"
+            orca_6 = root / "orca-6"
+            _make_fake_orca(orca_5, orca_probe.DEFAULT_REQUIRED_ORCA_AGENTS)
+            _make_fake_orca(orca_6, tuple(sorted(orca_probe.VALID_ORCA_AGENTS)))
+
+            # 1) Unconfigured host (plus non-live draft opencode lane & disabled orca block): 5-agent help passes.
+            cfg_plain = root / "cfg-plain"
+            cfg_plain.mkdir(mode=0o700)
+            _write_json(cfg_plain / "local-exec.json", {
+                "repos": {"owner/demo": "/tmp/demo"},
+                "repo_selectors": {"owner/demo": "id:proj_demo_1"},
+                "orca": _remote_orca_cfg_dict(enabled=False, agents=["opencode"]),
+            })
+            _write_json(cfg_plain / "lanes.json", {
+                "lanes": [
+                    {
+                        "id": "draft-opencode",
+                        "agent": "codex",
+                        "orca_agent": "opencode",
+                        "placement": "local",
+                        "status": "draft",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                    }
+                ],
+            })
+            rc, data = _run_probe(cfg_plain, orca_5)
+            self.assertEqual((rc, data["ok"]), (0, True), data)
+            self.assertEqual(data["checked_agents"], list(orca_probe.DEFAULT_REQUIRED_ORCA_AGENTS))
+
+            # 2) local-exec.json agents mapping configures opencode -> 5-agent help fails closed, 6-agent passes.
+            cfg_agents = root / "cfg-agents"
+            cfg_agents.mkdir(mode=0o700)
+            _write_json(cfg_agents / "local-exec.json", {
+                "repos": {"owner/demo": "/tmp/demo"},
+                "repo_selectors": {"owner/demo": "id:proj_demo_1"},
+                "agents": {"codex": "opencode"},
+            })
+            rc_fail, data_fail = _run_probe(cfg_agents, orca_5)
+            self.assertEqual((rc_fail, data_fail["ok"], data_fail["missing_item"]), (1, False, "agent:opencode"))
+            rc_ok, data_ok = _run_probe(cfg_agents, orca_6)
+            self.assertEqual((rc_ok, data_ok["ok"]), (0, True), data_ok)
+            self.assertIn("opencode", data_ok["checked_agents"])
+
+            # 3) local-exec.json enabled orca.agents configures opencode -> 5-agent help fails closed, 6-agent passes.
+            cfg_orca = root / "cfg-orca"
+            cfg_orca.mkdir(mode=0o700)
+            _write_json(cfg_orca / "local-exec.json", {
+                "repos": {"owner/demo": "/tmp/demo"},
+                "repo_selectors": {"owner/demo": "id:proj_demo_1"},
+                "orca": _remote_orca_cfg_dict(enabled=True, agents=["opencode"]),
+            })
+            rc_fail, data_fail = _run_probe(cfg_orca, orca_5)
+            self.assertEqual((rc_fail, data_fail["ok"], data_fail["missing_item"]), (1, False, "agent:opencode"))
+            rc_ok, data_ok = _run_probe(cfg_orca, orca_6)
+            self.assertEqual((rc_ok, data_ok["ok"]), (0, True), data_ok)
+
+            # 4) live lane in lanes.json configures orca_agent=opencode -> 5-agent help fails closed, 6-agent passes.
+            cfg_lanes = root / "cfg-lanes"
+            cfg_lanes.mkdir(mode=0o700)
+            _write_json(cfg_lanes / "local-exec.json", {
+                "repos": {"owner/demo": "/tmp/demo"},
+                "repo_selectors": {"owner/demo": "id:proj_demo_1"},
+            })
+            _write_json(cfg_lanes / "lanes.json", {
+                "lanes": [
+                    {
+                        "id": "live-opencode",
+                        "agent": "codex",
+                        "orca_agent": "opencode",
+                        "placement": "local",
+                        "status": "live",
+                        "entry": "orca orchestration worker-start",
+                        "submit_point": "orca_worker_start_invoked",
+                    }
+                ],
+            })
+            rc_fail, data_fail = _run_probe(cfg_lanes, orca_5)
+            self.assertEqual((rc_fail, data_fail["ok"], data_fail["missing_item"]), (1, False, "agent:opencode"))
+            rc_ok, data_ok = _run_probe(cfg_lanes, orca_6)
+            self.assertEqual((rc_ok, data_ok["ok"]), (0, True), data_ok)
+            self.assertIn("opencode", data_ok["checked_agents"])
 
 
 if __name__ == "__main__":

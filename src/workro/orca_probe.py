@@ -17,8 +17,6 @@ import re
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from . import sys_io
-
 WORKER_START_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-start")
 WORKER_RELEASE_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-release")
 WORKER_SHOW_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-show")
@@ -61,6 +59,16 @@ VALID_ORCA_AGENTS: FrozenSet[str] = frozenset({
     "grok",
     "opencode",
 })
+
+# Core Orca agents verified by default when probing a host that does not
+# explicitly configure optional agents (such as "opencode").
+DEFAULT_REQUIRED_ORCA_AGENTS: Tuple[str, ...] = (
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "grok",
+)
 
 # Pre-submit refusal codes returned by Orca before any dispatchId exists.
 PRE_SUBMIT_ERROR_CODES: FrozenSet[str] = frozenset({
@@ -357,6 +365,8 @@ def register_precreated_worktree(
         )
         + "\n"
     ).encode("utf-8")
+    from . import sys_io
+
     try:
         sys_io.atomic_write_bytes(dest, payload, mode=0o600, dir_mode=0o700, mkdir=True)
     except OSError:
@@ -369,6 +379,8 @@ def load_precreated_worktree(state_dir: str, environment: str, dispatch_id: str)
     dest = _precreated_worktree_record_path(state_dir, environment, dispatch_id)
     if dest is None:
         return None
+    from . import sys_io
+
     try:
         raw = sys_io.read_regular_nofollow(dest, max_bytes=_PRECREATED_WORKTREE_MAX_BYTES)
         doc = json.loads(raw.decode("utf-8"))
