@@ -397,6 +397,57 @@ class SecondaryRoleDoctorTests(unittest.TestCase):
         self.assertTrue(rep_override_skip["ok"], rep_override_skip)
         self.assertEqual(rep_override_skip["findings"], [])
 
+        # Caller-injected gateway_runner is still invoked when no_gateway_exec is omitted,
+        # unless WORKRO_DOCTOR_NO_GATEWAY_EXEC=1 or no_gateway_exec=True suppresses it.
+        runner_calls = []
+
+        def stub_runner(*args, **kwargs):
+            runner_calls.append((args, kwargs))
+            return (0, "")
+
+        rep_injected = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            gateway_runner=stub_runner,
+        )
+        self.assertEqual(len(runner_calls), 1)
+        self.assertIn("catalog_parse_failed", [f["check"] for f in rep_injected["findings"]])
+
+        runner_calls.clear()
+        rep_injected_env_skip = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env={**env, "WORKRO_DOCTOR_NO_GATEWAY_EXEC": "1"},
+            role="secondary",
+            gateway_runner=stub_runner,
+        )
+        self.assertEqual(runner_calls, [])
+        self.assertTrue(rep_injected_env_skip["ok"], rep_injected_env_skip)
+
+        # With gateway_runner=None, explicit check_gateway=True and no_gateway_exec=False
+        # still execute a real gateway_cmd on secondary.
+        fast_marker = self.root / "secondary-fast-gw.marker"
+        fast_gw = _stub(self.bin_dir / "fast-gw", f': > "{fast_marker}"\nprintf ""\n')
+        _write_private(self.cfg_dir / "config.json", {"gateway_cmd": str(fast_gw), "gateway_prefix": "gw"})
+        rep_real_check_gw = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            check_gateway=True,
+        )
+        self.assertTrue(fast_marker.exists())
+        self.assertIn("catalog_parse_failed", [f["check"] for f in rep_real_check_gw["findings"]])
+
+        fast_marker.unlink()
+        rep_real_no_skip = doctor.run_doctor(
+            config_dir=self.cfg_dir,
+            env=env,
+            role="secondary",
+            no_gateway_exec=False,
+        )
+        self.assertTrue(fast_marker.exists())
+        self.assertIn("catalog_parse_failed", [f["check"] for f in rep_real_no_skip["findings"]])
+
 
 class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
     """Verify _check_cloud_table covers all five cloud planes, partial denials, env fallback, and per-plane tables."""

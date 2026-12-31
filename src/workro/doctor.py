@@ -1290,7 +1290,10 @@ def run_doctor(
         if no_gateway_exec is not None
         else (
             not check_gateway
-            and (effective_role == "secondary" or _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV))
+            and (
+                _env_flag_enabled(probe_env, NO_GATEWAY_EXEC_ENV)
+                or (effective_role == "secondary" and gateway_runner is None)
+            )
         )
     )
 
