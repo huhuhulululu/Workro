@@ -94,7 +94,7 @@ def review_environments(config_dir=None) -> Optional[Dict[str, str]]:
 
 
 def _valid_review_nonce(v: Any) -> bool:
-    return type(v) is str and len(v) % 2 == 0 and bool(_ledger._REVIEW_NONCE_RE.fullmatch(v))
+    return type(v) is str and len(v) % 2 == 0 and bool(_cc_attr("_ledger")._REVIEW_NONCE_RE.fullmatch(v))
 
 
 def _valid_canonical_sha(raw: Any) -> Optional[str]:
@@ -106,26 +106,27 @@ def _valid_canonical_sha(raw: Any) -> Optional[str]:
 
 
 def _valid_review_repo(r: Any) -> bool:
+    el = _cc_attr("exec_local")
     return (
         type(r) is str and "/" in r and not _cc_attr("_has_bad_prompt_chars")(r)
-        and bool(exec_local._REPO_KEY_RE.fullmatch(r))
-        and not exec_local._contains_sensitive_ledger_value(r)
+        and bool(el._REPO_KEY_RE.fullmatch(r))
+        and not el._contains_sensitive_ledger_value(r)
     )
 
 
 def _valid_review_base(b: Any) -> bool:
     return (
         type(b) is str and not _cc_attr("_has_bad_prompt_chars")(b)
-        and remote_dispatch._valid_tok(b)
-        and not exec_local._contains_sensitive_ledger_value(b)
+        and _cc_attr("remote_dispatch")._valid_tok(b)
+        and not _cc_attr("exec_local")._contains_sensitive_ledger_value(b)
     )
 
 
 def _valid_review_branch_arg(b: Any) -> bool:
     return (
         type(b) is str and not _cc_attr("_has_bad_prompt_chars")(b)
-        and accept._is_valid_branch_name(b) and not any(c.isspace() for c in b)
-        and not exec_local._contains_sensitive_ledger_value(b)
+        and _cc_attr("accept")._is_valid_branch_name(b) and not any(c.isspace() for c in b)
+        and not _cc_attr("exec_local")._contains_sensitive_ledger_value(b)
     )
 
 
@@ -138,26 +139,32 @@ def generate_review_nonce(nbytes: int = REVIEW_NONCE_BYTES) -> str:
 
 
 def _valid_verdict_filename(val: Any) -> bool:
-    if type(val) is not str or ".." in val or _cc_attr("_has_bad_prompt_chars")(val) or not _ledger._VERDICT_FILE_RE.fullmatch(val):
+    if type(val) is not str or ".." in val or _cc_attr("_has_bad_prompt_chars")(val) or not _cc_attr("_ledger")._VERDICT_FILE_RE.fullmatch(val):
         return False
-    lit, err = accept._validate_git_literal_path(val)
-    return not err and lit == val and not accept._is_forbidden_git_config_path(lit) and not exec_local._contains_sensitive_ledger_value(val)
+    acc = _cc_attr("accept")
+    lit, err = acc._validate_git_literal_path(val)
+    return not err and lit == val and not acc._is_forbidden_git_config_path(lit) and not _cc_attr("exec_local")._contains_sensitive_ledger_value(val)
 
 
 def review_branch_name(node_id: str, nonce: str, placement: str = "claude_cloud") -> str:
     """Build a per-dispatch cloud review branch name: rv-<slug>-<hash>-<nonce>, or a short rv-<hash>-<nonce> for the Cursor script."""
+    el = _cc_attr("exec_local")
     try:
-        exec_local._validate_identifier(node_id, "node_id")
-    except exec_local.ExecLocalError as exc:
+        el._validate_identifier(node_id, "node_id")
+    except el.ExecLocalError as exc:
         raise ValueError("invalid_review_node_id") from exc
     if not _cc_attr("_valid_review_nonce")(nonce):
         raise ValueError("invalid_review_nonce")
-    slug = (_REVIEW_NODE_SLUG_RE.sub("-", node_id.lower()).strip("-") or "node")[:REVIEW_BRANCH_SLUG_MAX].rstrip("-") or "node"
-    nid_tag = hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:REVIEW_BRANCH_HASH_HEX]
+    slug_re = _cc_attr("_REVIEW_NODE_SLUG_RE")
+    slug_max = _cc_attr("REVIEW_BRANCH_SLUG_MAX")
+    hash_hex = _cc_attr("REVIEW_BRANCH_HASH_HEX")
+    max_len = _cc_attr("REVIEW_BRANCH_MAX_LEN")
+    slug = (slug_re.sub("-", node_id.lower()).strip("-") or "node")[:slug_max].rstrip("-") or "node"
+    nid_tag = _cc_attr("hashlib").sha256(node_id.encode("utf-8")).hexdigest()[:hash_hex]
     branch = f"workro/rv-{nid_tag[:16]}-{nonce}" if placement == _cc_attr("PLACEMENT") else f"workro/rv-{slug}-{nid_tag}-{nonce}"
     if (
-        len(branch) > REVIEW_BRANCH_MAX_LEN or _cc_attr("_has_bad_prompt_chars")(branch)
-        or not accept._is_valid_branch_name(branch) or exec_local._contains_sensitive_ledger_value(branch)
+        len(branch) > max_len or _cc_attr("_has_bad_prompt_chars")(branch)
+        or not _cc_attr("accept")._is_valid_branch_name(branch) or el._contains_sensitive_ledger_value(branch)
     ):
         raise ValueError("invalid_review_branch")
     return branch
@@ -190,7 +197,7 @@ def compose_cloud_review_prompt(
         "or a departure from the goal when a goal is given below. "
         "Preferences, speculation about unsupported inputs, and unrelated baseline defects are notes. "
         "Write notes from line 4 on as well; with only notes write VERDICT: APPROVE.",
-        f"6. {accept_policy.REVIEW_TESTING_INSTRUCTION} The hosted CI runs the full suite.",
+        f"6. {_cc_attr('accept_policy').REVIEW_TESTING_INSTRUCTION} The hosted CI runs the full suite.",
     )) + "\n"
 
 
@@ -200,7 +207,7 @@ def _validate_review_dispatch_spec(
     eff_wait_t = default_wait_t if review_spec["wait_timeout_s"] is None else review_spec["wait_timeout_s"]
     extra_sec = (review_spec["branch_to_review"], review_spec["verdict_file"])
     rv_err = (
-        "invalid_wait_timeout_s" if not remote_dispatch._valid_wait_timeout(eff_wait_t)
+        "invalid_wait_timeout_s" if not _cc_attr("remote_dispatch")._valid_wait_timeout(eff_wait_t)
         else "invalid_review_node_type" if dispatch.node_type != "review"
         else "missing_repo" if not _cc_attr("_valid_review_repo")(dispatch.target_repo_key)
         else "invalid_receipt_sha" if not _cc_attr("_valid_canonical_sha")(review_spec["receipt_sha"])
@@ -209,7 +216,7 @@ def _validate_review_dispatch_spec(
         else ("invalid_claude_base" if claude else "invalid_cursor_base") if not _cc_attr("_valid_review_base")(eff_b)
         else (
             "review_tip_mismatch"
-            if (claude and dispatch.tip_sha is not None and accept._normalize_git_sha(dispatch.tip_sha) != review_spec["receipt_sha"])
+            if (claude and dispatch.tip_sha is not None and _cc_attr("accept")._normalize_git_sha(dispatch.tip_sha) != review_spec["receipt_sha"])
             else None
         )
     )
@@ -217,9 +224,10 @@ def _validate_review_dispatch_spec(
 
 
 def _load_review_goal_block(dispatch: exec_local.DispatchRecord, state_dir: Optional[str]) -> Tuple[str, Optional[str]]:
+    ap = _cc_attr("accept_policy")
     try:
-        review_goal_block = accept_policy.review_go_goal_block(state_dir)
-    except accept_policy.ReviewRejected as exc:
+        review_goal_block = ap.review_go_goal_block(state_dir)
+    except ap.ReviewRejected as exc:
         return "", str(exc) or "review_goal_unreadable"
     if review_goal_block and dispatch.review_task_text is None:
         return "", "review_task_text_unavailable"
@@ -274,8 +282,8 @@ def _review_meta_document(
 
 
 def _scrub_finding_shapes_uncut(line: str) -> str:
-    patterns = _cc_attr("_FINDING_SCRUB_PATTERNS")
-    res = re.sub(r"\S+", lambda m: "[redacted]" if any(p.search(m.group(0)) for p in patterns) else m.group(0), line)
+    patterns, re_mod = _cc_attr("_FINDING_SCRUB_PATTERNS"), _cc_attr("re")
+    res = re_mod.sub(r"\S+", lambda m: "[redacted]" if any(p.search(m.group(0)) for p in patterns) else m.group(0), line)
     for pat in patterns:
         res = pat.sub("[redacted]", res)
     return res
@@ -283,9 +291,10 @@ def _scrub_finding_shapes_uncut(line: str) -> str:
 
 def _scrub_finding_shapes(line: str) -> str:
     patterns, scrub_uncut = _cc_attr("_FINDING_SCRUB_PATTERNS"), _cc_attr("_scrub_finding_shapes_uncut")
-    out = remote_dispatch._truncate_utf8_bytes(scrub_uncut(line), _ledger.ASK_MAX_LINE_BYTES)
+    rd, ldg = _cc_attr("remote_dispatch"), _cc_attr("_ledger")
+    out = rd._truncate_utf8_bytes(scrub_uncut(line), ldg.ASK_MAX_LINE_BYTES)
     if any(p.search(out) for p in patterns):
-        out = remote_dispatch._truncate_utf8_bytes(scrub_uncut(out), _ledger.ASK_MAX_LINE_BYTES)
+        out = rd._truncate_utf8_bytes(scrub_uncut(out), ldg.ASK_MAX_LINE_BYTES)
         if any(p.search(out) for p in patterns):
             return "[redacted]"
     return out
@@ -330,8 +339,8 @@ def parse_cloud_review_verdict(
     body = lines[3:]
     if body and any(ln.strip() for ln in body):
         scrub_uncut, scrub = _cc_attr("_scrub_finding_shapes_uncut"), _cc_attr("_scrub_finding_shapes")
-        pre_scrubbed = [scrub_uncut(ln) for ln in body[:_ledger.ASK_MAX_LINES]]
-        scrubbed = remote_dispatch._scrub_ask_lines(pre_scrubbed)
+        pre_scrubbed = [scrub_uncut(ln) for ln in body[:_cc_attr("_ledger").ASK_MAX_LINES]]
+        scrubbed = _cc_attr("remote_dispatch")._scrub_ask_lines(pre_scrubbed)
         findings = [scrub(ln) for ln in scrubbed] if scrubbed else None
     else:
         findings = None
@@ -380,13 +389,14 @@ def _review_agent_ended(status_fn, remaining: Callable[[], float]) -> bool:
     # question as well, even if headers and body each arrive within that timeout.
     ended = False
     ended_statuses, status_timeout_s = _cc_attr("_CURSOR_ENDED_STATUSES"), _cc_attr("_CURSOR_STATUS_TIMEOUT_S")
+    ctx_mod = _cc_attr("contextlib")
 
     def ask():
         nonlocal ended
-        with contextlib.suppress(Exception):
+        with ctx_mod.suppress(Exception):
             ended = status_fn(remaining) in ended_statuses
 
-    reader = threading.Thread(target=ask, daemon=True)
+    reader = _cc_attr("threading").Thread(target=ask, daemon=True)
     try:
         reader.start()
     except RuntimeError:
@@ -407,17 +417,18 @@ def _poll_until_stable(
     """
     deadline, prev_sha = mono() + timeout_s, None
     poll_ls_remote = _cc_attr("_poll_ls_remote")
+    acc, rd = _cc_attr("accept"), _cc_attr("remote_dispatch")
 
     def remaining():
         return deadline - mono()
 
     def read_head():
-        timeout = min(accept.DEFAULT_CMD_TIMEOUT_S, max(1.0, remaining()))
+        timeout = min(acc.DEFAULT_CMD_TIMEOUT_S, max(1.0, remaining()))
         return poll_ls_remote(git_cmd, url, br, git_runner, timeout, repo_roots, push_credential=push_credential)
 
     while True:
-        sha, poll_err = remote_dispatch.read_past_missing(read_head, pause_s=poll_s, deadline=deadline, mono=mono, slp=slp)
-        if poll_err == remote_dispatch.COLLECT_READ_EXPIRED: return None, None
+        sha, poll_err = rd.read_past_missing(read_head, pause_s=poll_s, deadline=deadline, mono=mono, slp=slp)
+        if poll_err == rd.COLLECT_READ_EXPIRED: return None, None
         if poll_err: return None, poll_err
         if sha == start_sha: sha = None
         if sha is not None and sha == prev_sha: return sha, None
@@ -452,7 +463,7 @@ def execute_cursor_cloud_review(
         },
         sleep_fn=sleep_fn, monotonic_fn=monotonic_fn,
     )
-    return CloudReviewDispatchResult(
+    return _cc_attr("CloudReviewDispatchResult")(
         ex.status, ex.submitted, ex.retryable, ex.slot_kept, ex.node_id, ex.task_id, ex.attempt_id,
         info.get("review_branch"), info.get("nonce"), _cc_attr("_valid_canonical_sha")(receipt_sha),
         ex.dispatch_id, verdict_file, info.get("expires_at"), ex.reason, ex.exit_code, ex,
@@ -462,19 +473,20 @@ def execute_cursor_cloud_review(
 def _read_git_blob_bytes(
     git_cmd: str, bare: str, obj_spec: str, home: str, scratch: str, git_runner, timeout: float,
 ) -> Tuple[Optional[bytes], Optional[str]]:
-    argv = [git_cmd, "-C", bare, "-c", f"core.hooksPath={os.devnull}", "cat-file", "blob", obj_spec]
+    argv = [git_cmd, "-C", bare, "-c", f"core.hooksPath={_cc_attr('os').devnull}", "cat-file", "blob", obj_spec]
     env = _cc_attr("_git_env")(home, scratch)
     try:
         if git_runner is None:
-            p = _cc_attr("subprocess").run(
-                argv, cwd=home, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            sub_mod = _cc_attr("subprocess")
+            p = sub_mod.run(
+                argv, cwd=home, env=env, stdin=sub_mod.DEVNULL,
+                stdout=sub_mod.PIPE, stderr=sub_mod.PIPE, timeout=timeout, check=False,
             )
             return (p.stdout, None) if p.returncode == 0 else (None, "fetch_failed")
         raw = git_runner(argv, cwd=home, env=env, timeout=timeout)
         rc, out = (
             (raw.returncode, raw.stdout)
-            if isinstance(raw, (exec_local.CommandResult, accept.CommandResult))
+            if isinstance(raw, (_cc_attr("exec_local").CommandResult, _cc_attr("accept").CommandResult))
             else ((raw[0], raw[1]) if isinstance(raw, tuple) and len(raw) >= 2 else (None, None))
         )
         if type(rc) is not int or rc != 0: return None, "fetch_failed"
@@ -529,7 +541,7 @@ def _verify_and_read_review_verdict(
             return None, "fetch_failed", None
         out = dif[0].stdout
         if not out or not out.endswith("\x00"): return None, "extra_or_missing_files", None
-        rows, perr = accept._parse_git_diff_raw_z(out)
+        rows, perr = _cc_attr("accept")._parse_git_diff_raw_z(out)
         if perr or len(rows) != 1: return None, "extra_or_missing_files", None
         old_mode, new_mode, status, path = rows[0]
         if old_mode != "000000" or status != "A": return None, "extra_or_missing_files", None
@@ -567,14 +579,15 @@ def _materialize_claude_review_verdict(
     state_dir: str, repo_roots: Sequence[str], git_runner: Any, approved: bool, findings: Optional[List[str]],
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Write a strict 5-key verdict JSON bound to base..receipt_sha so existing review acceptance can consume it."""
+    el, acc = _cc_attr("exec_local"), _cc_attr("accept")
     events_now = ledger.read_events()
-    writer_id = exec_local.resolve_writer_node_id(events_now, ex.node_id, state_dir=state_dir)
+    writer_id = el.resolve_writer_node_id(events_now, ex.node_id, state_dir=state_dir)
     if writer_id is not None:
-        writer_sub, writer_rec = exec_local._bound_writer_completed_pair(events_now, state_dir, ex.node_id)
-        trusted = lambda claimed, model: fam if (fam := accept.normalize_family(claimed)) and fam == accept.infer_family_from_model(model) else None
+        writer_sub, writer_rec = el._bound_writer_completed_pair(events_now, state_dir, ex.node_id)
+        trusted = lambda claimed, model: fam if (fam := acc.normalize_family(claimed)) and fam == acc.infer_family_from_model(model) else None
         w_fam = trusted(writer_sub.get("family"), writer_sub.get("model")) if isinstance(writer_sub, Mapping) else None
         r_fam = trusted(sub_ev.get("family"), sub_ev.get("model"))
-        tip_ok = bool(writer_rec) and accept._normalize_git_sha(writer_rec.get("commit")) == rec_sha
+        tip_ok = bool(writer_rec) and acc._normalize_git_sha(writer_rec.get("commit")) == rec_sha
         if not (w_fam and r_fam and w_fam != r_fam and tip_ok):
             fam_err = (
                 "review_tip_mismatch" if (w_fam and r_fam and not tip_ok)
@@ -588,47 +601,48 @@ def _materialize_claude_review_verdict(
     cred_refuse, fetch_no_answer = _cc_attr("_CRED_REFUSE_ERRORS"), _cc_attr("_FETCH_NO_ANSWER")
     with _cc_attr("_fetched_bare")(
         lcfg.git_cmd, url, rec_branch, commit_sha, state_dir, repo_roots, git_runner,
-        accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
+        acc.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential,
     ) as (bare, _, _, run, ferr):
         if ferr in cred_refuse or ferr == fetch_no_answer:
             return None, None, ferr
         if ferr or not bare:
             return None, "invalid_review_verdict", None
-        diff_sha256, _, diff_err = accept.compute_diff_sha256(
+        diff_sha256, _, diff_err = acc.compute_diff_sha256(
             bare, base_sha, rec_sha, runner=lambda argv, **_: run(*argv[1:])[0],
         )
         if diff_err or not diff_sha256:
             return None, None, fetch_no_answer
     pinned_diff = sub_ev.get("diff_sha256")
-    if pinned_diff is not None and accept._normalize_sha256(pinned_diff) != diff_sha256:
+    if pinned_diff is not None and acc._normalize_sha256(pinned_diff) != diff_sha256:
         return None, "review_diff_hash_mismatch", None
     findings_text = "\n".join(findings).strip() if findings else ""
     verdict_val = "approve" if approved else (f"reject: {findings_text}" if findings_text else "reject")
     verdict_doc = {"repo": repo_key, "base": base_sha, "tip": rec_sha, "diff_sha256": diff_sha256, "verdict": verdict_val}
-    clean_v, v_err, _ = accept._validate_strict_verdict(verdict_doc, expected_binding=(repo_key, base_sha, rec_sha))
+    clean_v, v_err, _ = acc._validate_strict_verdict(verdict_doc, expected_binding=(repo_key, base_sha, rec_sha))
     if clean_v is None or v_err is not None:
         return None, "invalid_review_verdict", None
-    raw_json = (json.dumps(verdict_doc, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    raw_json = (_cc_attr("json").dumps(verdict_doc, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    os_mod, pathlib_mod = _cc_attr("os"), _cc_attr("pathlib")
     try:
-        vpath = exec_local.verdict_path_for(state_dir, ex.task_id, ex.node_id, ex.attempt_id)
+        vpath = el.verdict_path_for(state_dir, ex.task_id, ex.node_id, ex.attempt_id)
         if (
-            accept._validate_verdict_path(vpath, state_dir=state_dir)[2]
-            or os.path.islink(vpath)
-            or (os.path.isfile(vpath) and pathlib.Path(vpath).read_bytes() != raw_json)
+            acc._validate_verdict_path(vpath, state_dir=state_dir)[2]
+            or os_mod.path.islink(vpath)
+            or (os_mod.path.isfile(vpath) and pathlib_mod.Path(vpath).read_bytes() != raw_json)
         ):
             return None, "review_verdict_write_failed", None
-        if not os.path.isfile(vpath):
-            exec_local._atomic_write_bytes(vpath, raw_json)
-        return os.path.relpath(vpath, state_dir), None, None
-    except (OSError, ValueError, exec_local.ExecLocalError):
+        if not os_mod.path.isfile(vpath):
+            el._atomic_write_bytes(vpath, raw_json)
+        return os_mod.path.relpath(vpath, state_dir), None, None
+    except (OSError, ValueError, el.ExecLocalError):
         return None, "review_verdict_write_failed", None
 
 
 def _cursor_review_head(state_dir, ex, submit, *, head=None, seen_at=None) -> Tuple[Optional[str], Optional[str]]:
     """Read the pinned head, or save the first on-time observation under the caller's ledger lock."""
     try:
-        path = pathlib.Path(_cc_attr("_meta_path")(state_dir, ex.task_id, ex.node_id, ex.attempt_id))
-        meta = policy.read_config_object(path, allow_checkout=True)
+        path = _cc_attr("pathlib").Path(_cc_attr("_meta_path")(state_dir, ex.task_id, ex.node_id, ex.attempt_id))
+        meta = _cc_attr("policy").read_config_object(path, allow_checkout=True)
         binding = ("review_nonce", "receipt_sha", "review_verdict_file", "dispatched_agent_id", "expires_at")
         if any(meta.get(key) != submit.get(key) for key in binding):
             return None, "invalid_cursor_meta"
@@ -644,7 +658,7 @@ def _cursor_review_head(state_dir, ex, submit, *, head=None, seen_at=None) -> Tu
             return None, "invalid_cursor_meta"
         if "review_head" not in meta:
             meta.update(review_head=head, review_head_seen_at=seen_at)
-            remote_adapter._write_json(path, meta)
+            _cc_attr("remote_adapter")._write_json(path, meta)
         return head, None
     except (OSError, ValueError):
         return None, "invalid_cursor_meta"
@@ -657,17 +671,17 @@ def collect_cursor_cloud_review(
     monotonic_fn: Optional[Callable[[], float]] = None, reported_agent_id: Optional[str] = None,
 ) -> CloudReviewCollectResult:
     """Collect a cloud review verdict from the recorded branch via shared poll/fetch plumbing and cat-file."""
-    if isinstance(dispatch_result, CloudReviewDispatchResult):
+    if isinstance(dispatch_result, _cc_attr("CloudReviewDispatchResult")):
         ex, caller_br = dispatch_result.execution, dispatch_result.review_branch
         aid = dispatch_result.dispatched_agent_id or (dispatch_result.execution.dispatch_id if dispatch_result.execution else None)
         tid = dispatch_result.task_id
         st_ok = dispatch_result.status == "submitted" and dispatch_result.submitted is True and dispatch_result.execution is not None
-    elif isinstance(dispatch_result, exec_local.ExecutionResult):
+    elif isinstance(dispatch_result, _cc_attr("exec_local").ExecutionResult):
         ex, caller_br, aid, tid = dispatch_result, dispatch_result.branch, dispatch_result.dispatch_id, dispatch_result.task_id
         st_ok = dispatch_result.status == "submitted" and dispatch_result.submitted is True
     else:
-        return CloudReviewCollectResult("refused", False, None, "invalid_collect_args")
-    refuse = lambda r, d=None: CloudReviewCollectResult("refused", False, None, r, d, aid, tid, caller_br)
+        return _cc_attr("CloudReviewCollectResult")("refused", False, None, "invalid_collect_args")
+    refuse = lambda r, d=None: _cc_attr("CloudReviewCollectResult")("refused", False, None, r, d, aid, tid, caller_br)
     if ex is None or not st_ok: return refuse("not_submitted")
     if ex.node_type != "review": return refuse("invalid_review_node_type")
     time_mod = _cc_attr("time")
@@ -682,7 +696,7 @@ def collect_cursor_cloud_review(
     rec_branch, rec_nonce, rec_sha, rec_aid = sub_ev.get("branch"), sub_ev.get("review_nonce"), sub_ev.get("receipt_sha"), sub_ev.get("dispatched_agent_id")
     rec_vf = sub_ev.get("review_verdict_file") or _cc_attr("DEFAULT_REVIEW_VERDICT_FILE")
     raw_exp = sub_ev.get("expires_at")
-    rec_exp = float(raw_exp) if (type(raw_exp) in (int, float) and math.isfinite(raw_exp) and raw_exp >= 0) else None
+    rec_exp = float(raw_exp) if (type(raw_exp) in (int, float) and _cc_attr("math").isfinite(raw_exp) and raw_exp >= 0) else None
     valid_agent_id = _cc_attr("_valid_agent_id")
     if (
         not _cc_attr("_valid_review_nonce")(rec_nonce) or not _cc_attr("_valid_canonical_sha")(rec_sha)
@@ -715,7 +729,7 @@ def collect_cursor_cloud_review(
         )
         if (re_err := _cc_attr("_record_collect_receipt")(ledger, ex, eff_pl, submit_ts, rec_ts_val, start_m, mono, ev_kw, sub_ev=sub_ev)):
             return refuse(re_err)
-        return CloudReviewCollectResult(
+        return _cc_attr("CloudReviewCollectResult")(
             outcome, approved, out_v, reason, detail, aid, tid, rec_branch, out_commit, exit_code,
             (tuple(out_findings) if out_findings else None), True, report_path,
         )
@@ -758,7 +772,7 @@ def collect_cursor_cloud_review(
     cred_refuse, fetch_no_answer = _cc_attr("_CRED_REFUSE_ERRORS"), _cc_attr("_FETCH_NO_ANSWER")
     raw_bytes, udetail, cred_err = _cc_attr("_verify_and_read_review_verdict")(
         lcfg.git_cmd, url, rec_branch, commit_sha, rec_sha, rec_vf, state_dir, repo_roots, git_runner,
-        accept.DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, cursor_review=not claude,
+        _cc_attr("accept").DEFAULT_CMD_TIMEOUT_S, push_credential=lcfg.push_credential, cursor_review=not claude,
     )
     if udetail == "stale_or_wrong_tip" and rec_ts > rec_exp:
         return _record(rec_ts, "late", False, "late", "review_verdict_late", 1, "failed")
@@ -812,4 +826,9 @@ _REEXPORT_NAMES: Tuple[str, ...] = (
     "_materialize_claude_review_verdict", "_cursor_review_head", "collect_cursor_cloud_review",
 )
 
-_ORIGINALS.update({name: globals()[name] for name in _REEXPORT_NAMES})
+_MODULE_ATTR_NAMES: Tuple[str, ...] = (
+    "contextlib", "hashlib", "json", "math", "os", "pathlib", "re", "secrets", "subprocess", "threading", "time",
+    "accept", "accept_policy", "exec_local", "_ledger", "policy", "remote_adapter", "remote_dispatch",
+)
+
+_ORIGINALS.update({name: globals()[name] for name in (*_REEXPORT_NAMES, *_MODULE_ATTR_NAMES)})

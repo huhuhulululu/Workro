@@ -16,6 +16,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -314,6 +315,86 @@ class CursorCloudReexportAndMonkeypatchParityTests(unittest.TestCase):
                 raw.encode("utf-8"), expected_nonce=_NONCE, expected_sha=_SHA_RECEIPT,
             )
         self.assertEqual((verdict, findings, verr), (None, None, "oversize"))
+
+    def test_monkeypatch_review_branch_constants_and_result_classes_via_cursor_cloud(self) -> None:
+        nonce = "ab" * 12
+        # 1. REVIEW_BRANCH_MAX_LEN patched on cursor_cloud triggers invalid_review_branch.
+        with patch.object(cursor_cloud, "REVIEW_BRANCH_MAX_LEN", 1):
+            with self.assertRaisesRegex(ValueError, "^invalid_review_branch$"):
+                cursor_cloud.review_branch_name("node", nonce)
+
+        # Also verify REVIEW_BRANCH_SLUG_MAX, REVIEW_BRANCH_HASH_HEX, and _REVIEW_NODE_SLUG_RE via cursor_cloud.
+        with patch.object(cursor_cloud, "REVIEW_BRANCH_SLUG_MAX", 4), \
+                patch.object(cursor_cloud, "REVIEW_BRANCH_HASH_HEX", 8), \
+                patch.object(cursor_cloud, "_REVIEW_NODE_SLUG_RE", re.compile(r"[^a-z]+")):
+            br = cursor_cloud.review_branch_name("Node-123-Extra", nonce, "claude_cloud")
+            parts = br[len("workro/rv-"):].split("-")
+            self.assertEqual(parts[0], "node")
+            self.assertEqual(len(parts[1]), 8)
+            self.assertEqual(parts[2], nonce)
+
+        # 2. CloudReviewDispatchResult patched on cursor_cloud is used by execute_cursor_cloud_review.
+        dispatch = _make_review_dispatch()
+        ex = _make_review_execution(branch="workro/rv-x")
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(tmp)
+            with patch.object(
+                cursor_cloud,
+                "_dispatch_cursor_core",
+                return_value=(ex, {"review_branch": "workro/rv-x", "nonce": _NONCE, "expires_at": 2000.0}),
+            ), patch.object(cursor_cloud, "CloudReviewDispatchResult", return_value="patched-dispatch") as mock_dres:
+                res = cursor_cloud.execute_cursor_cloud_review(
+                    dispatch,
+                    receipt_sha=_SHA_RECEIPT,
+                    branch_to_review="workro/task-1",
+                    ledger=ledger,
+                )
+            self.assertEqual(res, "patched-dispatch")
+            mock_dres.assert_called_once()
+
+            # 3. CloudReviewCollectResult patched on cursor_cloud is used across invalid, refuse, and recorded paths.
+            with patch.object(cursor_cloud, "CloudReviewCollectResult", return_value="patched") as mock_cres:
+                self.assertEqual(
+                    cursor_cloud.collect_cursor_cloud_review("not-a-result", ledger=ledger),
+                    "patched",
+                )
+                self.assertEqual(
+                    cursor_cloud.collect_cursor_cloud_review(
+                        _make_review_execution(submitted=False), ledger=ledger,
+                    ),
+                    "patched",
+                )
+            self.assertEqual(mock_cres.call_count, 2)
+
+            br = cursor_cloud.review_branch_name("rev-1", _NONCE, "cursor_cloud")
+            ex_sub = _make_review_execution(branch=br)
+            sub_ev = {
+                "branch": br,
+                "review_nonce": _NONCE,
+                "receipt_sha": _SHA_RECEIPT,
+                "dispatched_agent_id": "ag_rev_1",
+                "sample_ref": "ag_rev_1",
+                "review_verdict_file": cursor_cloud.DEFAULT_REVIEW_VERDICT_FILE,
+                "expires_at": 1700000600.0,
+                "timestamp": 1700000000.0,
+            }
+            lcfg = exec_local.LocalExecConfig(
+                git_cmd="git",
+                repos={"owner/repo": tmp},
+                repo_push_urls={"owner/repo": "https://example.test/owner/repo.git"},
+            )
+            prep = (
+                sub_ev, {"wait_timeout_s": 600.0, "poll_s": 15.0}, lcfg, tmp,
+                "https://example.test/owner/repo.git", (tmp,),
+                1700000700.0, "cursor_cloud", 1700000000.0, "ag_rev_1", "task-1", br, "ag_rev_1",
+            )
+            with patch.object(cursor_cloud, "_prepare_collect", return_value=(prep, None)), \
+                    patch.object(cursor_cloud, "_cursor_review_head", return_value=(None, None)), \
+                    patch.object(cursor_cloud, "_record_collect_receipt", return_value=None), \
+                    patch.object(cursor_cloud, "CloudReviewCollectResult", return_value="patched") as mock_rec_cres:
+                res = cursor_cloud.collect_cursor_cloud_review(ex_sub, ledger=ledger, now=1700000700.0)
+            self.assertEqual(res, "patched")
+            mock_rec_cres.assert_called_once()
 
 
 class CursorCloudReviewBehaviorParityTests(unittest.TestCase):
