@@ -597,11 +597,8 @@ def _due_reports(folders, *, deps=None):
 
 
 def _entry_peer_state_dirs(env=None):
-    try:
-        cfg_dir = resolve_config_dir(env=env) if isinstance(env, dict) else resolve_config_dir()
-        return host_reservations.read_entry_peers(config_dir=cfg_dir, lock_timeout_s=0.25)
-    except Exception:
-        return []
+    cfg_dir = resolve_config_dir(env=env) if isinstance(env, dict) else resolve_config_dir()
+    return host_reservations.read_entry_peers(config_dir=cfg_dir, lock_timeout_s=0.25)
 
 
 def _run_folders(state_dirs, default_entry):
@@ -688,10 +685,27 @@ def without_orca_provider_tree(env):
     return {k: v for k, v in env.items() if k != "ORCA_PROVIDER_TREE"}
 
 
+def _open_resume_log(path):
+    """Open resume.log for append without following symlinks or non-regular files."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    def _opener(target, _flags):
+        fd = os.open(target, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "resume.log must be a regular file", os.fspath(target))
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(path, "ab", opener=_opener)
+
+
 def spawn(directory, executable, env, *options):
     """Start a detached resume of one run, with its output in the folder of the run."""
     cmd = [executable, "--state-dir", str(directory.parent.parent), "go", "--resume", directory.name, *options]
-    with (directory / "resume.log").open("ab") as output:
+    with _open_resume_log(directory / "resume.log") as output:
         return subprocess.Popen(cmd, env=without_orca_provider_tree(env), stdin=subprocess.DEVNULL, stdout=output,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -792,8 +806,19 @@ def sweep(_repo, deps, executable, session_error):
     for directory in folders:
         try:
             if entry_parts.stopped(directory):
-                _release_seats(directory, executable, env, stopped=True)
+                release_error = None
+                try:
+                    _release_seats(directory, executable, env, stopped=True)
+                except Exception as exc:
+                    release_error = exc
+                    print(
+                        f"workro go: {directory.name} release_seats failed ({getattr(exc, 'code', type(exc).__name__)})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 _record_stop(directory, deps, executable)
+                if release_error is not None:
+                    raise release_error
                 continue
             journal, action = _look(directory)
             if not action:
