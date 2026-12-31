@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -627,6 +628,296 @@ exit 1
         res_ok = self._ctl("stop", path_prefix=[launch_bin])
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertIn("not running", res_ok.stdout)
+
+    # (j) launchd restart succeeds when kickstart -k kills old PID and starts a healthy replacement,
+    #     even while launchctl list lags and keeps returning the dead old PID for >2s.
+    def test_restart_under_launchd_succeeds_when_launchctl_list_lags_on_old_pid(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+        old_proc = self._spawn_sleeper()
+        old_pid = old_proc.pid
+
+        launch_bin = self.root / "launch-bin-j"
+        loaded_file = self.root / "launchd-j.loaded"
+        replacement_pid_file = self.root / "launchd-j.replacement.pid"
+        lag_until_file = self.root / "launchd-j.lag_until"
+        log_file = self.root / "launchctl-j.log"
+        loaded_file.write_text("1\n", encoding="utf-8")
+
+        def _cleanup_replacement() -> None:
+            if not replacement_pid_file.exists():
+                return
+            raw = replacement_pid_file.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                try:
+                    os.kill(int(raw), signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(_cleanup_replacement)
+
+        _write_exec(
+            launch_bin / "launchctl",
+            f"""#!/usr/bin/env bash
+set -eu
+echo "$*" >> {str(log_file)!r}
+cmd="${{1:-}}"
+if [ "$cmd" = "list" ] && [ "${{2:-}}" = "{self.label}" ]; then
+  if [ ! -f {str(loaded_file)!r} ]; then
+    exit 113
+  fi
+  report_pid={old_pid}
+  if [ -f {str(lag_until_file)!r} ] && [ -f {str(replacement_pid_file)!r} ]; then
+    lag_done=$({sys.executable!r} -I -B -c '
+import sys, time
+with open(sys.argv[1], encoding="utf-8") as fh:
+    until = float(fh.read().strip())
+print("1" if time.time() >= until else "0")
+' {str(lag_until_file)!r})
+    if [ "$lag_done" = "1" ]; then
+      report_pid=$(cat {str(replacement_pid_file)!r})
+    fi
+  fi
+  printf '{{\\n\\t"Label" = "{self.label}";\\n\\t"PID" = %s;\\n}};\\n' "$report_pid"
+  exit 0
+fi
+if [ "$cmd" = "kickstart" ] && [ "${{2:-}}" = "-k" ]; then
+  kill -KILL {old_pid} 2>/dev/null || true
+  tries=0
+  while kill -0 {old_pid} 2>/dev/null && [ "$tries" -lt 25 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  {sys.executable!r} -I -B {str(fake_server)!r} --host 127.0.0.1 --port {self.port} </dev/null >/dev/null 2>&1 9<&- &
+  new_pid=$!
+  echo "$new_pid" > {str(replacement_pid_file)!r}
+  {sys.executable!r} -I -B -c 'import time; print(time.time() + 2.5)' > {str(lag_until_file)!r}
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        res = self._ctl("restart", path_prefix=[launch_bin])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("restarted under launchd", res.stdout)
+        self.assertNotIn(f"pid={old_pid}", res.stdout, "must not report stale dead pre-kickstart PID")
+        self.assertIsNotNone(old_proc.wait(timeout=5))
+        self.assertTrue(replacement_pid_file.is_file())
+        new_pid = int(replacement_pid_file.read_text(encoding="utf-8").strip())
+        self.assertNotEqual(new_pid, old_pid)
+        os.kill(new_pid, 0)
+        uid = os.getuid()
+        self.assertIn(f"kickstart -k gui/{uid}/{self.label}", log_file.read_text(encoding="utf-8").splitlines())
+        self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+    # (k) stop with intermittent ps lstart failure NEVER leaves server running while deleting server.pid.
+    def test_stop_handles_intermittent_ps_lstart_failure_without_deleting_pid_file(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+        real_ps = shutil.which("ps") or "/bin/ps"
+
+        # Subcase 1: ps fails on the 1st lstart call and succeeds on subsequent calls ->
+        # stop re-verifies identity and terminates the server cleanly.
+        with self.subTest(case="first_lstart_fails_then_succeeds"):
+            start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            pid_path = self.state_dir / "server.pid"
+            server_pid = int(pid_path.read_text(encoding="utf-8").splitlines()[0])
+
+            def _cleanup_sub1() -> None:
+                try:
+                    os.kill(server_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            self.addCleanup(_cleanup_sub1)
+
+            ps_flaky_bin = self.root / "ps-flaky-k1"
+            lstart_count = self.root / "ps-flaky-k1.count"
+            _write_exec(
+                ps_flaky_bin / "ps",
+                f"""#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *lstart*)
+    count=0
+    if [ -f {str(lstart_count)!r} ]; then
+      count=$(cat {str(lstart_count)!r})
+    fi
+    count=$((count + 1))
+    echo "$count" > {str(lstart_count)!r}
+    if [ "$count" -eq 1 ]; then
+      exit 1
+    fi
+    ;;
+esac
+exec {real_ps!r} "$@"
+""",
+            )
+
+            stop_res = self._ctl("stop", path_prefix=[ps_flaky_bin])
+            self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+            self.assertIn("stopped", stop_res.stdout)
+            self.assertGreaterEqual(int(lstart_count.read_text(encoding="utf-8").strip()), 2)
+            self.assertFalse(pid_path.exists())
+            with self.assertRaises(OSError):
+                os.kill(server_pid, 0)
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # Subcase 2: ps fails on 1st+2nd lstart calls and always fails on command= ->
+        # indeterminate: must keep server.pid intact and fail closed nonzero.
+        with self.subTest(case="command_ps_fails_keeps_pid_file"):
+            start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            pid_path = self.state_dir / "server.pid"
+            pid_text = pid_path.read_text(encoding="utf-8")
+            server_pid = int(pid_text.splitlines()[0])
+
+            def _cleanup_sub2() -> None:
+                try:
+                    os.kill(server_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            self.addCleanup(_cleanup_sub2)
+
+            ps_fail_cmd_bin = self.root / "ps-flaky-k2"
+            lstart_count_2 = self.root / "ps-flaky-k2.count"
+            _write_exec(
+                ps_fail_cmd_bin / "ps",
+                f"""#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *lstart*)
+    count=0
+    if [ -f {str(lstart_count_2)!r} ]; then
+      count=$(cat {str(lstart_count_2)!r})
+    fi
+    count=$((count + 1))
+    echo "$count" > {str(lstart_count_2)!r}
+    if [ "$count" -le 2 ]; then
+      exit 1
+    fi
+    ;;
+  *command*)
+    exit 1
+    ;;
+esac
+exec {real_ps!r} "$@"
+""",
+            )
+
+            stop_res = self._ctl("stop", path_prefix=[ps_fail_cmd_bin])
+            self.assertNotEqual(stop_res.returncode, 0, "stop must fail closed when ps command= fails")
+            self.assertIn("could not be verified", stop_res.stderr)
+            self.assertTrue(pid_path.is_file(), "server.pid must remain intact when ps verification fails")
+            self.assertEqual(pid_path.read_text(encoding="utf-8"), pid_text)
+            os.kill(server_pid, 0)
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+            # Normal stop cleanly terminates the server afterwards.
+            cleanup_stop = self._ctl("stop")
+            self.assertEqual(cleanup_stop.returncode, 0, cleanup_stop.stderr)
+            self.assertFalse(pid_path.exists())
+
+    # (l) launchd restart stops a co-existing detached server.pid listener before kickstart -k
+    #     so wait_healthy cannot falsely pass against the leftover detached server.
+    def test_restart_under_launchd_stops_detached_server_before_kickstart(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+
+        # Subcase 1: detached server running with valid server.pid + launchd loaded (empty PID) +
+        # kickstart does NOT start a replacement -> must stop detached server and fail closed nonzero.
+        with self.subTest(case="stops_detached_and_fails_closed_when_kickstart_unhealthy"):
+            start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            pid_path = self.state_dir / "server.pid"
+            detached_pid = int(pid_path.read_text(encoding="utf-8").splitlines()[0])
+
+            def _cleanup_det1() -> None:
+                try:
+                    os.kill(detached_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            self.addCleanup(_cleanup_det1)
+
+            launch_bin = self.root / "launch-bin-l1"
+            loaded_file = self.root / "launchd-l1.loaded"
+            pid_file = self.root / "launchd-l1.pid"
+            log_file = self.root / "launchctl-l1.log"
+            loaded_file.write_text("1\n", encoding="utf-8")
+            pid_file.write_text("", encoding="utf-8")  # loaded label with empty PID
+            self._install_launchctl_stub(
+                launch_bin,
+                loaded_file=loaded_file,
+                pid_file=pid_file,
+                log_file=log_file,
+                kickstart_script="  exit 0\n",
+            )
+
+            res = self._ctl("restart", path_prefix=[launch_bin])
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                "restart must not pass wait_healthy against leftover detached server",
+            )
+            self.assertIn("healthy", res.stderr)
+            with self.assertRaises(OSError):
+                os.kill(detached_pid, 0)
+            self.assertFalse(pid_path.exists())
+            uid = os.getuid()
+            self.assertIn(f"kickstart -k gui/{uid}/{self.label}", log_file.read_text(encoding="utf-8").splitlines())
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # Subcase 2: detached server running + launchd loaded + ps fails ->
+        # must fail closed BEFORE kickstart and keep server.pid intact.
+        with self.subTest(case="ps_failure_keeps_pid_file_and_aborts_before_kickstart"):
+            start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            pid_path = self.state_dir / "server.pid"
+            pid_text = pid_path.read_text(encoding="utf-8")
+            detached_pid = int(pid_text.splitlines()[0])
+
+            def _cleanup_det2() -> None:
+                try:
+                    os.kill(detached_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            self.addCleanup(_cleanup_det2)
+
+            launch_bin = self.root / "launch-bin-l2"
+            loaded_file = self.root / "launchd-l2.loaded"
+            pid_file = self.root / "launchd-l2.pid"
+            log_file = self.root / "launchctl-l2.log"
+            loaded_file.write_text("1\n", encoding="utf-8")
+            pid_file.write_text("", encoding="utf-8")
+            self._install_launchctl_stub(
+                launch_bin,
+                loaded_file=loaded_file,
+                pid_file=pid_file,
+                log_file=log_file,
+                kickstart_script="  exit 0\n",
+            )
+            fail_ps_bin = self.root / "ps-fail-l2"
+            _write_exec(fail_ps_bin / "ps", "#!/bin/sh\nexit 1\n")
+
+            res = self._ctl("restart", path_prefix=[fail_ps_bin, launch_bin])
+            self.assertNotEqual(res.returncode, 0, "restart must fail closed when server.pid cannot be verified")
+            self.assertIn("could not be verified", res.stderr)
+            self.assertTrue(pid_path.is_file(), "server.pid must remain intact on ps failure")
+            self.assertEqual(pid_path.read_text(encoding="utf-8"), pid_text)
+            os.kill(detached_pid, 0)
+            logged = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+            self.assertFalse(
+                any(line.startswith("kickstart ") for line in logged),
+                f"restart must abort before kickstart when server.pid verification fails: {logged}",
+            )
+            self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+            # Clean up detached server.
+            cleanup_stop = self._ctl("stop")
+            self.assertEqual(cleanup_stop.returncode, 0, cleanup_stop.stderr)
+            self.assertFalse(pid_path.exists())
 
 
 if __name__ == "__main__":
