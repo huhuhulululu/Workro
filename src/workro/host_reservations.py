@@ -28,6 +28,58 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from . import sys_io
+from .host_res_ledger import (
+    CompletedCleanup,
+    _CONFIRMED_RELEASES,
+    _DEFAULT_READ_LEDGER_EVENTS_READONLY,
+    _EMPTY_LEDGER_SUMMARY,
+    _ENTRY_ENGINE_RE,
+    _LEDGER_CACHE_LOCK,
+    _LEDGER_EVENTS_CACHE,
+    _LEDGER_SUMMARY_CACHE,
+    _LOCAL_LANE_NAMES,
+    _LedgerSummary,
+    _MAX_LEDGER_EVENTS_CACHE,
+    _MAX_LEDGER_SUMMARY_CACHE,
+    _RegistryLedgers,
+    _WorkerAnswers,
+    _activity_state,
+    _entry_matches_event,
+    _entry_peer_needs_preservation,
+    _evaluate_entry_against_events,
+    _event_candidate_tokens,
+    _event_task_id,
+    _extract_unsettled_ledger_attempts,
+    _has_active_claims,
+    _is_explicit_terminal_receipt,
+    _is_local_placement,
+    _is_non_submitted_unknown_marker,
+    _is_pre_submit_terminal,
+    _is_unknown_receipt,
+    _ledger_event_host_pool,
+    _ledger_lstat,
+    _peer_has_unsent_report,
+    _probe_entry_run_lock,
+    _read_ledger_events_readonly,
+    _read_ledger_events_with_meta,
+    _read_ledger_summary_cached,
+    _reconcile_registry,
+    _record_activity,
+    _registry_with_answers,
+    _replay_entry_state,
+    _same_attempt,
+    _settles,
+    _stat_sig,
+    _state_dir_settled_mtime,
+    _summarize_ledger_events,
+    completed_worker_cleanups,
+    count_local_attempts,
+    is_settled_cleanup,
+    replay_activity,
+    unknown_submitted_nodes,
+    unsettled_submissions_locked,
+)
 from .ledger import EVENT_TYPES, is_append_fragment
 from .notify import needs_resend
 from .orca_probe import is_valid_dispatch_id
@@ -58,51 +110,15 @@ SETTLED_STATE_DIR_PRUNE_AGE_S = 300.0
 DEFAULT_LOCK_TIMEOUT_S = 5.0
 DEFAULT_RESERVE_TTL_S = 120.0
 _LOCK_POLL_INTERVAL_S = 0.01
-_MAX_LEDGER_SUMMARY_CACHE = 2048
-_MAX_LEDGER_EVENTS_CACHE = 256
 
 _VALID_ENTRY_STATES = frozenset({"reserved", "live", "unknown"})
-_CONFIRMED_RELEASES = tuple(CONFIRMED_WORKER_RELEASE_STATUSES)
 _PLACEMENT_CAP_KEY = "max_inflight_dispatches_by_placement"
-_LOCAL_LANE_NAMES = frozenset({"local_orca_worker", "local_audit", "local_non_repo"})
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
-_ENTRY_ENGINE_RE = re.compile(r"engine(?:-w[1-9][0-9]*)?")
 _TERMINAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
 DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
-
-
-@dataclass(frozen=True)
-class _LedgerSummary:
-    sig: Optional[Tuple[int, int, int, int, int]]
-    event_count: int
-    unsettled_host_seats: Tuple[Tuple[str, Dict[str, Any]], ...]
-    unsettled_reconcile: Tuple[Dict[str, Any], ...]
-    has_write_ahead_claim: bool = False
-    max_active_claim_lease_until: float = 0.0
-    ledger_prs: Tuple[int, ...] = ()
-    has_operator_override: bool = False
-
-
-_EMPTY_LEDGER_SUMMARY = _LedgerSummary(
-    sig=None,
-    event_count=0,
-    unsettled_host_seats=(),
-    unsettled_reconcile=(),
-)
-_LEDGER_CACHE_LOCK = threading.Lock()
-_LEDGER_SUMMARY_CACHE: "OrderedDict[Tuple[str, bool], _LedgerSummary]" = OrderedDict()
-_LEDGER_EVENTS_CACHE: "OrderedDict[Tuple[str, bool], Tuple[Tuple[int, int, int, int, int], Tuple[Dict[str, Any], ...]]]" = OrderedDict()
-
-_RegistryLedgers = Dict[str, Union[List[Dict[str, Any]], _LedgerSummary]]
-
-
-@dataclass
-class _WorkerAnswers:
-    entries: Mapping[str, Mapping[str, Any]]  # all reservations from the first read
-    exited: Dict[str, Optional[bool]]  # queried workers only, None for an unreadable observation
 
 
 class HostReservationError(ValueError):
@@ -337,20 +353,6 @@ def _release_marker_for_entry(entry: Mapping[str, Any]) -> Dict[str, Any]:
         if opt_key in entry:
             marker[opt_key] = entry[opt_key]
     return marker
-
-
-def _is_non_submitted_unknown_marker(ev: Mapping[str, Any]) -> bool:
-    """True for routing-only unknown_submitted markers where no worker was ever submitted."""
-    return (
-        ev.get("type") == "unknown_submitted"
-        and ev.get("reason") == "needs_human: no_eligible_review_lane"
-    )
-
-
-def _is_unknown_receipt(ev: Mapping[str, Any]) -> bool:
-    return ev.get("type") == "receipt" and (
-        ev.get("status") == "unknown" or ev.get("state") in ("unknown", "unknown_submitted")
-    )
 
 
 def _is_canonical_token(val: Any) -> bool:
@@ -682,6 +684,22 @@ def _read_registry_locked(cfg_dir: Union[Path, int]) -> Dict[str, Any]:
     return {"version": REGISTRY_VERSION, "entries": entries, "state_dirs": state_dirs, "released": released}
 
 
+def _fsync_dir_best_effort(cfg_dir: Path) -> None:
+    """Best-effort parent directory fsync for crash durability."""
+    dfd = -1
+    try:
+        dfd = os.open(cfg_dir, os.O_RDONLY)
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None:
     rpath = cfg_dir / REGISTRY_FILENAME
     if os.path.lexists(rpath) and os.path.islink(rpath):
@@ -689,34 +707,17 @@ def _atomic_write_registry_locked(cfg_dir: Path, doc: Mapping[str, Any]) -> None
     payload = (
         json.dumps(doc, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    tmp_path = os.path.join(os.fspath(cfg_dir), f".{REGISTRY_FILENAME}.tmp.{os.getpid()}.{time.time_ns()}")
-    fd = -1
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, rpath)
+        sys_io.atomic_write_bytes(
+            rpath,
+            payload,
+            mode=0o600,
+            mkdir=False,
+            dir_fsync=False,
+        )
     except OSError as exc:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
         raise HostReservationError(f"failed persisting reservation registry: {exc}", code="registry_write_failed") from exc
-    # Best-effort parent directory fsync for crash durability.
-    dir_fd = -1
-    try:
-        dir_fd = os.open(cfg_dir, os.O_RDONLY)
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        if dir_fd >= 0:
-            os.close(dir_fd)
+    _fsync_dir_best_effort(cfg_dir)
 
 
 def entry_peers_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
@@ -816,33 +817,17 @@ def _atomic_write_entry_peers_locked(cfg_dir: Path, state_dirs: Sequence[str]) -
     payload = (
         json.dumps(doc, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    tmp_path = os.path.join(os.fspath(cfg_dir), f".{ENTRY_PEERS_FILENAME}.tmp.{os.getpid()}.{time.time_ns()}")
-    fd = -1
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, ppath)
+        sys_io.atomic_write_bytes(
+            ppath,
+            payload,
+            mode=0o600,
+            mkdir=False,
+            dir_fsync=False,
+        )
     except OSError as exc:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
         raise HostReservationError(f"failed persisting entry-peers registry: {exc}", code="registry_write_failed") from exc
-    dir_fd = -1
-    try:
-        dir_fd = os.open(cfg_dir, os.O_RDONLY)
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        if dir_fd >= 0:
-            os.close(dir_fd)
+    _fsync_dir_best_effort(cfg_dir)
 
 
 def _preserve_entry_peers(cfg_dir: Path, state_dirs: Sequence[str], *, lock_timeout_s: float) -> None:
@@ -1055,1057 +1040,6 @@ def _resolve_pool_cap(
         return min(candidates)
 
     raise HostReservationError(f"no configured cap for host={host!r} pool={pool!r}", code="pool_cap_unknown")
-
-
-# ---------- Read-Only Ledger Scanning & Reconciliation ----------
-
-
-def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-
-
-def _ledger_lstat(ledger_file: str) -> Optional[os.stat_result]:
-    try:
-        st = os.lstat(ledger_file)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise HostReservationError(f"cannot read ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise HostReservationError(f"ledger must be a regular file: {ledger_file}", code="ledger_unreadable")
-    return st
-
-
-def _read_ledger_events_with_meta(
-    state_dir: str, *, ignore_fragment: bool = False,
-) -> Tuple[List[Dict[str, Any]], Optional[os.stat_result], bool]:
-    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
-
-    Returns ``(events, stable_stat_or_None, had_fragment)``. ``stable_stat`` is populated only when
-    the file's size and mtime did not change during the read and no torn fragment was trimmed.
-    """
-    ledger_file = os.path.join(state_dir, "ledger.jsonl")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(ledger_file, flags)
-    except FileNotFoundError:
-        return [], None, False
-    except OSError as exc:
-        raise HostReservationError(f"cannot read ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
-
-    had_fragment = False
-    stable_st: Optional[os.stat_result] = None
-    try:
-        st_before = os.fstat(fd)
-        if not stat.S_ISREG(st_before.st_mode):
-            raise HostReservationError(f"ledger must be a regular file: {ledger_file}", code="ledger_unreadable")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read()
-            st_after = os.fstat(fh.fileno())
-        raw_len = len(data)
-        tail = data.rpartition(b"\n")[2]
-        if ignore_fragment and tail and is_append_fragment(tail):
-            had_fragment = True
-            data = data[:-len(tail)]
-        lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
-        if (
-            not had_fragment
-            and _stat_sig(st_before) == _stat_sig(st_after)
-            and st_after.st_size == raw_len
-        ):
-            stable_st = st_after
-    except (OSError, UnicodeDecodeError) as exc:
-        raise HostReservationError(f"failed reading ledger {ledger_file}: {exc}", code="ledger_unreadable") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-    events: List[Dict[str, Any]] = []
-    for lineno, raw in enumerate(lines, start=1):
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line, parse_constant=_reject_json_constant)
-        except (ValueError, RecursionError) as exc:
-            raise HostReservationError(f"corrupt JSONL at line {lineno} of {ledger_file}: {exc}", code="ledger_unreadable") from exc
-        if not isinstance(obj, dict):
-            raise HostReservationError(f"non-dict ledger line at {lineno} of {ledger_file}", code="ledger_unreadable")
-        ev_type = obj.get("type")
-        if not isinstance(ev_type, str) or ev_type not in EVENT_TYPES:
-            raise HostReservationError(f"unknown ledger event type at line {lineno} of {ledger_file}", code="ledger_unreadable")
-        events.append(obj)
-    return events, stable_st, had_fragment
-
-
-def _read_ledger_events_readonly(state_dir: str, *, ignore_fragment: bool = False) -> List[Dict[str, Any]]:
-    """Read state_dir/ledger.jsonl strictly read-only without acquiring ledger flock.
-
-    ``ignore_fragment`` drops a last line that an unfinished append left without its newline.
-    Uses a stat-validated in-process cache keyed by ``(path, dev, ino, mtime_ns, ctime_ns, size)``.
-    """
-    ledger_file = os.path.join(state_dir, "ledger.jsonl")
-    st = _ledger_lstat(ledger_file)
-    if st is None:
-        return []
-    sig = _stat_sig(st)
-    cache_key = (ledger_file, bool(ignore_fragment))
-    with _LEDGER_CACHE_LOCK:
-        cached = _LEDGER_EVENTS_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
-            _LEDGER_EVENTS_CACHE.move_to_end(cache_key)
-            return [dict(ev) for ev in cached[1]]
-
-    events, stable_st, had_fragment = _read_ledger_events_with_meta(state_dir, ignore_fragment=ignore_fragment)
-    if stable_st is not None and not had_fragment:
-        frozen = tuple(dict(ev) for ev in events)
-        with _LEDGER_CACHE_LOCK:
-            _LEDGER_EVENTS_CACHE[cache_key] = (_stat_sig(stable_st), frozen)
-            _LEDGER_EVENTS_CACHE.move_to_end(cache_key)
-            while len(_LEDGER_EVENTS_CACHE) > _MAX_LEDGER_EVENTS_CACHE:
-                _LEDGER_EVENTS_CACHE.popitem(last=False)
-    return events
-
-
-_DEFAULT_READ_LEDGER_EVENTS_READONLY = _read_ledger_events_readonly
-
-
-def _event_task_id(ev: Mapping[str, Any]) -> Optional[str]:
-    graph = ev.get("graph")
-    if isinstance(graph, str) and graph:
-        return graph
-    feature = ev.get("feature")
-    if isinstance(feature, str) and feature:
-        return feature
-    return None
-
-
-def _event_candidate_tokens(ev: Mapping[str, Any]) -> Set[str]:
-    tokens: Set[str] = set()
-    sample_ref = ev.get("sample_ref")
-    if isinstance(sample_ref, str) and sample_ref:
-        tokens.add(sample_ref)
-    node = ev.get("node")
-    attempt = ev.get("attempt")
-    task_id = _event_task_id(ev)
-    if isinstance(node, str) and node:
-        tokens.add(node)
-        if _is_strict_int(attempt) and attempt >= 1:
-            tokens.add(f"{node}:{attempt}")
-            tokens.add(f"{node}/{attempt}")
-            if task_id:
-                tokens.add(f"{task_id}:{node}:{attempt}")
-                tokens.add(f"{task_id}/{node}/{attempt}")
-    return tokens
-
-
-def _entry_matches_event(
-    entry: Mapping[str, Any], ev: Mapping[str, Any], *, require_fence: bool, observation: bool = True,
-) -> bool:
-    entry_fence = entry["fence"]
-    ev_fence = ev.get("fence")
-    if require_fence:
-        if not _is_strict_int(ev_fence) or ev_fence != entry_fence:
-            return False
-    elif (ev_fence is not None or entry_fence != 1) and (not _is_strict_int(ev_fence) or ev_fence != entry_fence):
-        return False
-
-    e_did = entry.get("dispatch_id")
-    e_node = entry.get("node_id")
-    e_task = entry.get("task_id")
-    e_att = entry.get("attempt_id")
-
-    if e_did is not None or e_node is not None:
-        if e_did is not None and ev.get("sample_ref") != e_did and (not observation or ev.get("sample_ref") is not None):
-            return False
-        if e_node is not None and ev.get("node") != e_node:
-            return False
-        if e_att is not None and ev.get("attempt") != e_att and (not observation or ev.get("attempt") is not None):
-            return False
-        ev_task = _event_task_id(ev)
-        if e_task is not None and ev_task is not None and ev_task != e_task:
-            return False
-        return True
-
-    return entry["attempt_token"] in _event_candidate_tokens(ev)
-
-
-def _is_local_placement(raw_placement: Any, raw_lane: Any, route_placement: Optional[str]) -> bool:
-    if isinstance(route_placement, str) and route_placement.strip():
-        rp = route_placement.strip()
-        return rp == "local" or rp in _LOCAL_LANE_NAMES or rp.startswith("local_")
-    if isinstance(raw_placement, str) and raw_placement.strip():
-        pl = raw_placement.strip()
-        if pl == "local" or pl in _LOCAL_LANE_NAMES or pl.startswith("local_"):
-            return True
-        if isinstance(raw_lane, str) and raw_lane.strip():
-            return False
-        low = pl.lower()
-        return not any(tok in low for tok in ("cloud", "vm", "remote"))
-    if isinstance(raw_lane, str) and raw_lane.strip():
-        ln = raw_lane.strip()
-        if ln == "local" or ln in _LOCAL_LANE_NAMES or ln.startswith("local_"):
-            return True
-        low = ln.lower()
-        return not any(tok in low for tok in ("cloud", "vm", "remote"))
-    return True
-
-
-def _ledger_event_host_pool(ev: Mapping[str, Any], route_placement: Optional[str]) -> Tuple[str, str]:
-    raw_pl = ev.get("placement")
-    raw_ln = ev.get("lane")
-    if _is_local_placement(raw_pl, raw_ln, route_placement):
-        return "local", "local"
-    eff_pl = (
-        route_placement.strip()
-        if isinstance(route_placement, str) and route_placement.strip()
-        else (raw_pl.strip() if isinstance(raw_pl, str) and raw_pl.strip() else str(raw_ln).strip())
-    )
-    plane = _plane_of(eff_pl) or eff_pl
-    return eff_pl, plane
-
-
-def _is_explicit_terminal_receipt(ev: Mapping[str, Any], submit_ev: Optional[Mapping[str, Any]]) -> bool:
-    if ev.get("type") != "receipt":
-        return False
-    state = ev.get("state")
-    status = ev.get("status")
-    if state == "before_submit_point" or status in ("before_submit_point", "backpressure"):
-        return False
-    if submit_ev is not None:
-        if is_unconfirmed_writer_receipt(ev, submit_ev):
-            return False
-        if submit_ev.get("sample_ref") is not None:
-            return classify_bound_receipt(ev, submit_ev) is not None
-        sub_att = submit_ev.get("attempt")
-        if sub_att is not None and ev.get("attempt") != sub_att:
-            return False
-    # No preceding submit with sample_ref (e.g. receipt-only record or submit timeout): require strict terminal shape.
-    if state == "writer_unconfirmed":
-        return False
-    ec = ev.get("exit_code")
-    if status == "completed" and state in (None, "completed") and _is_strict_int(ec) and ec == 0:
-        return True
-    if is_needs_human_receipt(ev):
-        return True
-    if status == "failed" and state in (None, "failed") and _is_strict_int(ec) and ec != 0:
-        return True
-    return False
-
-
-def _is_pre_submit_terminal(ev: Mapping[str, Any]) -> bool:
-    ev_type = ev.get("type")
-    if ev_type == "dispatch_failed" and ev.get("status") == "pre_submit_failure":
-        return True
-    if ev_type == "receipt" and ev.get("state") == "before_submit_point":
-        return ev.get("status") in ("submit_not_started", "before_submit_point", "backpressure")
-    return False
-
-
-def _same_attempt(first: Mapping[str, Any], second: Mapping[str, Any], *, observation: bool = False) -> bool:
-    """Match ledger identity. Old observations may omit fields supplied by the submit."""
-    if not _is_canonical_token(first.get("node")) or first.get("node") != second.get("node"):
-        return False
-    fields = ("attempt", "fence", "sample_ref")
-    for name in fields:
-        expected, actual = first.get(name), second.get(name)
-        if expected != actual and expected is not None and (actual is not None or not observation):
-            return False
-    task, other_task = _event_task_id(first), _event_task_id(second)
-    return task is None or other_task is None or task == other_task
-
-
-@dataclass
-class CompletedCleanup:
-    submit_index: int
-    receipt: Mapping[str, Any]
-    released: bool = False
-
-
-def completed_worker_cleanups(events: Sequence[Mapping[str, Any]]) -> Dict[int, CompletedCleanup]:
-    """Index failed cleanups by their unknown row, keeping the original completed receipt.
-
-    A verified stop after this sequence settles only the cleanup. Ordinary unknown attempts
-    still require their own terminal receipt and attempt release.
-    """
-    if not any(ev.get("type") == "worker_release" and ev.get("status") == "release_failed" for ev in events):
-        return {}
-    cleanups = {}
-    submits = {}
-    completed = {}
-    failed = set()
-    pending = {}
-    for index, ev in enumerate(events):
-        kind, status = ev.get("type"), ev.get("status")
-        if kind not in ("submit", "receipt", "worker_release", "unknown_submitted"):
-            continue
-        node, graph, dispatch_id = ev.get("node"), ev.get("graph"), ev.get("sample_ref")
-        attempt, fence = ev.get("attempt"), ev.get("fence")
-        if not (_is_canonical_token(node) and _is_canonical_token(graph) and is_valid_dispatch_id(dispatch_id)
-                and _is_strict_int(attempt) and attempt > 0 and _is_strict_int(fence) and fence > 0):
-            continue
-        key = (node, graph, attempt, fence, dispatch_id)
-        if kind == "submit" and status == "submitted" and ev.get("state") in (None, "submitted"):
-            submits[key] = index
-            completed.pop(key, None)
-            failed.discard(key)
-            pending.pop(key, None)
-        elif kind == "receipt" and key in submits:
-            if classify_bound_receipt(ev, events[submits[key]]) == "done":
-                completed[key] = ev
-                failed.discard(key)
-        elif kind == "worker_release" and status == "release_failed" and key in completed:
-            failed.add(key)
-        elif kind == "unknown_submitted" and key in failed:
-            cleanup = CompletedCleanup(submits[key], completed[key])
-            cleanups[index] = pending[key] = cleanup
-            failed.remove(key)
-        elif kind == "worker_release" and status == "stopped_and_released" and key in pending:
-            if ev.get("command") == "proof:orca_worker_show":
-                pending.pop(key).released = True
-    return cleanups
-
-
-def is_settled_cleanup(cleanups: Mapping[int, CompletedCleanup], index: int) -> bool:
-    """Check an absolute ledger offset against the cleanup index for the same snapshot."""
-    cleanup = cleanups.get(index)
-    return cleanup is not None and cleanup.released
-
-
-def replay_activity(
-    events: Sequence[Mapping[str, Any]], *, start: int = 0,
-) -> Iterator[Tuple[int, Mapping[str, Any]]]:
-    """Omit verified cleanup markers using full-ledger offsets, even when replaying a suffix."""
-    cleanups = completed_worker_cleanups(events)
-    rows = events[start:] if start else events
-    for index, ev in enumerate(rows, start=start):
-        if not is_settled_cleanup(cleanups, index):
-            yield index, ev
-
-
-def unknown_submitted_nodes(events: Sequence[Mapping[str, Any]]) -> Set[str]:
-    """Nodes with an unknown submission in any attempt of this ledger snapshot."""
-    return {
-        ev["node"] for _, ev in replay_activity(events)
-        if ev.get("type") == "unknown_submitted" and isinstance(ev.get("node"), str)
-    }
-
-
-def _activity_state(ev: Mapping[str, Any]) -> Optional[str]:
-    kind = ev.get("type")
-    if kind == "submit" and ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
-        return "live"
-    if (kind in ("unknown_submitted", "dispatch_unknown") or _is_unknown_receipt(ev)) and not _is_non_submitted_unknown_marker(ev):
-        return "unknown"
-    return None
-
-
-def _record_activity(activity: Dict[str, Any], ev: Mapping[str, Any], state: str) -> None:
-    current = activity["event"]
-    identity = {
-        key: ev[key] for key in ("graph", "feature", "attempt", "fence", "sample_ref")
-        if current.get(key) is None and ev.get(key) is not None
-    }
-    activity["event"] = {**current, **identity}
-    if state == "unknown":
-        activity.update(state=state, failed=False, worker_released=False)
-
-
-def _settles(activity: Dict[str, Any], ev: Mapping[str, Any], *, host_seat: bool = False) -> bool:
-    kind, status = ev.get("type"), ev.get("status")
-    if kind == "worker_release" and status in _CONFIRMED_RELEASES:
-        if status == "operator_override" or (host_seat and status == "stopped_and_released"):
-            return True
-        activity["worker_released"] = True
-    elif kind == "receipt":
-        basis = activity["event"]
-        if host_seat and ev.get("state") != "writer_unconfirmed" and is_needs_human_receipt(ev):
-            return True
-        if _is_explicit_terminal_receipt(ev, basis if basis.get("node") is not None else None):
-            return True
-        if status == "failed" or is_needs_human_receipt(ev):
-            activity["failed"] = True
-    return activity.get("failed", False) and activity.get("worker_released", False)
-
-
-def _replay_entry_state(entry: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """Replay events for this reservation generation; return its state, or None once the ledger settled it."""
-    state = entry["state"]
-    activity: Dict[str, Any] = {"event": {"sample_ref": entry.get("dispatch_id")}}
-    for ev in events[entry.get("ledger_start", 0):]:
-        if _is_non_submitted_unknown_marker(ev):
-            continue
-        observation = _activity_state(ev)
-        if not _entry_matches_event(entry, ev, require_fence=False, observation=observation is not None):
-            continue
-        known = activity["event"]
-        if observation is not None:
-            if (known.get("sample_ref") is not None and ev.get("sample_ref") is not None
-                    and known["sample_ref"] != ev["sample_ref"]):
-                continue
-            if state == "reserved" or observation == "unknown":
-                state = observation
-            if known.get("node") is None:
-                activity["event"] = {**ev, "sample_ref": known.get("sample_ref") or ev.get("sample_ref")}
-            else:
-                _record_activity(activity, ev, observation)
-            continue
-        if ev.get("type") not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
-            continue
-        if ev.get("fence") is None and not (known.get("node") and known.get("fence") is None and entry["fence"] == 1):
-            continue
-        if known.get("sample_ref") is not None and ev.get("sample_ref") != known["sample_ref"]:
-            continue
-        if _settles(activity, ev):
-            return None
-    return state
-
-
-def _evaluate_entry_against_events(
-    entry: Mapping[str, Any],
-    events: Sequence[Mapping[str, Any]],
-    *,
-    now: float,
-    cfg_dir: Path,
-    answers: _WorkerAnswers,
-    runner: Optional[Callable[..., Any]] = None,
-    terminal_closer: Optional[Callable[[str, str], bool]] = None,
-    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """Replay events for this reservation generation; return (surviving_entry_or_None, needs_release_marker)."""
-    token = entry["attempt_token"]
-    if answers.entries.get(token) != entry or _launch_lock_held(cfg_dir, entry.get("launch_id")):
-        return dict(entry), False
-
-    state = _replay_entry_state(entry, events)
-    if state is None:
-        return None, False
-    observation = answers.exited.get(token)
-    if observation is None and _uses_local_worker_liveness(entry):
-        return dict(entry, state=state), False
-    worker_exited = observation is True
-
-    terminal_handle = entry.get("terminal_handle")
-    if terminal_handle is not None and _entry_is_expired_or_dead(entry, now=now, state=state, worker_exited=worker_exited):
-        closed = _close_reservation_terminal(
-            entry["host"], terminal_handle, runner=runner, terminal_closer=terminal_closer, worker_exited=worker_exited,
-        )
-        info = {"attempt_token": entry["attempt_token"], "fence": entry["fence"], "host": entry["host"], "terminal_handle": terminal_handle}
-        if not closed:
-            if reap_report is not None:
-                reap_report["close_failed"].append(info)
-            return dict(entry, state=state), False
-        if reap_report is not None:
-            reap_report["closed"].append(info)
-        return None, state in ("live", "unknown")
-
-    if _uses_local_worker_liveness(entry):
-        return dict(entry, state=state), False
-
-    if state == "reserved" and (
-        entry.get("launch_id") is not None or _is_pid_dead(entry.get("owner_pid")) or _is_pgid_dead(entry.get("pgid"))
-        or now >= entry.get("expires_at", float("inf"))
-        or (entry.get("deadline_utc") is not None and now >= (_parse_deadline_utc(entry["deadline_utc"]) or float("inf")))
-    ):
-        return None, False
-    return dict(entry, state=state), False
-
-
-def _extract_unsettled_ledger_attempts(
-    events: Sequence[Mapping[str, Any]], *, host_seats: bool = False,
-) -> List[Dict[str, Any]]:
-    """Project submit and unknown observations into active attempts, in ledger order."""
-    routes: Dict[Tuple[str, Optional[int]], str] = {}
-    latest_routes: Dict[str, Tuple[Optional[int], str]] = {}
-    active_by_id: Dict[int, Dict[str, Any]] = {}
-    by_node: Dict[str, Dict[Optional[int], Dict[Optional[int], List[int]]]] = {}
-
-    def _int_bucket_key(raw: Any) -> Optional[int]:
-        return raw if _is_strict_int(raw) else None
-
-    def _index_add(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
-        by_node.setdefault(node_name, {}).setdefault(att_key, {}).setdefault(fence_key, []).append(iid)
-
-    def _index_remove(node_name: str, att_key: Optional[int], fence_key: Optional[int], iid: int) -> None:
-        att_buckets = by_node.get(node_name)
-        if att_buckets is None:
-            return
-        fence_buckets = att_buckets.get(att_key)
-        if fence_buckets is None:
-            return
-        bucket = fence_buckets.get(fence_key)
-        if bucket is not None:
-            bucket.remove(iid)
-            if not bucket:
-                del fence_buckets[fence_key]
-        if not fence_buckets:
-            del att_buckets[att_key]
-        if not att_buckets:
-            del by_node[node_name]
-
-    def _select_subbuckets(
-        mapping: Mapping[Optional[int], Any], raw_val: Any, *, observation: bool,
-    ) -> Sequence[Any]:
-        if raw_val is None:
-            if observation:
-                return tuple(mapping.values())
-            exact_none = mapping.get(None)
-            return (exact_none,) if exact_none is not None else ()
-        key = _int_bucket_key(raw_val)
-        if key is None:
-            return tuple(mapping.values())
-        exact = mapping.get(key)
-        wildcard = mapping.get(None)
-        if exact is not None and wildcard is not None:
-            return (exact, wildcard)
-        if exact is not None:
-            return (exact,)
-        if wildcard is not None:
-            return (wildcard,)
-        return ()
-
-    def _find_matches(ev: Mapping[str, Any], node: Any, *, observation: bool) -> List[int]:
-        if not _is_canonical_token(node):
-            return []
-        att_buckets = by_node.get(node)
-        if not att_buckets:
-            return []
-        fence_maps = _select_subbuckets(att_buckets, ev.get("attempt"), observation=observation)
-        if not fence_maps:
-            return []
-        ev_fence = ev.get("fence")
-        matched: List[int] = []
-        for fence_map in fence_maps:
-            for bucket in _select_subbuckets(fence_map, ev_fence, observation=observation):
-                for iid in bucket:
-                    if _same_attempt(active_by_id[iid]["event"], ev, observation=observation):
-                        matched.append(iid)
-                        if len(matched) == 2:
-                            return matched
-        return matched
-
-    for index, ev in replay_activity(events):
-        kind, node, fence = ev.get("type"), ev.get("node"), ev.get("fence")
-        if kind == "route":
-            placement = ev.get("placement")
-            if _is_canonical_token(node) and _is_canonical_token(placement) and (fence is None or _is_strict_int(fence)):
-                routes[node, fence] = placement
-                latest_routes[node] = (fence, placement)
-            continue
-
-        state = _activity_state(ev)
-        if state is not None:
-            matches = _find_matches(ev, node, observation=True)
-            if len(matches) == 1:
-                iid = matches[0]
-                item = active_by_id[iid]
-                old_att = _int_bucket_key(item["event"].get("attempt"))
-                old_fence = _int_bucket_key(item["event"].get("fence"))
-                _record_activity(item, ev, state)
-                new_att = _int_bucket_key(item["event"].get("attempt"))
-                new_fence = _int_bucket_key(item["event"].get("fence"))
-                if (new_att, new_fence) != (old_att, old_fence) and _is_canonical_token(node):
-                    _index_remove(node, old_att, old_fence, iid)
-                    _index_add(node, new_att, new_fence, iid)
-            elif not matches:
-                route = None
-                if _is_canonical_token(node) and (fence is None or _is_strict_int(fence)):
-                    route = routes.get((node, fence))
-                    last_fence, last_placement = latest_routes.get(node, (None, None))
-                    if route is None and (last_fence is None or fence is None):
-                        route = last_placement
-                host, pool = _ledger_event_host_pool(ev, route)
-                active_by_id[index] = {
-                    "state": state, "event": ev, "host": host, "pool": pool,
-                    "placement": route or host, "index": index,
-                }
-                if _is_canonical_token(node):
-                    _index_add(node, _int_bucket_key(ev.get("attempt")), _int_bucket_key(ev.get("fence")), index)
-            continue
-
-        if kind not in ("receipt", "worker_release") or _is_pre_submit_terminal(ev):
-            continue
-        matches = _find_matches(ev, node, observation=False)
-        if len(matches) == 1:
-            iid = matches[0]
-            item = active_by_id[iid]
-            if _settles(item, ev, host_seat=host_seats):
-                att_key = _int_bucket_key(item["event"].get("attempt"))
-                fence_key = _int_bucket_key(item["event"].get("fence"))
-                del active_by_id[iid]
-                if _is_canonical_token(node):
-                    _index_remove(node, att_key, fence_key, iid)
-    return list(active_by_id.values())
-
-
-def count_local_attempts(events: Sequence[Mapping[str, Any]]) -> int:
-    if any(not isinstance(ev.get("type"), str) or ev["type"] not in EVENT_TYPES for ev in events):
-        raise HostReservationError("unknown ledger event type", code="ledger_unreadable")
-    return sum(item["pool"] == "local" and item["host"] == "local" for item in _extract_unsettled_ledger_attempts(events))
-
-
-def _summarize_ledger_events(
-    events: Sequence[Mapping[str, Any]], *, st: Optional[os.stat_result],
-) -> _LedgerSummary:
-    unsettled_rec_list = _extract_unsettled_ledger_attempts(events, host_seats=False)
-    if unsettled_rec_list:
-        unsettled_host_list = _extract_unsettled_ledger_attempts(events, host_seats=True)
-    else:
-        # host_seats=True is strictly more permissive at settling, so empty host_seats=False implies empty host_seats=True.
-        unsettled_host_list = []
-    unsettled_host = tuple((att["placement"], dict(att["event"])) for att in unsettled_host_list)
-    unsettled_rec = tuple(dict(att, event=dict(att["event"])) for att in unsettled_rec_list)
-    pending_wa: Set[Tuple[Any, Any, Any, Any]] = set()
-    active_leases: Dict[Tuple[Any, Any], float] = {}
-    prs: Set[int] = set()
-    has_operator_override = False
-    for ev in events:
-        kind = ev.get("type")
-        node = ev.get("node")
-        fence = ev.get("fence")
-        if kind == "claim":
-            if "write_ahead" in (ev.get("status"), ev.get("state")):
-                pending_wa.add((node, ev.get("attempt"), fence, ev.get("placement")))
-            lease = ev.get("lease_until")
-            if _is_finite_nonneg(lease) and float(lease) > 0.0:
-                active_leases[(node, fence)] = float(lease)
-        elif kind == "submit" and ev.get("status") in (None, "submitted") and ev.get("state") in (None, "submitted"):
-            pending_wa.discard((node, ev.get("attempt"), fence, ev.get("placement")))
-        elif kind == "receipt":
-            if ev.get("state") == "before_submit_point" and ev.get("status") == "submit_not_started":
-                pending_wa.discard((node, ev.get("attempt"), fence, ev.get("placement")))
-            if ev.get("status") in ("completed", "failed") or is_needs_human_receipt(ev):
-                active_leases.pop((node, fence), None)
-        elif kind == "release":
-            if ev.get("status") in ("released", "ownership_released"):
-                active_leases.pop((node, fence), None)
-        elif kind == "worker_release" and ev.get("status") == "operator_override":
-            has_operator_override = True
-        for pr_key in ("pr_number", "pr"):
-            val = ev.get(pr_key)
-            if type(val) is int and val > 0:
-                prs.add(val)
-    return _LedgerSummary(
-        sig=_stat_sig(st) if st is not None else None,
-        event_count=len(events),
-        unsettled_host_seats=unsettled_host,
-        unsettled_reconcile=unsettled_rec,
-        has_write_ahead_claim=bool(pending_wa),
-        max_active_claim_lease_until=max(active_leases.values(), default=0.0),
-        ledger_prs=tuple(sorted(prs)),
-        has_operator_override=has_operator_override,
-    )
-
-
-def _has_active_claims(state_dir: str) -> bool:
-    """Return True if state_dir has any in-flight cloud claim file (fail-closed on I/O errors)."""
-    claims_root = os.path.join(state_dir, "cursor_claims")
-    try:
-        tasks = list(os.scandir(claims_root))
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    for task_entry in tasks:
-        try:
-            if not task_entry.is_dir(follow_symlinks=False):
-                continue
-            with os.scandir(task_entry.path) as nodes:
-                for node_entry in nodes:
-                    if not node_entry.is_dir(follow_symlinks=False):
-                        continue
-                    if os.path.lexists(os.path.join(node_entry.path, "in-flight.json")):
-                        return True
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return True
-    return False
-
-
-def _probe_entry_run_lock(run_dir: Path) -> str:
-    """Non-blocking probe of an entry run's run.lock; returns 'not_held', 'held', or 'unknown'."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(run_dir / "run.lock", flags)
-    except FileNotFoundError:
-        return "not_held"
-    except OSError:
-        return "unknown"
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return "unknown"
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return "not_held"
-    except BlockingIOError:
-        return "held"
-    except OSError:
-        return "unknown"
-    finally:
-        os.close(fd)
-
-
-def _state_dir_settled_mtime(state_dir: str) -> Optional[float]:
-    """Return the settled activity mtime (ledger.jsonl if present, else state_dir), or None on error."""
-    ledger_file = os.path.join(state_dir, "ledger.jsonl")
-    try:
-        st = os.lstat(ledger_file)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None
-        return float(st.st_mtime)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return None
-    try:
-        st_dir = os.lstat(state_dir)
-        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-            return None
-        return float(st_dir.st_mtime)
-    except OSError:
-        return None
-
-
-def _peer_has_unsent_report(peer: Path) -> bool:
-    """Return True if peer's notify.json still requires resend_report by entry_sweep."""
-    npath = peer / "notify.json"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(npath, flags)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        return exc.errno != errno.ELOOP  # Symlinks are ignored by entry_sweep; fail closed on transient I/O errors.
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            record = json.loads(fh.read())
-    except (OSError, ValueError, RecursionError):
-        return False
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    return isinstance(record, dict) and needs_resend(record)
-
-
-def _entry_peer_needs_preservation(state_dir: str, summary: _LedgerSummary) -> bool:
-    """Return True if an entry engine dir being pruned may still matter to entry_wait or entry_sweep."""
-    engine = Path(state_dir)
-    peer = engine.parent
-    if peer.parent.name != "entry" or not _ENTRY_ENGINE_RE.fullmatch(engine.name) or not peer.is_dir():
-        return False
-    jpath = peer / "journal.json"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(jpath, flags)
-    except FileNotFoundError:
-        return False  # run.lock was already confirmed not_held; entry_wait skips missing journal.
-    except OSError:
-        return True  # Fail closed on unreadable journal.
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return True
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            doc = json.loads(fh.read())
-    except (OSError, ValueError, RecursionError):
-        return True  # Fail closed: entry_wait blocks on unreadable journal.
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if not isinstance(doc, dict):
-        return True
-    if _peer_has_unsent_report(peer):
-        return True  # Preserve for entry_sweep so a pending resend_report is never missed.
-    if doc.get("parts"):
-        return False  # Split-order umbrella doc; entry_wait ignores it.
-    status = doc.get("status")
-    phase = doc.get("phase")
-    if status in ("running", "waiting") or status not in ("done", "refused"):
-        return True
-    if doc.get("deferred"):
-        return True
-    try:
-        raw_children = doc.get("children") or []
-        children = [
-            c["pr"] for c in raw_children
-            if isinstance(c, dict) and _is_strict_int(c.get("pr")) and c["pr"] > 0
-        ]
-        raw_merges = doc.get("merges") or {}
-        settled = {int(pr) for pr in raw_merges}
-    except (TypeError, ValueError):
-        return True
-    if (phase, status, doc.get("reason")) == ("ship", "refused", "pr_not_open"):
-        for pr in children:
-            if pr not in settled:
-                settled.add(pr)
-                break
-    named = set(children) | set(summary.ledger_prs) | settled
-    return bool(named - settled)
-
-
-def _read_ledger_summary_cached(state_dir: str, *, ignore_fragment: bool = True) -> _LedgerSummary:
-    """Return a stat-validated cached summary of unsettled attempts for state_dir."""
-    if _read_ledger_events_readonly is not _DEFAULT_READ_LEDGER_EVENTS_READONLY:
-        try:
-            events = _read_ledger_events_readonly(state_dir, ignore_fragment=ignore_fragment)
-        except TypeError:
-            events = _read_ledger_events_readonly(state_dir)
-        return _summarize_ledger_events(events, st=None)
-
-    ledger_file = os.path.join(state_dir, "ledger.jsonl")
-    st = _ledger_lstat(ledger_file)
-    if st is None:
-        return _EMPTY_LEDGER_SUMMARY
-    sig = _stat_sig(st)
-    cache_key = (ledger_file, bool(ignore_fragment))
-    with _LEDGER_CACHE_LOCK:
-        cached = _LEDGER_SUMMARY_CACHE.get(cache_key)
-        if cached is not None and cached.sig == sig:
-            _LEDGER_SUMMARY_CACHE.move_to_end(cache_key)
-            return cached
-
-    events, stable_st, had_fragment = _read_ledger_events_with_meta(state_dir, ignore_fragment=ignore_fragment)
-    summary = _summarize_ledger_events(events, st=stable_st)
-    if stable_st is not None and not had_fragment:
-        with _LEDGER_CACHE_LOCK:
-            _LEDGER_SUMMARY_CACHE[cache_key] = summary
-            _LEDGER_SUMMARY_CACHE.move_to_end(cache_key)
-            while len(_LEDGER_SUMMARY_CACHE) > _MAX_LEDGER_SUMMARY_CACHE:
-                _LEDGER_SUMMARY_CACHE.popitem(last=False)
-    return summary
-
-
-def unsettled_submissions_locked(cfg_fd: int) -> Iterator[Tuple[str, str, Mapping[str, Any]]]:
-    """Yield state directory, resolved placement and submission under the caller's host lock.
-
-    Pool reconciliation can close a terminal and mark its reservation released.
-    Only matching ledger events can settle the submission for host occupancy.
-    """
-    doc = _read_registry_locked(cfg_fd)
-    directories = set(doc["state_dirs"])
-    directories.update(entry["state_dir"] for entry in doc["entries"].values())
-    for state_dir in sorted(directories):
-        summary = _read_ledger_summary_cached(state_dir, ignore_fragment=True)
-        for placement, event in summary.unsettled_host_seats:
-            yield state_dir, placement, dict(event)
-
-
-@contextmanager
-def _registry_with_answers(
-    cfg_dir: Path,
-    lock_timeout_s: float,
-    *,
-    runner: Optional[Callable[..., Any]],
-    launch_id: Optional[str] = None,
-    only: Optional[Callable[[Mapping[str, Any]], bool]] = None,
-    extra_state_dirs: Sequence[str] = (),
-) -> Iterator[Tuple[Dict[str, Any], _WorkerAnswers, _RegistryLedgers]]:
-    """Hold the host lock with a fresh registry and Orca's answers, which are asked for without the lock.
-
-    With no local worker candidates, the first hold is the only one. The launcher must still own its lock
-    in each hold. An explicit release selects its target with ``only``. Other callers check only the
-    queried entries' ledgers before the first question and read all tracked ledgers (via stat-cached
-    summaries for non-entry directories) with the registry for the seat decision.
-    """
-    def read() -> Dict[str, Any]:
-        if launch_id is not None and not _launch_lock_held(cfg_dir, launch_id):
-            raise HostReservationError("launch lock is not held", code="reservation_lock_invalid")
-        return _read_registry_locked(cfg_dir)
-
-    def read_ledgers(doc: Mapping[str, Any]) -> _RegistryLedgers:
-        if only is not None:  # Explicit release reads its own ledger when writing a release marker.
-            return {}
-        entry_dir_set = {entry["state_dir"] for entry in doc["entries"].values()}
-        directories = dict.fromkeys([*doc["state_dirs"], *entry_dir_set, *extra_state_dirs])
-        out: _RegistryLedgers = {}
-        for sd in directories:
-            if sd in entry_dir_set:
-                out[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
-            elif os.path.isdir(sd):
-                out[sd] = _read_ledger_summary_cached(sd, ignore_fragment=True)
-            else:
-                out[sd] = _EMPTY_LEDGER_SUMMARY
-        return out
-
-    with _host_lock(cfg_dir, lock_timeout_s):
-        doc = read()
-        answers = _WorkerAnswers(doc["entries"], {})
-        to_ask = [
-            entry for entry in doc["entries"].values()
-            if _uses_local_worker_liveness(entry) and (only is None or only(entry))
-            and not _launch_lock_held(cfg_dir, entry["launch_id"])
-        ]
-        if not to_ask:
-            yield doc, answers, read_ledgers(doc)
-            return
-
-    ask_ledgers: Dict[str, List[Dict[str, Any]]] = {}
-    if only is None:
-        for sd in dict.fromkeys(entry["state_dir"] for entry in to_ask):
-            ask_ledgers[sd] = _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
-    for entry in to_ask:
-        if only is None and _replay_entry_state(entry, ask_ledgers[entry["state_dir"]]) is None:
-            continue
-        answers.exited[entry["attempt_token"]] = _local_worker_exited(entry, runner=runner)
-
-    with _host_lock(cfg_dir, lock_timeout_s):
-        doc = read()
-        yield doc, answers, read_ledgers(doc)
-
-
-def _reconcile_registry(
-    doc: Dict[str, Any],
-    *,
-    cfg_dir: Path,
-    now: float,
-    answers: _WorkerAnswers,
-    events_by_dir: _RegistryLedgers,
-    runner: Optional[Callable[..., Any]] = None,
-    terminal_closer: Optional[Callable[[str, str], bool]] = None,
-    reap_report: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-    protected_dirs: Sequence[str] = (),
-    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
-) -> Tuple[Dict[str, Any], Dict[Tuple[str, str], int], Dict[str, List[Dict[str, Any]]], Dict[str, int], bool]:
-    """Reconcile reservations and count unsettled attempts across tracked ledgers."""
-    entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in doc["entries"].items()}
-    tracked_dirs = list(events_by_dir)
-    released_markers: List[Dict[str, Any]] = [dict(r) for r in doc.get("released", [])]
-    dirty = tracked_dirs != doc["state_dirs"]
-
-    # 1. Reconcile each registry entry against its own ledger.
-    surviving_entries: Dict[str, Dict[str, Any]] = {}
-    for token, entry in entries.items():
-        sd = entry["state_dir"]
-        raw_data = events_by_dir[sd]
-        ev_for_entry = raw_data if isinstance(raw_data, list) else (
-            _read_ledger_events_readonly(sd, ignore_fragment=True) if os.path.isdir(sd) else []
-        )
-        updated, add_marker = _evaluate_entry_against_events(
-            entry, ev_for_entry, now=now, cfg_dir=cfg_dir, answers=answers,
-            runner=runner, terminal_closer=terminal_closer, reap_report=reap_report,
-        )
-        if updated is None:
-            dirty = True
-            if add_marker:
-                marker = _release_marker_for_entry(entry)
-                if marker not in released_markers:
-                    released_markers.append(marker)
-            continue
-        dirty |= updated != entry
-        surviving_entries[token] = updated
-
-    # Prune nonexistent state_dirs that have no surviving entries.
-    active_entry_dirs = {e["state_dir"] for e in surviving_entries.values()}
-    kept_dirs = [sd for sd in tracked_dirs if sd in active_entry_dirs or os.path.isdir(sd)]
-    if kept_dirs != tracked_dirs:
-        dirty = True
-
-    # 2. Count distinct active attempts per (host, pool) across registry entries + all ledgers.
-    pair_counts: Dict[Tuple[str, str], int] = {}
-    entries_by_dir: Dict[str, List[Dict[str, Any]]] = {}
-    for entry in surviving_entries.values():
-        key = (entry["host"], entry["pool"])
-        pair_counts[key] = pair_counts.get(key, 0) + 1
-        entries_by_dir.setdefault(entry["state_dir"], []).append(entry)
-
-    # Add unsettled live/unknown ledger attempts not already represented by a surviving reservation
-    # entry or an explicit matching-fence release marker.
-    used_release_indices: Set[int] = set()
-    unsettled_by_dir: Dict[str, List[Dict[str, Any]]] = {}
-    for sd in kept_dirs:
-        raw_data = events_by_dir.get(sd)
-        if isinstance(raw_data, _LedgerSummary):
-            if not raw_data.unsettled_reconcile:
-                continue
-            unsettled = [dict(att, event=dict(att["event"])) for att in raw_data.unsettled_reconcile]
-        else:
-            ev_list = raw_data or ()
-            if not ev_list:
-                continue
-            unsettled = _extract_unsettled_ledger_attempts(ev_list)
-        dir_entries = entries_by_dir.get(sd, ())
-        counted_unsettled: List[Dict[str, Any]] = []
-        for attempt in unsettled:
-            if any(
-                attempt["index"] >= ent.get("ledger_start", 0)
-                and _entry_matches_event(ent, attempt["event"], require_fence=False)
-                for ent in dir_entries
-            ):
-                continue
-            suppressed = False
-            for ridx, rel in enumerate(released_markers):
-                if rel["state_dir"] == sd and _entry_matches_event(rel, attempt["event"], require_fence=True, observation=False):
-                    used_release_indices.add(ridx)
-                    suppressed = True
-                    break
-            if suppressed:
-                continue
-            key = (attempt["host"], attempt["pool"])
-            pair_counts[key] = pair_counts.get(key, 0) + 1
-            counted_unsettled.append(attempt)
-        if counted_unsettled:
-            unsettled_by_dir[sd] = counted_unsettled
-
-    kept_released = [rel for ridx, rel in enumerate(released_markers) if ridx in used_release_indices]
-    if kept_released != released_markers:
-        dirty = True
-
-    # 3. Safely prune aged settled state_dirs (0 active entries, 0 unsettled attempts, 0 active claims, mtime > 300s).
-    #    Before removing any entry-wait-relevant peer, durably persist it into entry-peers.json (fail-closed).
-    protected_set = set(protected_dirs)
-    released_dirs = {rel["state_dir"] for rel in kept_released}
-    prunable: List[str] = []
-    to_preserve: List[str] = []
-    for sd in kept_dirs:
-        if sd in active_entry_dirs or sd in protected_set or sd in unsettled_by_dir or sd in released_dirs:
-            continue
-        raw_data = events_by_dir.get(sd)
-        summary = raw_data if isinstance(raw_data, _LedgerSummary) else _summarize_ledger_events(raw_data or (), st=None)
-        if summary.unsettled_reconcile or summary.unsettled_host_seats:
-            continue
-        if summary.has_write_ahead_claim or summary.max_active_claim_lease_until > now:
-            continue
-        if _has_active_claims(sd):
-            continue
-        engine_path = Path(sd)
-        if engine_path.parent.parent.name == "entry" and _ENTRY_ENGINE_RE.fullmatch(engine_path.name):
-            if _probe_entry_run_lock(engine_path.parent) != "not_held":
-                continue
-        mtime = _state_dir_settled_mtime(sd)
-        if mtime is None or (now - mtime) <= SETTLED_STATE_DIR_PRUNE_AGE_S:
-            continue
-        if _entry_peer_needs_preservation(sd, summary):
-            to_preserve.append(sd)
-        prunable.append(sd)
-
-    if to_preserve:
-        try:
-            _preserve_entry_peers(cfg_dir, to_preserve, lock_timeout_s=lock_timeout_s)
-        except HostReservationError:
-            # Fail closed: keep peers in host-reservations.json if entry-peers.json could not be updated.
-            preserve_set = set(to_preserve)
-            prunable = [sd for sd in prunable if sd not in preserve_set]
-    if prunable:
-        prunable_set = set(prunable)
-        kept_dirs = [sd for sd in kept_dirs if sd not in prunable_set]
-        dirty = True
-
-    new_doc: Dict[str, Any] = {
-        "version": REGISTRY_VERSION,
-        "entries": surviving_entries,
-        "state_dirs": kept_dirs,
-    }
-    if kept_released:
-        new_doc["released"] = kept_released
-    ledger_sizes = {
-        sd: (data.event_count if isinstance(data, _LedgerSummary) else len(data))
-        for sd, data in events_by_dir.items()
-    }
-    return new_doc, pair_counts, unsettled_by_dir, ledger_sizes, dirty
 
 
 # ---------- Public API ----------
