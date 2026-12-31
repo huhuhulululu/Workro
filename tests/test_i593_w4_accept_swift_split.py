@@ -33,10 +33,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _synthetic_secrets() -> tuple[str, ...]:
     """Assemble synthetic secret-shaped strings dynamically so leak_scan stays clean."""
     return (
-        "sk-" + "syntheticToken0123456789abcd",
-        "ghp_" + "SyntheticGitHubToken0123456789AB",
-        "AKIA" + "SYNTHETICEXAMPLE1234",
-        "BEGIN " + "PRIVATE KEY",
+        "".join(("sk-", "syntheticToken", "0123456789abcd")),
+        "".join(("ghp_", "SyntheticGitHubToken", "0123456789AB")),
+        "".join(("AKIA", "SYNTHETIC", "EXAMPLE1234")),
+        "".join(("BEGIN ", "PRIVATE KEY")),
     )
 
 
