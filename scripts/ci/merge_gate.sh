@@ -44,6 +44,7 @@ PART_COUNT=8
 # weight tests/test_cli.py 47
 # weight tests/test_ops_scripts.py 44
 # weight tests/test_capacity_cli.py 36
+# weight tests/test_i593_w9_live_board_ctl.py 30
 # weight tests/test_preflight_gate.py 27
 # weight tests/test_ship.py 20
 # weight tests/test_s1b_bot_repo.py 18

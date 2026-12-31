@@ -105,6 +105,7 @@ class LiveBoardCtlHardeningTests(unittest.TestCase):
         timeout: int = 90,
     ) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith("LIVE_BOARD_")}
+        env["LIVE_BOARD_CTL_POLL_S"] = "0.02"
         prefixes = [str(p) for p in (path_prefix or [])]
         if prefixes:
             env["PATH"] = os.pathsep.join(prefixes) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
@@ -126,7 +127,7 @@ class LiveBoardCtlHardeningTests(unittest.TestCase):
     ) -> _HealthHTTPServer:
         body = json.dumps({"ok": True}).encode("utf-8") if payload is None else payload
         server = _HealthHTTPServer(("127.0.0.1", port), _make_health_handler(body, status=status))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
 
         def _stop() -> None:
@@ -295,7 +296,7 @@ exit 1
         for case_name, prefix in cases:
             with self.subTest(case=case_name):
                 loaded_file.write_text("1\n", encoding="utf-8")
-                res = self._ctl("stop", path_prefix=prefix)
+                res = self._ctl("stop", path_prefix=prefix, extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
                 self.assertNotEqual(res.returncode, 0, f"{case_name}: expected fail-closed nonzero exit")
                 self.assertIn("still alive", res.stderr)
                 self.assertFalse(loaded_file.exists(), f"{case_name}: bootout should have been invoked")
@@ -319,7 +320,7 @@ exit 1
             log_file=log_file,
         )
 
-        res = self._ctl("stop", path_prefix=[launch_bin])
+        res = self._ctl("stop", path_prefix=[launch_bin], extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res.returncode, 0, "expected nonzero when /api/health stays 200 after bootout")
         self.assertIn("/api/health", res.stderr)
         self.assertFalse(loaded_file.exists())
@@ -347,7 +348,7 @@ exit 1
         fail_ps_bin = self.root / "ps-fail-lock"
         _write_exec(fail_ps_bin / "ps", "#!/bin/sh\nexit 1\n")
 
-        res = self._ctl("stop", path_prefix=[fail_ps_bin])
+        res = self._ctl("stop", path_prefix=[fail_ps_bin], extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res.returncode, 0, "acquire_lock must not steal lock when kill -0 succeeds and ps fails")
         self.assertIn("holds the lock", res.stderr)
         self.assertTrue(lock_dir.is_dir(), "ctl.lock must remain intact")
@@ -404,7 +405,7 @@ exit 1
             kickstart_script=kickstart_unknown,
         )
 
-        res_unknown = self._ctl("restart", path_prefix=[unknown_bin])
+        res_unknown = self._ctl("restart", path_prefix=[unknown_bin], extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res_unknown.returncode, 0, "unknown-PID unhealthy launchd restart must fail closed")
         self.assertIn("healthy", res_unknown.stderr)
         self.assertIn(f"kickstart -k gui/{uid}/{self.label}", log_u.read_text(encoding="utf-8").splitlines())
@@ -423,7 +424,7 @@ exit 1
 
         # 1. Fresh empty ctl.lock directory must be refused.
         lock_dir.mkdir(mode=0o700)
-        res_fresh_dir = self._ctl("stop")
+        res_fresh_dir = self._ctl("stop", extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res_fresh_dir.returncode, 0)
         self.assertIn("holds the lock", res_fresh_dir.stderr)
         self.assertTrue(lock_dir.is_dir())
@@ -432,7 +433,7 @@ exit 1
         pid_path = lock_dir / "pid"
         pid_path.write_text("", encoding="utf-8")
         pid_path.chmod(0o600)
-        res_fresh_zero = self._ctl("stop")
+        res_fresh_zero = self._ctl("stop", extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res_fresh_zero.returncode, 0)
         self.assertIn("holds the lock", res_fresh_zero.stderr)
         self.assertTrue(pid_path.is_file())
@@ -444,7 +445,7 @@ exit 1
         old_ts = time.time() - 600
         os.utime(extra, (old_ts, old_ts))
         os.utime(lock_dir, (old_ts, old_ts))
-        res_extra = self._ctl("stop")
+        res_extra = self._ctl("stop", extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
         self.assertNotEqual(res_extra.returncode, 0)
         self.assertIn("holds the lock", res_extra.stderr)
         self.assertTrue(extra.is_file())
@@ -504,7 +505,7 @@ exit 1
             "    tries=0\n"
             "    while kill -0 \"$old\" 2>/dev/null && [ \"$tries\" -lt 25 ]; do\n"
             "      tries=$((tries + 1))\n"
-            "      sleep 0.1\n"
+            "      sleep 0.02\n"
             "    done\n"
             "  fi\n"
             f"  {sys.executable!r} -I -B {str(fake_server)!r} --host 127.0.0.1 --port {self.port}"
@@ -604,7 +605,7 @@ exit 1
         # Case 1: Label-only launchd loaded, bootout removes label, listener returns 200 {"ok": false}.
         with self.subTest(case="label_only_launchd"):
             loaded_file.write_text("1\n", encoding="utf-8")
-            res_launchd = self._ctl("stop", path_prefix=[launch_bin])
+            res_launchd = self._ctl("stop", path_prefix=[launch_bin], extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
             self.assertNotEqual(res_launchd.returncode, 0, "stop must fail closed on 200 {'ok': false} after bootout")
             self.assertIn("/api/health", res_launchd.stderr)
             self.assertFalse(loaded_file.exists())
@@ -685,7 +686,7 @@ if [ "$cmd" = "kickstart" ] && [ "${{2:-}}" = "-k" ]; then
   tries=0
   while kill -0 {old_pid} 2>/dev/null && [ "$tries" -lt 25 ]; do
     tries=$((tries + 1))
-    sleep 0.1
+    sleep 0.02
   done
   {sys.executable!r} -I -B {str(fake_server)!r} --host 127.0.0.1 --port {self.port} </dev/null >/dev/null 2>&1 9<&- &
   new_pid=$!
@@ -854,7 +855,7 @@ exec {real_ps!r} "$@"
                 kickstart_script="  exit 0\n",
             )
 
-            res = self._ctl("restart", path_prefix=[launch_bin])
+            res = self._ctl("restart", path_prefix=[launch_bin], extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
             self.assertNotEqual(
                 res.returncode,
                 0,
@@ -918,6 +919,97 @@ exec {real_ps!r} "$@"
             cleanup_stop = self._ctl("stop")
             self.assertEqual(cleanup_stop.returncode, 0, cleanup_stop.stderr)
             self.assertFalse(pid_path.exists())
+
+    # (m) corrupt/mismatched port line in server.pid pointing to a live live_board_server.py
+    #     must fail closed as indeterminate (rc=1) instead of dropping server.pid and
+    #     false-passing launchd restart against the leftover listener.
+    def test_corrupt_port_in_pid_file_for_live_server_fails_closed(self) -> None:
+        fake_server = self._write_fake_live_board_server()
+        start_res = self._ctl("start", extra_env={"LIVE_BOARD_SERVER_SCRIPT": str(fake_server)})
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        pid_path = self.state_dir / "server.pid"
+        orig_lines = pid_path.read_text(encoding="utf-8").splitlines()
+        detached_pid = int(orig_lines[0])
+        orig_lstart = orig_lines[2]
+
+        def _cleanup_corrupt() -> None:
+            try:
+                os.kill(detached_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        self.addCleanup(_cleanup_corrupt)
+
+        launch_bin = self.root / "launch-bin-m"
+        loaded_file = self.root / "launchd-m.loaded"
+        pid_file = self.root / "launchd-m.pid"
+        log_file = self.root / "launchctl-m.log"
+        loaded_file.write_text("1\n", encoding="utf-8")
+        pid_file.write_text("", encoding="utf-8")
+        self._install_launchctl_stub(
+            launch_bin,
+            loaded_file=loaded_file,
+            pid_file=pid_file,
+            log_file=log_file,
+            kickstart_script="  exit 0\n",
+        )
+
+        wrong_port = 1 if self.port != 1 else 2
+        for case_name, bad_port in (("mismatched_numeric_port", str(wrong_port)), ("non_numeric_port", "corrupt")):
+            with self.subTest(case=case_name):
+                corrupt_text = f"{detached_pid}\n{bad_port}\n{orig_lstart}\n"
+                pid_path.write_text(corrupt_text, encoding="utf-8")
+                if log_file.exists():
+                    log_file.unlink()
+
+                res_restart = self._ctl(
+                    "restart",
+                    path_prefix=[launch_bin],
+                    extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"},
+                )
+                self.assertNotEqual(
+                    res_restart.returncode,
+                    0,
+                    f"{case_name}: restart must fail closed rather than dropping server.pid and false-passing",
+                )
+                self.assertIn("could not be verified", res_restart.stderr)
+                self.assertTrue(pid_path.is_file(), f"{case_name}: server.pid must remain intact")
+                self.assertEqual(pid_path.read_text(encoding="utf-8"), corrupt_text)
+                os.kill(detached_pid, 0)
+                logged = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+                self.assertFalse(
+                    any(line.startswith("kickstart ") for line in logged),
+                    f"{case_name}: restart must abort before kickstart: {logged}",
+                )
+                self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+                res_stop = self._ctl("stop", extra_env={"LIVE_BOARD_CTL_WAIT_TRIES": "3"})
+                self.assertNotEqual(res_stop.returncode, 0, f"{case_name}: stop must fail closed")
+                self.assertIn("could not be verified", res_stop.stderr)
+                self.assertTrue(pid_path.is_file(), f"{case_name}: stop must keep server.pid intact")
+                self.assertEqual(pid_path.read_text(encoding="utf-8"), corrupt_text)
+                self.assertFalse((self.state_dir / "ctl.lock").exists())
+
+        # Restore original valid server.pid and stop cleanly.
+        pid_path.write_text("\n".join(orig_lines) + "\n", encoding="utf-8")
+        cleanup_stop = self._ctl("stop")
+        self.assertEqual(cleanup_stop.returncode, 0, cleanup_stop.stderr)
+        self.assertFalse(pid_path.exists())
+
+    # (n) Invalid or out-of-range LIVE_BOARD_CTL_POLL_S / LIVE_BOARD_CTL_WAIT_TRIES values
+    #     are ignored or clamped safely without breaking ctl commands.
+    def test_timing_override_env_vars_ignore_invalid_and_clamp_safely(self) -> None:
+        for env_case in (
+            {"LIVE_BOARD_CTL_POLL_S": "not-a-number", "LIVE_BOARD_CTL_WAIT_TRIES": "abc"},
+            {"LIVE_BOARD_CTL_POLL_S": "0", "LIVE_BOARD_CTL_WAIT_TRIES": "0"},
+            {"LIVE_BOARD_CTL_POLL_S": "0.02\n99", "LIVE_BOARD_CTL_WAIT_TRIES": "-10"},
+            {"LIVE_BOARD_CTL_POLL_S": "0.0001", "LIVE_BOARD_CTL_WAIT_TRIES": "1"},
+            {"LIVE_BOARD_CTL_POLL_S": "99.9", "LIVE_BOARD_CTL_WAIT_TRIES": "999999999999"},
+        ):
+            with self.subTest(env=env_case):
+                res = self._ctl("status", extra_env=env_case)
+                self.assertEqual(res.returncode, 3, res.stderr)
+                self.assertEqual(res.stdout.strip(), "stopped")
 
 
 if __name__ == "__main__":
