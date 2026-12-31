@@ -5,12 +5,28 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 import posixpath
 import re
-from typing import Dict, List, Optional, Set, Tuple
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 _SAFE_XCODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SWIFT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SWIFT_SOURCE_EXTS = frozenset({".swift", ".m", ".mm", ".h", ".c", ".cpp", ".xcconfig", ".plist", ".storyboard", ".xib"})
+_MISSING = object()
+
+
+def _vs_attr(name: str, default: Any) -> Any:
+    """Resolve a re-exported symbol through ``workro.verify_suggest`` when loaded so monkeypatches apply."""
+    mod = sys.modules.get(f"{__package__}.verify_suggest" if __package__ else "workro.verify_suggest")
+    if mod is None:
+        return default
+    val = getattr(mod, name, _MISSING)
+    if val is _MISSING:
+        return default
+    orig = _LOCAL_DEFAULTS.get(name, _MISSING)
+    if orig is not _MISSING and val is orig and default is not orig:
+        return default
+    return val
 
 
 def _is_swift_relevant_path(norm: str) -> bool:
@@ -20,11 +36,12 @@ def _is_swift_relevant_path(norm: str) -> bool:
     if any(seg.endswith((".xcodeproj", ".xcworkspace")) for seg in norm.split("/")):
         return True
     _, ext = posixpath.splitext(base)
-    return ext.lower() in _SWIFT_SOURCE_EXTS
+    return ext.lower() in _vs_attr("_SWIFT_SOURCE_EXTS", _SWIFT_SOURCE_EXTS)
 
 
 def _safe_top_level_xcodeprojs(root: Path) -> List[Path]:
     found: List[Path] = []
+    safe_xcode_name_re = _vs_attr("_SAFE_XCODE_NAME_RE", _SAFE_XCODE_NAME_RE)
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name)
     except (OSError, RuntimeError):
@@ -33,7 +50,7 @@ def _safe_top_level_xcodeprojs(root: Path) -> List[Path]:
         if not entry.name.endswith(".xcodeproj"):
             continue
         stem = entry.name[:-len(".xcodeproj")]
-        if not _SAFE_XCODE_NAME_RE.fullmatch(stem):
+        if not safe_xcode_name_re.fullmatch(stem):
             continue
         try:
             if entry.is_dir() and entry.resolve().is_relative_to(root):
@@ -45,13 +62,14 @@ def _safe_top_level_xcodeprojs(root: Path) -> List[Path]:
 
 def _find_xcode_scheme(root: Path, proj_dir: Path) -> str:
     schemes_dir = proj_dir / "xcshareddata" / "xcschemes"
+    safe_xcode_name_re = _vs_attr("_SAFE_XCODE_NAME_RE", _SAFE_XCODE_NAME_RE)
     try:
         if schemes_dir.is_dir() and schemes_dir.resolve().is_relative_to(root):
             for entry in sorted(schemes_dir.iterdir(), key=lambda p: p.name):
                 if not entry.name.endswith(".xcscheme"):
                     continue
                 scheme = entry.name[:-len(".xcscheme")]
-                if not _SAFE_XCODE_NAME_RE.fullmatch(scheme):
+                if not safe_xcode_name_re.fullmatch(scheme):
                     continue
                 if entry.is_file() and entry.resolve().is_relative_to(root):
                     return scheme
@@ -207,12 +225,16 @@ def _tokenize_swift_decl_header(header: str) -> List[Tuple[str, str]]:
 
 def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool, bool]]:
     """Parse a top-level Swift block header into ``(kind, name, has_suite, has_test, inherits_xctestcase)``."""
-    tokens = _tokenize_swift_decl_header(header)
+    tokens = _vs_attr("_tokenize_swift_decl_header", _tokenize_swift_decl_header)(header)
     if not tokens:
         return None
     non_nl = [(idx, tok) for idx, tok in enumerate(tokens) if tok[0] != "nl"]
     if not non_nl:
         return None
+
+    decl_keywords = _vs_attr("_SWIFT_DECL_KEYWORDS", _SWIFT_DECL_KEYWORDS)
+    non_type_after_class = _vs_attr("_SWIFT_NON_TYPE_AFTER_CLASS", _SWIFT_NON_TYPE_AFTER_CLASS)
+    decl_modifiers = _vs_attr("_SWIFT_DECL_MODIFIERS", _SWIFT_DECL_MODIFIERS)
 
     decl_pos: Optional[int] = None
     decl_kind = ""
@@ -221,7 +243,7 @@ def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool
 
     for pos_in_filtered in range(len(non_nl) - 1, -1, -1):
         tok_idx, (t_kind, t_val) = non_nl[pos_in_filtered]
-        if t_kind != "word" or t_val not in _SWIFT_DECL_KEYWORDS:
+        if t_kind != "word" or t_val not in decl_keywords:
             continue
         if pos_in_filtered > 0:
             prev_kind, prev_val = non_nl[pos_in_filtered - 1][1]
@@ -238,7 +260,7 @@ def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool
             break
         if next_kind != "word":
             continue
-        if t_val == "class" and next_val in _SWIFT_NON_TYPE_AFTER_CLASS:
+        if t_val == "class" and next_val in non_type_after_class:
             continue
         decl_pos = pos_in_filtered
         decl_kind = t_val
@@ -263,10 +285,10 @@ def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool
             continue
         if t_kind == "paren" and j > 0:
             prev_kind, prev_val = non_nl[j - 1][1]
-            if prev_kind == "word" and prev_val in _SWIFT_DECL_MODIFIERS:
+            if prev_kind == "word" and prev_val in decl_modifiers:
                 j -= 2
                 continue
-        if t_kind == "word" and t_val in _SWIFT_DECL_MODIFIERS:
+        if t_kind == "word" and t_val in decl_modifiers:
             j -= 1
             continue
         break
@@ -316,7 +338,7 @@ def _parse_swift_decl_header(header: str) -> Optional[Tuple[str, str, bool, bool
 
 def _extract_swift_test_types(text: str) -> Optional[Set[str]]:
     """Return verified top-level XCTestCase/@Suite type names from a Swift test file, or None if uncertain."""
-    cleaned = _strip_swift_comments(text, mask_strings=True)
+    cleaned = _vs_attr("_strip_swift_comments", _strip_swift_comments)(text, mask_strings=True)
     if cleaned is None:
         return None
 
@@ -360,9 +382,14 @@ def _extract_swift_test_types(text: str) -> Optional[Set[str]]:
     if paren_depth != 0 or inner_brace != 0:
         return None
 
+    parse_decl_header = _vs_attr("_parse_swift_decl_header", _parse_swift_decl_header)
+    test_func_re = _vs_attr("_SWIFT_TEST_FUNC_RE", _SWIFT_TEST_FUNC_RE)
+    test_attr_re = _vs_attr("_SWIFT_TEST_ATTR_RE", _SWIFT_TEST_ATTR_RE)
+    swift_ident_re = _vs_attr("_SWIFT_IDENT_RE", _SWIFT_IDENT_RE)
+
     verified: Set[str] = set()
     for header, body in blocks:
-        decl = _parse_swift_decl_header(header)
+        decl = parse_decl_header(header)
         if decl is None:
             continue
         kind, name, has_suite, has_test, inherits_xctestcase = decl
@@ -371,15 +398,15 @@ def _extract_swift_test_types(text: str) -> Optional[Set[str]]:
                 return None
             continue
         if kind == "extension":
-            if _SWIFT_TEST_FUNC_RE.search(body) or _SWIFT_TEST_ATTR_RE.search(body):
+            if test_func_re.search(body) or test_attr_re.search(body):
                 return None
             continue
         if kind in ("class", "struct", "actor", "enum"):
             if (kind == "class" and inherits_xctestcase) or has_suite:
-                if not _SWIFT_IDENT_RE.fullmatch(name):
+                if not swift_ident_re.fullmatch(name):
                     return None
                 verified.add(name)
-            elif _SWIFT_TEST_FUNC_RE.search(body) or _SWIFT_TEST_ATTR_RE.search(body):
+            elif test_func_re.search(body) or test_attr_re.search(body):
                 return None
     return verified if verified else None
 
@@ -446,9 +473,13 @@ def _parse_swift_package_test_targets(root: Path) -> Optional[Dict[str, str]]:
     raw = _read_safe_checkout_text(root, "Package.swift")
     if raw is None:
         return None
-    cleaned = _strip_swift_comments(raw, mask_strings=False)
+    cleaned = _vs_attr("_strip_swift_comments", _strip_swift_comments)(raw, mask_strings=False)
     if cleaned is None:
         return None
+
+    split_call_args = _vs_attr("_split_swift_call_args", _split_swift_call_args)
+    parse_simple_str = _vs_attr("_parse_swift_simple_string_literal", _parse_swift_simple_string_literal)
+    swift_ident_re = _vs_attr("_SWIFT_IDENT_RE", _SWIFT_IDENT_RE)
 
     mapping: Dict[str, str] = {}
     n = len(cleaned)
@@ -503,7 +534,7 @@ def _parse_swift_package_test_targets(root: Path) -> Optional[Dict[str, str]]:
                 k += 1
             if depth != 0:
                 return None
-            args = _split_swift_call_args(cleaned[j + 1:k - 1])
+            args = split_call_args(cleaned[j + 1:k - 1])
             if args is None:
                 return None
             target_name: Optional[str] = None
@@ -515,13 +546,13 @@ def _parse_swift_package_test_targets(root: Path) -> Optional[Dict[str, str]]:
                     continue
                 label_name = label.strip()
                 if label_name == "name":
-                    lit = _parse_swift_simple_string_literal(value)
-                    if lit is None or not _SWIFT_IDENT_RE.fullmatch(lit):
+                    lit = parse_simple_str(value)
+                    if lit is None or not swift_ident_re.fullmatch(lit):
                         return None
                     target_name = lit
                 elif label_name == "path":
                     has_path_arg = True
-                    lit = _parse_swift_simple_string_literal(value)
+                    lit = parse_simple_str(value)
                     if lit is None:
                         return None
                     norm_path = _normalize_repo_path(lit.rstrip("/"))
@@ -564,14 +595,15 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
     )
 
     has_package_swift = _safe_checkout_file(root, "Package.swift") is not None
-    xcodeprojs = _safe_top_level_xcodeprojs(root)
+    xcodeprojs = _vs_attr("_safe_top_level_xcodeprojs", _safe_top_level_xcodeprojs)(root)
     if not has_package_swift and not xcodeprojs:
         return []
-    if not any(_is_swift_relevant_path(path) for path in allowed_paths):
+    is_swift_relevant = _vs_attr("_is_swift_relevant_path", _is_swift_relevant_path)
+    if not any(is_swift_relevant(path) for path in allowed_paths):
         return []
 
     if has_package_swift:
-        target_map = _parse_swift_package_test_targets(root)
+        target_map = _vs_attr("_parse_swift_package_test_targets", _parse_swift_package_test_targets)(root)
         target_dirs_by_name: Dict[str, List[str]] = {}
         if target_map:
             for t_dir, t_name in target_map.items():
@@ -584,6 +616,10 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
                 seen_test_files.add(rel)
                 test_files.append(rel)
 
+        verified_target_for_path = _vs_attr("_swift_verified_target_for_path", _swift_verified_target_for_path)
+        swift_ident_re = _vs_attr("_SWIFT_IDENT_RE", _SWIFT_IDENT_RE)
+        extract_swift_test_types = _vs_attr("_extract_swift_test_types", _extract_swift_test_types)
+
         tests_dir = _safe_checkout_dir(root, "Tests")
         for path in allowed_paths:
             if _has_glob(path) or not path.endswith(".swift"):
@@ -591,10 +627,10 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
             parts = path.split("/")
             stem = parts[-1][:-6]
             if (len(parts) >= 2 and parts[0] == "Tests") or (
-                _swift_verified_target_for_path(path, target_map) is not None
+                verified_target_for_path(path, target_map) is not None
             ):
                 _add_test_file(path)
-            elif len(parts) >= 2 and parts[0] == "Sources" and _SWIFT_IDENT_RE.fullmatch(stem):
+            elif len(parts) >= 2 and parts[0] == "Sources" and swift_ident_re.fullmatch(stem):
                 mod = parts[1] if len(parts) >= 3 else ""
                 candidate_dirs: List[str] = []
                 if mod:
@@ -616,13 +652,13 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
         all_files_verified = True
         all_targets_verified = True
         for test_rel in test_files:
-            target_name = _swift_verified_target_for_path(test_rel, target_map)
+            target_name = verified_target_for_path(test_rel, target_map)
             if target_name is not None:
                 verified_targets.add(target_name)
             else:
                 all_targets_verified = False
             text = _read_safe_checkout_text(root, test_rel)
-            file_types = _extract_swift_test_types(text) if text is not None else None
+            file_types = extract_swift_test_types(text) if text is not None else None
             if file_types:
                 verified_types.update(file_types)
             else:
@@ -641,7 +677,7 @@ def _suggest_swift_verify(allowed_paths: Sequence[str], root: Path) -> List[str]
         if proj.name in top_segments or stem in top_segments or f"{stem}Tests" in top_segments:
             chosen = proj
             break
-    scheme = _find_xcode_scheme(root, chosen)
+    scheme = _vs_attr("_find_xcode_scheme", _find_xcode_scheme)(root, chosen)
     return [f"xcodebuild test -project {chosen.name} -scheme {scheme}"]
 
 
@@ -667,3 +703,5 @@ __all__ = [
     "_swift_verified_target_for_path",
     "_tokenize_swift_decl_header",
 ]
+
+_LOCAL_DEFAULTS: Dict[str, Any] = {name: globals()[name] for name in __all__}

@@ -18,12 +18,26 @@ from .accept_core import DEFAULT_CMD_TIMEOUT_S, Ledger, _is_strict_int, _loads_j
 
 
 REVIEW_TERM_GRACE_S = 5.0
+_MISSING = object()
+
+
+def _ap_attr(name: str, default: Any) -> Any:
+    """Resolve a symbol through ``workro.accept_policy`` when loaded so monkeypatches apply."""
+    policy_mod = sys.modules.get(f"{__package__}.accept_policy" if __package__ else "workro.accept_policy")
+    if policy_mod is None:
+        return default
+    val = getattr(policy_mod, name, _MISSING)
+    if val is _MISSING:
+        return default
+    orig = _LOCAL_DEFAULTS.get(name, _MISSING)
+    if orig is not _MISSING and val is orig and default is not orig:
+        return default
+    return val
 
 
 def _policy_time():
     """Return ``workro.accept_policy.time`` when loaded so tests patching it affect leg clocks."""
-    policy_mod = sys.modules.get(f"{__package__}.accept_policy")
-    return getattr(policy_mod, "time", time) if policy_mod is not None else time
+    return _ap_attr("time", time)
 
 
 def _terminate_review_group(proc, grace_s=None) -> None:
@@ -32,14 +46,16 @@ def _terminate_review_group(proc, grace_s=None) -> None:
     The CLI may own separate-session children (a remote wait) that only its own
     finally block can reap, so an immediate SIGKILL would orphan them.
     """
+    os_mod = _ap_attr("os", os)
+    timeout_s = _ap_attr("REVIEW_TERM_GRACE_S", REVIEW_TERM_GRACE_S) if grace_s is None else grace_s
     try:
         with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGTERM)
+            os_mod.killpg(proc.pid, signal.SIGTERM)
         with suppress(subprocess.TimeoutExpired, OSError, ValueError):
-            proc.communicate(timeout=REVIEW_TERM_GRACE_S if grace_s is None else grace_s)
+            proc.communicate(timeout=timeout_s)
     finally:
         with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+            os_mod.killpg(proc.pid, signal.SIGKILL)
 
 
 _call_timeouts = local()
@@ -51,25 +67,27 @@ def run_review_bounded(cmd, env, cwd, timeout, review_time_left) -> subprocess.C
     Inside collect_local_review_aware a timeout set by the caller's own deadline is
     re-raised as TimeoutExpired so the poller can report it as a deadline expiry.
     """
+    subproc = _ap_attr("subprocess", subprocess)
     remaining = review_time_left()
     try:
         if remaining is None and timeout is None:
-            return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
+            return subproc.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=timeout)
         # A CLI may have started children holding pipes or the ledger lock.
-        with subprocess.Popen(cmd, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+        with subproc.Popen(cmd, cwd=cwd, env=env, text=True, stdout=subproc.PIPE, stderr=subproc.PIPE, start_new_session=True) as proc:
             try:
                 out, err = proc.communicate(timeout=min(value for value in (remaining, timeout) if value is not None))
             except subprocess.TimeoutExpired:
-                _terminate_review_group(proc)
+                _ap_attr("_terminate_review_group", _terminate_review_group)(proc)
                 raise
         review_time_left()
-        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        return subproc.CompletedProcess(cmd, proc.returncode, out, err)
     except (OSError, subprocess.TimeoutExpired) as exc:
         review_time_left()
         caller_bound = timeout is not None and (remaining is None or timeout <= remaining)
-        if isinstance(exc, subprocess.TimeoutExpired) and caller_bound and getattr(_call_timeouts, "propagate", False):
+        call_timeouts = _ap_attr("_call_timeouts", _call_timeouts)
+        if isinstance(exc, subprocess.TimeoutExpired) and caller_bound and getattr(call_timeouts, "propagate", False):
             raise
-        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+        return subproc.CompletedProcess(cmd, 127, "", str(exc))
 
 
 def _has_valid_assigned_verdict(state_dir: str, vp: str) -> bool:
@@ -77,15 +95,16 @@ def _has_valid_assigned_verdict(state_dir: str, vp: str) -> bool:
     from .accept_fs import _has_symlink_component, _read_regular_bytes_nofollow
     from .accept_policy import _validate_strict_verdict
 
-    if not vp or _has_symlink_component(vp) or not os.path.isfile(vp) or os.path.islink(vp):
+    os_mod = _ap_attr("os", os)
+    if not vp or _has_symlink_component(vp) or not os_mod.path.isfile(vp) or os_mod.path.islink(vp):
         return False
     raw, err = _read_regular_bytes_nofollow(
-        Path(vp), anchor_dir=Path(os.path.realpath(state_dir)), max_bytes=1048576, reject_dir_symlinks=True,
+        Path(vp), anchor_dir=Path(os_mod.path.realpath(state_dir)), max_bytes=1048576, reject_dir_symlinks=True,
     )
     if err or raw is None:
         return False
     try:
-        doc, detail = _loads_json_strict(raw.decode("utf-8"))
+        doc, detail = _ap_attr("_loads_json_strict", _loads_json_strict)(raw.decode("utf-8"))
     except UnicodeDecodeError:
         return False
     if detail or doc is None:
@@ -185,8 +204,9 @@ def wait_remote_orca_review_leg(
             timed_out(cmd)
             return 1
         limit_s = min(rl_stop, float(eff_cfg.timeouts.release_s))
-        prior = getattr(_call_timeouts, "propagate", False)
-        _call_timeouts.propagate = True
+        call_timeouts = _ap_attr("_call_timeouts", _call_timeouts)
+        prior = getattr(call_timeouts, "propagate", False)
+        call_timeouts.propagate = True
         try:
             result = run_ok(cmd, child_env, step, shlex.join(cmd), timeout=limit_s)
             return 1 if result is None else 0
@@ -198,7 +218,7 @@ def wait_remote_orca_review_leg(
             fail(f"{step} call timed out with {rl_after:.3g}s of the poll budget left", shlex.join(cmd))
             return 1
         finally:
-            _call_timeouts.propagate = prior
+            call_timeouts.propagate = prior
 
     def release_remote_worker(reason) -> tuple[Optional[str], bool]:
         def release(argv, child_env):
@@ -232,8 +252,9 @@ def wait_remote_orca_review_leg(
         call_limit = min(rl, float(eff_cfg.timeouts.poll_s))
         if check_leg_before:
             call_limit = min(call_limit, ll)
-        prior = getattr(_call_timeouts, "propagate", False)
-        _call_timeouts.propagate = True
+        call_timeouts = _ap_attr("_call_timeouts", _call_timeouts)
+        prior = getattr(call_timeouts, "propagate", False)
+        call_timeouts.propagate = True
         try:
             proc = sh(show_argv, env, timeout=call_limit)
         except subprocess.TimeoutExpired:
@@ -244,7 +265,7 @@ def wait_remote_orca_review_leg(
                 return stop_for_leg_timeout()
             return None, False
         finally:
-            _call_timeouts.propagate = prior
+            call_timeouts.propagate = prior
         if proc.returncode != 0:
             return None, False
         polls += 1
@@ -258,7 +279,7 @@ def wait_remote_orca_review_leg(
             if isinstance(br, str) and br:
                 sha, sha_err = remote_dispatch._ls_remote_commit(
                     sub_ev.get("repo"), br, config_dir=cfg_dir, git_runner=None,
-                    timeout_s=min(run_left(), float(DEFAULT_CMD_TIMEOUT_S)),
+                    timeout_s=min(run_left(), float(_ap_attr("DEFAULT_CMD_TIMEOUT_S", DEFAULT_CMD_TIMEOUT_S))),
                 )
                 if sha_err == "remote_commit_not_found" and not sha:
                     return release_remote_worker("orca_worker_stopped")
@@ -319,10 +340,11 @@ def collect_local_review_aware(
             return None
         ll = leg_left() if check_leg else None
         if ll is not None and ll <= 0.0:
-            return _LEG_EXPIRED
+            return _ap_attr("_LEG_EXPIRED", _LEG_EXPIRED)
         limit_s = min(rl, ll) if ll is not None else rl
-        prior = getattr(_call_timeouts, "propagate", False)
-        _call_timeouts.propagate = True
+        call_timeouts = _ap_attr("_call_timeouts", _call_timeouts)
+        prior = getattr(call_timeouts, "propagate", False)
+        call_timeouts.propagate = True
         try:
             return run_ok(cmd, env, step, shlex.join(cmd), timeout=limit_s)
         except subprocess.TimeoutExpired:
@@ -333,11 +355,11 @@ def collect_local_review_aware(
                 return None
             ll_after = leg_left() if check_leg else None
             if ll_after is not None and ll_after <= 0.0:
-                return _LEG_EXPIRED
+                return _ap_attr("_LEG_EXPIRED", _LEG_EXPIRED)
             fail(f"{step} call timed out with {rl_after:.3g}s of the poll budget left", shlex.join(cmd))
             return None
         finally:
-            _call_timeouts.propagate = prior
+            call_timeouts.propagate = prior
 
     def stop_for_leg_timeout() -> Optional[str]:
         stop_cmd = [orca_cmd, "orchestration", "worker-stop", "--environment", "local", "--dispatch", did]
@@ -350,7 +372,7 @@ def collect_local_review_aware(
     while True:
         check_leg_before = polls > 0 or leg_deadline is None or (leg_left() or 0.0) > 0.0
         out = bounded_call(show_cmd, f"worker-show {did}", check_leg=check_leg_before)
-        if out is _LEG_EXPIRED:
+        if out is _ap_attr("_LEG_EXPIRED", _LEG_EXPIRED):
             return stop_for_leg_timeout()
         if out is None:
             return None
@@ -408,6 +430,7 @@ def collect_local_review_aware(
     if out is None:
         return None
     doc = parse_driver_response(out)
+    os_mod = _ap_attr("os", os)
     try:
         payload = dispatch.worker_done_from_inbox(doc, did, limit)
     except ValueError as exc:
@@ -418,12 +441,12 @@ def collect_local_review_aware(
                     vp = exec_local.verdict_path_for(verdict_ref[0], verdict_ref[1], verdict_ref[1], verdict_ref[2])
                 except exec_local.ExecLocalError:
                     vp = ""
-                if vp and (_has_symlink_component(vp) or os.path.islink(vp) or (os.path.lexists(vp) and not os.path.isfile(vp))):
+                if vp and (_has_symlink_component(vp) or os_mod.path.islink(vp) or (os_mod.path.lexists(vp) and not os_mod.path.isfile(vp))):
                     fail(f"review {verdict_ref[1]}: invalid_report_file at assigned verdict path")
                     return None
-                if _has_valid_assigned_verdict(verdict_ref[0], vp):
+                if _ap_attr("_has_valid_assigned_verdict", _has_valid_assigned_verdict)(verdict_ref[0], vp):
                     state_dir, node, attempt = verdict_ref
-                    events = Ledger(state_dir).read_events()
+                    events = _ap_attr("Ledger", Ledger)(state_dir).read_events()
                     submit_idx = dispatch._rfind(
                         events,
                         lambda ev: dispatch._is_open_submit(ev)
@@ -432,7 +455,7 @@ def collect_local_review_aware(
                         and ev.get("sample_ref") == did,
                     )
                     fence = events[submit_idx].get("fence") if submit_idx >= 0 else None
-                    if _is_strict_int(fence) and fence >= 1 and any(
+                    if _ap_attr("_is_strict_int", _is_strict_int)(fence) and fence >= 1 and any(
                         ev.get("type") == "receipt"
                         and ev.get("status") == "failed"
                         and ev.get("reason") == "operator_stopped"
@@ -461,9 +484,9 @@ def collect_local_review_aware(
         except exec_local.ExecLocalError:
             vp = ""
         if payload.get("reportPath") in (None, "", vp):
-            if vp and os.path.isfile(vp) and not os.path.islink(vp):
+            if vp and os_mod.path.isfile(vp) and not os_mod.path.islink(vp):
                 payload["reportPath"] = vp
-            elif vp and not _has_symlink_component(vp) and not os.path.lexists(vp):
+            elif vp and not _has_symlink_component(vp) and not os_mod.path.lexists(vp):
                 if stopped_or_exited:
                     return "orca_worker_stopped"
                 payload = verdictless_report(payload, did, fail)
@@ -550,9 +573,11 @@ class ReviewLegCollection:
         """Return whether the remote review leg ended and should be rerouted."""
         from . import dispatch, remote_dispatch
 
-        if self._leg_deadline_s is None or not is_remote_orca_review_submit(self._submit, self._placement):
+        is_remote_orca = _ap_attr("is_remote_orca_review_submit", is_remote_orca_review_submit)
+        if self._leg_deadline_s is None or not is_remote_orca(self._submit, self._placement):
             return False
-        reason, released = wait_remote_orca_review_leg(
+        wait_remote_leg = _ap_attr("wait_remote_orca_review_leg", wait_remote_orca_review_leg)
+        reason, released = wait_remote_leg(
             self._cfg_dir, self._submit, self._did, poll_s, self._collect_timeout_s, env,
             run_ok=run_ok, sh=sh, fail=fail, review_time_left=review_time_left, leg_deadline_s=self._leg_deadline_s,
             history=self._history, node_id=self._nid, attempt=self._attempt,
@@ -587,3 +612,14 @@ __all__ = [
     "run_review_bounded",
     "wait_remote_orca_review_leg",
 ]
+
+_LOCAL_DEFAULTS: dict[str, Any] = {
+    **{name: globals()[name] for name in __all__},
+    "DEFAULT_CMD_TIMEOUT_S": DEFAULT_CMD_TIMEOUT_S,
+    "Ledger": Ledger,
+    "_is_strict_int": _is_strict_int,
+    "_loads_json_strict": _loads_json_strict,
+    "os": os,
+    "subprocess": subprocess,
+    "time": time,
+}

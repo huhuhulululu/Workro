@@ -168,6 +168,82 @@ class TestModuleExtractionsAndSizes(unittest.TestCase):
                 )
             )
 
+    def test_verify_suggest_monkeypatch_affects_plan_check_suggest_targeted_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            schemes = root / "App.xcodeproj" / "xcshareddata" / "xcschemes"
+            schemes.mkdir(parents=True)
+            (schemes / "DefaultScheme.xcscheme").write_text("<Scheme/>\n", encoding="utf-8")
+            (root / "App").mkdir()
+            (root / "App" / "Main.swift").write_text("struct App {}\n", encoding="utf-8")
+
+            self.assertEqual(
+                plan_check.suggest_targeted_verify(["App/Main.swift"], checkout=root),
+                ["xcodebuild test -project App.xcodeproj -scheme DefaultScheme"],
+            )
+            with mock.patch.object(verify_suggest, "_find_xcode_scheme", return_value="Custom") as patched:
+                got = plan_check.suggest_targeted_verify(["App/Main.swift"], checkout=root)
+            self.assertEqual(got, ["xcodebuild test -project App.xcodeproj -scheme Custom"])
+            self.assertEqual(patched.call_count, 1)
+
+            with mock.patch.object(verify_swift, "_find_xcode_scheme", return_value="Direct") as direct_patched:
+                got_direct = plan_check.suggest_targeted_verify(["App/Main.swift"], checkout=root)
+            self.assertEqual(got_direct, ["xcodebuild test -project App.xcodeproj -scheme Direct"])
+            self.assertEqual(direct_patched.call_count, 1)
+
+            spm_root = root / "spm"
+            (spm_root / "Tests" / "DemoTests").mkdir(parents=True)
+            (spm_root / "Package.swift").write_text(
+                'let package = Package(name: "Demo", targets: [.testTarget(name: "DemoTests")])\n',
+                encoding="utf-8",
+            )
+            (spm_root / "Tests" / "DemoTests" / "MathTests.swift").write_text(
+                "import XCTest\nfinal class MathTests: XCTestCase { func testAdd() {} }\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(verify_suggest, "_extract_swift_test_types", return_value={"PatchedSuite"}):
+                self.assertEqual(
+                    plan_check.suggest_targeted_verify(["Tests/DemoTests/MathTests.swift"], checkout=spm_root),
+                    ["swift test --filter PatchedSuite"],
+                )
+
+    def test_accept_policy_monkeypatch_review_term_grace_s_used_by_review_leg(self) -> None:
+        fake_proc = SimpleNamespace(pid=424242, communicate=mock.Mock(return_value=("", "")))
+        with mock.patch.object(os, "killpg") as killpg, mock.patch.object(accept_policy, "REVIEW_TERM_GRACE_S", 0.1):
+            review_leg._terminate_review_group(fake_proc)
+        fake_proc.communicate.assert_called_once_with(timeout=0.1)
+        self.assertEqual(killpg.call_count, 2)
+
+        timeouts_seen: list[object] = []
+
+        class _FakeProc:
+            pid = 424243
+            returncode = -9
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def communicate(self, timeout=None):
+                timeouts_seen.append(timeout)
+                if len(timeouts_seen) == 1:
+                    raise subprocess.TimeoutExpired(["fake-cmd"], timeout)
+                return "", ""
+
+        with mock.patch.object(os, "killpg"), \
+                mock.patch.object(accept_policy, "REVIEW_TERM_GRACE_S", 0.1), \
+                mock.patch.object(subprocess, "Popen", return_value=_FakeProc()):
+            res = accept_policy.run_review_bounded(["fake-cmd"], {}, None, 0.05, lambda: None)
+        self.assertEqual(res.returncode, 127)
+        self.assertEqual(timeouts_seen, [0.05, 0.1])
+
+        direct_proc = SimpleNamespace(pid=424244, communicate=mock.Mock(return_value=("", "")))
+        with mock.patch.object(os, "killpg"), mock.patch.object(review_leg, "REVIEW_TERM_GRACE_S", 0.2):
+            review_leg._terminate_review_group(direct_proc)
+        direct_proc.communicate.assert_called_once_with(timeout=0.2)
+
 
 class TestSubprocessStderrRedaction(unittest.TestCase):
     def _assert_scrubbed(self, text: str, secrets: tuple[str, ...]) -> None:
