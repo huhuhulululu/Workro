@@ -19,7 +19,7 @@ python3 -m venv .venv
 
 On macOS, `--config-dir` rejects path components that are symlinks (for example `/tmp`, which resolves under `/private/tmp`); use a real directory such as `$HOME/.config/aro-smoke` instead.
 
-Offline wheel smoke installs need a build backend already on the path: `setuptools>=61` (see [release checklist](docs/release-checklist.md)). After `init`, create the operator-supplied files **`local-exec.json`** (repo paths, Orca selectors, push URLs, dispatch hooks) and **`accept-policy.json`** (`verify_commands` / `verify_groups`) before live dispatch; `init` only copies generic JSON templates from the package (details in [quickstart](docs/quickstart.md)). Then run `aro doctor --config-dir "$HOME/.config/aro-smoke"` until it reports no blocking findings.
+Offline wheel smoke installs need a build backend already on the path: `setuptools>=61` (see [release checklist](docs/release-checklist.md)). After `init`, create the operator-supplied files **`local-exec.json`** (repo paths, Orca selectors, push URLs, dispatch hooks) and **`accept-policy.json`** (`verify_commands` / `verify_groups`) before live dispatch; `init` only copies generic JSON templates from the package (details in [quickstart](docs/quickstart.md)), including **`local-exec.example.json`** and **`accept-policy.example.json`** you can copy to `local-exec.json` / `accept-policy.json` before real dispatch—until then `aro doctor` surfaces **`setup_local_exec_missing`** / **`setup_accept_policy_missing`** warnings. Then run `aro doctor --config-dir "$HOME/.config/aro-smoke"` until it reports no blocking findings.
 
 任务路由、与 bot 的结合、凝练的原则经验总册。
 
