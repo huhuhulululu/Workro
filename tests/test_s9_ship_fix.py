@@ -8,8 +8,8 @@ import subprocess
 import unittest
 
 from tests import test_s9_ship_gaps
-from tests.test_accept_remote_guard import _high_risk_evidence
-from tests.test_ship import BASE, CHANGE, DIGEST, HEAD, MAIN, OTHER, OUTSIDE, REPO, ROOT, TREE
+from tests._helpers_accept_remote import _high_risk_evidence
+from tests._helpers_ship import BASE, CHANGE, DIGEST, HEAD, MAIN, OTHER, OUTSIDE, REPO, ROOT, TREE
 from workro import accept
 from workro.ledger import Ledger
 

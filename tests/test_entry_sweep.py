@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests import test_claude_cloud, test_remote_dispatch, test_s1b_go as go
+from tests import _helpers_remote_dispatch as test_remote_dispatch
+from tests import test_claude_cloud, test_s1b_go as go
 from workro import cli, entry, entry_sweep, host_reservations, notify, orca_remote, remote_dispatch, ship
 from workro.ledger import Ledger
 
@@ -79,7 +80,7 @@ class SweepKillTests(go.GoEndToEndTests):
                 return False
             except PermissionError:
                 # macOS may deny the probe while a process group is exiting.
-                return bool(test_remote_dispatch.RunWaitProcessGroupTests._live_members(self, process.pid))
+                return bool(test_remote_dispatch.RunWaitProcessGroupBase._live_members(self, process.pid))
 
         def cleanup(process):
             if alive(process):
@@ -879,7 +880,7 @@ class SweepTests(unittest.TestCase):
 
     def test_paired_host_lost_submit_reply(self):
         ledger = Ledger(str(self.engine))
-        with self.dispatch_fixture(test_remote_dispatch.RemoteAOrcaDispatchTests()) as case:
+        with self.dispatch_fixture(test_remote_dispatch.RemoteAOrcaDispatchBase()) as case:
             result = remote_dispatch.execute_remote(
                 case._make_record(), placement=orca_remote.PLACEMENT, ledger=ledger, config_dir=case.config_dir,
                 runner=mock.Mock(side_effect=subprocess.TimeoutExpired('submit', 1)))

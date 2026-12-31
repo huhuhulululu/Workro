@@ -10,7 +10,7 @@ import unittest
 
 from tests import config_test_dir, test_keyless_entry, test_s9_vm_writer_e2e
 from tests.test_keyless_entry import REPO_ROOT, _db_query
-from tests.test_s9_vm_writer_shared import VM
+from tests._helpers_vm_writer import VM
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "instabox_jobwait"

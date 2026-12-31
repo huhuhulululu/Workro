@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tests.test_s9_vm_writer_shared import HANDLE, NOW, PATCH, VERIFY, VM, VMWriterSharedTestBase
+from tests._helpers_vm_writer import HANDLE, NOW, PATCH, VERIFY, VM, VMWriterSharedTestBase
 from workro import cli as workro_cli, dispatch as workro_dispatch, entry_wait, host_reservations, slots
 from workro.ledger import Ledger, validate_event
 

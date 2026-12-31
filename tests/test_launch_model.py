@@ -9,7 +9,7 @@ from tests._helpers_cli_run import impl_node, review_node, verified_writer
 from tests.cli_harness import CliFlowMixin
 from tests import config_test_dir
 from tests import test_exec_local as local_tests
-from tests import test_remote_dispatch as remote_tests
+from tests import _helpers_remote_dispatch as remote_tests
 from tests.test_replay import fixture
 from workro import cli, dispatch, exec_local, keyallow, policy, route
 from workro.ledger import Ledger, LedgerError, validate_event
@@ -808,7 +808,7 @@ class LaunchModelTests(CliFlowMixin, unittest.TestCase):
 
 
 class RemoteLaunchModelTests(CliFlowMixin, unittest.TestCase):
-    _configure_remote_env = remote_tests.RemoteDispatchAdapterTests._configure_remote_env
+    _configure_remote_env = remote_tests.RemoteDispatchAdapterBase._configure_remote_env
 
     def fresh_snapshot(self):
         snap = super().fresh_snapshot()

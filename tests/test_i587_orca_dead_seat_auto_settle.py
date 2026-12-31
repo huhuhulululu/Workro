@@ -7,9 +7,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests import test_remote_dispatch
+from tests import _helpers_remote_dispatch as test_remote_dispatch
 from tests._helpers_remote_dispatch import remote_submit_event, submit_ok
-from tests.test_s9_stop_successor import ORIGIN_RUN, ScenarioOrca, clean_worker_row, synth_handle, synth_task
+from tests._helpers_stop_successor import ORIGIN_RUN, ScenarioOrca, clean_worker_row, synth_handle, synth_task
 from workro import accept_policy, dispatch, exec_local, exec_local_support, remote_dispatch
 from workro.ledger import Ledger
 
@@ -446,7 +446,7 @@ class RemoteDeadReviewStatesTests(unittest.TestCase):
         self.assertIn("exited", remote_dispatch._DEAD_WRITER_STATES)
 
     def test_collect_orca_remote_treats_failed_waiting_unknown_as_dead_without_hanging(self) -> None:
-        fx = test_remote_dispatch.RemoteAOrcaDispatchTests()
+        fx = test_remote_dispatch.RemoteAOrcaDispatchBase()
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         self.addCleanup(fx.tearDown)

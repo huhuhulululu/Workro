@@ -12,7 +12,8 @@ import tempfile
 import unittest
 
 from workro import engine_pin
-from tests import test_deploy_gate, test_ops_scripts, test_ship
+from tests import _helpers_ship as test_ship
+from tests import test_deploy_gate, test_ops_scripts
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_GATE_PY = ROOT / "scripts/lib/deploy_gate.py"
@@ -210,8 +211,8 @@ _UNSET = object()
 
 
 class SharedSignatureVerifierTests(unittest.TestCase):
-    def _ship(self) -> test_ship.ShipTest:
-        cli = test_ship.ShipTest()
+    def _ship(self) -> test_ship.ShipTestBase:
+        cli = test_ship.ShipTestBase()
         self.addCleanup(cli.doCleanups)
         cli.setUp()
         return cli

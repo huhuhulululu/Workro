@@ -8,7 +8,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from tests import test_ship, test_ship_batch
+from tests import _helpers_ship as test_ship, test_ship_batch
 from tests.test_batch_proof import REPO
 from tests.test_s2_entry_ship import landing_deps
 from workro import accept_core, entry_ship, ship
@@ -19,7 +19,7 @@ class ShipQueueTests(unittest.TestCase):
     counts = test_ship_batch.ShipBatchTests.counts
 
     def evidence(self, pr, *args, **kwargs):
-        return test_ship.ShipTest.evidence(self, pr, *args, child_run=f"run-{pr}", **kwargs)
+        return test_ship.ShipTestBase.evidence(self, pr, *args, child_run=f"run-{pr}", **kwargs)
 
     def setUp(self):
         test_ship_batch.ShipBatchTests.setUp(self)

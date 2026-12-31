@@ -7,21 +7,22 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from tests import test_orca_remote, test_remote_dispatch, test_route
+from tests import _helpers_remote_dispatch as test_remote_dispatch
+from tests import test_orca_remote, test_route
 from tests._helpers_remote_dispatch import install_agy_orca_stub, parse_fake_log
 from tests.cli_harness import CliFlowMixin
 from tests.synthetic_shapes import mail_address
-from tests.test_remote_dispatch import FAKE_SCRIPT
+from tests._helpers_remote_dispatch import FAKE_SCRIPT
 from workro import accept, dispatch, exec_local, orca_remote, remote_dispatch, route, scheduler
 from workro.ledger import Ledger
 from workro.scheduler_graph import HIGH_RISK_REVIEW_ROLES
 
 
 class RemoteReviewTest(CliFlowMixin, unittest.TestCase):
-    _write_orca_local_exec = test_remote_dispatch.RemoteAOrcaDispatchTests._write_orca_local_exec
-    _set_repo_policy = test_remote_dispatch.RemoteAOrcaDispatchTests._set_repo_policy
-    _make_record = test_remote_dispatch.RemoteAOrcaDispatchTests._make_record
-    _push_branch_commit = test_remote_dispatch.RemoteAOrcaDispatchTests._push_branch_commit
+    _write_orca_local_exec = test_remote_dispatch.RemoteAOrcaDispatchBase._write_orca_local_exec
+    _set_repo_policy = test_remote_dispatch.RemoteAOrcaDispatchBase._set_repo_policy
+    _make_record = test_remote_dispatch.RemoteAOrcaDispatchBase._make_record
+    _push_branch_commit = test_remote_dispatch.RemoteAOrcaDispatchBase._push_branch_commit
 
     def setUp(self):
         super().setUp()

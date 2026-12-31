@@ -8,7 +8,7 @@ import subprocess
 import unittest
 
 from tests import config_test_dir
-from tests.test_doctor import DoctorTestBase
+from tests._helpers_doctor import DoctorTestBase
 from tests.test_keyallow import SAMPLE_LANES_CFG, _make_fake_runner, _write_config_dir
 
 from workro import keyallow

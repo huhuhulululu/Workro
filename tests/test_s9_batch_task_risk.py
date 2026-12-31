@@ -22,7 +22,7 @@ DRIVER = REPO_ROOT / "bin" / "workro-run"
 SRC_DIR = REPO_ROOT / "src"
 
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
-from tests.test_workro_run import _isolated_checkout  # noqa: E402
+from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
 from workro import orca_probe, plan_check  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"

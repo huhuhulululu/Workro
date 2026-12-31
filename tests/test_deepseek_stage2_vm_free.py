@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
-from tests.test_doctor import _clean_routing, _live_local_lanes
+from tests._helpers_doctor import _clean_routing, _live_local_lanes
 from workro import (
     cli as workro_cli,
     dispatch as workro_dispatch,

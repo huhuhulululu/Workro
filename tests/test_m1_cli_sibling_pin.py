@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 
-from tests import test_workro_run as driver_fixtures  # module import: keeps its TestCases out of this module
+from tests import _helpers_workro_run as driver_fixtures  # module import: keeps its TestCases out of this module
 
 REPO_KEY = driver_fixtures.REPO_KEY
 
@@ -25,7 +25,7 @@ raise SystemExit(3)
 class SiblingWorkroPinTests(unittest.TestCase):
     def setUp(self) -> None:
         # Reuse the driver fixture: an isolated temporary checkout plus fake orca/git config.
-        self.fx = driver_fixtures.WorkroRunDriverTests(methodName="runTest")
+        self.fx = driver_fixtures.WorkroRunDriverHarness()
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.sibling = self.fx.driver.parent / "workro"

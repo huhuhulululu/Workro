@@ -20,7 +20,7 @@ from tests.test_route_scenarios import (
     _make_rating,
     _repo_policy,
 )
-from tests import test_workro_run as _workro_run_mod
+from tests import _helpers_workro_run as _workro_run_mod
 from workro import ledger as ledger_mod
 from workro import policy as policy_mod
 from workro import schema
@@ -447,15 +447,13 @@ class DriverPreflightLanesTests(unittest.TestCase):
     """bin/workro-run preflight surfaces invalid_lanes_config verbatim and stops before intake."""
 
     def _new_driver_harness(self):
-        harness = _workro_run_mod.WorkroRunDriverTests("test_driver_within_380_line_hard_budget")
+        harness = _workro_run_mod.WorkroRunDriverHarness()
         harness.setUp()
         self.addCleanup(harness.doCleanups)
         return harness
 
     def _new_real_e2e_harness(self):
-        harness = _workro_run_mod.WorkroRunRealEndToEndTests(
-            "test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr"
-        )
+        harness = _workro_run_mod.WorkroRunRealEndToEndHarness()
         harness.setUp()
         self.addCleanup(harness.doCleanups)
         return harness
@@ -809,9 +807,7 @@ class PreflightCatalogLaneAndPolicyTests(unittest.TestCase):
 
     def test_real_driver_preflight_stops_before_intake_on_uncataloged_model_or_non_live_rated_lane(self):
         # 1. Uncataloged model in routing.json stops bin/workro-run before intake with rated_model_not_in_catalog.
-        bad_model_harness = _workro_run_mod.WorkroRunRealEndToEndTests(
-            "test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr"
-        )
+        bad_model_harness = _workro_run_mod.WorkroRunRealEndToEndHarness()
         bad_model_harness.setUp()
         self.addCleanup(bad_model_harness.doCleanups)
         bad_model_harness._setup_real_stack(branch="agy/c6-bad-model")
@@ -830,9 +826,7 @@ class PreflightCatalogLaneAndPolicyTests(unittest.TestCase):
         self.assertEqual(bad_model_harness._parse_dispatch_calls(), [])
 
         # 2. Rated lane set to entry_present_unprobed stops bin/workro-run before intake with rated_lane_not_live.
-        bad_lane_harness = _workro_run_mod.WorkroRunRealEndToEndTests(
-            "test_real_e2e_remote_writer_collect_local_review_acceptances_and_pr"
-        )
+        bad_lane_harness = _workro_run_mod.WorkroRunRealEndToEndHarness()
         bad_lane_harness.setUp()
         self.addCleanup(bad_lane_harness.doCleanups)
         bad_lane_harness._setup_real_stack(branch="agy/c6-lane-unprobed")

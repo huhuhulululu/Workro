@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests import test_ship
+from tests import _helpers_ship as test_ship
 from tests.test_batch_proof import REPO, RUN, BatchWorld
 from tests.test_ship_read_retry import Clock
 from workro import accept_core, entry_ship, ship, ship_batch
@@ -148,7 +148,7 @@ class Hub(BatchWorld):
 
 
 class ShipBatchTests(unittest.TestCase):
-    evidence = test_ship.ShipTest.evidence
+    evidence = test_ship.ShipTestBase.evidence
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

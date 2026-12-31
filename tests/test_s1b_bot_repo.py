@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._helpers_cli_run import policy_docs, write_json_docs
-from tests.test_s1b_entry import pause_after_drive, write_plan_specs
+from tests._helpers_s1b_entry import pause_after_drive, write_plan_specs
 from workro import cli, entry, entry_bot_repo, entry_ship, entry_sweep, intake_split, ship
 from workro.ledger import Ledger
 from workro.policy import DataLevelDecision, policy_digest, resolve_config_dir

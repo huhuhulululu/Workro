@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from tests import test_s9_stop_verb as stop_verb
 from tests._helpers_cli_run import git_identity_env
-from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
 from workro import accept, cli, cursor_cloud, ledger, orca_remote, remote_dispatch, slot_hold, slots
 from workro import exec_local
 from workro.accept_policy import ReviewNeedsHuman

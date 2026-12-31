@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from tests import test_red_verify_rework as red
-from tests import test_workro_run as driver_tests
+from tests import _helpers_workro_run as driver_tests
 from tests._helpers_cli_run import policy_docs, write_exec
 from workro import accept, dispatch, early_ci, ledger
 from workro.policy import policy_digest

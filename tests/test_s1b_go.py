@@ -7,9 +7,9 @@ from unittest import mock
 
 from tests._helpers_cli_run import any_stages, ensure_bare, git_identity_env, plane_limits, policy_docs, readings_without_valid, write_exec, write_json_docs
 from tests.cli_harness import write_synthetic_repo_policy
-from tests.test_s1b_entry import pause_after_drive
-from tests.test_s9_intake_split import _task
-from tests.test_workro_run import FAKE_CAPACITY_SCRIPT
+from tests._helpers_s1b_entry import pause_after_drive
+from tests._helpers_intake_split import _task
+from tests._helpers_workro_run import FAKE_CAPACITY_SCRIPT
 from workro import cli, deploy_hosts, engine_checkout, entry, entry_ship, intake_split, ship, split_worker
 
 REPO = entry.GO_REPOS[0]

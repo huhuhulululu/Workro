@@ -12,9 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tests import test_accept_remote_guard as remote_guard
-from tests import test_workro_run as driver_fixtures
-from tests.test_review_cloud_branch import _CloudReviewHarness, _run_git
+from tests import _helpers_accept_remote as remote_guard
+from tests import _helpers_workro_run as driver_fixtures
+from tests._helpers_review_cloud import _CloudReviewHarness, _run_git
 from workro import accept, accept_core, exec_local
 from workro.ledger import Ledger
 

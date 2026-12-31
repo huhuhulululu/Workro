@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests import config_test_dir
 from tests._helpers_readings_boundary import LIMITS_PATH, forbid_bash, ps_runner, run_gateway_snapshot
-from tests.test_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
+from tests._helpers_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
 from workro import cli, doctor, exec_local_config, gateway_snapshot, readings
 
 NOW = datetime(2026, 12, 9, 17, 48, 0, tzinfo=timezone.utc)

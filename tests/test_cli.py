@@ -21,7 +21,7 @@ from tests._helpers_cli_run import (
     write_config_fragments,
 )
 from tests.cli_harness import CliFlowMixin
-from tests.test_s9_stop_successor import CleanOrcaStop, clean_stop_calls
+from tests._helpers_stop_successor import CleanOrcaStop, clean_stop_calls
 
 from workro import accept as workro_accept
 from workro import cli
@@ -1732,10 +1732,10 @@ class CliDispatchAcceptTests(CliFlowMixin, unittest.TestCase):
         self.assertEqual(self._routed_floor("--codex-rewrite")[2], "L")
 
     def test_second_missing_estimate_is_a_terminal_split_refusal(self):
-        from tests import test_s9_intake_split as split_harness
+        from tests import _helpers_intake_split as split_harness
         from workro import entry
 
-        fx = split_harness.IntakeSplitTests("test_s1_two_disjoint_tasks_emit_two_checked_specs")
+        fx = split_harness.IntakeSplitBase()
         self.addCleanup(fx.doCleanups)
         fx.setUp()
         task = split_harness._task("alpha", ["src/pkg/alpha.py"])

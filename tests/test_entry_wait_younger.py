@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from tests._helpers_cli_run import git_identity_env
-from tests.test_s1b_entry import pause_after_drive
+from tests._helpers_s1b_entry import pause_after_drive
 from tests.test_s1b_wait import GOAL, REPO, EntryWaitTests, _FakeClock, _WaitDeps
 from workro import entry, entry_wait, host_reservations
 

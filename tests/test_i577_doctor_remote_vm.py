@@ -18,7 +18,7 @@ from tests._helpers_route import (
     make_node,
     make_rating,
 )
-from tests.test_doctor import (
+from tests._helpers_doctor import (
     DoctorTestBase,
     _clean_limits,
     _clean_routing,

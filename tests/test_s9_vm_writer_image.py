@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 
 from tests import test_s9_vm_writer_e2e
-from tests.test_s9_vm_writer_shared import VM, VMWriterSharedTestBase
+from tests._helpers_vm_writer import VM, VMWriterSharedTestBase
 
 
 class VMWriterImageTests(VMWriterSharedTestBase):

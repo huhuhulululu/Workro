@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests import test_s1b_go as go_harness, test_s1b_split_worker as harness
-from tests.test_s9_intake_split import _task
+from tests._helpers_intake_split import _task
 from workro import exec_local, host_reservations, intake_split, scopecheck, split_worker
 
 _REFUSED = (1, json.dumps({"ok": False, "error": {

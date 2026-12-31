@@ -20,7 +20,7 @@ FAKE_AGY_DISPATCH = REPO_ROOT / "tests" / "fixtures" / "remote_dispatch" / "fake
 from tests._helpers_cli_run import SSH_STUB  # noqa: E402
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
 from tests.replay_helpers import REPLAY_READINGS_MAP  # noqa: E402
-from tests.test_workro_run import _isolated_checkout  # noqa: E402
+from tests._helpers_workro_run import _isolated_checkout  # noqa: E402
 from workro import accept, ledger, orca_probe, policy  # noqa: E402
 from workro.readings import DEFAULT_PLACEMENT_EXEC_HOST  # noqa: E402
 

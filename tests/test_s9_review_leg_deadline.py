@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from tests._helpers_cli_run import write_exec as _write_exec
 from tests.synthetic_shapes import mail_address
-from tests.test_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBase
+from tests._helpers_workro_run import PROJ_ID, REPO_KEY, TIP_SHA, _WorkroRunDriverBase
 from workro import accept_policy, cli, dispatch, ledger, orca_probe, remote_dispatch, route
 
 

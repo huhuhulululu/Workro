@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_ship_read_retry as retry
-from tests.test_ship import HEAD, OTHER, REPO, Interrupted
+from tests._helpers_ship import HEAD, OTHER, REPO, Interrupted
 
 
 class ShipLostAnswer(unittest.TestCase):

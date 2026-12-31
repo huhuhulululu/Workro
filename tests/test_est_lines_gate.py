@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest import mock
 
-from tests import test_s9_intake_split as split_harness
+from tests import _helpers_intake_split as split_harness
 from workro import cli, intake_split, route
 
 _ABSENT = object()
@@ -36,7 +36,7 @@ class ParseOrderEstimateTests(unittest.TestCase):
 
 class SplitEstimateTests(unittest.TestCase):
     def setUp(self):
-        self.fx = split_harness.IntakeSplitTests("test_s1_two_disjoint_tasks_emit_two_checked_specs")
+        self.fx = split_harness.IntakeSplitBase()
         self.addCleanup(self.fx.doCleanups)
         self.fx.setUp()
 

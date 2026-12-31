@@ -15,7 +15,7 @@ import unittest
 from tests._helpers_cli_run import git_identity_env
 from tests.synthetic_shapes import macos_home_path, mail_address, private_ipv4, tailnet_host
 from tests import test_red_verify_rework as red
-from tests.test_workro_run import REPO_KEY, _WorkroRunRealEndToEndBase
+from tests._helpers_workro_run import REPO_KEY, _WorkroRunRealEndToEndBase
 from workro import accept, early_ci, ledger, preflight_gate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

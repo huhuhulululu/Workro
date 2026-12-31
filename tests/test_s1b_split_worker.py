@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.cli_harness import write_synthetic_repo_policy
-from tests.test_s9_intake_split import _FIXTURE_FILES, _git_env, _task
+from tests._helpers_intake_split import _FIXTURE_FILES, _git_env, _task
 from workro import cli, exec_local, host_reservations, split_worker
 
 _DECISION = {"placement": "local", "lane_id": "local-split", "agent": "agy", "model": "synth-model", "effort": "high"}

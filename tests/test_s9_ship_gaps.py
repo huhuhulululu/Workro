@@ -7,8 +7,8 @@ from pathlib import Path
 import subprocess
 import unittest
 
-from tests import test_ship
-from tests.test_ship import BASE, CHANGE, DIFF, DIGEST, HEAD, OUTSIDE, REPO
+from tests import _helpers_ship as test_ship
+from tests._helpers_ship import BASE, CHANGE, DIFF, DIGEST, HEAD, OUTSIDE, REPO
 from workro import accept, ship
 from workro.ledger import Ledger
 
@@ -16,7 +16,7 @@ from workro.ledger import Ledger
 class ShipGaps(unittest.TestCase):
     def setUp(self):
         # Reuse the CLI and hosted-check doubles and the realpath-resolved Git workspace.
-        self.cli = test_ship.ShipTest()
+        self.cli = test_ship.ShipTestBase()
         self.addCleanup(self.cli.doCleanups)
         self.cli.setUp()
 

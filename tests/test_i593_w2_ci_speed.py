@@ -188,13 +188,19 @@ class PrTestSelectionBlastRadiusTests(unittest.TestCase):
                     self.assertLessEqual(median, 30, f"median module_dependents too high: {median}")
                     self.assertEqual(over_200, 0, f"unexpected modules with >=200 dependents: {over_200}")
 
-                    # 4) Editing shared test base test_workro_run.py selects its dependent tests.
-                    wr_deps = set(select_pr_tests.module_dependents([SERIAL_FILE], ROOT))
-                    self.assertGreaterEqual(len(wr_deps), 25, f"expected >=25 test_workro_run dependents, got {len(wr_deps)}")
-                    self.assertIn(SPLIT_FILE, wr_deps)
-                    self.assertIn("tests/test_early_ci.py", wr_deps)
-                    self.assertIn("tests/test_automerge.py", wr_deps)
-                    self.assertNotIn(SERIAL_FILE, wr_deps)
+                    # 4) Editing shared test helper _helpers_workro_run.py selects its dependent tests,
+                    #    while editing test_workro_run.py itself no longer drags in 25+ suites.
+                    wr_helper = "tests/_helpers_workro_run.py"
+                    wr_helper_deps = set(select_pr_tests.module_dependents([wr_helper], ROOT))
+                    self.assertGreaterEqual(
+                        len(wr_helper_deps), 25,
+                        f"expected >=25 _helpers_workro_run dependents, got {len(wr_helper_deps)}",
+                    )
+                    self.assertIn(SERIAL_FILE, wr_helper_deps)
+                    self.assertIn(SPLIT_FILE, wr_helper_deps)
+                    self.assertIn("tests/test_early_ci.py", wr_helper_deps)
+                    self.assertIn("tests/test_automerge.py", wr_helper_deps)
+                    self.assertEqual(select_pr_tests.module_dependents([SERIAL_FILE], ROOT), [])
         finally:
             os.chdir(orig)
 

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_s9_ship_fix
-from tests.test_ship import BASE, CHANGE, HEAD, MAIN, OTHER, OUTSIDE, REPO, RUN, SQUASH, Interrupted
+from tests._helpers_ship import BASE, CHANGE, HEAD, MAIN, OTHER, OUTSIDE, REPO, RUN, SQUASH, Interrupted
 from workro.entry_ship import SHIP_BUSY, _MAIN_MOVED
 from workro.ledger import Ledger
 from workro.ship import Journal

@@ -576,8 +576,8 @@ class AutoMergeTests(unittest.TestCase):
         self.assertIsNone(self.run_merge(tip, "malformed", use_ledger=True, node="n-off"))
         self.assertEqual(self.ledger.read_events()[-1]["status"], "off")
 
-        from tests.test_workro_run import WorkroRunDriverTests, REPO_KEY
-        driver = WorkroRunDriverTests(methodName="runTest")
+        from tests._helpers_workro_run import REPO_KEY, WorkroRunDriverHarness
+        driver = WorkroRunDriverHarness()
         driver.setUp()
         self.addCleanup(driver.doCleanups)
         (driver.cfg_dir / "accept-policy.json").write_text(json.dumps({"repos": {REPO_KEY: {"auto_merge": False, "verify_commands": ["true"]}}}), encoding="utf-8")
@@ -586,7 +586,7 @@ class AutoMergeTests(unittest.TestCase):
         ev_ok = workro_ledger.Ledger(str(driver.state_dir)).read_events()
         self.assertEqual((ev_ok[-1]["type"], ev_ok[-1]["status"]), ("merge", "off"))
 
-        driver2 = WorkroRunDriverTests(methodName="runTest")
+        driver2 = WorkroRunDriverHarness()
         driver2.setUp()
         self.addCleanup(driver2.doCleanups)
         (driver2.cfg_dir / "accept-policy.json").write_text(json.dumps({"repos": {REPO_KEY: {"auto_merge": "yes", "verify_commands": ["true"]}}}), encoding="utf-8")
@@ -647,8 +647,8 @@ class AutoMergeTests(unittest.TestCase):
         self.assertIn("not an ancestor of tip", self.run_merge(tip_m, "mut-misc", base=b_other))
 
     def test_local_rework_restores_original_base_in_driver(self):
-        from tests.test_workro_run import WorkroRunDriverTests, REPO_KEY
-        driver = WorkroRunDriverTests(methodName="runTest")
+        from tests._helpers_workro_run import REPO_KEY, WorkroRunDriverHarness
+        driver = WorkroRunDriverHarness()
         driver.setUp()
         self.addCleanup(driver.doCleanups)
         tip1, tip2 = "1" * 40, "2" * 40
@@ -726,8 +726,8 @@ elif cmd == "open-pr": print(json.dumps({{"opened": True, "ok": True, "node": ar
         self.assertIn(["accept", "t1-impl", "--base-sha", driver.base_sha], driver._read_log(driver.workro_log))
 
     def test_driver_stops_after_pr_if_identity_is_missing(self):
-        from tests.test_workro_run import WorkroRunDriverTests, REPO_KEY
-        driver = WorkroRunDriverTests(methodName="runTest")
+        from tests._helpers_workro_run import REPO_KEY, WorkroRunDriverHarness
+        driver = WorkroRunDriverHarness()
         driver.setUp()
         self.addCleanup(driver.doCleanups)
         (driver.cfg_dir / "accept-policy.json").write_text(json.dumps({"repos": {REPO_KEY: {"auto_merge": True}}}), encoding="utf-8")

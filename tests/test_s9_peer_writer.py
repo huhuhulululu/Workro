@@ -12,7 +12,7 @@ from tests._helpers_cli_run import policy_docs
 from tests._helpers_route import make_account, make_lane, make_rating
 from tests.cli_harness import CliFlowMixin
 from tests import test_s9_rework_writer_fallback as prior_rework
-from tests.test_workro_run import _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import _WorkroRunRealEndToEndBase, _write_exec
 from workro import cli, ledger, readings, route
 
 CLAUDE = "claude-fable-5-2"

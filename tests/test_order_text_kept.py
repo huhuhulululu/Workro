@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from unittest import mock
 
-from tests.test_s9_intake_split import IntakeSplitTests, _task
+from tests._helpers_intake_split import IntakeSplitBase, _task
 from workro import intake_split, scopecheck
 
 
-class OrderTextKeptTests(IntakeSplitTests):
+class OrderTextKeptTests(IntakeSplitBase):
     TIER = "Tier: normal. Repo: example/repo."
     FILES = "Allowed files: src/pkg/alpha.py, src/pkg/beta.py, tests/test_alpha.py, tests/test_beta.py"
     VERIFY = ("Verify: python3 -B -m unittest tests.test_alpha", "Verify: python3 -B -m unittest tests.test_beta")
@@ -117,9 +117,3 @@ class OrderTextKeptTests(IntakeSplitTests):
             code, out, _ = self._split({"tasks": [self._model_task()]}, extra=["--repo-id", "example/repo"])
         self.assertEqual((code, json.loads(out.splitlines()[-1])["kind"]), (1, "scope_unverified"))
         self.assertEqual(self._out_entries(), [])
-
-
-for _name in dir(IntakeSplitTests):
-    if _name.startswith("test_"):
-        setattr(OrderTextKeptTests, _name, None)
-del IntakeSplitTests  # Its own tests run in their own module.

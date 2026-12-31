@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import test_deploy_gate, test_engine_pin_start
-from tests.test_doctor import _clean_limits
+from tests._helpers_doctor import _clean_limits
 from workro.engine_pin import EngineStartRefused, check_start
 
 

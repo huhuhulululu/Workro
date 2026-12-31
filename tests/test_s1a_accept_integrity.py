@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tests import test_accept_remote_guard as remote
+from tests import _helpers_accept_remote as remote
 from tests._helpers_accept_exec import _seed_writer_accept
 from tests.test_s1a_review_roles import ROLES, _ReviewedWriterCase
 from workro import accept, cli, dispatch, gateway_usage, orca_remote, ship
@@ -218,7 +218,7 @@ class NormalTierTests(_LocalDecisionCase):
 
 class RemoteGuardTests(unittest.TestCase):
     def remote_result(self, read, error):
-        guard = remote.RemoteAcceptGuardTests()
+        guard = remote.RemoteAcceptGuardBase()
         self.addCleanup(guard.doCleanups)
         root, info, harness, ledger = guard._setup()
         remote._high_risk_evidence(ledger, "run-impl", info, remote._REVIEWERS)

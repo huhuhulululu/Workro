@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin, write_synthetic_repo_policy
 from tests.test_s9_stop_identity import conflicting_activity, conflicting_row_fields, unmaterialized_row, unmaterialized_show
-from tests.test_s9_stop_successor import clean_stop_calls, clean_stop_responses
+from tests._helpers_stop_successor import clean_stop_calls, clean_stop_responses
 from workro import (
     accept, cursor_cloud, dispatch, exec_local, exec_local_report, exec_local_validate,
     host_reservations, remote_dispatch,

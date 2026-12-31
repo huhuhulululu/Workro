@@ -7,8 +7,8 @@ import types
 import unittest
 from unittest.mock import patch
 
-from tests import test_ship
-from tests.test_ship import HEAD, OTHER, REPO, RUN
+from tests import _helpers_ship as test_ship
+from tests._helpers_ship import Clock, HEAD, OTHER, REPO, RUN
 from workro import ship
 
 SECRET = "synthetic-answer-text"
@@ -47,18 +47,6 @@ REFUSED = answer(stderr="gh: Bad credentials (HTTP 401)")
 MISSING = answer(stderr="gh: Not Found (HTTP 404)")
 
 
-class Clock:
-    """Replace the clock and the pause of ship."""
-
-    def __init__(self):
-        self.now, self.pauses = 0.0, []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.pauses.append(seconds)
-        self.now += seconds
 
 
 class ShipReadRetry(unittest.TestCase):
@@ -66,7 +54,7 @@ class ShipReadRetry(unittest.TestCase):
         self.start()
 
     def start(self):
-        self.cli = test_ship.ShipTest()
+        self.cli = test_ship.ShipTestBase()
         self.addCleanup(self.cli.doCleanups)
         self.cli.setUp()
         self.fake_run = self.cli.fake_run

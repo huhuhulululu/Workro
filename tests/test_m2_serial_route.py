@@ -29,7 +29,7 @@ from tests._helpers_cli_run import (  # noqa: E402
     write_json_docs,
 )
 from tests.cli_harness import write_synthetic_repo_policy  # noqa: E402
-from tests.test_workro_run import _init_git_repo, _isolated_checkout  # noqa: E402
+from tests._helpers_workro_run import _init_git_repo, _isolated_checkout  # noqa: E402
 from workro import orca_probe  # noqa: E402
 
 REPO_KEY = "org-x/repo-y"

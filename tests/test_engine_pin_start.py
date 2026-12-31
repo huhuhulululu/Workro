@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tests._helpers_cli_run import git_identity_env
-from tests.test_workro_run import _WorkroRunDriverBase
+from tests._helpers_workro_run import _WorkroRunDriverBase
 
 from workro.engine_pin import EngineStartRefused, check_start
 

@@ -15,7 +15,7 @@ from unittest import mock
 from tests._helpers_cli_run import git_identity_env
 from tests.cli_harness import write_synthetic_repo_policy
 from tests.synthetic_shapes import macos_home_path, mail_address, private_ipv4, tailnet_host
-from tests.test_workro_run import REPO_KEY, _WorkroRunDriverBase, workro_remote
+from tests._helpers_workro_run import REPO_KEY, _WorkroRunDriverBase, workro_remote
 from workro import accept, cursor_cloud, exec_local, ledger, preflight_gate, remote_dispatch
 
 _CONFLICT_LEFT = "<" * 7 + " HEAD"

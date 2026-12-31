@@ -8,7 +8,7 @@ import sys
 import unittest
 
 from tests.cli_harness import CliFlowMixin
-from tests.test_workro_run import REPO_KEY, _WorkroRunDriverBase
+from tests._helpers_workro_run import REPO_KEY, _WorkroRunDriverBase
 from workro import accept, cli, dispatch, ledger
 
 

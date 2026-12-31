@@ -36,8 +36,8 @@ from tests._helpers_accept_exec import (
     _make_audit_record,
     _make_verdict,
 )
-from tests.test_accept_remote_guard import _passing_review, _remote_repo
-from tests.test_review_cloud_branch import _CloudReviewHarness
+from tests._helpers_accept_remote import _passing_review, _remote_repo
+from tests._helpers_review_cloud import _CloudReviewHarness
 
 
 SLOW_CMD = "python3 -c \"__import__('time').sleep(3)\""

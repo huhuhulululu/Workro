@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from tests import test_cursor_cloud as tc
 from tests.test_s9_review_leg_deadline import _VIRTUAL_CLOCK_WRAPPER
-from tests.test_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
+from tests._helpers_workro_run import FAKE_AGY_DISPATCH, REPO_KEY, _WorkroRunRealEndToEndBase, _write_exec
 from workro import accept, cursor_cloud, dispatch as workro_dispatch, exec_local, ledger as workro_ledger, rule_bundle
 
 _SYNTH_KEY = "neutral-cursor-key-refusal-01"

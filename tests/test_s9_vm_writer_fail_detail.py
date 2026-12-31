@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from tests import test_s9_vm_writer_e2e
 from tests.test_keyless_entry import SHIM_PATH, _db_query, _read_provider_calls
-from tests.test_s9_vm_writer_shared import HANDLE, NOW, VM, VMWriterSharedTestBase
+from tests._helpers_vm_writer import HANDLE, NOW, VM, VMWriterSharedTestBase
 from tests.test_vm_adapter import _synthetic_writer_value
 from workro import ledger as _ledger, remote_dispatch, vm_adapter, vm_keyscan
 

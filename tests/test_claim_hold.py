@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from tests._helpers_accept_exec import _FakeEnv, _make_valid_dispatch
-from tests.test_s1b_entry import pause_after_drive
+from tests._helpers_s1b_entry import pause_after_drive
 from tests.test_s1b_wait import REPO, _FakeClock, _WaitDeps
 from workro import cursor_cloud, entry, exec_local, host_reservations, remote_dispatch
 from workro.ledger import Ledger

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.cli_harness import CliFlowMixin
-from tests.test_s9_stop_successor import CleanOrcaStop
+from tests._helpers_stop_successor import CleanOrcaStop
 from workro import exec_local, host_reservations, slot_hold, slots
 from workro.ledger import Ledger
 

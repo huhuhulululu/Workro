@@ -8,7 +8,7 @@ from pathlib import Path
 import unittest
 
 from tests import config_test_dir
-from tests.test_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
+from tests._helpers_doctor import _clean_limits, _clean_routing, _live_local_lanes, _write_commands
 from workro import doctor, readings
 
 _SECRET_ACCOUNT = "acct-synthetic-paid-zz9"

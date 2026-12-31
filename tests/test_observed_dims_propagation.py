@@ -40,7 +40,7 @@ from tests.test_route_implement_ranking import (
     _load_real_configs,
 )
 from tests.test_s9_s_tier_fast_lane import ALL_LANES, LANE_CAPS, PLANE_CAPS, _accounts
-from tests.test_workro_run import _isolated_checkout
+from tests._helpers_workro_run import _isolated_checkout
 from tests.test_workro_run_intake import STUB_ORCA_TEMPLATE, STUB_WORKRO_TEMPLATE, _init_git_repo, _write_exec
 from workro import cli, dispatch, intake_split, ledger, orca_probe, plan_check, policy, route, schema, slot_hold
 

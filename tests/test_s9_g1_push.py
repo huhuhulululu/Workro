@@ -12,7 +12,7 @@ import sys
 import unittest
 
 from tests._helpers_cli_run import git_identity_env
-from tests.test_workro_run import (
+from tests._helpers_workro_run import (
     FAKE_AGY_DISPATCH,
     FAKE_CAPACITY_SCRIPT,
     PROJ_ID,

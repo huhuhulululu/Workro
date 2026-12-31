@@ -22,7 +22,7 @@ from unittest.mock import patch
 from tests.test_keyless_entry import (
     SHIM_PATH, _default_provider_cfg, _make_tarball, _read_provider_calls, _repo_env, _write_fake_provider,
 )
-from tests.test_s9_vm_writer_shared import VM, VMWriterSharedTestBase
+from tests._helpers_vm_writer import VM, VMWriterSharedTestBase
 from tests.test_vm_adapter import _synthetic_writer_value, _write_writer_config
 from workro import vm_adapter, vm_keyscan
 

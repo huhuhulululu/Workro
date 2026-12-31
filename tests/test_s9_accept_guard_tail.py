@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests.test_accept_remote_guard import _CloudReviewHarness, _passing_review, _py, _remote_repo
+from tests._helpers_accept_remote import _CloudReviewHarness, _passing_review, _py, _remote_repo
 from workro import accept, exec_local
 from workro.ledger import Ledger
 
