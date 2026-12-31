@@ -73,6 +73,11 @@ def _execute_local_orca_worker(
             raise ExecLocalError("missing or invalid Orca id:<project_id> repo selector", code="missing_repo_selector")
         assert repo_selector is not None
         orca_agent = _resolve_orca_agent(dispatch, lane_cfg, cfg)
+        if lane_cfg.key == "oauth" and orca_agent != "codex":
+            raise ExecLocalError(
+                f"OAuth lane {lane_cfg.lane_id!r} cannot run non-codex orca_agent {orca_agent!r}",
+                code="invalid_lanes_config",
+            )
     except ExecLocalError as exc:
         return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, exc.code)
 
@@ -105,17 +110,6 @@ def _execute_local_orca_worker(
         code = exc.code if isinstance(exc, ExecLocalError) else ("audit_setup_failed" if is_review else "spec_setup_failed")
         return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, code)
 
-    cmd = orca_probe.build_worker_start_argv(
-        cfg.orca_cmd,
-        repo_selector=repo_selector,
-        agent=orca_agent,
-        model=dispatch.launch_model or dispatch.model,
-        spec_file=spec_file,
-        base_sha=base_sha,
-        worktree_mode=worktree_mode,
-        item=item,
-        effort=dispatch.effort,
-    )
     try:
         _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir)
     except ExecLocalError as exc:
@@ -125,6 +119,89 @@ def _execute_local_orca_worker(
             else rule_bundle.RULES_UNREADABLE_REASON
         )
         return _reject(dispatch, recheck_code)
+
+    created_worktree_id: Optional[str] = None
+    existing_worktree_selector: Optional[str] = None
+
+    def _cleanup_precreated_worktree(selector: Optional[str] = None) -> None:
+        target_sel = existing_worktree_selector if selector is None else selector
+        if target_sel is None:
+            return
+        try:
+            rm_argv = orca_probe.build_worktree_rm_argv(
+                cfg.orca_cmd,
+                environment=orca_probe.LOCAL_ENVIRONMENT,
+                worktree_selector=target_sel,
+            )
+            _invoke_runner(runner, rm_argv, cwd=None, env=_scrubbed_worker_env(), timeout=15.0)
+        except Exception:
+            pass
+
+    if orca_agent == "opencode":
+        try:
+            wt_name = orca_probe.build_opencode_worktree_name(
+                dispatch.task_id, dispatch.node_id, dispatch.attempt_id,
+            )
+            create_argv = orca_probe.build_worktree_create_argv(
+                cfg.orca_cmd,
+                environment=orca_probe.LOCAL_ENVIRONMENT,
+                name=wt_name,
+                repo_selector=repo_selector,
+                base_sha=base_sha,
+            )
+            create_res = _invoke_runner(
+                runner, create_argv, cwd=None, env=_scrubbed_worker_env(), timeout=timeout_s,
+            )
+        except (ValueError, OSError, subprocess.TimeoutExpired, ExecLocalError):
+            return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "worktree_create_failed")
+        if create_res.returncode != 0:
+            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(create_res.stdout)
+            if leaked_wt_id is not None:
+                _cleanup_precreated_worktree(f"id:{leaked_wt_id}")
+            return _emit_pre(
+                ledger, dispatch, ts, lane_cfg, saturation, "worktree_create_failed", exit_code=create_res.returncode,
+            )
+        created_wt = orca_probe.parse_worktree_create_result(create_res.stdout)
+        if created_wt is None:
+            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(create_res.stdout)
+            if leaked_wt_id is not None:
+                _cleanup_precreated_worktree(f"id:{leaked_wt_id}")
+            return _emit_pre(
+                ledger,
+                dispatch,
+                ts,
+                lane_cfg,
+                saturation,
+                "worktree_create_invalid_output",
+                exit_code=create_res.returncode,
+            )
+        created_worktree_id = created_wt["id"]
+        existing_worktree_selector = f"id:{created_worktree_id}"
+        try:
+            cmd = orca_probe.build_worker_start_argv(
+                cfg.orca_cmd,
+                agent=orca_agent,
+                model=dispatch.launch_model or dispatch.model,
+                spec_file=spec_file,
+                existing_worktree=existing_worktree_selector,
+                item=item,
+                effort=dispatch.effort,
+            )
+        except ValueError:
+            _cleanup_precreated_worktree()
+            return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "invalid_worker_start_args")
+    else:
+        cmd = orca_probe.build_worker_start_argv(
+            cfg.orca_cmd,
+            repo_selector=repo_selector,
+            agent=orca_agent,
+            model=dispatch.launch_model or dispatch.model,
+            spec_file=spec_file,
+            base_sha=base_sha,
+            worktree_mode=worktree_mode,
+            item=item,
+            effort=dispatch.effort,
+        )
     before_load = load_telemetry.sample_local_load()
     res, early = _invoke_at_submit_point(
         prefix="worker_start",
@@ -142,6 +219,12 @@ def _execute_local_orca_worker(
         pre_submit_check=pre_submit_check,
     )
     if early is not None:
+        if early.submitted is False:
+            _cleanup_precreated_worktree()
+        elif created_worktree_id is not None and early.dispatch_id:
+            orca_probe.register_precreated_worktree(
+                state_dir, orca_probe.LOCAL_ENVIRONMENT, early.dispatch_id, created_worktree_id,
+            )
         return early
     assert res is not None
 
@@ -154,9 +237,14 @@ def _execute_local_orca_worker(
         has_artifact_or_dispatch=(dispatch_id is not None),
         extra_reject_codes=ORCA_PRE_SUBMIT_ERROR_CODES,
     ):
+        _cleanup_precreated_worktree()
         return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_preflight_rejected", clears_write_ahead=True, exit_code=res.returncode)
 
     if res.returncode != 0:
+        if created_worktree_id is not None and dispatch_id is not None:
+            orca_probe.register_precreated_worktree(
+                state_dir, orca_probe.LOCAL_ENVIRONMENT, dispatch_id, created_worktree_id,
+            )
         return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "worker_start_nonzero_after_submit", dispatch_id=dispatch_id, spec_file=spec_file, exit_code=res.returncode)
 
     if dispatch_id is None:
@@ -165,7 +253,16 @@ def _execute_local_orca_worker(
     raw_workspace = receipt_fields.get("workspace") if receipt_fields is not None else None
     worktree_path = orca_probe.parse_workspace_path(raw_workspace)
     if worktree_path is None:
+        if created_worktree_id is not None:
+            orca_probe.register_precreated_worktree(
+                state_dir, orca_probe.LOCAL_ENVIRONMENT, dispatch_id, created_worktree_id,
+            )
         return _emit_unk(ledger, dispatch, ts, lane_cfg, saturation, "missing_workspace_after_submit", dispatch_id=dispatch_id, spec_file=spec_file, exit_code=res.returncode)
+
+    if created_worktree_id is not None:
+        orca_probe.register_precreated_worktree(
+            state_dir, orca_probe.LOCAL_ENVIRONMENT, dispatch_id, created_worktree_id,
+        )
 
     sub_ev = _base_ledger_event("submit", dispatch, ts, include_fence=True)
     sub_ev["state"] = "submitted"

@@ -1731,6 +1731,25 @@ def _stop_node(ledger, node_id, reason_text, *, runner=None, config_dir=None):
         if rel_code != 0:
             fail_reason = "stop_not_verified" if rel_payload.get("reason") == "submission_live" else (rel_payload.get("reason") or "stop_not_verified")
             return rel_code, {"stopped": False, "node": node_id, "dispatch_id": dispatch_id, "reason": fail_reason}
+        orca_probe_mod = workro_dispatch.exec_local.orca_probe
+        wt_env = target.environment if isinstance(target, orca_remote.OrcaRemoteConfig) else orca_probe_mod.LOCAL_ENVIRONMENT
+        wt_id = orca_probe_mod.load_precreated_worktree(ledger.state_dir, wt_env, dispatch_id)
+        if wt_id is not None:
+            removed = False
+            try:
+                rm_argv = (
+                    orca_remote.build_worktree_rm_argv(target, f"id:{wt_id}")
+                    if isinstance(target, orca_remote.OrcaRemoteConfig)
+                    else orca_probe_mod.build_worktree_rm_argv(target[0], environment=wt_env, worktree_selector=f"id:{wt_id}")
+                )
+                rm_res = workro_dispatch.exec_local._invoke_runner(
+                    active_runner, rm_argv, cwd=None, env=env, timeout=stop_timeout_s,
+                )
+                removed = orca_probe_mod.is_worktree_rm_confirmed(rm_res.returncode, rm_res.stdout, rm_res.stderr)
+            except Exception:
+                removed = False
+            if removed:
+                orca_probe_mod.clear_precreated_worktree(ledger.state_dir, wt_env, dispatch_id)
         return 0, {
             "stopped": True,
             "released": True,

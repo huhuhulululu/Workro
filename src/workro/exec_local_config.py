@@ -212,6 +212,8 @@ def _resolve_trusted_lane(
         raise ExecLocalError( f"dispatch agent {dispatch.agent!r} contradicts trusted lane agent {lane_cfg.agent!r}", code="contradictory_lane_agent", )
     if lane_cfg.orca_agent is not None and not orca_probe.is_valid_orca_agent(lane_cfg.orca_agent):
         raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid orca_agent {lane_cfg.orca_agent!r}", code="invalid_lanes_config", )
+    if lane_cfg.key == "oauth" and lane_cfg.orca_agent is not None and lane_cfg.orca_agent != "codex":
+        raise ExecLocalError( f"trusted OAuth lane {dispatch.lane!r} conflicts with orca_agent {lane_cfg.orca_agent!r}", code="invalid_lanes_config", )
     if lane_cfg.timeout_s is not None and not _is_valid_timeout_s(lane_cfg.timeout_s):
         raise ExecLocalError( f"trusted lane {dispatch.lane!r} has invalid timeout_s {lane_cfg.timeout_s!r}", code="invalid_lanes_config", )
     return lane_cfg
@@ -226,6 +228,8 @@ def _resolve_orca_agent(dispatch: DispatchRecord, lane_cfg: LaneConfig, cfg: Loc
         candidate = dispatch.agent
     if not orca_probe.is_valid_orca_agent(candidate):
         raise ExecLocalError( f"no valid Orca agent configured for {dispatch.agent!r} on lane {lane_cfg.lane_id!r}", code="agent_unconfigured", )
+    if lane_cfg.key == "oauth" and candidate != "codex":
+        raise ExecLocalError( f"OAuth lane {lane_cfg.lane_id!r} cannot run non-codex orca_agent {candidate!r}", code="invalid_lanes_config", )
     assert candidate is not None
     return candidate
 

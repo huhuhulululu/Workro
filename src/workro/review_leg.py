@@ -229,6 +229,25 @@ def wait_remote_orca_review_leg(
             return sh(argv, child_env, timeout=min(rl_rel, float(eff_cfg.timeouts.release_s))).returncode
 
         rc, error = cleanup("worker-release", release)
+        if rc == 0 and history is not None and getattr(history, "state_dir", None):
+            from . import orca_probe
+            wt_id = orca_probe.load_precreated_worktree(history.state_dir, eff_cfg.environment, sample_ref)
+            if wt_id is not None:
+                removed = False
+                try:
+                    rm_argv = orca_remote.build_worktree_rm_argv(eff_cfg, f"id:{wt_id}")
+                    rl_rm = run_left()
+                    if rl_rm > 0.0:
+                        rm_res = sh(rm_argv, env, timeout=min(rl_rm, float(eff_cfg.timeouts.release_s)))
+                        removed = orca_probe.is_worktree_rm_confirmed(
+                            getattr(rm_res, "returncode", None),
+                            getattr(rm_res, "stdout", "") or "",
+                            getattr(rm_res, "stderr", "") or "",
+                        )
+                except Exception:
+                    removed = False
+                if removed:
+                    orca_probe.clear_precreated_worktree(history.state_dir, eff_cfg.environment, sample_ref)
         return error or reason, rc == 0
 
     def stop_for_leg_timeout() -> tuple[Optional[str], bool]:
