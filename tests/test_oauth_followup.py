@@ -984,12 +984,21 @@ class ServerRecordAndGuardHygieneTests(unittest.TestCase):
                 self.assertEqual(res.status, "submitted", res)
                 self.assertEqual(stat.S_IMODE(os.stat(h.config_dir).st_mode), 0o700)
 
-        # Negative: fchmod failure during execute_local -> orca_oauth_select_lock_failed, zero start.
+        # Negative: fchmod failure on config_dir during execute_local -> orca_oauth_select_lock_failed, zero start.
         with oauth_select_mod._real_temp_dir() as root:
             h = oauth_select_mod._setup_oauth_env(root)
             os.chmod(h.config_dir, 0o755)
+            cfg_stat = os.stat(h.config_dir)
+            real_fchmod = os.fchmod
+
+            def _deny_config_dir_fchmod(fd: int, mode: int) -> None:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == (cfg_stat.st_dev, cfg_stat.st_ino):
+                    raise OSError(errno.EPERM, "fchmod denied")
+                real_fchmod(fd, mode)
+
             runner = oauth_select_mod._wrap_oauth_runner(h, accounts=[{"id": raw1}])
-            with patch.object(os, "fchmod", side_effect=OSError(errno.EPERM, "fchmod denied")):
+            with patch.object(os, "fchmod", side_effect=_deny_config_dir_fchmod):
                 res = run_exec(h, runner, task_id="t-fchmod", node_id="n-fchmod", account_handle=handle1, now=1700000001.0)
             self.assertEqual((res.status, res.reason, res.submitted, res.slot_kept),
                              ("before_submit_point", "orca_oauth_select_lock_failed", False, False))
