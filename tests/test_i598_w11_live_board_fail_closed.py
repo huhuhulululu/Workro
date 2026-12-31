@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -309,6 +310,81 @@ class LiveBoardFailClosedTests(unittest.TestCase):
             {"source": "host_reservations", "reason": "reservations_unreadable"},
             snap["sources"]["errors"],
         )
+
+    def test_ledger_facts_collect_inflight_raises_on_symlink_without_precheck(self) -> None:
+        sd = self.root / "ledger-facts-symlink"
+        sd.mkdir()
+        target = self.root / "ledger-target.jsonl"
+        target.write_text(self._open_submit_line(), encoding="utf-8")
+        ledger = sd / "ledger.jsonl"
+        ledger.symlink_to(target)
+        with self.assertRaises(lbs.CollectError) as exc:
+            lbs._ledger_facts(ledger, now=_FROZEN_NOW, collect_inflight=True)
+        self.assertEqual(exc.exception.reason, "ledger_unreadable")
+
+    def test_ledger_facts_collect_inflight_raises_on_lstat_eio(self) -> None:
+        sd = self.root / "ledger-facts-eio"
+        sd.mkdir()
+        ledger = sd / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(), encoding="utf-8")
+        real_lstat = os.lstat
+
+        def _lstat(path, *args, **kwargs):
+            if os.path.normpath(str(path)) == os.path.normpath(str(ledger)):
+                raise OSError(errno.EIO, "I/O error")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=_lstat):
+            with self.assertRaises(lbs.CollectError) as exc:
+                lbs._ledger_facts(ledger, now=_FROZEN_NOW, collect_inflight=True)
+        self.assertEqual(exc.exception.reason, "ledger_unreadable")
+
+    def test_completed_run_unreadable_ledger_does_not_abort_active_collect(self) -> None:
+        active_engine = self._seed_active_entry_engine("active-healthy")
+        active_ledger = active_engine / "ledger.jsonl"
+        active_ledger.write_text(self._open_submit_line(node="n-active"), encoding="utf-8")
+
+        done_dir = self.cfg_dir / "state" / "entry" / "done-run-1"
+        done_engine = done_dir / "engine"
+        done_engine.mkdir(parents=True)
+        _write_private(done_dir / "journal.json", {
+            "run": "done-run-1",
+            "repo": "org/app-alpha",
+            "risk": "normal",
+            "phase": "done",
+            "status": "succeeded",
+            "reason": "",
+            "wave": 1,
+        })
+        done_ledger = done_engine / "ledger.jsonl"
+        done_ledger.write_text(self._open_submit_line(node="n-done"), encoding="utf-8")
+        done_ledger.chmod(0o000)
+        self.addCleanup(lambda: done_ledger.chmod(0o600) if done_ledger.exists() else None)
+
+        snap = self.collector.collect()
+        self.assertEqual(
+            snap["sources"]["errors"],
+            [],
+            "completed unreadable ledger must not fail closed over healthy active runs",
+        )
+        active_cards = [c for c in snap["routing"]["active_runs"] if c["run_id"] == "active-healthy"]
+        self.assertEqual(len(active_cards), 1)
+
+    def test_host_reservations_lstat_eio_surfaces_reservations_unreadable(self) -> None:
+        reg = self.cfg_dir / "host-reservations.json"
+        _write_private(reg, {"state_dirs": [], "entries": {}})
+        real_lstat = os.lstat
+
+        def _lstat(path, *args, **kwargs):
+            if os.path.normpath(str(path)) == os.path.normpath(str(reg)):
+                raise OSError(errno.EIO, "I/O error")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(lbs, "_read_regular", return_value=None):
+            with mock.patch.object(os, "lstat", side_effect=_lstat):
+                with self.assertRaises(lbs.CollectError) as exc:
+                    self.collector._reservation_inflight_seats(now=_FROZEN_NOW)
+        self.assertEqual(exc.exception.reason, "reservations_unreadable")
 
 
 if __name__ == "__main__":

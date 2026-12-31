@@ -766,43 +766,36 @@ def _clone_ledger_facts(entry: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _active_entry_ledger_unreadable(path: Path) -> bool:
-    """True when an active run's engine ledger exists but cannot be replayed for inflight seats."""
-    raw_path = str(path)
-    try:
-        lst = os.lstat(raw_path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
-    if os.path.islink(raw_path) or not stat.S_ISREG(lst.st_mode):
-        return True
-    try:
-        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return True
-    try:
-        st = os.fstat(fd)
-    finally:
-        os.close(fd)
-    return not stat.S_ISREG(st.st_mode)
-
-
 def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: bool = False) -> Dict[str, Any]:
     """Whitelisted facts from one run ledger tail (stat-cached, fail-closed), plus inflight seats when requested."""
     raw_path = str(path)
     try:
         lst = os.lstat(raw_path)
+    except (FileNotFoundError, NotADirectoryError):
+        facts = _empty_ledger_facts()
+        if collect_inflight:
+            facts["inflight_by_plane"] = {}
+        return facts
     except OSError:
-        facts = _empty_ledger_facts()
         if collect_inflight:
-            facts["inflight_by_plane"] = {}
-        return facts
+            with _LEDGER_FACTS_CACHE_LOCK:
+                had_cached_path = any(key[0] == raw_path for key in _LEDGER_FACTS_CACHE)
+            if had_cached_path:
+                facts = _empty_ledger_facts()
+                facts["inflight_by_plane"] = {}
+                return facts
+            raise CollectError("ledger_unreadable")
+        return _empty_ledger_facts()
     if not stat.S_ISREG(lst.st_mode):
-        facts = _empty_ledger_facts()
         if collect_inflight:
-            facts["inflight_by_plane"] = {}
-        return facts
+            with _LEDGER_FACTS_CACHE_LOCK:
+                had_cached_path = any(key[0] == raw_path for key in _LEDGER_FACTS_CACHE)
+            if had_cached_path:
+                facts = _empty_ledger_facts()
+                facts["inflight_by_plane"] = {}
+                return facts
+            raise CollectError("ledger_unreadable")
+        return _empty_ledger_facts()
 
     lstat_key = _ledger_facts_stat_key(raw_path, lst)
     with _LEDGER_FACTS_CACHE_LOCK:
@@ -821,7 +814,9 @@ def _ledger_facts(path: Path, *, now: Optional[float] = None, collect_inflight: 
     facts = _empty_ledger_facts()
     data, stable_key = _read_regular_tail_checked(path, LEDGER_TAIL_BYTES)
     if data is None:
-        raise CollectError("ledger_unreadable")
+        if collect_inflight:
+            raise CollectError("ledger_unreadable")
+        return _empty_ledger_facts()
 
     seen_raw_nodes: set = set()
     seen_san_nodes: set = set()
@@ -1012,8 +1007,13 @@ class Collector:
         path = self.config_dir / filename
         raw = _read_regular(path, MAX_SOURCE_BYTES)
         if raw is None:
-            reason = "missing" if not os.path.lexists(str(path)) else "unreadable"
-            return None, reason
+            try:
+                os.lstat(str(path))
+            except (FileNotFoundError, NotADirectoryError):
+                return None, "missing"
+            except OSError:
+                return None, "unreadable"
+            return None, "unreadable"
         try:
             doc = rcs.strict_json_loads(raw, require_object=True)
         except (rcs.RoutingConfigError, ValueError, TypeError):
@@ -1139,8 +1139,6 @@ class Collector:
                 continue
             engine_dir = runs_dir / name / "engine"
             ledger_path = engine_dir / "ledger.jsonl"
-            if is_active and _active_entry_ledger_unreadable(ledger_path):
-                raise CollectError("ledger_unreadable")
             facts = _ledger_facts(ledger_path, now=now, collect_inflight=is_active)
             if is_active:
                 try:
