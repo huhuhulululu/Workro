@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 import unicodedata
+from . import sys_io
 from .secret_patterns import (
     AKIA_PREFIX as _AKIA_PREFIX,
     CANONICAL_SECRET_PATTERNS as _CANONICAL_SECRET_PATTERNS,
@@ -247,8 +248,7 @@ class LedgerError(ValueError):
     """Raised when a ledger path, event schema, or sensitive-value check fails."""
 
 
-def _is_strict_int(val):
-    return isinstance(val, int) and not isinstance(val, bool)
+_is_strict_int = sys_io.is_strict_int
 
 
 def _is_finite_number(val):

@@ -89,7 +89,8 @@ _HOST_ENTRY_KEYS = frozenset({"placements", "max_total", "max_heavy"})
 _HOLD_KEYS = frozenset({"id", "host", "kind", "ref", "created_at", "expires_at"})
 _HOLD_ID_RE = re.compile(r"[0-9a-f]{16}")
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHAR_RE = sys_io._CONTROL_CHAR_RE
+_has_control_chars = sys_io.has_control_chars
 _MAX_SLOT_BYTES = 16384
 _SLOT_METADATA_KEYS = frozenset({"key", "placement", "lane", "plane"})
 # Slots written before host accounting carry no kind and count as heavy.
@@ -267,8 +268,7 @@ class Slot:
 # ---------- Validation Helpers ----------
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
+_is_strict_int = sys_io.is_strict_int
 
 
 def _is_canonical_token(val: Any) -> bool:
@@ -276,7 +276,7 @@ def _is_canonical_token(val: Any) -> bool:
         isinstance(val, str)
         and bool(val)
         and val == val.strip()
-        and _CONTROL_CHAR_RE.search(val) is None
+        and not _has_control_chars(val)
     ):
         return False
     try:

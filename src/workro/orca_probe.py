@@ -16,6 +16,8 @@ import re
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
+from . import sys_io
+
 WORKER_START_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-start")
 WORKER_RELEASE_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-release")
 WORKER_SHOW_SUBCOMMAND: Tuple[str, str] = ("orchestration", "worker-show")
@@ -89,7 +91,8 @@ RECEIPT_KEYS: Tuple[str, ...] = (
 
 REPO_SELECTOR_PREFIX = "id:"
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHAR_RE = sys_io._CONTROL_CHAR_RE
+_has_control_chars = sys_io.has_control_chars
 _DISPATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _BASE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -101,12 +104,11 @@ def _is_canonical_str(val: Any) -> bool:
         isinstance(val, str)
         and bool(val)
         and val == val.strip()
-        and _CONTROL_CHAR_RE.search(val) is None
+        and not _has_control_chars(val)
     )
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
+_is_strict_int = sys_io.is_strict_int
 
 
 def is_valid_dispatch_id(raw: Any) -> bool:
@@ -342,7 +344,7 @@ def parse_receipt_line(output: str) -> Optional[Dict[str, str]]:
                 valid_line = False
                 break
             val = raw_val.rstrip()
-            if not val or _CONTROL_CHAR_RE.search(val) is not None:
+            if not val or _has_control_chars(val):
                 valid_line = False
                 break
             parsed[key] = val
