@@ -2,9 +2,18 @@
 
 用 `bin/workro-run` 端到端跑通一条任务（本机或非本机写者）的最小配置与命令。下文路径、仓名、主机与账号均为占位符；键名与参数以当前 `main` 代码为准。
 
-## 1. 环境与目录边界
+## 1. 环境、安装与目录边界
 
 - 依赖：Python 3.9+（仅标准库）、`git`、本机 `orca` CLI（预检与本机派单必填）、`gh` CLI（开 PR 必填）。
+- 安装与初始化：从源码目录安装 CLI（`workro` 与 `aro` 等价），初始化运维配置目录模板并执行自检：
+  ```sh
+  python3 -m pip install --no-deps .
+  workro --version
+  workro init --config-dir /path/to/workro-config
+  workro doctor --config-dir /path/to/workro-config
+  # 次级主机（无本机网关命令时）自检：
+  workro doctor --config-dir /path/to/workro-config --role secondary --no-gateway-exec
+  ```
 - 运维配置目录：由 `--config-dir` 或 `WORKRO_CONFIG_DIR` 指定，默认 `~/.config/workro`。所有配置文件须为常规文件，禁止符号链接与 `..`，且目录不得落在 Workro 仓检出内；运行时**不会**回退到仓内 `config/`。
 - 状态目录：由 `--state-dir` 或 `WORKRO_STATE_DIR` 指定，默认 `<config_dir>/state`，且**必须在任意 git 工作树之外**。
 
@@ -18,7 +27,7 @@
 | `repo-policy.json` | `version`（正整数）、`sha256`（对去掉 `sha256` 的规范 JSON 求 SHA-256，可用 `workro.policy.policy_digest` 生成）、`repos.<owner/name>`（`local_only`，可选 `repo_class`/`source`/`require_visual`/`no_self_merge`/`denied_placements`）、`legacy_policy_path`（同目录文件名，或改由 `config.json` 的 `legacy_repo_policy_path` 指定） | 两份策略取最严并集：只有 `repo-policy.json` 与所指 legacy 文件**同时**显式声明 `"local_only": false`（且 `repo_class` 为 `"normal"` 或省略）才允许非本机出机。 |
 | `accept-policy.json` | `repos.<owner/name>`（`verify_commands` 非空列表，可选 `verify_groups` 分组命令列表、`repo`、`required_checks`、`high_risk_paths`），或顶层 `verify_commands` | 给 `bin/workro-run` 传 `--verify` 时，预检会自动原子写入 `repos.<owner/name>.verify_commands`；未传 `--verify` 时须已配置。配置 `verify_groups`（二维命令列表）时，`accept_remote` 会为每组分配独立临时 `HOME` 运行验收（并由 `exec_local.accept_remote_writer` 自动透传），避免跨组缓存或状态污染。 |
 
-`workro route` 与 `workro dispatch` 还会读取同目录伴随文件：`limits.json`（**必填**，含 `freshness_s`/`local_workers`/`plane_caps`/`external_procs`/`agy_claude_5h_percent`，以及 `src/workro/dispatch.py` 读取的在途派发上限 `max_inflight_dispatches`（全局总量，默认四个平面上限之和）与 `max_inflight_dispatches_by_placement`（可选按 `placement` 分位点映射，如 `{"local": 3, "agy_cloud": 5}`，在总量之外叠加校验；映射或阈值畸形时失败关闭报 `invalid threshold in limits.json`））；`readings-map.json`（可选，缺省时账号 `group` 为 `"unknown"` 无法匹配 `routing.json`）；`config.json`（可选，`gateway_cmd`/`gateway_prefix`/`legacy_repo_policy_path`）；`keyallow-map.json`（任意活通道 `key != "direct"` 时必填，`{"lanes":{"<account_lane>":"<provider>"}}`）。`workro route` 所需的容量读数**必须**通过环境变量 `WORKRO_CAPACITY_SCRIPT` 指定可执行脚本（未配置或不可执行时会分别报 `capacity_source_missing` / `capacity_source_not_executable`）；本机派单前的饱和度检查仅采集本机 worker 与外部进程数，不再读取账号余量，也不再依赖 `local-exec.json` 的 `entries.capacity_script`。
+`workro route` 与 `workro dispatch` 还会读取同目录伴随文件：`limits.json`（**必填**，含 `freshness_s`/`local_workers`/`plane_caps`/`external_procs`/`agy_claude_5h_percent`，以及 `src/workro/dispatch.py` 读取的在途派发上限 `max_inflight_dispatches`（全局总量，默认四个平面上限之和）与 `max_inflight_dispatches_by_placement`（可选按 `placement` 分位点映射，如 `{"local": 3, "agy_cloud": 5}`，在总量之外叠加校验；映射或阈值畸形时失败关闭报 `invalid threshold in limits.json`））；`readings-map.json`（可选，缺省时账号 `group` 为 `"unknown"` 无法匹配 `routing.json`）；`config.json`（可选，`gateway_cmd`/`gateway_prefix`/`legacy_repo_policy_path`）；`keyallow-map.json`（任意活通道 `key != "direct"` 时必填，`{"lanes":{"<account_lane>":"<provider>"}}`）。`workro route` 所需的容量读数按 `src/workro/readings.py` 的顺序解析：优先环境变量 `WORKRO_CAPACITY_SCRIPT`，其次 `local-exec.json` 的 `entries.capacity_script`（绝对路径，配置畸形时报 `capacity_source_invalid`），两者均未配置时回退到网关配额快照（`config.json` 配置 `gateway_cmd`/`gateway_prefix` 时由 `gateway_snapshot.fetch_snapshot` 采集）；脚本不可执行或全部来源均不可用时分别失败关闭报 `capacity_source_not_executable` / `capacity_source_missing`。本机派单前的饱和度检查仅采集本机 worker 与外部进程数，不读取账号余量。
 
 ### 最小配置示例（全占位符，结构已用 `src/workro/` 校验）
 
@@ -127,7 +136,7 @@
 5. **route**（`workro route`）：加载配置、实时读数与 `key_allow`，确定 `placement`/`lane`/`agent`/`model`/`effort`/`account`，追加 `route`。
 6. **dispatch**（`workro dispatch --spec-file`）：核对认领、路由与 `limits.json` 在途上限（总量 `max_inflight_dispatches` 默认四个平面上限之和，叠加可选 `max_inflight_dispatches_by_placement`；超限时零写入拒派并报 `workro_inflight_cap`，映射畸形时失败关闭报 `invalid threshold in limits.json`）；本机经 `exec_local` 调 Orca，非本机经 `remote_dispatch.script` 派发并记 `submit`（提交后结果不明记 `unknown_submitted`）。
 7. **collect / report**：非本机写者调 `workro collect <node>`，本机写者轮询 Orca `worker-show`/`inbox` 并调 `workro report <node> --file`。`wait` 退出码 `24` 可重收原终端；`20`（`needs_human`）和其他未证实写者已停止的失败保留写入范围，不能用 `--retry-failed` 绕过。明确停止的失败才可重试。
-8. **review**：驱动自动生成绑定写者 `actual_family` 的 `<run_id>-rev` 交接并走完同套路由/派发/回收流程，产出 5 键审查裁决 JSON（`<state_dir>/verdicts/...`）。注：本机写者+本机审查、远端写者+本机审查已有 `tests/test_workro_run.py` 覆盖；非本机审查端到端当前 `未验证`。
+8. **review**：驱动自动生成绑定写者 `actual_family` 的 `<run_id>-rev` 交接并走完同套路由/派发/回收流程，产出 5 键审查裁决 JSON（`<state_dir>/verdicts/...`）。注：本机写者+本机审查、远端写者+本机审查以及非本机审查与云端分支验收路径已有 `tests/test_workro_run.py`、`tests/test_remote_review.py` 与 `tests/test_review_cloud_branch.py` 离线测试覆盖。
 9. **accept**（本机写者路径）：依次运行 `workro accept <rev_id>` 与 `workro accept <impl_id>`，核验工作树 git 隔离、改动范围、异家族审查证据，并在干净检出中复跑 `verify_commands`。
 10. **open-pr**：本机写者运行 `workro open-pr <impl_id> --title ... --base ...`（校验 `accept`/检查/依赖后推分支并开 PR）；非本机写者由驱动校验写者/审查回执与 5 键通过裁决（`approve`/`approved`/`pass`/`passed`/`go`/`ok`）后直接调 `gh pr create`。
 

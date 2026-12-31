@@ -16,13 +16,22 @@
 - [示例通道](docs/lanes.md)：当前通道配置样例、纯云端/远端 OAuth 启用条件与 [免密钥 VM 入口说明](docs/specs/keyless-vm-entry.md)、[grok-vm 操作者接入](docs/grok-vm.md)。
 - [批量任务](docs/run-batches.md)与[极端模式](docs/extreme-mode.md)：单进程 `--task-spec` 并行与依赖推进、跨平面铺开与共享账本。
 - [产品 bot 交接契约](docs/product-bot-contract.md)（合成样例见 `examples/product-bot-handover.example.json`）、[配额接力](docs/quota-relay.md)与[跨家族审查中途失效](docs/review-failover-faq.md)。
-- [模型能力公开目录](docs/model-info.md)、[主干部署](docs/deploy.md)（含次级主机 `workro doctor` 核验）、[安全说明](docs/SECURITY.md)、[发布前检查清单](docs/release-checklist.md)与[实时看板](scripts/live-board/README.md)。
+- [模型能力公开目录](docs/model-info.md)、[主干部署](docs/deploy.md)（含次级主机 `workro doctor` 核验）、[安全说明](docs/SECURITY.md)、[发布前检查清单](docs/release-checklist.md)、[变更日志](CHANGELOG.md)与[实时看板](scripts/live-board/README.md)。
 
 边界：仓内不放真实数据、账户邮箱、密钥；PHI 与产品仓 bot 的线上人设不进本仓。
 
 ## 这是什么 / 跑通一条任务
 
 Workro 是仅用 Python 3.9+ 标准库实现的确定性任务路由、派单、验收与开 PR 引擎。它根据本机运维配置目录（`WORKRO_CONFIG_DIR`，不入库）中的策略与实时读数，为任务选择本机或非本机执行通道，按账本顺序完成派工、异家族审查与机器复跑验收，最后推送分支并创建 PR。
+
+快速安装与初始化配置模板（详见[快速上手](docs/quickstart.md)）：
+
+```sh
+python3 -m pip install --no-deps .
+workro --version
+workro init --config-dir /path/to/workro-config
+workro doctor --config-dir /path/to/workro-config
+```
 
 从一句话需求开始的入口为 `workro go`。产品仓的运行止于已开出的 PR；工作流仓库的运行还会等待签名、合并并部署到已配置的主机：
 
@@ -35,7 +44,7 @@ workro go "<requirement>" --repo owner/name
 - 产品 bot 职责：产品 bot 仍自行负责两件事——提供需求句与执行真机验收（不移交给 Workro），同时保留既有职责，包括跑自己的验收检查和合并产品仓 PR。
 
 已拆分单条任务的端到端入口仍为 `bin/workro-run`（自动串联 `intake-handover -> plan -> next -> route -> dispatch -> collect/report -> review -> accept -> open-pr`）：
-1. 准备 `WORKRO_CONFIG_DIR` 下的配置（`local-exec.json`、`lanes.json`、`routing.json`、`repo-policy.json`、`accept-policy.json`、`limits.json` 等）。
+1. 准备 `WORKRO_CONFIG_DIR` 下的配置（可用 `workro init` 生成模板后再填入 `local-exec.json`、`lanes.json`、`routing.json`、`repo-policy.json`、`accept-policy.json`、`limits.json` 等）。
 2. 执行 `bin/workro-run --task-file /path/to/task.md --repo owner/name --allowed-file README.md --data-level normal --title "任务标题"`。
 
 ## 泄露扫描

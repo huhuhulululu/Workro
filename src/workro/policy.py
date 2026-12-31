@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import sysconfig
 from pathlib import Path
 from .schema import validate, REPO_POLICY, LEGACY_POLICY, unique_object
 
@@ -177,8 +179,134 @@ def default_example_dir():
     return Path(__file__).resolve().parents[2] / "config"
 
 
+def _inspect_bundled_candidate(root, candidate):
+    """Classify candidate under root as ('ok', candidate), ('unsafe', fail_path), or ('missing', candidate)."""
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError:
+        return ("unsafe", candidate)
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return ("missing", candidate)
+        except OSError:
+            return ("unsafe", candidate)
+        if stat.S_ISLNK(st.st_mode):
+            return ("unsafe", cur)
+        if not stat.S_ISDIR(st.st_mode):
+            return ("unsafe", candidate)
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        return ("missing", candidate)
+    except OSError:
+        return ("unsafe", candidate)
+    if not stat.S_ISREG(st.st_mode):
+        return ("unsafe", candidate)
+    return ("ok", candidate)
+
+
+def _has_workro_dist_info(site_dir):
+    """Return True iff site_dir contains a real workro-*.dist-info directory."""
+    with os.scandir(site_dir) as entries:
+        for entry in entries:
+            lower = entry.name.lower()
+            if (
+                lower.startswith("workro-")
+                and lower.endswith(".dist-info")
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                return True
+    return False
+
+
+def _source_checkout_root(resolved):
+    """Return checkout root iff resolved sits at <root>/src/<pkg>/<mod> without installed dist-info."""
+    if len(resolved.parents) <= 2:
+        return None
+    src_dir = resolved.parents[1]
+    if src_dir.name != "src":
+        return None
+    checkout_root = resolved.parents[2]
+    try:
+        if not stat.S_ISDIR(os.lstat(checkout_root).st_mode):
+            return None
+        if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
+            return None
+        if _has_workro_dist_info(src_dir):
+            return None
+    except OSError:
+        return None
+    return checkout_root
+
+
+def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, share_rel):
+    """Prefer genuine src/ checkout first; otherwise resolve bundled wheel data without following symlinks."""
+    resolved = Path(pkg_file).resolve()
+    pkg_dir = resolved.parent
+    checkout_root = _source_checkout_root(resolved)
+    checkout = checkout_root / checkout_rel if checkout_root is not None else None
+    if checkout is not None:
+        status, target_path = _inspect_bundled_candidate(checkout_root, checkout)
+        if status != "missing":
+            return target_path
+    candidates = [
+        (pkg_dir, pkg_dir / bundled_subdir / bundled_rel),
+        (pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel),
+    ]
+    seen_roots = {pkg_dir, pkg_dir.parent}
+    extra_roots = []
+    if len(resolved.parents) > 1 and resolved.parents[1].name in ("site-packages", "dist-packages"):
+        site_dir = resolved.parents[1]
+        try:
+            has_dist_info = stat.S_ISDIR(os.lstat(site_dir).st_mode) and _has_workro_dist_info(site_dir)
+        except OSError:
+            has_dist_info = False
+        if has_dist_info:
+            try:
+                data_root = sysconfig.get_path("data")
+            except (KeyError, AttributeError, OSError, TypeError, ValueError):
+                data_root = None
+            if data_root:
+                extra_roots.append(Path(data_root).resolve())
+            if sys.prefix:
+                extra_roots.append(Path(sys.prefix).resolve())
+            if (
+                len(resolved.parents) > 4
+                and resolved.parents[3].name in ("lib", "lib64")
+                and resolved.parents[2].name.startswith("python")
+            ):
+                venv_root = resolved.parents[4]
+                try:
+                    if stat.S_ISREG(os.lstat(venv_root / "pyvenv.cfg").st_mode):
+                        extra_roots.append(venv_root)
+                except OSError:
+                    pass
+    pkg_parents = set(pkg_dir.parents)
+    for root in extra_roots:
+        if root not in seen_roots and root in pkg_parents:
+            seen_roots.add(root)
+            candidates.append((root, root / "share" / "workro" / share_rel))
+    for root, candidate in candidates:
+        status, target_path = _inspect_bundled_candidate(root, candidate)
+        if status != "missing":
+            return target_path
+    if checkout is not None:
+        return checkout
+    return pkg_dir.parent / "share" / "workro" / share_rel
+
+
 def default_catalog_path():
-    return Path(__file__).resolve().parents[2] / "catalog" / "model-info.json"
+    return _resolve_bundled_asset(
+        __file__,
+        Path("catalog") / "model-info.json",
+        "_bundled_catalog",
+        Path("model-info.json"),
+        Path("catalog") / "model-info.json",
+    )
 
 
 def load_catalog_models(catalog_path=None):
