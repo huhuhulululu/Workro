@@ -1133,8 +1133,11 @@ def _scan_soon(env):
 @contextlib.contextmanager
 def _scan_lock():
     """Yield True if this is the only scan. The kernel frees the lock of a killed scan."""
+    cfg_dir = _cli_attr("resolve_config_dir")()
+    if not os.path.lexists(cfg_dir):
+        os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
     fd = os.open(
-        _cli_attr("resolve_config_dir")() / _cli_attr("SCAN_LOCK_FILENAME"),
+        cfg_dir / _cli_attr("SCAN_LOCK_FILENAME"),
         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
         0o600,
     )
@@ -1155,10 +1158,34 @@ def _end_scan(signum, frame):
     raise SystemExit(f"workro go: sweep ended after {_cli_attr('_SCAN_LIMIT_S')} seconds")
 
 
+def _has_default_entry_runs(default_entry):
+    try:
+        if os.path.islink(default_entry) or not os.path.isdir(default_entry):
+            return False
+        return any(p.is_dir() and not p.is_symlink() for p in default_entry.iterdir())
+    except OSError:
+        return False
+
+
 def _run_sweep(args, deps):
     from . import entry_branches, entry_sweep, host_reservations
     emit = _cli_attr("_emit")
-    if not host_reservations.registry_path().exists():
+    cfg_dir = host_reservations._resolve_validated_config_dir(_cli_attr("resolve_config_dir")(), create=False)
+    reg_path = host_reservations.registry_path(cfg_dir)
+    reg_present = os.path.lexists(reg_path)
+    if reg_present:
+        try:
+            reg_stat = os.lstat(reg_path)
+        except OSError as exc:
+            raise host_reservations.HostReservationError(
+                f"cannot stat reservation registry: {exc}", code="registry_unreadable"
+            ) from exc
+        if stat.S_ISLNK(reg_stat.st_mode) or not stat.S_ISREG(reg_stat.st_mode):
+            raise host_reservations.HostReservationError(
+                "reservation registry must be a regular file", code="registry_unreadable"
+            )
+    peers_present = os.path.lexists(host_reservations.entry_peers_path(cfg_dir))
+    if not reg_present and not peers_present and not _has_default_entry_runs(deps.default_entry_dir()):
         emit({})
         return 3 if args.check else 0
     if args.check:
