@@ -673,8 +673,11 @@ def _resolve_ops_host_role(
         return host_role
     probe_env: Mapping[str, str] = os.environ if env is None else env
     raw_env = probe_env.get("WORKRO_DOCTOR_ROLE")
-    if type(raw_env) is str and raw_env.strip() in _VALID_OPS_HOST_ROLES:
-        return raw_env.strip()
+    if type(raw_env) is str and raw_env.strip():
+        norm = raw_env.strip()
+        if norm not in _VALID_OPS_HOST_ROLES:
+            raise ValueError("WORKRO_DOCTOR_ROLE must be 'primary' or 'secondary'")
+        return norm
     try:
         cfg_dir = policy.resolve_config_dir(config_dir=config_dir, env=env)
         deploy_doc = policy.read_config_object(cfg_dir / "deploy.json")

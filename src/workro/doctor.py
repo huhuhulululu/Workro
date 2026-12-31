@@ -799,12 +799,15 @@ def _check_agent_commands(
     ]
 
 
+# Planes whose dispatch adapters enforce a cloud lane table:
+# - cursor_cloud: cursor_cloud.py reads local-exec.json cursor_cloud.cloud_lane_file
+# - agy_cloud / agy_native_cloud: remote_dispatch.py invokes agy-dispatch.sh, which reads WORKRO_CLOUD_LANE_FILE
+# claude_cloud (scripts/cloud/claude-cloud-dispatch.sh) and codex_cloud (codex_cloud.py)
+# enforce repo-policy.json directly and do not read a cloud lane table file.
 _CLOUD_TABLE_PLACEMENTS: Tuple[str, ...] = (
     "cursor_cloud",
-    "claude_cloud",
     "agy_cloud",
     "agy_native_cloud",
-    "codex_cloud",
 )
 
 _ORCA_REMOTE_IGNORED_ERRORS = frozenset({
@@ -899,6 +902,12 @@ def _read_cloud_table_text(table: str) -> Tuple[Optional[str], Optional[str]]:
 
 def _cloud_table_path_finding(source_desc: str, planes: Sequence[str], reason: str) -> Dict[str, str]:
     planes_text = ", ".join(planes)
+    if reason == "not_configured":
+        return _finding(
+            "cloud_table_missing",
+            "error",
+            f"{source_desc} for {planes_text} is not configured; the dispatch gate refuses cloud repos",
+        )
     if reason == "missing":
         return _finding(
             "cloud_table_missing",
@@ -919,13 +928,14 @@ def _check_cloud_table(
     config_dir: Path,
     env: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, str]]:
-    """Name each repo allowed on any live cloud plane that is missing from the dispatch gate's cloud table."""
+    """Verify configured cloud tables and name allowed repos missing from each dispatch gate table."""
     active_planes = sorted({
         placement
         for lane in lanes_cfg.get("lanes", ())
         if isinstance(lane, Mapping)
         and (placement := route._norm_str(lane.get("placement"))) in _CLOUD_TABLE_PLACEMENTS
         and lane.get("status") == "live"
+        and (placement != "cursor_cloud" or (route._norm_str(lane.get("agent")) or "").lower() == "cursor")
         and not route._placement_banned(lane.get("agent"), placement, routing)
         and not route.remote_dispatch_exclusion(lane.get("agent"), placement)
     })
@@ -946,16 +956,29 @@ def _check_cloud_table(
     # cursor_cloud dispatch (cursor_cloud.py) reads ONLY local-exec.json cursor_cloud.cloud_lane_file
     # and injects it as WORKRO_CLOUD_LANE_FILE after stripping ambient env vars.
     if "cursor_cloud" in active_planes:
+        source_desc = "local-exec.json cursor_cloud.cloud_lane_file"
         try:
             local_exec_doc: Optional[Dict[str, Any]] = read_config_object(config_dir / "local-exec.json")
-        except ConfigFileError:
+            local_exec_err: Optional[str] = None
+        except ConfigFileError as exc:
             local_exec_doc = None
-        if isinstance(local_exec_doc, Mapping) and "cursor_cloud" in local_exec_doc and local_exec_doc["cursor_cloud"] is not None:
+            local_exec_err = exc.kind
+        if local_exec_err is not None and local_exec_err != "missing":
+            # Corrupt/unreadable local-exec.json is already surfaced by _check_local_exec_json.
+            pass
+        elif (
+            not isinstance(local_exec_doc, Mapping)
+            or "cursor_cloud" not in local_exec_doc
+            or local_exec_doc["cursor_cloud"] is None
+        ):
+            findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "not_configured"))
+        else:
             cc = local_exec_doc["cursor_cloud"]
-            source_desc = "local-exec.json cursor_cloud.cloud_lane_file"
             if not isinstance(cc, Mapping):
                 findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "invalid_config"))
-            elif "cloud_lane_file" in cc and cc["cloud_lane_file"] is not None:
+            elif "cloud_lane_file" not in cc or cc["cloud_lane_file"] is None or cc["cloud_lane_file"] == "":
+                findings.append(_cloud_table_path_finding(source_desc, ("cursor_cloud",), "not_configured"))
+            else:
                 raw_repos = local_exec_doc.get("repos")
                 repo_roots = (
                     tuple(v for v in raw_repos.values() if cursor_cloud._is_encodable_path_str(v) and v)
@@ -979,24 +1002,21 @@ def _check_cloud_table(
                 else:
                     by_table.setdefault((val_p, source_desc), []).append("cursor_cloud")
 
-    # Non-cursor cloud planes follow policy.sh repo_slug_listed: LEGION_CLOUD_LANE_FILE, else WORKRO_CLOUD_LANE_FILE.
-    # Real dispatch never reads local-exec.json <plane>.cloud_lane_file or cursor_cloud.cloud_lane_file for them.
-    env_planes = [plane for plane in active_planes if plane != "cursor_cloud"]
-    if env_planes:
-        legion_raw = probe_env.get("LEGION_CLOUD_LANE_FILE")
+    # agy_cloud / agy_native_cloud dispatch via agy-dispatch.sh:210, which reads ONLY WORKRO_CLOUD_LANE_FILE
+    # (never LEGION_CLOUD_LANE_FILE and never local-exec.json).
+    agy_planes = [plane for plane in active_planes if plane != "cursor_cloud"]
+    if agy_planes:
         workro_raw = probe_env.get("WORKRO_CLOUD_LANE_FILE")
-        env_raw: Optional[str] = None
-        env_source: Optional[str] = None
-        if type(legion_raw) is str and legion_raw != "":
-            env_raw, env_source = legion_raw, "LEGION_CLOUD_LANE_FILE"
-        elif type(workro_raw) is str and workro_raw != "":
-            env_raw, env_source = workro_raw, "WORKRO_CLOUD_LANE_FILE"
-        if env_raw is not None and env_source is not None:
-            valid_env_path, env_err = _validate_env_cloud_table_path(env_raw)
+        if workro_raw is None or (type(workro_raw) is str and workro_raw == ""):
+            findings.append(_cloud_table_path_finding("WORKRO_CLOUD_LANE_FILE", agy_planes, "not_configured"))
+        else:
+            valid_env_path, env_err = _validate_env_cloud_table_path(workro_raw)
             if env_err is not None or valid_env_path is None:
-                findings.append(_cloud_table_path_finding(env_source, env_planes, env_err or "invalid_path"))
+                findings.append(
+                    _cloud_table_path_finding("WORKRO_CLOUD_LANE_FILE", agy_planes, env_err or "invalid_path")
+                )
             else:
-                by_table.setdefault((valid_env_path, env_source), []).extend(env_planes)
+                by_table.setdefault((valid_env_path, "WORKRO_CLOUD_LANE_FILE"), []).extend(agy_planes)
 
     if not by_table:
         return findings
