@@ -155,6 +155,9 @@ def _execute_local_orca_worker(
         except (ValueError, OSError, subprocess.TimeoutExpired, ExecLocalError):
             return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, "worktree_create_failed")
         if create_res.returncode != 0:
+            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(create_res.stdout)
+            if leaked_wt_id is not None:
+                _cleanup_precreated_worktree(f"id:{leaked_wt_id}")
             return _emit_pre(
                 ledger, dispatch, ts, lane_cfg, saturation, "worktree_create_failed", exit_code=create_res.returncode,
             )

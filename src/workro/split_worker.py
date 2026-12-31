@@ -188,6 +188,51 @@ def _wait(did, done_file, cfg, cfg_dir, runner, command, timeout_s, poll_s, cloc
     return None
 
 
+def _cleanup_unremoved_worktree_best_effort(
+    work_dir: Path,
+    state: Dict[str, Any],
+    cfg_dir: Path,
+    runner: Any,
+    *,
+    cfg: Optional[exec_local.LocalExecConfig] = None,
+) -> None:
+    precreated_wt_id = state.get("worktree_id")
+    if (
+        not isinstance(precreated_wt_id, str)
+        or not orca_probe.is_valid_worktree_id(precreated_wt_id)
+        or state.get("worktree_removed") is True
+    ):
+        return
+    removed = False
+    try:
+        eff_cfg = cfg if cfg is not None else exec_local.load_local_exec_config(config_dir=cfg_dir)
+        rm_argv = orca_probe.build_worktree_rm_argv(
+            eff_cfg.orca_cmd,
+            environment=orca_probe.LOCAL_ENVIRONMENT,
+            worktree_selector=f"id:{precreated_wt_id}",
+        )
+        env = exec_local._scrubbed_worker_env()
+        if cfg is not None:
+            rm_res = runner(rm_argv, cwd=None, env=env, timeout=15.0)
+        else:
+            rm_res = exec_local._invoke_runner(
+                runner or exec_local.default_runner, rm_argv, cwd=None, env=env, timeout=15.0
+            )
+        removed = orca_probe.is_worktree_rm_confirmed(
+            getattr(rm_res, "returncode", None),
+            getattr(rm_res, "stdout", "") or "",
+            getattr(rm_res, "stderr", "") or "",
+        )
+    except Exception:
+        removed = False
+    if removed:
+        state["worktree_removed"] = True
+        try:
+            _save_state(work_dir, state)
+        except OSError:
+            pass
+
+
 def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, sleep, on_stage) -> str:
     did = state.get("dispatch_id")
     if not orca_probe.is_valid_dispatch_id(did):
@@ -215,30 +260,7 @@ def _settle(work_dir, state, cfg, cfg_dir, runner, *, timeout_s, poll_s, clock, 
     ok, reason = _release_seat(state["attempt_token"], state["fence"], state["launch_id"], cfg_dir, runner, poll_s, sleep)
     if not ok and reason != "not_found":
         raise SplitRefused(reason, f"failed to free local seat for {did}: {reason}")
-    precreated_wt_id = state.get("worktree_id")
-    if (
-        isinstance(precreated_wt_id, str)
-        and orca_probe.is_valid_worktree_id(precreated_wt_id)
-        and not state.get("worktree_removed")
-    ):
-        removed = False
-        try:
-            rm_argv = orca_probe.build_worktree_rm_argv(
-                cfg.orca_cmd,
-                environment=orca_probe.LOCAL_ENVIRONMENT,
-                worktree_selector=f"id:{precreated_wt_id}",
-            )
-            rm_res = runner(rm_argv, cwd=None, env=env, timeout=15.0)
-            removed = orca_probe.is_worktree_rm_confirmed(
-                getattr(rm_res, "returncode", None),
-                getattr(rm_res, "stdout", "") or "",
-                getattr(rm_res, "stderr", "") or "",
-            )
-        except Exception:
-            removed = False
-        if removed:
-            state["worktree_removed"] = True
-            _save_state(work_dir, state)
+    _cleanup_unremoved_worktree_best_effort(work_dir, state, cfg_dir, runner, cfg=cfg)
     try:
         if state["failure"]:
             raise SplitRefused(state["failure"], f"worker {did} did not complete successfully in {work_dir}")
@@ -481,6 +503,9 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             _save_state(work_dir, state)
                             raise SplitRefused("split_worktree_create_failed", f"worktree create failed: {exc}") from exc
                         if wt_res.returncode != 0:
+                            leaked_wt_id = orca_probe.extract_worktree_id_best_effort(wt_res.stdout)
+                            if leaked_wt_id is not None:
+                                _cleanup_split_worktree(leaked_wt_id)
                             state.update(status="closed", closed_reason="split_worktree_create_failed")
                             _save_state(work_dir, state)
                             raise SplitRefused("split_worktree_create_failed", "worktree create failed")
@@ -709,6 +734,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 state = _load_state(work_dir)
                 status = state.get("status")
                 if status == "finished":
+                    _cleanup_unremoved_worktree_best_effort(work_dir, state, cfg_dir, runner)
                     return True, _read_reply(work_dir, Path(state["reply_path"]))
                 if (status == "closed" and state.get("closed_reason") == "invalid_plan_reply"
                         and not isinstance(brief, RevisionBrief)):
@@ -751,6 +777,7 @@ def worker_reply_source(root_dir: os.PathLike[str] | str, *, config_dir: Optiona
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 state = _load_state(work_dir)
                 if state.get("status") == "finished":
+                    _cleanup_unremoved_worktree_best_effort(work_dir, state, cfg_dir, runner)
                     return _read_reply(work_dir, Path(state["reply_path"]))
                 if (state.get("status") == "closed" and state.get("closed_reason") == "invalid_plan_reply"
                         and not isinstance(brief, RevisionBrief)):

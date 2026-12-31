@@ -808,6 +808,9 @@ def precreate_remote_worktree(
     if run_err in ("deadline_exceeded", "timeout"):
         return None, "orca_submit_timeout"
     if run_err is not None or rc != 0:
+        leaked_wt_id = orca_probe.extract_worktree_id_best_effort(stdout)
+        if leaked_wt_id is not None:
+            remove_remote_worktree_best_effort(cfg, leaked_wt_id, spawn_fn=spawn_fn, runner=runner)
         return None, "orca_worktree_create_failed"
     parsed = orca_probe.parse_worktree_create_result(stdout)
     if parsed is None:

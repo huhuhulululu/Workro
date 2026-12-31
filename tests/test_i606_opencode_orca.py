@@ -1716,6 +1716,356 @@ class Round4SecurityAndRegressionTests(unittest.TestCase):
             self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "bad..env", did, _WT_ID_LOCAL))
             self.assertFalse(orca_probe.register_precreated_worktree(str(state_poison), "local", "bad id", _WT_ID_LOCAL))
 
+    def test_is_worktree_rm_confirmed_rejects_generic_enoent_and_accepts_worktree_not_found(self) -> None:
+        # Generic ENOENT / generic not_found MUST return False (preserve registry!).
+        enoent_payload = json.dumps({"ok": False, "error": {"code": "ENOENT", "message": "spawn git ENOENT"}})
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, enoent_payload, ""))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, "", enoent_payload))
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, "", "spawn git ENOENT"))
+        self.assertFalse(
+            orca_probe.is_worktree_rm_confirmed(
+                1, json.dumps({"ok": False, "error": {"code": "not_found", "message": "Not found"}}), ""
+            )
+        )
+        self.assertFalse(orca_probe.is_worktree_rm_confirmed(1, "", "Error: resource not found"))
+
+        # Worktree-specific absence codes and phrases MUST return True (clear registry!).
+        wt_not_found_payload = json.dumps({
+            "ok": False,
+            "error": {"code": "worktree_not_found", "message": "Worktree not found"},
+        })
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, wt_not_found_payload, ""))
+        self.assertTrue(
+            orca_probe.is_worktree_rm_confirmed(
+                1, json.dumps({"ok": False, "error": {"code": "selector_not_found", "message": "Unknown worktree"}}), ""
+            )
+        )
+        self.assertTrue(
+            orca_probe.is_worktree_rm_confirmed(
+                1, json.dumps({"ok": False, "error": {"code": "not_found", "message": "Worktree does not exist"}}), ""
+            )
+        )
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, "", "worktree is already removed"))
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, "", "no such worktree"))
+        self.assertTrue(orca_probe.is_worktree_rm_confirmed(1, "", "unknown worktree"))
+
+        # End-to-end registry check: ENOENT preserves registry, worktree_not_found clears it.
+        with tempfile.TemporaryDirectory(prefix="i606-r5-enoent-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            rem_helper = RemoteAOpencodeTests()
+            cfg_dir = rem_helper._setup_remote_env(root, orca_agents=["opencode"])
+            orca_cfg, cfg_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg_err)
+            assert orca_cfg is not None
+
+            st_dir = root / "state-enoent"
+            ledger = Ledger(str(st_dir))
+            did = "ctx_r5enoent1"
+            orca_probe.register_precreated_worktree(str(st_dir), "aanao", did, _WT_ID_REMOTE)
+            ledger.append({
+                "type": "submit",
+                "node": "n-r5-enoent",
+                "graph": "t-r5-enoent",
+                "feature": "t-r5-enoent",
+                "node_type": "implement",
+                "placement": "remote-a",
+                "lane": "codex-remote-opencode",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "bob",
+                "family": "openai",
+                "attempt": 1,
+                "fence": 1,
+                "sample_ref": did,
+                "branch": "workro/t-r5-enoent",
+                "reason": orca_remote.format_environment_binding("aanao", attempt_id=1),
+                "state": "submitted",
+                "status": "submitted",
+                "timestamp": 1700000000.0,
+            })
+            exec_res = exec_local.ExecutionResult(
+                status="submitted",
+                submitted=True,
+                retryable=False,
+                slot_kept=True,
+                lane="codex-remote-opencode",
+                node_id="n-r5-enoent",
+                task_id="t-r5-enoent",
+                attempt_id=1,
+                node_type="implement",
+                agent="codex",
+                model="gpt-5.4",
+                effort="high",
+                account_handle="bob",
+                family="openai",
+                fence=1,
+                dispatch_id=did,
+                branch="workro/t-r5-enoent",
+            )
+
+            def make_rm_runner(rm_stdout: str):
+                def _run(argv, *, cwd=None, env=None, timeout=None):
+                    cmd = list(argv)
+                    if cmd[:3] == ["orca", "orchestration", "worker-release"]:
+                        return exec_local.CommandResult(0, json.dumps({"ok": True}), "")
+                    if cmd[:3] == ["orca", "worktree", "rm"]:
+                        return exec_local.CommandResult(1, rm_stdout, "")
+                    raise AssertionError(f"unexpected argv: {cmd}")
+                return _run
+
+            rel1 = orca_remote_exec._release_orca_worker(
+                orca_cfg, exec_res, did, eff_placement="remote-a", ledger=ledger,
+                runner=make_rm_runner(enoent_payload), rec_ts=1700000100.0, config_dir=cfg_dir,
+            )
+            self.assertEqual(rel1["status"], "released")
+            self.assertEqual(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did), _WT_ID_REMOTE)
+
+            rel2 = orca_remote_exec._release_orca_worker(
+                orca_cfg, exec_res, did, eff_placement="remote-a", ledger=ledger,
+                runner=make_rm_runner(wt_not_found_payload), rec_ts=1700000200.0, config_dir=cfg_dir,
+            )
+            self.assertEqual(rel2["status"], "released")
+            self.assertIsNone(orca_probe.load_precreated_worktree(str(st_dir), "aanao", did))
+
+    def test_worktree_create_nonzero_rc_with_valid_id_triggers_best_effort_rm(self) -> None:
+        valid_local_stdout = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_LOCAL, "path": _WT_PATH_LOCAL}}})
+        valid_remote_stdout = json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_REMOTE, "path": _WT_PATH_REMOTE}}})
+
+        # 1) Local execute_local path
+        with tempfile.TemporaryDirectory(prefix="i606-r5-nz-local-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir, state_dir, _repo_dir, base_sha, rules_digest = LocalOpencodeWorkerTests()._setup_local_env(root)
+            ledger = Ledger(str(state_dir))
+            calls: list[list[str]] = []
+
+            def local_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                calls.append(cmd)
+                if cmd[0] == "git":
+                    return exec_local.default_runner(cmd, cwd=cwd, env=env, timeout=timeout)
+                if cmd[:4] == ["orca", "orchestration", "worker-start", "--help"]:
+                    return (0, orca_probe.build_fake_worker_start_help(), "")
+                if cmd[:3] == ["orca", "repo", "list"]:
+                    return (0, orca_probe.build_fake_repo_list_json([{"id": "proj_demo_1"}]), "")
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (1, valid_local_stdout, "post-create hook failed")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return (0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                    raise AssertionError("worker-start must not run on worktree create rc=1")
+                return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+
+            sat_ok = {"ok": True, "saturated": False, "reason": None, "active_workers": 0, "external_procs": 0,
+                      "state": "enough", "max_active_workers": 2, "max_external_procs": 12}
+            dispatch_in = {
+                "node_id": "n-wt-nz-1",
+                "task_id": "t-wt-nz-1",
+                "attempt_id": 1,
+                "lane": "local_opencode_bob",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account_handle": "bob",
+                "target_repo_key": "owner/demo",
+                "base_sha": base_sha,
+                "owned_files": ["README.md"],
+                "spec_text": "Implement change",
+                "node_type": "implement",
+                "family": "openai",
+                "fence": 1,
+                "rules_digest": rules_digest,
+            }
+            with patch.object(exec_local, "check_local_saturation", return_value=sat_ok):
+                res = exec_local.execute_local(
+                    dispatch_in, ledger=ledger, runner=local_runner, config_dir=cfg_dir, now=1700000000.0,
+                )
+            self.assertEqual((res.status, res.submitted, res.reason), ("before_submit_point", False, "worktree_create_failed"))
+            self.assertEqual(
+                [c for c in calls if c[:3] == ["orca", "worktree", "rm"]],
+                [["orca", "worktree", "rm", "--environment", "local", "--worktree", f"id:{_WT_ID_LOCAL}", "--force", "--delete-branch"]],
+            )
+
+        # 2) Split worker path
+        with tempfile.TemporaryDirectory(prefix="i606-r5-nz-split-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir = SplitWorkerOpencodeTests()._setup_split_env(root)
+            state_root = root / "state"
+            state_root.mkdir(mode=0o700)
+            brief = f"Repo: owner/demo\nBase commit: {_BASE_SHA}\n# Goal\nSplit task\n"
+            node = {"repo": "owner/demo", "data_level": "normal"}
+            decision = {
+                "placement": "local",
+                "lane_id": "local_opencode_split",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "bob",
+            }
+            split_calls: list[list[str]] = []
+
+            def split_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                split_calls.append(cmd)
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (1, valid_local_stdout, "post-create hook failed")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return (0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                    raise AssertionError("split worker-start must not run on worktree create rc=1")
+                return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+
+            src = split_worker.worker_reply_source(
+                state_root, config_dir=cfg_dir, runner=split_runner, timeout_s=30.0, poll_s=0.0,
+                clock=lambda: 100.0, sleep=lambda _s: None,
+            )
+            with patch.object(split_worker, "_derive_split_data_level", return_value=("normal", {"repos": {}})):
+                with self.assertRaises(split_worker.SplitRefused) as ctx:
+                    src(brief, node, decision)
+            self.assertEqual(ctx.exception.kind, "split_worktree_create_failed")
+            self.assertEqual(
+                [c for c in split_calls if c[:3] == ["orca", "worktree", "rm"]],
+                [["orca", "worktree", "rm", "--environment", "local", "--worktree", f"id:{_WT_ID_LOCAL}", "--force", "--delete-branch"]],
+            )
+
+        # 3) Remote-A precreate_remote_worktree path
+        with tempfile.TemporaryDirectory(prefix="i606-r5-nz-remote-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            rem_helper = RemoteAOpencodeTests()
+            cfg_dir = rem_helper._setup_remote_env(root, orca_agents=["opencode"])
+            orca_cfg, cfg_err = orca_remote.load_orca_remote_config(config_dir=cfg_dir)
+            self.assertIsNone(cfg_err)
+            assert orca_cfg is not None
+            rem_calls: list[list[str]] = []
+
+            def fake_spawn(argv, **_kw):
+                cmd = list(argv)
+                rem_calls.append(cmd)
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (1, valid_remote_stdout, "post-create hook failed", None)
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    return (0, json.dumps({"ok": True}), "", None)
+                raise AssertionError(f"unexpected argv: {cmd}")
+
+            wt_id, wt_err = orca_remote.precreate_remote_worktree(
+                orca_cfg,
+                repo_key="org-x/repo-y",
+                task_id="t-nz-rem",
+                node_id="n-nz-rem",
+                attempt_id=1,
+                base_sha=_BASE_SHA,
+                spawn_fn=fake_spawn,
+                runner=None,
+                timeout_s=30.0,
+                deadline=None,
+                monotonic=lambda: 0.0,
+                pre_spawn_gate=None,
+            )
+            self.assertEqual((wt_id, wt_err), (None, "orca_worktree_create_failed"))
+            self.assertEqual(
+                rem_calls[1:],
+                [["orca", "worktree", "rm", "--environment", "aanao", "--worktree", f"id:{_WT_ID_REMOTE}", "--force", "--delete-branch"]],
+            )
+
+    def test_split_worker_recover_existing_retries_unremoved_worktree_when_finished(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="i606-r5-split-rec-") as raw_tmp:
+            root = Path(os.path.realpath(raw_tmp))
+            cfg_dir = SplitWorkerOpencodeTests()._setup_split_env(root)
+            state_root = root / "state"
+            state_root.mkdir(mode=0o700)
+            brief = f"Repo: owner/demo\nBase commit: {_BASE_SHA}\n# Goal\nSplit recovery task\n"
+            node = {"repo": "owner/demo", "data_level": "normal"}
+            decision = {
+                "placement": "local",
+                "lane_id": "local_opencode_split",
+                "agent": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "account": "bob",
+            }
+            valid_plan = json.dumps({
+                "tasks": [
+                    {
+                        "id": "n1",
+                        "repo": "owner/demo",
+                        "owned_files": ["a.py"],
+                        "depends_on": [],
+                        "acceptance": ["pytest"],
+                        "spec": "do a",
+                    }
+                ]
+            })
+
+            rm_mode = {"mode": "fail"}
+            rm_calls: list[list[str]] = []
+
+            def split_runner(argv, *, cwd=None, env=None, timeout=None):
+                cmd = list(argv)
+                if cmd[:3] == ["orca", "worktree", "create"]:
+                    return (0, json.dumps({"ok": True, "result": {"worktree": {"id": _WT_ID_LOCAL, "path": _WT_PATH_LOCAL}}}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-start"]:
+                    spec_path = Path(cmd[cmd.index("--spec-file") + 1])
+                    spec_txt = spec_path.read_text(encoding="utf-8")
+                    reply_line = [ln for ln in spec_txt.splitlines() if ln.startswith("Write the plan JSON reply to:")][0]
+                    reply_path = Path(reply_line.split(":", 1)[1].strip())
+                    reply_path.write_text(valid_plan, encoding="utf-8")
+                    return (0, orca_probe.format_receipt_line(
+                        "ctx_split_rec1", agent="opencode", model="gpt-5.4", workspace=_WT_ID_LOCAL, terminal="term_sp_rec",
+                    ) + "\n", "")
+                if cmd[:3] == ["orca", "orchestration", "worker-show"]:
+                    return (0, json.dumps({"ok": True, "result": {
+                        "dispatchId": "ctx_split_rec1", "state": "succeeded", "stage": "settled", "liveness": "exited", "runId": "run_rec1",
+                    }}), "")
+                if cmd[:3] == ["orca", "orchestration", "inbox"]:
+                    return (0, json.dumps({"ok": True, "result": {"messages": [{
+                        "type": "worker_done",
+                        "payload": {"dispatchId": "ctx_split_rec1", "taskId": "t_rec1", "outcome": "succeeded"},
+                    }]}}), "")
+                if cmd[:3] == ["orca", "orchestration", "worker-release"]:
+                    return (0, json.dumps({"ok": True}), "")
+                if cmd[:3] == ["orca", "worktree", "rm"]:
+                    rm_calls.append(cmd)
+                    if rm_mode["mode"] == "fail":
+                        return (1, json.dumps({"ok": False, "error": {"code": "ENOENT", "message": "spawn git ENOENT"}}), "")
+                    return (0, json.dumps({"ok": True}), "")
+                return (0, json.dumps({"ok": True, "result": {"workers": []}}), "")
+
+            src = split_worker.worker_reply_source(
+                state_root, config_dir=cfg_dir, runner=split_runner, timeout_s=30.0, poll_s=0.0,
+                clock=lambda: 100.0, sleep=lambda _s: None,
+            )
+            with patch.object(split_worker, "_derive_split_data_level", return_value=("normal", {"repos": {}})):
+                reply = src(brief, node, decision)
+            self.assertEqual(json.loads(reply)["tasks"][0]["id"], "n1")
+            self.assertEqual(len(rm_calls), 1)
+
+            state_files = list((state_root / "split-workers").glob("*/state.json"))
+            self.assertEqual(len(state_files), 1)
+            st_before = json.loads(state_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(st_before.get("status"), "finished")
+            self.assertEqual(st_before.get("worktree_id"), _WT_ID_LOCAL)
+            self.assertNotEqual(st_before.get("worktree_removed"), True)
+
+            # recover_existing retries rm on finished state; succeeds -> marks worktree_removed = True.
+            rm_mode["mode"] = "ok"
+            rm_calls.clear()
+            found, rec_reply = src.recover_existing(brief, node)
+            self.assertTrue(found)
+            self.assertEqual(rec_reply, reply)
+            self.assertEqual(
+                rm_calls,
+                [["orca", "worktree", "rm", "--environment", "local", "--worktree", f"id:{_WT_ID_LOCAL}", "--force", "--delete-branch"]],
+            )
+            st_after = json.loads(state_files[0].read_text(encoding="utf-8"))
+            self.assertIs(st_after.get("worktree_removed"), True)
+
+            # Subsequent recover_existing sees worktree_removed is True and does NOT invoke worktree rm again.
+            rm_calls.clear()
+            found2, rec_reply2 = src.recover_existing(brief, node)
+            self.assertTrue(found2)
+            self.assertEqual(rec_reply2, reply)
+            self.assertEqual(rm_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

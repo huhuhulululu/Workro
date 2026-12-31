@@ -334,12 +334,10 @@ def parse_worktree_create_result(stdout: str) -> Optional[Dict[str, str]]:
 
 _WORKTREE_ALREADY_GONE_CODES: FrozenSet[str] = frozenset({
     "worktree_not_found",
-    "not_found",
     "selector_not_found",
-    "enoent",
 })
 _WORKTREE_ALREADY_GONE_RE = re.compile(
-    r"(?i)\b(?:worktree\s+(?:[^\s\n]{1,128}\s+)?(?:was\s+)?(?:not\s+found|does\s+not\s+exist|already\s+(?:removed|deleted))|"
+    r"(?i)\b(?:worktree\s+(?:[^\s\n]{1,128}\s+)?(?:(?:was|is)\s+)?(?:not\s+found|does\s+not\s+exist|already\s+(?:removed|deleted))|"
     r"(?:no\s+such|unknown)\s+worktree|"
     r"not\s+a\s+working\s+tree)\b"
 )
@@ -366,7 +364,11 @@ def _json_worktree_error_indicates_gone(text: str) -> Optional[bool]:
     )
     if isinstance(code, str) and code.strip().lower() in _WORKTREE_ALREADY_GONE_CODES:
         return True
-    msg = err_obj.get("message") if isinstance(err_obj, Mapping) else ""
+    msg = (
+        err_obj.get("message")
+        if isinstance(err_obj, Mapping)
+        else (err_obj if isinstance(err_obj, str) else doc.get("message"))
+    )
     if isinstance(msg, str) and _WORKTREE_ALREADY_GONE_RE.search(msg):
         return True
     return False if doc.get("ok") is False else None
