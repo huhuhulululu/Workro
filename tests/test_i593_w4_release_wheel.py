@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +25,8 @@ RELEASE_CHECKLIST_PATH = REPO_ROOT / "docs" / "release-checklist.md"
 CATALOG_PATH = REPO_ROOT / "catalog" / "model-info.json"
 SKILL_PATH = REPO_ROOT / "skills" / "workro-decompose" / "SKILL.md"
 LEASE_SH_PATH = REPO_ROOT / "vendor" / "legacy" / "scripts" / "vm" / "lease.sh"
+_PACKAGING_FILES = ("pyproject.toml", "README.md", "LICENSE", "CHANGELOG.md")
+_PACKAGING_DIRS = ("src/workro", "config", "catalog", "skills")
 
 
 def _read_pyproject() -> Dict[str, Any]:
@@ -114,7 +116,104 @@ def _materialize_target_from_pyproject(target: Path, data: Dict[str, Any]) -> No
     )
 
 
+def _stage_packaging_source(dst: Path) -> None:
+    """Copy minimal packaging inputs into an isolated temp tree so wheel builds never touch REPO_ROOT."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for rel_file in _PACKAGING_FILES:
+        src_file = REPO_ROOT / rel_file
+        if src_file.is_file():
+            shutil.copy2(src_file, dst / rel_file)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.egg-info")
+    for rel_dir in _PACKAGING_DIRS:
+        src_dir = REPO_ROOT / rel_dir
+        target_dir = dst / rel_dir
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_dir, target_dir, ignore=ignore)
+
+
 class WheelPackagingCompletenessTests(unittest.TestCase):
+    _wheel_tmp: Optional[tempfile.TemporaryDirectory] = None
+    _built_wheel: Optional[Path] = None
+    _wheel_checked: bool = False
+
+    @classmethod
+    def _ensure_built_wheel(cls) -> Optional[Path]:
+        if cls._wheel_checked:
+            return cls._built_wheel
+        cls._wheel_checked = True
+        if not _has_wheel_build_backend(sys.executable):
+            return None
+        tmp = tempfile.TemporaryDirectory(prefix="workro-w4-wheel-build-")
+        try:
+            build_root = Path(tmp.name).resolve()
+            staged_src = build_root / "src-pkg"
+            wheel_dir = build_root / "wheels"
+            wheel_dir.mkdir()
+            _stage_packaging_source(staged_src)
+            build = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "wheel",
+                    "--no-index",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "--wheel-dir",
+                    str(wheel_dir),
+                    str(staged_src),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(build_root),
+                timeout=120,
+            )
+            if build.returncode != 0:
+                raise AssertionError(f"pip wheel failed:\n{build.stderr}\n{build.stdout}")
+            wheels = sorted(wheel_dir.glob("workro-*.whl"))
+            if len(wheels) != 1:
+                raise AssertionError(f"expected 1 built wheel in {wheel_dir}, got {wheels}")
+            cls._wheel_tmp = tmp
+            cls._built_wheel = wheels[0]
+            return cls._built_wheel
+        except Exception:
+            cls._wheel_checked = False
+            tmp.cleanup()
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._wheel_tmp is not None:
+            cls._wheel_tmp.cleanup()
+            cls._wheel_tmp = None
+        cls._built_wheel = None
+        cls._wheel_checked = False
+        super().tearDownClass()
+
+    def _install_wheel_to_target(self, target: Path, data: Dict[str, Any], *, cwd: Path) -> None:
+        wheel = self._ensure_built_wheel()
+        if wheel is not None:
+            install = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-index",
+                    "--no-deps",
+                    str(wheel),
+                    "--target",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(cwd),
+                timeout=120,
+            )
+            self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
+        else:
+            _materialize_target_from_pyproject(target, data)
+
     def test_pyproject_declares_catalog_and_skill_data_files(self) -> None:
         data = _read_pyproject()
         data_files = data["tool"]["setuptools"]["data-files"]
@@ -137,28 +236,7 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
             outside = root / "outside"
             outside.mkdir()
 
-            if _has_wheel_build_backend(sys.executable):
-                install = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--no-index",
-                        "--no-build-isolation",
-                        "--no-deps",
-                        str(REPO_ROOT),
-                        "--target",
-                        str(target),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    cwd=str(outside),
-                    timeout=120,
-                )
-                self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
-            else:
-                _materialize_target_from_pyproject(target, data)
+            self._install_wheel_to_target(target, data, cwd=outside)
 
             env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR")}
             env["PYTHONPATH"] = str(target)
@@ -344,7 +422,6 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
         expected_skill_text = SKILL_PATH.read_text(encoding="utf-8")
         expected_models = sorted(policy.load_catalog_models(CATALOG_PATH) or ())
         self.assertTrue(expected_models)
-        has_backend = _has_wheel_build_backend(sys.executable)
 
         with tempfile.TemporaryDirectory(prefix="workro-w4-target-decoy-") as tmp:
             root = Path(tmp).resolve()
@@ -352,28 +429,7 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
             outside.mkdir()
 
             def _install_to(dst: Path) -> None:
-                if has_backend:
-                    install = subprocess.run(
-                        [
-                            sys.executable,
-                            "-m",
-                            "pip",
-                            "install",
-                            "--no-index",
-                            "--no-build-isolation",
-                            "--no-deps",
-                            str(REPO_ROOT),
-                            "--target",
-                            str(dst),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        cwd=str(outside),
-                        timeout=120,
-                    )
-                    self.assertEqual(install.returncode, 0, install.stderr + install.stdout)
-                else:
-                    _materialize_target_from_pyproject(dst, data)
+                self._install_wheel_to_target(dst, data, cwd=outside)
                 self.assertTrue(list(dst.glob("workro-*.dist-info")), f"missing dist-info in {dst}")
 
             # Create unrelated decoy assets (and even pyproject.toml) in the parent directory of --target.
@@ -441,10 +497,91 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
                         intake_split.load_skill_text()
                     self.assertEqual(raised.exception.kind, "skill_unreadable")
 
+    def test_target_install_symlinked_share_never_climbs_to_ancestor_decoy(self) -> None:
+        data = _read_pyproject()
+        with tempfile.TemporaryDirectory(prefix="workro-w4-target-climb-") as tmp:
+            ancestor = Path(tmp).resolve()
+            outside = ancestor / "outside"
+            outside.mkdir()
+            target = ancestor / "a" / "b" / "src"
+
+            decoy_cat = ancestor / "share" / "workro" / "catalog" / "model-info.json"
+            decoy_cat.parent.mkdir(parents=True)
+            decoy_cat.write_text('[{"model":"stale-ancestor"}]\n', encoding="utf-8")
+
+            decoy_skill = ancestor / "share" / "workro" / "skills" / "workro-decompose" / "SKILL.md"
+            decoy_skill.parent.mkdir(parents=True)
+            decoy_skill.write_text("stale ancestor skill\n", encoding="utf-8")
+
+            self._install_wheel_to_target(target, data, cwd=outside)
+            self.assertTrue(list(target.glob("workro-*.dist-info")), f"missing dist-info in {target}")
+
+            # Replace <target>/share with a symlink pointing to the decoy <d>/share tree.
+            target_share = target / "share"
+            shutil.rmtree(target_share)
+            target_share.symlink_to(ancestor / "share", target_is_directory=True)
+
+            base_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKRO_CONFIG_DIR")}
+            env = dict(base_env, PYTHONPATH=str(target))
+            fail_closed_probe = (
+                "import json\n"
+                "from workro import intake_split, policy\n"
+                "cat_path = str(policy.default_catalog_path())\n"
+                "skill_path = str(intake_split.default_skill_path())\n"
+                "models = policy.load_catalog_models()\n"
+                "skill_err = None\n"
+                "skill_text = None\n"
+                "try:\n"
+                "    skill_text = intake_split.load_skill_text()\n"
+                "except intake_split.SplitRefused as exc:\n"
+                "    skill_err = exc.kind\n"
+                "print(json.dumps({\n"
+                "    'catalog_path': cat_path,\n"
+                "    'skill_path': skill_path,\n"
+                "    'models': sorted(models) if models is not None else None,\n"
+                "    'skill_err': skill_err,\n"
+                "    'skill_text': skill_text,\n"
+                "}))\n"
+            )
+
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", fail_closed_probe],
+                capture_output=True,
+                text=True,
+                cwd=str(outside),
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            info = json.loads(proc.stdout)
+            self.assertEqual(Path(info["catalog_path"]), target_share)
+            self.assertEqual(Path(info["skill_path"]), target_share)
+            self.assertIsNone(info["models"])
+            self.assertEqual(info["skill_err"], "skill_unreadable")
+            self.assertIsNone(info["skill_text"])
+
+            # Removing <target>/share entirely also fails closed and never climbs parents[4] to <d>/share/workro.
+            target_share.unlink()
+            proc_missing = subprocess.run(
+                [sys.executable, "-B", "-c", fail_closed_probe],
+                capture_output=True,
+                text=True,
+                cwd=str(outside),
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr + proc_missing.stdout)
+            info_missing = json.loads(proc_missing.stdout)
+            self.assertIsNone(info_missing["models"])
+            self.assertEqual(info_missing["skill_err"], "skill_unreadable")
+            self.assertIsNone(info_missing["skill_text"])
+
     def test_standard_venv_prefix_layout_resolves_bundled_data(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-w4-venv-") as tmp:
-            prefix = Path(tmp).resolve() / "venv"
-            w_pkg = prefix / "lib" / "python3.9" / "site-packages" / "workro"
+            root = Path(tmp).resolve()
+            prefix = root / "venv"
+            site_packages = prefix / "lib" / "python3.9" / "site-packages"
+            w_pkg = site_packages / "workro"
             w_pkg.mkdir(parents=True)
             w_policy = w_pkg / "policy.py"
             w_split = w_pkg / "intake_split.py"
@@ -466,6 +603,17 @@ class WheelPackagingCompletenessTests(unittest.TestCase):
                 self.assertEqual(policy.load_catalog_models(), frozenset({"venv-model"}))
                 self.assertEqual(intake_split.default_skill_path(), share_skill)
                 self.assertEqual(intake_split.load_skill_text(), "venv skill\n")
+
+                # A symlinked higher-priority share dir fails closed instead of falling through to <venv>/share.
+                decoy_share = root / "decoy-share"
+                decoy_share.mkdir()
+                (site_packages / "share").symlink_to(decoy_share, target_is_directory=True)
+                self.assertEqual(policy.default_catalog_path(), site_packages / "share")
+                self.assertIsNone(policy.load_catalog_models())
+                self.assertEqual(intake_split.default_skill_path(), site_packages / "share")
+                with self.assertRaises(intake_split.SplitRefused) as raised:
+                    intake_split.load_skill_text()
+                self.assertEqual(raised.exception.kind, "skill_unreadable")
 
 
 class ReleaseReadinessAndLeaseSyntaxTests(unittest.TestCase):

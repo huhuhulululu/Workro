@@ -179,46 +179,34 @@ def default_example_dir():
     return Path(__file__).resolve().parents[2] / "config"
 
 
-def _is_safe_regular_under(root, candidate):
-    """Return True iff candidate is a regular non-symlink file with no symlinked dirs under root."""
+def _inspect_bundled_candidate(root, candidate):
+    """Classify candidate under root as ('ok', candidate), ('unsafe', fail_path), or ('missing', candidate)."""
     try:
         rel = candidate.relative_to(root)
     except ValueError:
-        return False
+        return ("unsafe", candidate)
     cur = root
     for part in rel.parts[:-1]:
         cur = cur / part
         try:
             st = os.lstat(cur)
+        except FileNotFoundError:
+            return ("missing", candidate)
         except OSError:
-            return False
+            return ("unsafe", candidate)
+        if stat.S_ISLNK(st.st_mode):
+            return ("unsafe", cur)
         if not stat.S_ISDIR(st.st_mode):
-            return False
+            return ("unsafe", candidate)
     try:
         st = os.lstat(candidate)
+    except FileNotFoundError:
+        return ("missing", candidate)
     except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode)
-
-
-def _unsafe_or_missing_path(root, candidate):
-    """Return the first symlinked intermediate dir under root so O_NOFOLLOW fails closed, else candidate."""
-    try:
-        rel = candidate.relative_to(root)
-    except ValueError:
-        return candidate
-    cur = root
-    for part in rel.parts[:-1]:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except OSError:
-            return candidate
-        if stat.S_ISLNK(st.st_mode):
-            return cur
-        if not stat.S_ISDIR(st.st_mode):
-            return candidate
-    return candidate
+        return ("unsafe", candidate)
+    if not stat.S_ISREG(st.st_mode):
+        return ("unsafe", candidate)
+    return ("ok", candidate)
 
 
 def _source_checkout_root(resolved):
@@ -251,38 +239,38 @@ def _resolve_bundled_asset(pkg_file, checkout_rel, bundled_subdir, bundled_rel, 
     checkout_root = _source_checkout_root(resolved)
     checkout = checkout_root / checkout_rel if checkout_root is not None else None
     if checkout is not None:
-        if _is_safe_regular_under(checkout_root, checkout):
-            return checkout
-        fail_path = _unsafe_or_missing_path(checkout_root, checkout)
-        if fail_path != checkout or os.path.lexists(checkout):
-            return fail_path
+        status, target_path = _inspect_bundled_candidate(checkout_root, checkout)
+        if status != "missing":
+            return target_path
     candidates = [
         (pkg_dir, pkg_dir / bundled_subdir / bundled_rel),
         (pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel),
     ]
     seen_roots = {pkg_dir, pkg_dir.parent}
     extra_roots = []
-    try:
-        data_root = sysconfig.get_path("data")
-    except (KeyError, AttributeError, OSError, TypeError, ValueError):
-        data_root = None
-    if data_root:
-        extra_roots.append(Path(data_root).resolve())
-    if sys.prefix:
-        extra_roots.append(Path(sys.prefix).resolve())
-    if len(resolved.parents) > 4:
-        extra_roots.append(resolved.parents[4])
+    if len(resolved.parents) > 1 and resolved.parents[1].name in ("site-packages", "dist-packages"):
+        try:
+            data_root = sysconfig.get_path("data")
+        except (KeyError, AttributeError, OSError, TypeError, ValueError):
+            data_root = None
+        if data_root:
+            extra_roots.append(Path(data_root).resolve())
+        if sys.prefix:
+            extra_roots.append(Path(sys.prefix).resolve())
+        if len(resolved.parents) > 4:
+            extra_roots.append(resolved.parents[4])
     pkg_parents = set(pkg_dir.parents)
     for root in extra_roots:
         if root not in seen_roots and root in pkg_parents:
             seen_roots.add(root)
             candidates.append((root, root / "share" / "workro" / share_rel))
     for root, candidate in candidates:
-        if _is_safe_regular_under(root, candidate):
-            return candidate
+        status, target_path = _inspect_bundled_candidate(root, candidate)
+        if status != "missing":
+            return target_path
     if checkout is not None:
         return checkout
-    return _unsafe_or_missing_path(pkg_dir.parent, pkg_dir.parent / "share" / "workro" / share_rel)
+    return pkg_dir.parent / "share" / "workro" / share_rel
 
 
 def default_catalog_path():
