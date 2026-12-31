@@ -23,6 +23,7 @@ CANONICAL_TOP_DIRS = frozenset(
         "catalog",
         "vendor",
         "examples",
+        "skills",
         ".github",
     }
 )
@@ -615,6 +616,176 @@ class TestReadmePaths(unittest.TestCase):
                 ["bin/workro-run", "docs/missing.md"],
                 find_missing_readme_paths(sample, root),
             )
+
+
+def iter_repo_doc_files(repo_root: Path = REPO_ROOT) -> List[Path]:
+    """Return sorted Markdown files across README.md, live-board README, docs/**, and skills/**."""
+    real_root = Path(os.path.realpath(repo_root))
+    found: List[Path] = []
+    for single in ("README.md", "scripts/live-board/README.md"):
+        candidate = real_root / single
+        if candidate.is_file():
+            found.append(candidate)
+    for subdir in ("docs", "skills"):
+        base = real_root / subdir
+        if base.is_dir():
+            found.extend(p for p in base.rglob("*.md") if p.is_file())
+    return sorted(found, key=lambda p: p.relative_to(real_root).as_posix())
+
+
+def _normalize_relative_link_target(raw: str) -> Optional[str]:
+    """Normalize a non-URL markdown link target for resolution relative to the source doc."""
+    token = raw.strip().strip("\"'")
+    if not token:
+        return None
+    if (
+        "://" in token
+        or token.startswith("//")
+        or token.startswith("git@")
+        or token.startswith("#")
+        or token.startswith("?")
+        or token.startswith("/")
+        or token.startswith("\\")
+        or token.startswith("~")
+    ):
+        return None
+    if "#" in token:
+        token = token.split("#", 1)[0]
+    if "?" in token:
+        path_part, query_part = token.split("?", 1)
+        if not query_part.startswith("."):
+            token = path_part
+    token = _LINE_SUFFIX_RE.sub("", token).rstrip(":")
+    if not token:
+        return None
+    if (
+        _URL_SCHEME_RE.match(token)
+        or "<" in token
+        or ">" in token
+        or "{" in token
+        or "}" in token
+        or "$" in token
+        or "*" in token
+        or "?" in token
+        or "[" in token
+        or "]" in token
+        or "..." in token
+    ):
+        return None
+    return token
+
+
+def find_broken_internal_links(doc_path: Path, repo_root: Path = REPO_ROOT) -> List[str]:
+    """Return sorted human-readable errors for any broken or escaping internal Markdown link."""
+    real_root = Path(os.path.realpath(repo_root))
+    real_doc = Path(os.path.realpath(doc_path))
+    rel_doc = real_doc.relative_to(real_root).as_posix()
+    text = real_doc.read_text(encoding="utf-8")
+    prose, _fenced = _split_fenced_blocks(text)
+    _inline, plain_prose = _extract_inline_code_spans(prose)
+    broken: List[str] = []
+
+    for raw_target in _extract_link_targets(plain_prose):
+        rel_target = _normalize_relative_link_target(raw_target)
+        if rel_target is None:
+            continue
+        candidate = real_doc.parent / rel_target
+        resolved = Path(os.path.realpath(candidate))
+        try:
+            in_repo = os.path.commonpath([str(real_root), str(resolved)]) == str(real_root)
+        except ValueError:
+            in_repo = False
+        if not in_repo:
+            broken.append(f"{rel_doc}: link escapes repository root: {raw_target!r}")
+            continue
+        if not candidate.exists():
+            broken.append(f"{rel_doc}: broken link {raw_target!r}")
+            continue
+        if rel_target.endswith("/") and not candidate.is_dir():
+            broken.append(f"{rel_doc}: directory link points to non-directory {raw_target!r}")
+
+    return sorted(set(broken))
+
+
+def find_unindexed_top_level_docs(repo_root: Path = REPO_ROOT) -> List[str]:
+    """Return sorted top-level docs/*.md paths not referenced from README.md."""
+    real_root = Path(os.path.realpath(repo_root))
+    readme_text = (real_root / "README.md").read_text(encoding="utf-8")
+    referenced = set(collect_readme_paths(readme_text, real_root))
+    docs_dir = real_root / "docs"
+    if not docs_dir.is_dir():
+        return []
+    top_docs = sorted(
+        f"docs/{p.name}"
+        for p in docs_dir.iterdir()
+        if p.is_file() and p.suffix == ".md"
+    )
+    return [rel for rel in top_docs if rel not in referenced]
+
+
+class TestAllDocsInternalLinksAndIndex(unittest.TestCase):
+    """Validate internal Markdown links across all docs + skills and enforce zero orphaned docs."""
+
+    def test_all_docs_and_skills_internal_links_resolve(self) -> None:
+        docs = iter_repo_doc_files(REPO_ROOT)
+        rels = {p.relative_to(REPO_ROOT).as_posix() for p in docs}
+        self.assertIn("README.md", rels)
+        self.assertIn("docs/operator-guide.md", rels)
+        self.assertIn("docs/specs/keyless-vm-entry.md", rels)
+        self.assertIn("scripts/live-board/README.md", rels)
+        self.assertIn("skills/workro-decompose/SKILL.md", rels)
+
+        broken: List[str] = []
+        for doc_path in docs:
+            broken.extend(find_broken_internal_links(doc_path, REPO_ROOT))
+        self.assertEqual([], broken, "\n".join(broken))
+
+        live_board_readme = (REPO_ROOT / "scripts" / "live-board" / "README.md").read_text(encoding="utf-8")
+        self.assertEqual([], find_missing_readme_paths(live_board_readme, REPO_ROOT))
+
+    def test_all_active_docs_are_indexed_from_readme(self) -> None:
+        orphans = find_unindexed_top_level_docs(REPO_ROOT)
+        self.assertEqual([], orphans, f"Unindexed top-level docs in README.md: {orphans}")
+        for removed in (
+            "docs/specs/highrisk-gate.md",
+            "docs/specs/lineage-table.md",
+            "docs/probes/local-2026-12-09.md",
+            "docs/quota-relay-faq.md",
+            "docs/stuck-stop.md",
+        ):
+            self.assertFalse((REPO_ROOT / removed).exists(), f"obsolete doc should stay removed: {removed}")
+
+    def test_negative_broken_relative_link_and_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            root = Path(os.path.realpath(raw_td))
+            _create_temp_repo_files(root, ("README.md", "docs/ok.md", "skills/demo/SKILL.md"))
+            (root / "docs" / "guide.md").write_text(
+                "Good [ok](ok.md#top), bad [miss](missing.md), escape [out](../../outside.txt).\n",
+                encoding="utf-8",
+            )
+            (root / "skills" / "demo" / "SKILL.md").write_text(
+                "See [Broken](../../docs/nope.md) and [External](https://example.com/x).\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                [
+                    "docs/guide.md: broken link 'missing.md'",
+                    "docs/guide.md: link escapes repository root: '../../outside.txt'",
+                ],
+                find_broken_internal_links(root / "docs" / "guide.md", root),
+            )
+            self.assertEqual(
+                ["skills/demo/SKILL.md: broken link '../../docs/nope.md'"],
+                find_broken_internal_links(root / "skills" / "demo" / "SKILL.md", root),
+            )
+
+    def test_negative_orphan_top_level_doc_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            root = Path(os.path.realpath(raw_td))
+            _create_temp_repo_files(root, ("docs/indexed.md", "docs/orphan.md"))
+            (root / "README.md").write_text("See [Indexed](docs/indexed.md).\n", encoding="utf-8")
+            self.assertEqual(["docs/orphan.md"], find_unindexed_top_level_docs(root))
 
 
 if __name__ == "__main__":

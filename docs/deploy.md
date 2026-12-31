@@ -56,7 +56,7 @@ bin/workro-ship --repo example-org/demo --batch first.json --batch second.json
 
 ## 切换独立签名账户
 
-已安装的 C1a 部署门禁即使没有 `trusted-signers` 也要求所有配置的名称均通过、任何已出现的 `88/blind` 均有效，并拒绝 `trusted-actors` 中首尾带空白的登录名。其余独立签名账户规则从安装 `trusted-signers` 起生效。移除 `trusted-signers` 即可再次关闭签名者分离规则。
+已安装的部署门禁即使没有 `trusted-signers` 也要求所有配置的名称均通过、任何已出现的 `88/blind` 均有效，并拒绝 `trusted-actors` 中首尾带空白的登录名。其余独立签名账户规则从安装 `trusted-signers` 起生效。移除 `trusted-signers` 即可再次关闭签名者分离规则。
 
 1. 预先为独立签名账户配置写入 commit status 所需的最小权限，妥善保存令牌，并在已关闭 PR 的头提交上检查测试状态的创建者及其 `User` 类型。
 2. 停止合并。将两台主机部署到最新 `main`，并在两台主机上安装新的门禁文件。
@@ -68,7 +68,8 @@ bin/workro-ship --repo example-org/demo --batch first.json --batch second.json
 发布要求干净 HEAD 等于刚抓取的 origin/main。首次验证目标提交，此后验证自 `state/deploy-main/last-deployed` 以来的每个第一父链提交、对应合并 PR、合并者与审阅状态。只从 Git 提交提取 `bin catalog config scripts skills src vendor` 的普通文件。发布到 `DEST_ROOT/release`，切换目录期间可能短暂不可用。独立漂移检查以源仓库 HEAD 为准。只有输出 `drift=0` 且检查成功才记录游标；检查或记录失败会尝试恢复上一版。意外中断后先核实进程已退出，核对 `.stage.*` 中的 `previous`、当前版本和游标，再清理遗留的 `.deploy-lock`。退出码 1 表示漂移，2 表示环境或写入错误，3 表示门禁拒绝。
 
 PR 在两种 Ubuntu Python 环境并行运行门禁、仓库边界、路由、策略及 CLI 等快速测试，每个测试作业上限 40 分钟，不运行 macOS 作业。纯文档 PR 沿用泄露扫描。推送到 main 不启动 CI。默认分支每天定时运行一次，也可以手动启动；两者都在 Linux 上用两种 Python 版本运行全套测试，包括独立串行的驱动测试，并在 macOS 上运行平台相关测试。
-After each deploy, run workro doctor --start-check on that host; it must report the start check as enforced.
+
+每次部署后在该主机（含次级/远端主机）运行 `workro doctor --start-check`，确认输出 `enforced: true`；若该主机同时承担运维配置或执行角色，运行 `workro doctor` 核查 `routing.json`、`repo-policy.json`（含 legacy 合并）、`config.json`、`local-exec.json`、本机活通道 CLI（`agent_command_missing`）及默认网关目录解析（`catalog_parse_failed`，仅在 `gateway_cmd` 已配置且本机可执行时检查；缺失的可选配置文件在次级主机不报错，存在但损坏/未封口时失败关闭）。
 
 ## 按主机部署并核验同一提交
 

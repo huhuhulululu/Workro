@@ -6,12 +6,11 @@ on one page, and it only listens on the loopback interface.
 | File | Purpose |
 | --- | --- |
 | `live_board_server.py` | The HTTP server (Python 3.9+, standard library only). |
+| `index.html` | Default single-page UI served on `/` and `/index.html` (override with `--ui-file`). |
 | `live-board-ctl.sh` | Start, stop, status, smoke test, and LaunchAgent plist output. |
 | `routing_config_store.py` | Atomic store behind the optional routing config API. |
 
-The page itself (`index.html`) arrives in Card 2C. Until then, pass a page with `--ui-file`;
-`smoke --ephemeral` generates a small synthetic page for its own run. Without a page file,
-`GET /` answers 404 and every API route still works.
+`GET /` and `GET /index.html` serve `scripts/live-board/index.html` by default (or the path passed to `--ui-file`); `smoke --ephemeral` uses a small synthetic page for its own run. If the configured UI file is missing, `GET /` answers 404 while every API route still works.
 
 ## Configuration
 
@@ -88,9 +87,13 @@ private stage.
 
 The snapshot has `schema_version`, `generated_at`, `cached`, `cache_age_ms`, `read_only`, `host`,
 `summary`, `planes`, `anomalies`, `mainline`, `routing`, and `sources`. Planes follow the fixed
-plane order. `summary.anomalies_count` equals the length of `anomalies`, and
-`summary.needs_you_total` equals the length of `mainline.needs_you`. Anomaly kinds are
-`seat_full_starvation`, `awaiting_files_lock`, `rework_churn`, `stale_waiting`,
+canonical order: `local`, `claude_cloud`, `codex_cloud` (default label `GPT 云端`),
+`cursor_cloud`, `agy_cloud`, `agy_native_cloud` (default label `AGY 原生云端`), `remote-a`,
+`vm_free`, and `vm_pro`. Pure vendor cloud planes (`claude_cloud`, `codex_cloud`, `cursor_cloud`,
+`agy_native_cloud`) report `uncapped: true` when live without an explicit lane or cloud cap, and
+`disabled` when no live lane is configured. `summary.anomalies_count` equals the length of
+`anomalies`, and `summary.needs_you_total` equals the length of `mainline.needs_you`. Anomaly
+kinds are `seat_full_starvation`, `awaiting_files_lock`, `rework_churn`, `stale_waiting`,
 `needs_you_overdue`, and `source_degraded`.
 
 Each source (run files, `workro occupancy show`, and one item list per bot) is collected in its
@@ -142,9 +145,11 @@ restores the newest backup.
 Each change is a single-file atomic transaction and passes three checks against a private staged
 copy before the live file is replaced: built-in rules, a bounded `workro doctor`, and the real
 routing preflight. Adding or removing a rating, or changing a locked rating field, is refused by
-design with 422 `immutable_rating_field`. The stage receives only an allowlist of config files.
-`config.json` is never copied whole: only its `vm_provider_cmd` key is staged, so the doctor can
-check the `grok-vm` lane without seeing any other key.
+design with 422 `immutable_rating_field`. The stage receives only an allowlist of config files
+(including `legacy-repo-policy.json` when referenced). `config.json` is never copied whole: only
+allowlisted non-secret keys (`vm_provider_cmd`, gateway snapshot settings, `agy_quota_*`, and
+`legacy_repo_policy_path`) are staged, so `workro doctor` can validate lanes and policies without
+seeing secrets.
 
 ### Threat model
 

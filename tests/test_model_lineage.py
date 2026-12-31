@@ -1,6 +1,6 @@
 """Tests for the canonical model-lineage table and reader parity.
 
-Covers all five acceptance criteria in docs/specs/lineage-table.md:
+Covers all five acceptance criteria for the canonical model-lineage table:
 1. Parity across accept, exec_local, and scheduler route exclusion
    (test_lineage_reader_drift)
 2. Unknown model blocks review route with no ledger append

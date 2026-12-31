@@ -622,6 +622,57 @@ def extract_inline_workro_refs(doc_name: str, text: str, spec: CliSpec) -> List[
     return refs
 
 
+_WORKRO_CLI_INLINE_RE = re.compile(r"^(?:workro\s+(?:--?[A-Za-z0-9]|[a-z][a-z0-9-]*)|(?:bin/)?workro-run\s+--?[A-Za-z0-9])")
+
+
+def extract_inline_cli_refs(doc_name: str, text: str, spec: CliSpec) -> List[DocCliRef]:
+    """Extract inline `workro ...` (including top-level flags) and `bin/workro-run ...` spans."""
+    hidden = {line_no for block in extract_fenced_blocks(text) for line_no, _raw in block.lines}
+    refs: List[DocCliRef] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line_no in hidden:
+            continue
+        for match in _INLINE_CODE_RE.finditer(line):
+            span = match.group(1).strip()
+            if _WORKRO_CLI_INLINE_RE.match(span) is None:
+                continue
+            commands, _comments = _tokenize_shell_group([(line_no, span)])
+            for tokens in commands:
+                prog, nxt = _identify_program(tokens)
+                if prog == "workro" and nxt < len(tokens):
+                    refs.extend(_extract_workro_invocation_refs(doc_name, tokens, nxt, spec))
+                elif prog == "bin/workro-run" and nxt < len(tokens):
+                    refs.extend(_extract_workro_run_invocation_refs(doc_name, tokens, nxt, spec))
+    return refs
+
+
+def iter_all_cli_docs(repo_root: Path = REPO_ROOT) -> List[Path]:
+    """Return sorted Markdown files across README.md, live-board README, docs/**, and skills/**."""
+    found: List[Path] = []
+    for single in ("README.md", "scripts/live-board/README.md"):
+        candidate = repo_root / single
+        if candidate.is_file():
+            found.append(candidate)
+    for subdir in ("docs", "skills"):
+        base = repo_root / subdir
+        if base.is_dir():
+            found.extend(p for p in base.rglob("*.md") if p.is_file())
+    return sorted(found, key=lambda p: p.relative_to(repo_root).as_posix())
+
+
+def validate_all_docs_cli(repo_root: Path, spec: CliSpec) -> Tuple[List[DocCliRef], List[str]]:
+    """Validate fenced and inline workro / bin/workro-run CLI parity across all docs and skills."""
+    all_refs: List[DocCliRef] = []
+    all_errors: List[str] = []
+    for doc_path in iter_all_cli_docs(repo_root):
+        rel = doc_path.relative_to(repo_root).as_posix()
+        text = doc_path.read_text(encoding="utf-8")
+        refs = extract_doc_cli_refs(rel, text, spec) + extract_inline_cli_refs(rel, text, spec)
+        all_refs.extend(refs)
+        all_errors.extend(validate_doc_cli_refs(refs, spec))
+    return all_refs, all_errors
+
+
 def extract_readme_cli_refs(text: str, spec: CliSpec) -> List[DocCliRef]:
     """Fenced blocks plus inline workro invocations from the repository-root README."""
     return extract_doc_cli_refs("README.md", text, spec) + extract_inline_workro_refs("README.md", text, spec)
@@ -1008,6 +1059,64 @@ class GoMdLocalPrSelectionTests(unittest.TestCase):
         self.assertIn("## Local PR test selection", text)
         self.assertIn("select_pr_tests.py", text)
         self.assertIn("changed_paths.py", text)
+
+
+class AllDocsAndSkillsCliParityTests(unittest.TestCase):
+    """Validate CLI subcommands and flags across every doc, README, and skill file."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.spec = load_cli_spec()
+
+    def test_all_repo_docs_and_skills_match_live_cli(self) -> None:
+        docs = iter_all_cli_docs(REPO_ROOT)
+        rels = {p.relative_to(REPO_ROOT).as_posix() for p in docs}
+        self.assertIn("README.md", rels)
+        self.assertIn("docs/operator-guide.md", rels)
+        self.assertIn("scripts/live-board/README.md", rels)
+        self.assertIn("skills/workro-decompose/SKILL.md", rels)
+
+        refs, errors = validate_all_docs_cli(REPO_ROOT, self.spec)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+        checked_docs = {r.doc for r in refs}
+        self.assertIn("docs/operator-guide.md", checked_docs)
+        self.assertIn("skills/workro-decompose/SKILL.md", checked_docs)
+        subcommands = {r.value for r in refs if r.kind == "subcommand"}
+        self.assertTrue({"go", "doctor", "collect", "dispatch", "status"} <= subcommands)
+        skill_flags = {r.value for r in refs if r.doc == "skills/workro-decompose/SKILL.md"}
+        self.assertIn("--task-spec", skill_flags)
+
+    def test_rejects_drifted_cli_in_operator_guide_and_skills_md(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-all-docs-cli-") as raw_td:
+            root = Path(os.path.realpath(raw_td))
+            (root / "docs").mkdir(parents=True)
+            (root / "skills" / "demo").mkdir(parents=True)
+            (root / "scripts" / "live-board").mkdir(parents=True)
+
+            (root / "README.md").write_text("Run `workro status`.\n", encoding="utf-8")
+            (root / "docs" / "operator-guide.md").write_text(
+                "Run `workro --state-dir /tmp/s doctor --not-a-doctor-flag`.\n",
+                encoding="utf-8",
+            )
+            (root / "skills" / "demo" / "SKILL.md").write_text(
+                "Pass `bin/workro-run --invented-skill-flag`.\n",
+                encoding="utf-8",
+            )
+            (root / "scripts" / "live-board" / "README.md").write_text(
+                "```sh\nworkro ghost-board-cmd\n```\n",
+                encoding="utf-8",
+            )
+
+            _, errors = validate_all_docs_cli(root, self.spec)
+            self.assertEqual(
+                errors,
+                [
+                    "docs/operator-guide.md:1: unknown flag '--not-a-doctor-flag' for 'workro doctor'",
+                    "scripts/live-board/README.md:2: unknown workro subcommand 'ghost-board-cmd'",
+                    "skills/demo/SKILL.md:1: unknown flag '--invented-skill-flag' for 'bin/workro-run'",
+                ],
+            )
 
 
 if __name__ == "__main__":
