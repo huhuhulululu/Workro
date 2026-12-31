@@ -319,7 +319,9 @@ class LiveBoardFailClosedTests(unittest.TestCase):
         ledger = sd / "ledger.jsonl"
         ledger.symlink_to(target)
         with self.assertRaises(lbs.CollectError) as exc:
-            lbs._ledger_facts(ledger, now=_FROZEN_NOW, collect_inflight=True)
+            lbs._ledger_facts(
+                ledger, now=_FROZEN_NOW, collect_inflight=True, raise_on_unreadable=True,
+            )
         self.assertEqual(exc.exception.reason, "ledger_unreadable")
 
     def test_ledger_facts_collect_inflight_raises_on_lstat_eio(self) -> None:
@@ -336,8 +338,64 @@ class LiveBoardFailClosedTests(unittest.TestCase):
 
         with mock.patch.object(os, "lstat", side_effect=_lstat):
             with self.assertRaises(lbs.CollectError) as exc:
-                lbs._ledger_facts(ledger, now=_FROZEN_NOW, collect_inflight=True)
+                lbs._ledger_facts(
+                    ledger, now=_FROZEN_NOW, collect_inflight=True, raise_on_unreadable=True,
+                )
         self.assertEqual(exc.exception.reason, "ledger_unreadable")
+
+    def _seed_host_reservations_for_engine(self, engine: Path) -> None:
+        engine_resolved = os.path.realpath(str(engine))
+        _write_private(self.cfg_dir / "host-reservations.json", {
+            "state_dirs": [engine_resolved],
+            "entries": {},
+        })
+
+    def test_warm_cached_active_run_symlink_ledger_surfaces_ledger_unreadable(self) -> None:
+        engine = self._seed_active_entry_engine("warm-cache-symlink")
+        ledger = engine / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(), encoding="utf-8")
+        self._seed_host_reservations_for_engine(engine)
+
+        snap_ok = self.collector.collect()
+        self.assertEqual(snap_ok["sources"]["errors"], [])
+        with lbs._LEDGER_FACTS_CACHE_LOCK:
+            self.assertTrue(any(key[0] == str(ledger) for key in lbs._LEDGER_FACTS_CACHE))
+
+        target = self.root / "warm-cache-symlink-target.jsonl"
+        target.write_text(self._open_submit_line(), encoding="utf-8")
+        ledger.unlink()
+        ledger.symlink_to(target)
+
+        snap_bad = self.collector.collect()
+        self.assertIn(
+            {"source": "workro", "reason": "ledger_unreadable"},
+            snap_bad["sources"]["errors"],
+        )
+
+    def test_warm_cached_active_run_lstat_denied_surfaces_ledger_unreadable(self) -> None:
+        engine = self._seed_active_entry_engine("warm-cache-lstat")
+        ledger = engine / "ledger.jsonl"
+        ledger.write_text(self._open_submit_line(), encoding="utf-8")
+        self._seed_host_reservations_for_engine(engine)
+
+        snap_ok = self.collector.collect()
+        self.assertEqual(snap_ok["sources"]["errors"], [])
+        with lbs._LEDGER_FACTS_CACHE_LOCK:
+            self.assertTrue(any(key[0] == str(ledger) for key in lbs._LEDGER_FACTS_CACHE))
+
+        real_lstat = os.lstat
+
+        def _lstat(path, *args, **kwargs):
+            if os.path.normpath(str(path)) == os.path.normpath(str(ledger)):
+                raise PermissionError("denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=_lstat):
+            snap_bad = self.collector.collect()
+        self.assertIn(
+            {"source": "workro", "reason": "ledger_unreadable"},
+            snap_bad["sources"]["errors"],
+        )
 
     def test_completed_run_unreadable_ledger_does_not_abort_active_collect(self) -> None:
         active_engine = self._seed_active_entry_engine("active-healthy")
