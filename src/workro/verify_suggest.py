@@ -9,6 +9,7 @@ import ast
 from collections.abc import Iterable, Mapping, Sequence
 import configparser
 import json
+import locale
 import os
 from pathlib import Path, PureWindowsPath
 import posixpath
@@ -19,6 +20,13 @@ import tokenize
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from workro import sys_io
+from workro.verify_suggest_toml import (
+    _TOML_BARE_KEY_RE,
+    _TOML_ESCAPES,
+    _ensure_toml_table,
+    _parse_toml_subset,
+    _set_toml_path,
+)
 from workro.verify_swift import (
     _SAFE_XCODE_NAME_RE,
     _SWIFT_DECL_KEYWORDS,
@@ -41,6 +49,8 @@ from workro.verify_swift import (
     _swift_verified_target_for_path,
     _tokenize_swift_decl_header,
 )
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _GLOB_CHARS = frozenset({"*", "?", "["})
 
@@ -267,292 +277,84 @@ def _parse_python_test_verify(
     return kind, lacks, tail
 
 
-_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
-_TOML_ESCAPES = {
-    '"': '"',
-    "\\": "\\",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-}
+def _decode_subprocess_output(
+    stdout: Optional[bytes],
+    stderr: Optional[bytes],
+    *,
+    text: bool,
+    encoding: Optional[str],
+    errors: Optional[str],
+) -> Tuple[Optional[Any], Optional[Any]]:
+    if not text and encoding is None:
+        return stdout, stderr
+    enc = encoding or (locale.getpreferredencoding(False) if text else "utf-8")
+    err_mode = errors or "strict"
+    out_s = None if stdout is None else stdout.decode(enc, err_mode)
+    err_s = None if stderr is None else stderr.decode(enc, err_mode)
+    return out_s, err_s
 
 
-def _ensure_toml_table(root: Dict[str, Any], keys: Sequence[str]) -> Dict[str, Any]:
-    cur: Dict[str, Any] = root
-    for key in keys:
-        nxt = cur.get(key)
-        if nxt is None:
-            nxt = {}
-            cur[key] = nxt
-        elif isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
-            nxt = nxt[-1]
-        elif not isinstance(nxt, dict):
-            raise ValueError("cannot traverse non-table TOML entry")
-        cur = nxt
-    return cur
-
-
-def _set_toml_path(target: Dict[str, Any], keys: Sequence[str], value: Any) -> None:
-    parent = _ensure_toml_table(target, keys[:-1])
-    parent[keys[-1]] = value
-
-
-def _parse_toml_subset(text: str) -> Optional[Dict[str, Any]]:
-    """Parse a TOML document into nested dicts/lists/strings using only Python 3.9 stdlib."""
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    n = len(text)
-    pos = 0
-
-    def skip_ws_inline() -> None:
-        nonlocal pos
-        while pos < n and text[pos] in (" ", "\t"):
-            pos += 1
-
-    def skip_ws_and_comments() -> None:
-        nonlocal pos
-        while pos < n:
-            ch = text[pos]
-            if ch in (" ", "\t", "\r", "\n"):
-                pos += 1
-            elif ch == "#":
-                while pos < n and text[pos] != "\n":
-                    pos += 1
-            else:
-                break
-
-    def parse_basic_string(multiline: bool) -> str:
-        nonlocal pos
-        pos += 3 if multiline else 1
-        if multiline:
-            if text.startswith("\r\n", pos):
-                pos += 2
-            elif pos < n and text[pos] == "\n":
-                pos += 1
-        out: List[str] = []
-        while pos < n:
-            if multiline and text.startswith('"""', pos):
-                q_end = pos
-                while q_end < n and text[q_end] == '"':
-                    q_end += 1
-                count = q_end - pos
-                if count > 5:
-                    raise ValueError("invalid multiline basic string delimiter")
-                out.append('"' * (count - 3))
-                pos = q_end
-                return "".join(out)
-            ch = text[pos]
-            if not multiline and ch == '"':
-                pos += 1
-                return "".join(out)
-            if not multiline and ch in ("\n", "\r"):
-                raise ValueError("unterminated basic string")
-            if ch == "\\":
-                pos += 1
-                if pos >= n:
-                    raise ValueError("unterminated escape sequence")
-                esc = text[pos]
-                if multiline and esc in (" ", "\t", "\r", "\n"):
-                    while pos < n and text[pos] in (" ", "\t"):
-                        pos += 1
-                    if pos >= n or text[pos] not in ("\r", "\n"):
-                        raise ValueError("invalid line-ending backslash")
-                    while pos < n and text[pos] in (" ", "\t", "\r", "\n"):
-                        pos += 1
-                elif esc in _TOML_ESCAPES:
-                    out.append(_TOML_ESCAPES[esc])
-                    pos += 1
-                elif esc in ("u", "U"):
-                    width = 4 if esc == "u" else 8
-                    hex_part = text[pos + 1:pos + 1 + width]
-                    if len(hex_part) != width:
-                        raise ValueError("short unicode escape")
-                    out.append(chr(int(hex_part, 16)))
-                    pos += 1 + width
-                else:
-                    raise ValueError(f"invalid TOML escape: \\{esc}")
-            else:
-                out.append(ch)
-                pos += 1
-        raise ValueError("unterminated basic string")
-
-    def parse_literal_string(multiline: bool) -> str:
-        nonlocal pos
-        pos += 3 if multiline else 1
-        if multiline:
-            if text.startswith("\r\n", pos):
-                pos += 2
-            elif pos < n and text[pos] == "\n":
-                pos += 1
-        out: List[str] = []
-        while pos < n:
-            if multiline and text.startswith("'''", pos):
-                q_end = pos
-                while q_end < n and text[q_end] == "'":
-                    q_end += 1
-                count = q_end - pos
-                if count > 5:
-                    raise ValueError("invalid multiline literal string delimiter")
-                out.append("'" * (count - 3))
-                pos = q_end
-                return "".join(out)
-            ch = text[pos]
-            if not multiline and ch == "'":
-                pos += 1
-                return "".join(out)
-            if not multiline and ch in ("\n", "\r"):
-                raise ValueError("unterminated literal string")
-            out.append(ch)
-            pos += 1
-        raise ValueError("unterminated literal string")
-
-    def parse_key_segment() -> str:
-        nonlocal pos
-        skip_ws_inline()
-        if pos >= n:
-            raise ValueError("expected TOML key")
-        if text[pos] == '"':
-            return parse_basic_string(False)
-        if text[pos] == "'":
-            return parse_literal_string(False)
-        hit = _TOML_BARE_KEY_RE.match(text, pos)
-        if hit is None:
-            raise ValueError("invalid TOML key")
-        pos = hit.end()
-        return hit.group(0)
-
-    def parse_dotted_key() -> List[str]:
-        nonlocal pos
-        parts = [parse_key_segment()]
-        while True:
-            skip_ws_inline()
-            if pos < n and text[pos] == ".":
-                pos += 1
-                parts.append(parse_key_segment())
-            else:
-                break
-        return parts
-
-    def parse_value(depth: int) -> Any:
-        nonlocal pos
-        if depth > 32:
-            raise ValueError("TOML nesting too deep")
-        if pos >= n:
-            raise ValueError("expected TOML value")
-        if text.startswith('"""', pos):
-            return parse_basic_string(True)
-        if text.startswith("'''", pos):
-            return parse_literal_string(True)
-        ch = text[pos]
-        if ch == '"':
-            return parse_basic_string(False)
-        if ch == "'":
-            return parse_literal_string(False)
-        if ch == "[":
-            pos += 1
-            items: List[Any] = []
-            while True:
-                skip_ws_and_comments()
-                if pos >= n:
-                    raise ValueError("unterminated TOML array")
-                if text[pos] == "]":
-                    pos += 1
-                    return items
-                items.append(parse_value(depth + 1))
-                skip_ws_and_comments()
-                if pos < n and text[pos] == ",":
-                    pos += 1
-                    continue
-                if pos < n and text[pos] == "]":
-                    pos += 1
-                    return items
-                raise ValueError("expected ',' or ']' in TOML array")
-        if ch == "{":
-            pos += 1
-            tbl: Dict[str, Any] = {}
-            while True:
-                skip_ws_and_comments()
-                if pos >= n:
-                    raise ValueError("unterminated TOML inline table")
-                if text[pos] == "}":
-                    pos += 1
-                    return tbl
-                keys = parse_dotted_key()
-                skip_ws_inline()
-                if pos >= n or text[pos] != "=":
-                    raise ValueError("expected '=' in TOML inline table")
-                pos += 1
-                skip_ws_inline()
-                val = parse_value(depth + 1)
-                _set_toml_path(tbl, keys, val)
-                skip_ws_and_comments()
-                if pos < n and text[pos] == ",":
-                    pos += 1
-                    continue
-                if pos < n and text[pos] == "}":
-                    pos += 1
-                    return tbl
-                raise ValueError("expected ',' or '}' in TOML inline table")
-        start = pos
-        while pos < n and text[pos] not in ",]}#\r\n":
-            pos += 1
-        token = text[start:pos].strip()
-        if not token:
-            raise ValueError("empty TOML value")
-        return token
-
-    root: Dict[str, Any] = {}
-    current: Dict[str, Any] = root
+def _run_git_probe(
+    args: Sequence[str],
+    *,
+    input: Optional[Any] = None,
+    capture_output: bool = False,
+    timeout: Optional[float] = None,
+    check: bool = False,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a short git probe; on POSIX use an isolated process group and reap on timeout."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN or os.name != "posix":
+        return subprocess.run(
+            args,
+            input=input,
+            capture_output=capture_output,
+            timeout=timeout,
+            check=check,
+            **kwargs,
+        )
+    popen_kwargs = dict(kwargs)
+    text = bool(popen_kwargs.pop("text", False) or popen_kwargs.pop("universal_newlines", False))
+    encoding = popen_kwargs.pop("encoding", None)
+    errors = popen_kwargs.pop("errors", None)
+    if capture_output:
+        popen_kwargs["stdout"] = subprocess.PIPE
+        popen_kwargs["stderr"] = subprocess.PIPE
+    stdin = subprocess.PIPE if input is not None else subprocess.DEVNULL
+    proc = subprocess.Popen(
+        list(args),
+        stdin=stdin,
+        start_new_session=True,
+        **popen_kwargs,
+    )
     try:
-        while True:
-            skip_ws_and_comments()
-            if pos >= n:
-                break
-            if text.startswith("[[", pos):
-                pos += 2
-                keys = parse_dotted_key()
-                skip_ws_inline()
-                if not text.startswith("]]", pos):
-                    raise ValueError("expected ']]' closing array table header")
-                pos += 2
-                parent = _ensure_toml_table(root, keys[:-1])
-                arr = parent.get(keys[-1])
-                if arr is None:
-                    arr = []
-                    parent[keys[-1]] = arr
-                elif not isinstance(arr, list):
-                    raise ValueError("cannot redefine non-array as array table")
-                entry: Dict[str, Any] = {}
-                arr.append(entry)
-                current = entry
-            elif text[pos] == "[":
-                pos += 1
-                keys = parse_dotted_key()
-                skip_ws_inline()
-                if pos >= n or text[pos] != "]":
-                    raise ValueError("expected ']' closing table header")
-                pos += 1
-                current = _ensure_toml_table(root, keys)
-            else:
-                keys = parse_dotted_key()
-                skip_ws_inline()
-                if pos >= n or text[pos] != "=":
-                    raise ValueError("expected '=' in TOML assignment")
-                pos += 1
-                skip_ws_inline()
-                val = parse_value(0)
-                _set_toml_path(current, keys, val)
-            skip_ws_inline()
-            if pos < n and text[pos] == "#":
-                while pos < n and text[pos] != "\n":
-                    pos += 1
-            if pos < n and text[pos] not in ("\r", "\n"):
-                raise ValueError("unexpected trailing content in TOML line")
-    except ValueError:
-        return None
-    return root
+        comm_input = input
+        if isinstance(input, str) and (text or encoding is not None):
+            enc = encoding or (locale.getpreferredencoding(False) if text else "utf-8")
+            comm_input = input.encode(enc, errors or "strict")
+        stdout_b, stderr_b = proc.communicate(input=comm_input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        sys_io.reap_process_group(proc)
+        try:
+            proc.communicate(timeout=0.5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise
+    except BaseException:
+        sys_io.reap_process_group(proc)
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream not in (None, subprocess.DEVNULL):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    stdout, stderr = _decode_subprocess_output(stdout_b, stderr_b, text=text, encoding=encoding, errors=errors)
+    cp = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args, output=stdout, stderr=stderr)
+    return cp
 
 
 def _parse_toml(text: str) -> Optional[Dict[str, Any]]:
@@ -708,7 +510,7 @@ def _git_base_has_python_src(
 ) -> Optional[bool]:
     """Return True if ``base_sha:<norm_dir>`` is a git tree containing at least one ``.py`` file."""
     try:
-        probe = subprocess.run(
+        probe = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "cat-file", "-t", f"{base_sha}:{norm_dir}"],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -717,7 +519,7 @@ def _git_base_has_python_src(
     if probe.returncode != 0 or probe.stdout.strip() != "tree":
         return False
     try:
-        ls_probe = subprocess.run(
+        ls_probe = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "ls-tree", "-r", "--name-only", f"{base_sha}:{norm_dir}"],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -745,7 +547,7 @@ def _git_base_pytest_dir_has_pythonpath(
     """
     if rel_dir:
         try:
-            dir_probe = subprocess.run(
+            dir_probe = _run_git_probe(
                 [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", rel_dir],
                 env=env, capture_output=True, text=True, timeout=15, check=False,
             )
@@ -769,7 +571,7 @@ def _git_base_pytest_dir_has_pythonpath(
         tree_ref = str(base_sha)
 
     try:
-        listing = subprocess.run(
+        listing = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "ls-tree", tree_ref],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -795,7 +597,7 @@ def _git_base_pytest_dir_has_pythonpath(
             return False
         blob_ref = f"{base_sha}:{rel_dir}/{name}" if rel_dir else f"{base_sha}:{name}"
         try:
-            blob = subprocess.run(
+            blob = _run_git_probe(
                 [git_cmd, "-C", str(repo_path), "show", blob_ref],
                 env=env, capture_output=True, timeout=15, check=False,
             )
@@ -824,7 +626,7 @@ def _git_base_target_start_dir(
     if not norm_target:
         return ""
     try:
-        probe = subprocess.run(
+        probe = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", norm_target],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -1086,7 +888,7 @@ def _git_base_explicit_pytest_config_has_pythonpath(
 ) -> bool:
     """Return True only when a regular root blob ``base_sha:<config_name>`` configures ``pythonpath`` with ``norm_dir``."""
     try:
-        entry = subprocess.run(
+        entry = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", config_name],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -1104,7 +906,7 @@ def _git_base_explicit_pytest_config_has_pythonpath(
     if len(parts) < 2 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
         return False
     try:
-        blob = subprocess.run(
+        blob = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "show", f"{base_sha}:{config_name}"],
             env=env, capture_output=True, timeout=15, check=False,
         )
@@ -1193,7 +995,7 @@ def _git_base_has_editable_python_package(
 ) -> bool:
     """Return True if ``base_sha`` defines an installable/editable Python package (PEP 517/518 or setup.py)."""
     try:
-        listing = subprocess.run(
+        listing = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "ls-tree", str(base_sha), "--", "pyproject.toml", "setup.py"],
             env=env, capture_output=True, text=True, timeout=15, check=False,
         )
@@ -1216,7 +1018,7 @@ def _git_base_has_editable_python_package(
     if pyproj_meta is None or pyproj_meta[0] not in ("100644", "100755") or pyproj_meta[1] != "blob":
         return False
     try:
-        blob = subprocess.run(
+        blob = _run_git_probe(
             [git_cmd, "-C", str(repo_path), "show", f"{base_sha}:pyproject.toml"],
             env=env, capture_output=True, timeout=15, check=False,
         )
