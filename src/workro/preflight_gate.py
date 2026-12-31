@@ -120,7 +120,17 @@ _DIFF_WHITESPACE_OFF = (
     "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-cr-at-eol"
 )
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
-_DIFF_BINARY_RE = re.compile(r"^Binary files .+ and b/(.+) differ$")
+_GIT_C_ESCAPES: Dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": 0x5C,
+    '"': 0x22,
+}
 
 
 def append_writer_self_check(text: str) -> str:
@@ -269,6 +279,117 @@ def _blob_has_leak(name: str, data: bytes, allowed: Mapping[str, Sequence[re.Pat
     return False
 
 
+def _unquote_git_path(token: str) -> Optional[str]:
+    """Decode a Git C-quoted path token; return unquoted tokens unchanged or None if malformed."""
+    if not token.startswith('"'):
+        return token
+    if len(token) < 2 or not token.endswith('"'):
+        return None
+    raw = bytearray()
+    i = 1
+    end = len(token) - 1
+    while i < end:
+        ch = token[i]
+        if ch == '"':
+            return None
+        if ch != "\\":
+            raw.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        if i + 1 >= end:
+            return None
+        nxt = token[i + 1]
+        esc = _GIT_C_ESCAPES.get(nxt)
+        if esc is not None:
+            raw.append(esc)
+            i += 2
+            continue
+        if i + 3 < end and all(c in "01234567" for c in token[i + 1 : i + 4]):
+            val = int(token[i + 1 : i + 4], 8)
+            if val > 0xFF:
+                return None
+            raw.append(val)
+            i += 4
+            continue
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _strip_diff_b_prefix(token: str) -> Optional[str]:
+    unquoted = _unquote_git_path(token)
+    if unquoted is None:
+        return None
+    return unquoted[2:] if unquoted.startswith("b/") else unquoted
+
+
+def _parse_diff_binary_path(line: str) -> Optional[str]:
+    """Extract the unquoted destination path from a Git 'Binary files ... differ' line."""
+    prefix = "Binary files "
+    suffix = " differ"
+    if len(line) <= len(prefix) + len(suffix) or not (line.startswith(prefix) and line.endswith(suffix)):
+        return None
+    body = line[len(prefix) : -len(suffix)]
+    if body.startswith("/dev/null and "):
+        target = body[len("/dev/null and ") :]
+    elif body.endswith(" and /dev/null"):
+        return None
+    elif body.startswith('"'):
+        i = 1
+        n = len(body)
+        while i < n:
+            ch = body[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                break
+            i += 1
+        else:
+            return None
+        if not body[i + 1 :].startswith(" and "):
+            return None
+        target = body[i + 6 :]
+    else:
+        sep_len = len("a/ and b/")
+        if len(body) >= sep_len and (len(body) - sep_len) % 2 == 0:
+            half = (len(body) - sep_len) // 2
+            if (
+                body[:2] == "a/"
+                and body[2 + half : 2 + half + 7] == " and b/"
+                and body[2 : 2 + half] == body[2 + half + 7 :]
+            ):
+                return body[2 : 2 + half]
+        if body.endswith('"') and ' and "' in body:
+            target = '"' + body.split(' and "', 1)[1]
+        elif " and b/" in body:
+            target = "b/" + body.split(" and b/", 1)[1]
+        else:
+            return None
+    if target == "/dev/null":
+        return None
+    unquoted = _unquote_git_path(target)
+    if unquoted is None or not unquoted.startswith("b/"):
+        return None
+    return unquoted[2:]
+
+
+def _parse_numstat_z_binary_paths(stdout: str) -> Optional[List[str]]:
+    """Parse `git diff --numstat -z --no-renames` output and return binary file paths."""
+    if not stdout:
+        return []
+    if not stdout.endswith("\x00"):
+        return None
+    binary_paths: List[str] = []
+    for record in stdout.split("\x00")[:-1]:
+        parts = record.split("\t", 2)
+        if len(parts) != 3 or not parts[2]:
+            return None
+        added, deleted, path = parts
+        if added == "-" and deleted == "-":
+            binary_paths.append(path)
+    return binary_paths
+
+
 def _diff_has_leak(
     diff_text: str,
     allowed: Mapping[str, Sequence[re.Pattern]],
@@ -279,7 +400,7 @@ def _diff_has_leak(
     allow_rules: Sequence[re.Pattern] = ()
     binary_paths: List[str] = []
     in_hunk = False
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
             in_hunk = False
             current_path = None
@@ -287,20 +408,21 @@ def _diff_has_leak(
             allow_rules = ()
             continue
         if not in_hunk and line.startswith("+++ "):
-            target = line[4:]
+            target = line[4:].split("\t", 1)[0]
             if target == "/dev/null":
                 current_path = None
                 file_patterns = []
                 allow_rules = ()
             else:
-                current_path = target[2:] if target.startswith("b/") else target
+                parsed = _strip_diff_b_prefix(target)
+                current_path = parsed if parsed is not None else (target[2:] if target.startswith("b/") else target)
                 file_patterns = _file_patterns_for(current_path)
                 allow_rules = allowed.get(current_path, ())
             continue
         if not in_hunk and line.startswith("Binary files "):
-            match = _DIFF_BINARY_RE.match(line)
-            if match:
-                binary_paths.append(match.group(1))
+            binary_path = _parse_diff_binary_path(line)
+            if binary_path is not None:
+                binary_paths.append(binary_path)
             continue
         if line.startswith("@@ "):
             in_hunk = True
@@ -658,8 +780,35 @@ def _check_repo_revision(
         found_leak, binary_paths = _diff_has_leak(diff_res.stdout, allowed_rules)
         if found_leak:
             _refuse(impl_id, "leak_detected", on_reject)
+        numstat_res, numstat_err = _run_git_text(
+            git_cmd,
+            repo_dir,
+            (
+                "-c",
+                "core.quotepath=off",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "--numstat",
+                "-z",
+                norm_base,
+                norm_tip,
+            ),
+            cwd=cwd,
+            env=env,
+            timeout_s=timeout_s,
+            git_runner=git_runner,
+        )
+        if numstat_err or numstat_res is None or numstat_res.returncode != 0:
+            _refuse(impl_id, "leak_detected", on_reject)
+        numstat_binary_paths = _parse_numstat_z_binary_paths(numstat_res.stdout)
+        if numstat_binary_paths is None:
+            _refuse(impl_id, "leak_detected", on_reject)
         non_deleted_set = set(non_deleted)
-        scan_blobs = [p for p in binary_paths if p in non_deleted_set]
+        scan_blobs = list(
+            dict.fromkeys(p for p in (*numstat_binary_paths, *binary_paths) if p in non_deleted_set)
+        )
     for path in scan_blobs:
         if path in blob_cache:
             blob = blob_cache[path]
