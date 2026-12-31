@@ -10,20 +10,182 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from tests import config_test_dir
 from tests.synthetic_shapes import private_host
-from tests.test_doctor import (
-    DoctorTestBase,
-    _clean_limits,
-    _clean_routing,
-    _lane,
-    _live_local_lanes,
-)
-from tests.test_live_board_store import _stub, _write_private
 from workro import doctor, ops_config, policy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _lane(
+    lane_id: str,
+    agent: str,
+    placement: str,
+    *,
+    status: str = "live",
+    account_lane: str | None = None,
+    key: str = "gateway",
+) -> dict:
+    return {
+        "id": lane_id,
+        "agent": agent,
+        "account_lane": account_lane or agent,
+        "placement": placement,
+        "priority": 1,
+        "key": key,
+        "status": status,
+        "entry": "orca orchestration worker-start",
+        "submit_point": "dispatch accepted",
+        "reject_codes": [17, "REJECTED_PREFLIGHT"],
+        "probe": "entry connectivity",
+    }
+
+
+def _clean_routing() -> dict:
+    return {
+        "agent_placement_bans": [],
+        "groups": {"openai": ["openai"], "anthropic": ["anthropic"]},
+        "group_members": {"openai": ["acct-a1"], "anthropic": ["acct-b1"]},
+        "ratings": [
+            {
+                "id": "impl-codex",
+                "source": "owner line",
+                "task_type": "implement",
+                "agent": "codex",
+                "family": "openai",
+                "group": "openai",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "priority": 0,
+            },
+            {
+                "id": "rev-claude",
+                "source": "owner line",
+                "task_type": "review",
+                "agent": "claude",
+                "family": "anthropic",
+                "group": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "effort": "high",
+                "priority": 0,
+            },
+        ],
+    }
+
+
+def _live_local_lanes() -> dict:
+    return {
+        "stages": [
+            {"name": "build", "placement_constraint": "any"},
+            {"name": "review", "placement_constraint": "any"},
+        ],
+        "lanes": [
+            _lane("codex-local", "codex", "local", status="live"),
+            _lane("claude-local", "claude", "local", status="live"),
+        ],
+    }
+
+
+def _write_commands(bindir: Path, *names: str) -> None:
+    for name in names:
+        path = bindir / name
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+
+
+def _clean_limits() -> dict:
+    return {
+        "freshness_s": {"value": 600, "source": "default-unsourced"},
+        "local_workers": {"value": [2, 3], "source": "default-unsourced"},
+        "plane_caps": {
+            "value": {"cloud": 3, "remote": 3, "vm": 3, "local": 3},
+            "source": "default-unsourced",
+        },
+        "external_procs": {"value": 12, "source": "default-unsourced"},
+    }
+
+
+def _stub(path: Path, body: str, mode: int = 0o755) -> Path:
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _write_private(path: Path, data, mode: int = 0o600) -> None:
+    raw = (
+        data
+        if isinstance(data, bytes)
+        else (data if isinstance(data, str) else json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    )
+    path.write_bytes(raw)
+    path.chmod(mode)
+
+
+class DoctorTestBase(unittest.TestCase):
+    """Minimal self-contained doctor fixture avoiding cross-test imports."""
+
+    def setUp(self) -> None:
+        self._tmp = config_test_dir()
+        self.cfg_dir = Path(os.path.realpath(self._tmp.name))
+        self._cap_tmp = config_test_dir()
+        self.cap_dir = Path(os.path.realpath(self._cap_tmp.name))
+        self.capacity_script = self.cap_dir / "capacity.sh"
+        self.capacity_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.capacity_script.chmod(0o755)
+        self._old_path = os.environ.get("PATH")
+        self._cmd_bin = self.cap_dir / "agent-bins"
+        self._default_bin = self.cap_dir / "default-agent-bins"
+        self._default_bin.mkdir(parents=True, exist_ok=True)
+        _write_commands(self._default_bin, "codex", "claude", "grok", "cursor-agent", "agy", "orca")
+        self.unused_state_dir = self.cfg_dir / "state-must-not-exist"
+        default_path = os.pathsep.join(
+            [str(self._default_bin)] + ([self._old_path] if self._old_path else [os.defpath])
+        )
+        self._env_patches: list = []
+        base_patch = patch.dict(
+            os.environ,
+            {
+                "WORKRO_CONFIG_DIR": str(self.cfg_dir),
+                "WORKRO_STATE_DIR": str(self.unused_state_dir),
+                "WORKRO_CAPACITY_SCRIPT": str(self.capacity_script),
+                "PATH": default_path,
+            },
+        )
+        base_patch.start()
+        self._env_patches.append(base_patch)
+        os.environ.pop("ORCA_CLI_COMMAND", None)
+
+    def tearDown(self) -> None:
+        while self._env_patches:
+            self._env_patches.pop().stop()
+        self._cap_tmp.cleanup()
+        self._tmp.cleanup()
+
+    def _write_json(self, name: str, payload) -> Path:
+        path = self.cfg_dir / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _write_clean_base(self) -> None:
+        self._write_json("routing.json", _clean_routing())
+        self._write_json("lanes.json", _live_local_lanes())
+        self._write_json("limits.json", _clean_limits())
+
+    def _plug_env(self, **extra: str) -> dict:
+        env = {"WORKRO_CAPACITY_SCRIPT": str(self.capacity_script)}
+        env.update(extra)
+        return env
+
+    def _install_commands(self, *names: str) -> Path:
+        """Make a folder of fake executables the whole PATH; no command of the machine is reachable."""
+        self._cmd_bin.mkdir(parents=True, exist_ok=True)
+        _write_commands(self._cmd_bin, *names)
+        cmd_patch = patch.dict(os.environ, {"PATH": str(self._cmd_bin)})
+        cmd_patch.start()
+        self._env_patches.append(cmd_patch)
+        return self._cmd_bin
 
 
 def _sealed_repo_policy(repos: dict, *, legacy_policy_path: str | None = None) -> dict:
