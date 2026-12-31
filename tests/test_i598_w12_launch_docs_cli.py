@@ -91,12 +91,15 @@ class ReadmeEnglishQuickstartTests(unittest.TestCase):
     def test_readme_contains_three_minute_english_quickstart(self) -> None:
         text = README_PATH.read_text(encoding="utf-8")
         self.assertIn("English Quickstart (3-minute local smoke)", text)
+        self.assertNotIn("/tmp/aro-cfg", text)
         for needle in (
             "aro --version",
             "aro init",
             "aro doctor",
             "local-exec.json",
             "accept-policy.json",
+            "create",
+            "symlink",
             "setuptools>=61",
             "workro 1.0.0",
             "$HOME/.config/aro-smoke",
@@ -128,7 +131,12 @@ class ReconcileHonestyAndChangelogCliTests(unittest.TestCase):
         self.assertIn("not yet implemented", combined)
 
     def test_reconcile_stub_exits_one_with_not_implemented(self) -> None:
-        proc = _run_workro(["reconcile"])
+        with tempfile.TemporaryDirectory(prefix="workro-w12-3-reconcile-") as tmp:
+            base = Path(os.path.realpath(tmp))
+            cfg = base / "cfg"
+            state = base / "state"
+            state.mkdir()
+            proc = _run_workro(["reconcile"], config_dir=cfg, state_dir=state)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("not implemented", proc.stderr.lower())
 
