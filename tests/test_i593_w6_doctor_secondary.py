@@ -664,13 +664,13 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                 # Setting ONLY LEGION_CLOUD_LANE_FILE is NOT sufficient for agy-dispatch.sh:210.
                 env_legion_only = self._plug_env(PATH=str(bindir), LEGION_CLOUD_LANE_FILE=str(all_listed_table))
                 res_legion_only = doctor.run_doctor(config_dir=self.cfg_dir, env=env_legion_only)
-                self.assertFalse(res_legion_only["ok"], res_legion_only)
+                self.assertTrue(res_legion_only["ok"], res_legion_only)
                 self.assertEqual(
                     res_legion_only["findings"],
                     [
                         {
                             "check": "cloud_table_missing",
-                            "severity": "error",
+                            "severity": "warn",
                             "detail": f"WORKRO_CLOUD_LANE_FILE for {placement} is not configured; "
                             "the dispatch gate refuses cloud repos",
                         }
@@ -723,13 +723,13 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                     config_dir=self.cfg_dir,
                     env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(valid_table)),
                 )
-                self.assertFalse(res["ok"], res)
+                self.assertTrue(res["ok"], res)
                 self.assertEqual(
                     res["findings"],
                     [
                         {
                             "check": "cloud_table_missing",
-                            "severity": "error",
+                            "severity": "warn",
                             "detail": "local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud "
                             "is not configured; the dispatch gate refuses cloud repos",
                         }
@@ -765,13 +765,13 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                         config_dir=self.cfg_dir,
                         env=self._plug_env(PATH=str(bindir), **env_extra),
                     )
-                    self.assertFalse(res["ok"], res)
+                    self.assertTrue(res["ok"], res)
                     self.assertEqual(
                         res["findings"],
                         [
                             {
                                 "check": "cloud_table_missing",
-                                "severity": "error",
+                                "severity": "warn",
                                 "detail": f"WORKRO_CLOUD_LANE_FILE for {placement} is not configured; "
                                 "the dispatch gate refuses cloud repos",
                             }
@@ -866,13 +866,13 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
             config_dir=self.cfg_dir,
             env=self._plug_env(PATH=str(bindir), WORKRO_CLOUD_LANE_FILE=str(missing_path)),
         )
-        self.assertFalse(res_missing["ok"], res_missing)
+        self.assertTrue(res_missing["ok"], res_missing)
         self.assertEqual(
             res_missing["findings"],
             [
                 {
                     "check": "cloud_table_missing",
-                    "severity": "error",
+                    "severity": "warn",
                     "detail": "WORKRO_CLOUD_LANE_FILE for agy_cloud points to a missing file; "
                     "the dispatch gate refuses cloud repos",
                 }
@@ -889,8 +889,9 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
                 WORKRO_CLOUD_LANE_FILE=str(missing_path),
             ),
         )
-        self.assertFalse(res_workro_missing_with_legion["ok"], res_workro_missing_with_legion)
+        self.assertTrue(res_workro_missing_with_legion["ok"], res_workro_missing_with_legion)
         self.assertEqual(res_workro_missing_with_legion["findings"][0]["check"], "cloud_table_missing")
+        self.assertEqual(res_workro_missing_with_legion["findings"][0]["severity"], "warn")
         self.assertIn("WORKRO_CLOUD_LANE_FILE", res_workro_missing_with_legion["findings"][0]["detail"])
 
         res_symlink = doctor.run_doctor(
@@ -937,13 +938,13 @@ class MultiPlaneCloudTableDoctorTests(DoctorTestBase):
 
         self._write_json("local-exec.json", {"cursor_cloud": {"cloud_lane_file": str(missing_path)}})
         res_cur_missing = doctor.run_doctor(config_dir=self.cfg_dir, env=self._plug_env(PATH=str(bindir)))
-        self.assertFalse(res_cur_missing["ok"], res_cur_missing)
+        self.assertTrue(res_cur_missing["ok"], res_cur_missing)
         self.assertEqual(
             res_cur_missing["findings"],
             [
                 {
                     "check": "cloud_table_missing",
-                    "severity": "error",
+                    "severity": "warn",
                     "detail": "local-exec.json cursor_cloud.cloud_lane_file for cursor_cloud points to a missing file; "
                     "the dispatch gate refuses cloud repos",
                 }

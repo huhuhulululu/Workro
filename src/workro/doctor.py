@@ -905,13 +905,13 @@ def _cloud_table_path_finding(source_desc: str, planes: Sequence[str], reason: s
     if reason == "not_configured":
         return _finding(
             "cloud_table_missing",
-            "error",
+            "warn",
             f"{source_desc} for {planes_text} is not configured; the dispatch gate refuses cloud repos",
         )
     if reason == "missing":
         return _finding(
             "cloud_table_missing",
-            "error",
+            "warn",
             f"{source_desc} for {planes_text} points to a missing file; the dispatch gate refuses cloud repos",
         )
     return _finding(
