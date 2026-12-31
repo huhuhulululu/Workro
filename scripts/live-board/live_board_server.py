@@ -474,7 +474,7 @@ def _extract_inflight_seat_records(
             unknown_idx[node] = idx
         inflight, unknown_nodes = dispatch._resolve_inflight_entries(normalized)
     except Exception:
-        return ()
+        raise CollectError("ledger_unreadable") from None
 
     records: List[Tuple[str, str, str, Optional[float], Optional[str]]] = []
     for sub in inflight:
@@ -499,7 +499,7 @@ def _extract_inflight_seat_records(
         try:
             unsettled = host_reservations._extract_unsettled_ledger_attempts(normalized, host_seats=True)
         except Exception:
-            return ()
+            raise CollectError("ledger_unreadable") from None
         unsettled_unknown = [
             item["event"] for item in unsettled
             if isinstance(item, Mapping)
@@ -603,7 +603,7 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
     except OSError:
         return {}
     if not stat.S_ISREG(lst.st_mode):
-        return {}
+        raise CollectError("ledger_unreadable")
     lstat_sig = _stat_sig(lst)
     with _LEDGER_SEAT_CACHE_LOCK:
         cached = _LEDGER_SEAT_CACHE.get(raw_path)
@@ -614,7 +614,7 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
     try:
         fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        return {}
+        raise CollectError("ledger_unreadable") from None
     events: List[Dict[str, Any]] = []
     bytes_read = 0
     had_unstable = False
@@ -623,7 +623,7 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
     try:
         st_before = os.fstat(fd)
         if not stat.S_ISREG(st_before.st_mode):
-            return {}
+            raise CollectError("ledger_unreadable")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
             for raw_line in stream:
@@ -636,13 +636,15 @@ def _read_ledger_inflight_seats(path: Path, *, now: Optional[float] = None) -> D
                 try:
                     event = json.loads(stripped)
                 except (ValueError, UnicodeDecodeError, RecursionError):
-                    had_unstable = True
-                    continue
+                    if not raw_line.endswith(b"\n"):
+                        had_unstable = True
+                        continue
+                    raise CollectError("ledger_unreadable") from None
                 if type(event) is dict and event.get("type") in _INFLIGHT_EVENT_TYPES:
                     events.append(event)
             st_after = os.fstat(stream.fileno())
     except OSError:
-        return {}
+        raise CollectError("ledger_unreadable") from None
     finally:
         if fd >= 0:
             os.close(fd)
@@ -1007,9 +1009,11 @@ class Collector:
         """Collect open dispatches from ledgers registered in host-reservations.json under the collection budget."""
         if deadline is not None and time.monotonic() >= deadline:
             raise CollectError("timeout")
-        doc = self._read_config_object(_HOST_RESERVATIONS_FILE)
-        if doc is None:
+        doc, reason = self._read_config_object_with_error(_HOST_RESERVATIONS_FILE)
+        if reason == "missing":
             return {}
+        if reason is not None or doc is None:
+            raise CollectError("reservations_unreadable")
         candidates: List[str] = []
         raw_dirs = doc.get("state_dirs")
         if type(raw_dirs) is list:
