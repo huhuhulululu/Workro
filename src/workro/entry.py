@@ -298,7 +298,10 @@ def _read_notify_record(path: Path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return dict(_NOTIFY_UNREADABLE_RECORD)
-    if not isinstance(data, dict) or data.get("outcome") not in _NOTIFY_VALID_OUTCOMES:
+    if not isinstance(data, dict):
+        return dict(_NOTIFY_UNREADABLE_RECORD)
+    outcome = data.get("outcome")
+    if not (isinstance(outcome, str) and outcome in _NOTIFY_VALID_OUTCOMES):
         return dict(_NOTIFY_UNREADABLE_RECORD)
     return data
 

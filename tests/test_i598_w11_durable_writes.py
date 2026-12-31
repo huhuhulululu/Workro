@@ -82,6 +82,14 @@ class NotifyRecordTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(os.path.realpath(tmp.name))
 
+    def test_corrupt_notify_json_non_string_outcome_does_not_raise(self) -> None:
+        notify_path = self.root / "notify.json"
+        for payload in ('{"outcome": []}', '{"outcome": {}}'):
+            with self.subTest(payload=payload):
+                notify_path.write_text(payload, encoding="utf-8")
+                record = entry._read_notify_record(notify_path)
+                self.assertEqual(record, {"outcome": "unknown", "unanswered": 0})
+
     def test_corrupt_notify_json_counts_as_notify_failed(self) -> None:
         notify_path = self.root / "notify.json"
         for payload in ("not-json", "{}", '{"outcome": "invalid"}'):
