@@ -77,9 +77,10 @@ _KV_SECRET_RE = re.compile(
     + r"|\\'((?:[^'\\\r\n]|\\+[^'\\\r\n]|(?:\\\\\\\\)+(?=\\')|(?:\\\\\\\\)*\\\\\\'|\\\\(?:\\\\)*')+)\\'"
     + r'|"((?:\\[^\r\n]|[^"\\\r\n])+)"'
     + r"|'((?:\\[^\r\n]|[^'\\\r\n])+)'"
-    + r'|(?!(?<=[ \t])[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=(?!=))(\\"|\\\'|[\'"]?)((?:\[redacted\]|\\(?![\'"])|[^\s"\'\\&;,)\]}])+)'
+    + r'|(?!(?<=[ \t])[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=(?!=))(\\"|\\\'|[\'"]?)((?:\\(?![\'"])|[^\s"\'\\&])+)'
     + r")"
 )
+_TRAILING_UNQUOTED_DELIMS = ",;)]}"
 
 # Deep-scrub patterns built from neutral fragments so static repo scanners stay clean.
 _EMAIL_SCRUB_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
@@ -131,7 +132,17 @@ def _replace_kv(match: re.Match, placeholder: str) -> str:
         return f'{prefix}"{placeholder}"'
     if match.group(5) is not None:
         return f"{prefix}'{placeholder}'"
-    return f"{prefix}{match.group(6)}{placeholder}"
+    quote = match.group(6)
+    val = match.group(7)
+    end = len(val)
+    while end > 0 and val[end - 1] in _TRAILING_UNQUOTED_DELIMS:
+        head = val[:end]
+        if (placeholder and head.endswith(placeholder)) or head.lower().endswith(SCRUB_PLACEHOLDER):
+            break
+        end -= 1
+    if end == 0:
+        return match.group(0)
+    return f"{prefix}{quote}{placeholder}{val[end:]}"
 
 
 def build_literal_pattern(terms: Iterable[str]) -> Optional[re.Pattern]:
