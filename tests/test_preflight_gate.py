@@ -504,7 +504,9 @@ class PreflightGateStaticChecksTests(unittest.TestCase):
                 self.assertEqual(rejected, [])
 
     def test_leak_scan_absent_at_base_skips_check8_only_and_deleting_on_tip_cannot_bypass(self) -> None:
-        # Without scripts/leak_scan.py at <wbase>, check 8 is skipped while checks 1-7 still enforce.
+        # Without scripts/leak_scan.py at <wbase>, check 8 runs the built-in stdlib secret-* fallback
+        # (passing public-repo hygiene shapes like emails while blocking newly introduced secret-*
+        # credentials) and checks 1-7 still enforce.
         wt, bare, base_sha = self._init_repo_and_remote(with_leak_scan=False)
         email_tip = self._commit_and_push(
             wt, bare, "workro/no-scanner", {"src/app.py": f"val = {mail_address('op', 'example.org')!r}\n"},
@@ -519,6 +521,29 @@ class PreflightGateStaticChecksTests(unittest.TestCase):
             risk="small",
             accept_policy=self._policy(),
         )
+        _run_git(wt, self.env, "checkout", "-q", "main")
+        sk_token = "sk" + "-" + "a1b2" * 8
+        secret_tip = self._commit_and_push(
+            wt, bare, "workro/no-scanner-secret", {"src/app.py": f"token = {sk_token!r}\n"},
+        )
+        for remote in (False, True):
+            with self.assertRaises(accept.ReviewRejected) as ctx:
+                preflight_gate.check_writer_revision(
+                    "run1-impl",
+                    repo=REPO_KEY,
+                    base_sha=base_sha,
+                    tip_sha=secret_tip,
+                    allowed_files=["src/app.py"],
+                    risk="small",
+                    accept_policy=self._policy(),
+                    remote_writer=remote,
+                    writer_worktree=str(wt),
+                    branch="workro/no-scanner-secret",
+                    push_url=bare.as_uri(),
+                    state_dir=str(self.state_dir),
+                )
+            self.assertIn("leak_detected", str(ctx.exception))
+            self.assertNotIn(sk_token, str(ctx.exception))
         _run_git(wt, self.env, "checkout", "-q", "main")
         bad_syn_tip = self._commit_and_push(wt, bare, "workro/no-scanner-syn", {"src/app.py": "def nope(:\n"})
         with self.assertRaises(accept.ReviewRejected) as ctx:
@@ -677,6 +702,234 @@ class PreflightGateStaticChecksTests(unittest.TestCase):
                 joined = " ".join(argv)
                 self.assertIn(f"-c core.hooksPath={os.devnull}", joined, argv)
                 self.assertIn("-c protocol.ext.allow=never", joined, argv)
+
+    def test_builtin_diff_fallback_scans_quoted_and_non_ascii_binary_and_text_paths(self) -> None:
+        wt, bare, base_sha = self._init_repo_and_remote(with_leak_scan=False)
+        sk_token = "sk" + "-" + "a1b2" * 8
+        binary_secret = b"\x00\x01payload " + f"token={sk_token}\n".encode("utf-8")
+        text_secret = f"token = {sk_token!r}\n"
+
+        binary_cases = (
+            ("plain", "src/plain.bin"),
+            ("quote", 'src/foo"bar.bin'),
+            ("non_ascii", "src/caf\u00e9.bin"),
+            ("non_ascii_quote", 'src/caf\u00e9"bar.bin'),
+            ("and_differ", "src/a and b/c differ.bin"),
+        )
+        for label, rel_path in binary_cases:
+            _run_git(wt, self.env, "checkout", "-q", "main")
+            branch = f"workro/bin-leak-{label}"
+            tip = self._commit_and_push(wt, bare, branch, {rel_path: binary_secret})
+            for remote in (False, True):
+                with self.subTest(kind="binary", label=label, remote=remote):
+                    with self.assertRaises(accept.ReviewRejected) as ctx:
+                        preflight_gate.check_writer_revision(
+                            "run1-impl",
+                            **self._gate_kwargs(
+                                bare,
+                                base_sha,
+                                tip,
+                                branch,
+                                allowed_files=["src/**"],
+                                remote_writer=remote,
+                                writer_worktree=str(wt),
+                            ),
+                        )
+                    self.assertIn("leak_detected", str(ctx.exception))
+                    self.assertNotIn(sk_token, str(ctx.exception))
+
+        text_cases = (
+            ("quote_text", 'src/quote"text.txt'),
+            ("space_quote_text", 'src/space "quote.txt'),
+            ("non_ascii_text", "src/caf\u00e9.txt"),
+        )
+        for label, rel_path in text_cases:
+            _run_git(wt, self.env, "checkout", "-q", "main")
+            branch = f"workro/txt-leak-{label}"
+            tip = self._commit_and_push(wt, bare, branch, {rel_path: text_secret})
+            for remote in (False, True):
+                with self.subTest(kind="text", label=label, remote=remote):
+                    with self.assertRaises(accept.ReviewRejected) as ctx:
+                        preflight_gate.check_writer_revision(
+                            "run1-impl",
+                            **self._gate_kwargs(
+                                bare,
+                                base_sha,
+                                tip,
+                                branch,
+                                allowed_files=["src/**"],
+                                remote_writer=remote,
+                                writer_worktree=str(wt),
+                            ),
+                        )
+                    self.assertIn("leak_detected", str(ctx.exception))
+                    self.assertNotIn(sk_token, str(ctx.exception))
+
+        # Clean binary and text files with quoted / non-ASCII paths pass both modes.
+        _run_git(wt, self.env, "checkout", "-q", "main")
+        clean_tip = self._commit_and_push(
+            wt,
+            bare,
+            "workro/quoted-clean",
+            {
+                'src/foo"bar.bin': b"\x00\x01clean-bytes\n",
+                "src/caf\u00e9.bin": b"\x00\x02clean-utf8\n",
+                'src/quote"text.txt': "clean text\n",
+                'src/space "quote.txt': "clean spaced text\n",
+            },
+        )
+        self._run_both_modes(
+            wt,
+            bare,
+            "workro/quoted-clean",
+            base_sha=base_sha,
+            tip_sha=clean_tip,
+            allowed_files=["src/**"],
+            risk="small",
+            accept_policy=self._policy(),
+        )
+
+        # Failing or malformed --numstat -z fails closed as leak_detected.
+        for bad_numstat in ((128, b"", b"boom"), (0, b"-\t-\tsrc/plain.bin", b"")):
+            with self.subTest(bad_numstat=bad_numstat):
+                def numstat_fail_runner(argv, bad=bad_numstat, **kwargs):
+                    if "--numstat" in argv:
+                        return bad
+                    proc = subprocess.run(argv, capture_output=True, **kwargs)
+                    return proc.returncode, proc.stdout, proc.stderr
+
+                with self.assertRaisesRegex(accept.ReviewRejected, "leak_detected"):
+                    preflight_gate.check_writer_revision(
+                        "run1-impl",
+                        **self._gate_kwargs(
+                            bare,
+                            base_sha,
+                            clean_tip,
+                            "workro/quoted-clean",
+                            allowed_files=["src/**"],
+                            remote_writer=False,
+                            writer_worktree=str(wt),
+                            git_runner=numstat_fail_runner,
+                        ),
+                    )
+
+        # Base .leakscan-allow entries match unquoted text and binary paths cleanly.
+        allow_secret = "sk" + "-" + "b2c3" * 8
+        wt2, bare2, base_sha2 = self._init_repo_and_remote(
+            with_leak_scan=False,
+            base_files={
+                ".leakscan-allow": (
+                    f'src/foo"bar.bin:{allow_secret}\n'
+                    f'src/quote"text.txt:{allow_secret}\n'
+                    f'src/space "quote.txt:{allow_secret}\n'
+                )
+            },
+        )
+        allowed_tip = self._commit_and_push(
+            wt2,
+            bare2,
+            "workro/quoted-allowed",
+            {
+                'src/foo"bar.bin': b"\x00\x01" + f"{allow_secret}\n".encode("utf-8"),
+                'src/quote"text.txt': f"token = {allow_secret!r}\n",
+                'src/space "quote.txt': f"token = {allow_secret!r}\n",
+            },
+        )
+        self._run_both_modes(
+            wt2,
+            bare2,
+            "workro/quoted-allowed",
+            base_sha=base_sha2,
+            tip_sha=allowed_tip,
+            allowed_files=["src/**"],
+            risk="small",
+            accept_policy=self._policy(),
+        )
+
+    def test_git_path_unquoting_and_diff_binary_and_numstat_parsers(self) -> None:
+        self.assertEqual(preflight_gate._unquote_git_path("b/src/plain.bin"), "b/src/plain.bin")
+        self.assertEqual(preflight_gate._unquote_git_path(r'"b/src/foo\"bar.bin"'), 'b/src/foo"bar.bin')
+        self.assertEqual(preflight_gate._unquote_git_path(r'"b/src/back\\slash.bin"'), r"b/src/back\slash.bin")
+        self.assertEqual(preflight_gate._unquote_git_path(r'"b/src/tab\there.bin"'), "b/src/tab\there.bin")
+        self.assertEqual(preflight_gate._unquote_git_path(r'"b/src/caf\303\251.bin"'), "b/src/caf\u00e9.bin")
+        self.assertEqual(preflight_gate._unquote_git_path('"b/src/caf\u00e9\\"bar.bin"'), 'b/src/caf\u00e9"bar.bin')
+        for bad in ('"unterminated', r'"bad\xescape"', r'"bad\400octal"', '"mid"quote"'):
+            self.assertIsNone(preflight_gate._unquote_git_path(bad), bad)
+
+        self.assertEqual(
+            preflight_gate._parse_diff_binary_path(r'Binary files /dev/null and "b/src/foo\"bar.bin" differ'),
+            'src/foo"bar.bin',
+        )
+        self.assertEqual(
+            preflight_gate._parse_diff_binary_path(r'Binary files /dev/null and "b/src/caf\303\251.bin" differ'),
+            "src/caf\u00e9.bin",
+        )
+        self.assertEqual(
+            preflight_gate._parse_diff_binary_path(
+                r'Binary files "a/src/foo\" and b/bar.bin" and "b/src/foo\" and b/bar.bin" differ'
+            ),
+            'src/foo" and b/bar.bin',
+        )
+        self.assertEqual(
+            preflight_gate._parse_diff_binary_path(
+                "Binary files a/src/a and b/c differ.bin and b/src/a and b/c differ.bin differ"
+            ),
+            "src/a and b/c differ.bin",
+        )
+        self.assertIsNone(
+            preflight_gate._parse_diff_binary_path(r'Binary files "a/src/foo\"bar.bin" and /dev/null differ')
+        )
+
+        self.assertEqual(
+            preflight_gate._parse_numstat_z_binary_paths(
+                '-\t-\tsrc/foo"bar.bin\x00'
+                "1\t0\tsrc/app.py\x00"
+                "-\t-\tsrc/tab\there.bin\x00"
+                "-\t-\tsrc/new\nline.bin\x00"
+                "-\t-\tsrc/caf\u00e9.bin\x00"
+            ),
+            ['src/foo"bar.bin', "src/tab\there.bin", "src/new\nline.bin", "src/caf\u00e9.bin"],
+        )
+        self.assertIsNone(preflight_gate._parse_numstat_z_binary_paths("-\t-\tsrc/no-nul.bin"))
+        self.assertIsNone(preflight_gate._parse_numstat_z_binary_paths("malformed\x00"))
+
+        quoted_secret = "sk" + "-" + "d4e5" * 8
+        allow_rules = preflight_gate._parse_allowlist_bytes(
+            f'src/space "quote.txt:{quoted_secret}\n'.encode("utf-8")
+        )
+        diff_quoted = (
+            'diff --git "a/src/space \\"quote.txt" "b/src/space \\"quote.txt"\n'
+            "--- /dev/null\n"
+            '+++ "b/src/space \\"quote.txt"\t\n'
+            "@@ -0,0 +1 @@\n"
+            f"+{quoted_secret}\n"
+            'diff --git "a/src/caf\\303\\251.bin" "b/src/caf\\303\\251.bin"\n'
+            'Binary files /dev/null and "b/src/caf\\303\\251.bin" differ\n'
+        )
+        self.assertEqual(preflight_gate._diff_has_leak(diff_quoted, allow_rules), (False, ["src/caf\u00e9.bin"]))
+        self.assertEqual(preflight_gate._diff_has_leak(diff_quoted, {})[0], True)
+
+        email_diff = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- /dev/null\n"
+            "+++ b/src/app.py\n"
+            "@@ -0,0 +1 @@\n"
+            f"+contact = {mail_address('quoted', 'example.org')!r}\n"
+        )
+        self.assertEqual(preflight_gate._diff_has_leak(email_diff, {}), (False, []))
+
+        # Embedded CR or Unicode line separator in an added line cannot spoof diff headers.
+        sk_token = "sk" + "-" + "e5f6" * 8
+        for sep in ("\r", "\u2028"):
+            spoof_diff = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- /dev/null\n"
+                "+++ b/src/app.py\n"
+                "@@ -0,0 +1,2 @@\n"
+                f"+x = '{sep}diff --git a/x b/x{sep}+++ /dev/null'\n"
+                f"+secret = '{sk_token}'\n"
+            )
+            self.assertEqual(preflight_gate._diff_has_leak(spoof_diff, {}), (True, []))
 
 
 class PreflightGateDriverAndPromptTests(_WorkroRunDriverBase, unittest.TestCase):

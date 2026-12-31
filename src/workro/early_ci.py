@@ -4,7 +4,11 @@ GitHub holds the whole state: one engine branch and its open pull request. A ste
 and never ends the run."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from functools import partial
 import json
+import os
+import shutil
 import sys
 import time
 import urllib.parse
@@ -108,6 +112,235 @@ class EarlyPullRequest:
         latest = next((row["type"] for row in reversed(rows) if row.get("type") in ("accept", "reject", "submit")), None)
         if latest != "accept":
             self._close()
+
+    def verify_before_review(
+        self,
+        history,
+        submit,
+        tip,
+        branch,
+        decision_path,
+        no_rework,
+        *,
+        remote,
+        state,
+        state_path,
+        verify_commands,
+        repo_key,
+        expected_base,
+        allowed_files,
+        timeout_s,
+        scoped_config,
+        load_commands,
+        check_pin,
+        load_groups=None,
+        writer_worktree=None,
+        git_cmd="git",
+        runner=None,
+    ):
+        """Run pinned verification before reviews so red commits rework without burning review calls.
+
+        Returns None when verification passes (or is skipped for already-approved/accepted tips,
+        absent verify commands, or stub non-git local worktrees), else returns (red_tip, feedback)
+        from accept.rework_verify_failure (or raises ReviewRejected / ReviewNeedsHuman).
+        """
+        from . import exec_local
+
+        if state.get("approved_tip") == tip:
+            return None
+        try:
+            evs = history.read_events()
+        except (LedgerError, OSError, ValueError):
+            evs = []
+        norm_tip = accept._normalize_git_sha(tip)
+        norm_base = accept._normalize_git_sha(expected_base)
+        if norm_base and norm_tip and accept.find_remote_accept(
+            evs, node=self.writer, repo=repo_key, base_sha=norm_base, tip_sha=norm_tip
+        ) is not None:
+            return None
+        if not remote:
+            if not (
+                writer_worktree
+                and os.path.isdir(writer_worktree)
+                and os.path.lexists(os.path.join(writer_worktree, ".git"))
+            ):
+                return None
+
+        subs = [
+            e for e in evs
+            if e.get("node") == self.writer and e.get("type") == "submit" and e.get("status") == "submitted"
+        ]
+        last = subs[-1] if subs else {}
+        base = accept._normalize_git_sha(subs[0].get("sha")) if subs else None
+
+        def _record_and_rework(res):
+            accept.record_remote_accept_decision(
+                history,
+                node=self.writer,
+                repo=repo_key,
+                attempt=last.get("attempt"),
+                fence=last.get("fence"),
+                result=res,
+                timestamp=time.time(),
+            )
+            if decision_path is not None:
+                try:
+                    exec_local._atomic_write_bytes(
+                        str(decision_path),
+                        (json.dumps(res.decision, sort_keys=True) + "\n").encode("utf-8"),
+                    )
+                except (OSError, exec_local.ExecLocalError):
+                    pass
+            check_pin()
+            return accept.rework_verify_failure(
+                history,
+                self.writer,
+                submit,
+                tip,
+                branch,
+                res,
+                decision_path,
+                no_rework,
+                state=state,
+                state_path=state_path,
+                verify_commands=verify_commands,
+            )
+
+        with scoped_config() as scoped:
+            cmds = load_commands(scoped)
+            explicit_groups = load_groups(scoped) if load_groups is not None else None
+            if not cmds and not explicit_groups:
+                return None
+            if base is None or norm_base != base:
+                return _record_and_rework(accept._remote_decision("base_mismatch", base_sha=base, tip_sha=norm_tip))
+            if norm_tip is None:
+                return _record_and_rework(accept._remote_decision("invalid_sha", base_sha=base))
+            if not accept._is_valid_repo_name(repo_key):
+                return _record_and_rework(accept._remote_decision("invalid_repo", base_sha=base, tip_sha=norm_tip))
+            if remote and not exec_local._is_valid_branch_name(branch):
+                return _record_and_rework(accept._remote_decision("invalid_branch", base_sha=base, tip_sha=norm_tip))
+            if isinstance(allowed_files, (str, bytes)) or not isinstance(allowed_files, Sequence):
+                return _record_and_rework(accept._remote_decision("missing_allowed_files", base_sha=base, tip_sha=norm_tip))
+            if isinstance(cmds, (str, bytes)) or not isinstance(cmds, Sequence):
+                return _record_and_rework(accept._remote_decision("verify_command_invalid", base_sha=base, tip_sha=norm_tip))
+            if explicit_groups is not None and (isinstance(explicit_groups, (str, bytes)) or not isinstance(explicit_groups, Sequence)):
+                return _record_and_rework(accept._remote_decision("verify_command_invalid", base_sha=base, tip_sha=norm_tip))
+            overall_timeout_s = accept._finite_float_or_none(timeout_s)
+            if overall_timeout_s is None or overall_timeout_s <= 0:
+                return _record_and_rework(accept._remote_decision("invalid_timeout", base_sha=base, tip_sha=norm_tip))
+
+            _, _, high_risk = accept._remote_review_context(
+                history, evs, node=self.writer, repo=repo_key, base=base, tip=norm_tip
+            )
+            deadline = time.monotonic() + overall_timeout_s
+            eff_config_dir = exec_local.resolve_config_dir(scoped)
+            verify_timeout_s = None
+            try:
+                accept_pol = exec_local.read_config_object(eff_config_dir / "accept-policy.json")
+            except exec_local.ConfigFileError as exc:
+                if exc.kind != "missing":
+                    return _record_and_rework(accept._remote_decision("invalid_timeout", base_sha=base, tip_sha=norm_tip))
+                accept_pol = None
+            if accept_pol is not None:
+                verify_timeout_s, to_reason, _ = accept._extract_verify_timeout_s(accept_pol, expected_repo=repo_key)
+                if to_reason is not None and (high_risk or to_reason != "missing_repo_policy"):
+                    return _record_and_rework(accept._remote_decision("invalid_timeout", base_sha=base, tip_sha=norm_tip))
+            effective_verify_groups = exec_local._resolve_remote_verify_groups(
+                accept_pol, repo_key, cmds, explicit_groups
+            )
+
+            if remote:
+                try:
+                    cfg = exec_local.load_local_exec_config(config_dir=scoped)
+                except exec_local.ExecLocalError:
+                    return _record_and_rework(accept._remote_decision("scratch_unavailable", base_sha=base, tip_sha=norm_tip))
+                repo_path = cfg.repos.get(repo_key)
+                if not repo_path:
+                    return _record_and_rework(accept._remote_decision("scratch_unavailable", base_sha=base, tip_sha=norm_tip))
+                forbidden = tuple(r for r in (repo_path, *cfg.repos.values()) if r)
+                scratch_root = None
+                try:
+                    scratch_root, cwd, err = exec_local._materialize_review_scratch(
+                        history.state_dir, cfg, repo_key, repo_path, branch, norm_tip,
+                        runner or exec_local.default_runner, overall_timeout_s, for_accept=True,
+                    )
+                    if err in accept.GIT_NO_ANSWER_REASONS:
+                        return _record_and_rework(accept._remote_decision(err, base_sha=base, tip_sha=norm_tip))
+                    if err is not None or cwd is None or scratch_root is None:
+                        reason = "tip_mismatch" if err == "review_scratch_tip_mismatch" else "scratch_unavailable"
+                        return _record_and_rework(accept._remote_decision(reason, base_sha=base, tip_sha=norm_tip))
+                    verify_home = os.path.join(scratch_root, "verify-home")
+                    verify_tmp = os.path.join(scratch_root, "verify-tmp")
+                    try:
+                        os.mkdir(verify_home, 0o700)
+                        os.mkdir(verify_tmp, 0o700)
+                        fetch_head = os.path.join(cwd, ".git", "FETCH_HEAD")
+                        if os.path.lexists(fetch_head):
+                            os.unlink(fetch_head)
+                    except OSError:
+                        return _record_and_rework(accept._remote_decision("scratch_unavailable", base_sha=base, tip_sha=norm_tip))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _record_and_rework(accept._remote_decision("verify_timeout", base_sha=base, tip_sha=norm_tip))
+                    verify_env = {**exec_local._scratch_isolation_env(scratch_root, verify_home), "TMPDIR": verify_tmp}
+                    res = accept.guard_remote_snapshot(
+                        cwd,
+                        base_sha=base,
+                        tip_sha=norm_tip,
+                        allowed_files=allowed_files,
+                        verify_commands=cmds,
+                        env=verify_env,
+                        timeout_s=remaining,
+                        verify_timeout_s=verify_timeout_s,
+                        git_cmd=cfg.git_cmd,
+                        git_runner=exec_local._adapt_accept_runner(runner) if runner is not None else None,
+                        high_risk_check=None if high_risk else partial(accept.high_risk_path_refusal, accept_pol, repo_key),
+                        verify_groups=effective_verify_groups,
+                    )
+                finally:
+                    if scratch_root is not None:
+                        exec_local._rmtree_scratch(scratch_root, history.state_dir, forbidden_roots=forbidden)
+            else:
+                tmp_root = None
+                try:
+                    tmp_root, cwd, clean_home, snap_err = accept._create_pinned_snapshot(
+                        writer_worktree,
+                        norm_tip,
+                        base_sha=base,
+                        timeout_s=min(overall_timeout_s, accept.DEFAULT_VERIFY_TIMEOUT_S),
+                    )
+                    if snap_err is not None or cwd is None or clean_home is None or tmp_root is None:
+                        reason = "base_not_ancestor" if (snap_err is not None and snap_err.reason == "base_not_ancestor") else "scratch_unavailable"
+                        return _record_and_rework(accept._remote_decision(reason, base_sha=base, tip_sha=norm_tip))
+                    verify_tmp = os.path.join(tmp_root, "verify-tmp")
+                    try:
+                        os.mkdir(verify_tmp, 0o700)
+                    except OSError:
+                        return _record_and_rework(accept._remote_decision("scratch_unavailable", base_sha=base, tip_sha=norm_tip))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _record_and_rework(accept._remote_decision("verify_timeout", base_sha=base, tip_sha=norm_tip))
+                    verify_env = {**exec_local._scratch_isolation_env(tmp_root, clean_home), "TMPDIR": verify_tmp}
+                    res = accept.guard_remote_snapshot(
+                        cwd,
+                        base_sha=base,
+                        tip_sha=norm_tip,
+                        allowed_files=allowed_files,
+                        verify_commands=cmds,
+                        env=verify_env,
+                        timeout_s=remaining,
+                        verify_timeout_s=verify_timeout_s,
+                        git_cmd=git_cmd,
+                        high_risk_check=None if high_risk else partial(accept.high_risk_path_refusal, accept_pol, repo_key),
+                        verify_groups=effective_verify_groups,
+                    )
+                finally:
+                    if tmp_root is not None:
+                        shutil.rmtree(tmp_root, ignore_errors=True)
+
+        if res.accepted:
+            return None
+        return _record_and_rework(res)
 
     def accept_revision(self, history, submit, tip, *args, remote, expected_base, **kwargs):
         """Re-run the guard on resume. Only a still-bound accept without a recorded PR can resume delivery.

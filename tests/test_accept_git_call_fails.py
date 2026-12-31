@@ -374,11 +374,11 @@ class RemoteAcceptTests(_Case):
         self.assertEqual((row["command"], row["timed_out"]), ("slow-tool", True))
 
 
-# Stands in for bin/workro-run or bin/workro with no real pause; while the flag file is there, each fetch of an acceptance fails.
+# Stands in for bin/workro-run or bin/workro with no real pause; while the flag file is there, each fetch of the targeted stage fails.
 _PATCHED = """#!{python}
 import os, runpy, sys
 sys.path.insert(0, {src!r})
-from workro import accept_core, cli, exec_local
+from workro import accept_core, cli, early_ci, exec_local
 accept_core._git_sleep = lambda _seconds: None
 def failing(real):
     def run(argv, **kwargs):
@@ -388,8 +388,20 @@ def failing(real):
             return (128, "", "fatal: synthetic")
         return real(argv, **kwargs)
     return run
-if {remote!r}:
-    exec_local.default_runner = failing(exec_local.default_runner)
+if {stage!r} == "remote_verify_first":
+    real_verify = early_ci.EarlyPullRequest.verify_before_review
+    def verify_with_failing_fetch(self, *args, **kwargs):
+        kwargs.setdefault("runner", failing(exec_local.default_runner))
+        return real_verify(self, *args, **kwargs)
+    early_ci.EarlyPullRequest.verify_before_review = verify_with_failing_fetch
+    sys.argv[0] = {script!r}
+    runpy.run_path({script!r}, run_name="__main__")
+elif {stage!r} == "remote_accept":
+    real_accept = exec_local.accept_remote_writer
+    def accept_with_failing_fetch(*args, **kwargs):
+        kwargs.setdefault("runner", failing(exec_local.default_runner))
+        return real_accept(*args, **kwargs)
+    exec_local.accept_remote_writer = accept_with_failing_fetch
     sys.argv[0] = {script!r}
     runpy.run_path({script!r}, run_name="__main__")
 else:
@@ -407,12 +419,12 @@ class ResumeTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def _patch(self, script, *, remote):
+    def _patch(self, script, *, stage):
         real, flag = script.with_name(script.name + "-real"), self.fixture.tmp / "no-fetch"
         script.rename(real)
         flag.touch()
         driver_fixtures._write_exec(script, _PATCHED.format(
-            python=sys.executable, src=str(driver_fixtures.SRC_DIR), flag=str(flag), script=str(real), remote=remote))
+            python=sys.executable, src=str(driver_fixtures.SRC_DIR), flag=str(flag), script=str(real), stage=stage))
         return flag
 
     def _check(self, flag, env, args, accepted):
@@ -433,10 +445,36 @@ class ResumeTests(unittest.TestCase):
     def test_remote_writer(self):
         branch = "workro/t1-impl"
         tip, _ = self.fixture._setup_real_stack(branch=branch)
-        flag = self._patch(self.fixture.driver, remote=True)
+        flag = self._patch(self.fixture.driver, stage="remote_accept")
         env = driver_fixtures.fake_dispatch_env("term_00000000-0000-4000-8000-0000000000a1", FAKE_BRANCH=branch,
                                                 FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip)
         self._check(flag, env, [], ["t1-impl", "t1-rev"])
+
+    def test_remote_writer_verify_before_review(self):
+        branch = "workro/t1-impl"
+        tip, _ = self.fixture._setup_real_stack(branch=branch)
+        flag = self._patch(self.fixture.driver, stage="remote_verify_first")
+        env = driver_fixtures.fake_dispatch_env("term_00000000-0000-4000-8000-0000000000a1", FAKE_BRANCH=branch,
+                                                FAKE_WAIT_RC="0", FAKE_WAIT_COMMIT=tip)
+        history = Ledger(str(self.fixture.state_dir))
+        started = lambda: [e["node"] for e in history.read_events() if e["type"] in ("claim", "submit")]
+        decided = lambda: [(e["type"], e["node"]) for e in history.read_events() if e["type"] in ("accept", "reject")]
+
+        first = self.fixture._run_real_driver("t1", env, [])
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("git_no_answer_fetch", first.stderr)
+        self.assertEqual((flag.read_text(), decided()), ("xxx", []))
+        before = started()
+        self.assertEqual(set(before), {"t1-impl"})
+        self.assertFalse(any(e.get("node_type") == "review" for e in history.read_events()))
+
+        flag.unlink()
+        second = self.fixture._run_real_driver("t1", env, [])
+        self.assertEqual(second.returncode, 0, second.stderr)
+        after = started()
+        self.assertEqual(after.count("t1-impl"), before.count("t1-impl"))
+        self.assertEqual(set(after), {"t1-impl", "t1-rev"})
+        self.assertEqual(decided(), [("accept", "t1-impl"), ("accept", "t1-rev")])
 
     def test_local_writer(self):
         self.fixture._setup_real_stack(branch="workro/unused")
@@ -446,7 +484,7 @@ class ResumeTests(unittest.TestCase):
         lanes_path.write_text(json.dumps(lanes))
         orca = self.fixture.stub_bin / "orca"  # The driver fixture always allows note.txt first.
         orca.write_text(orca.read_text().replace("Allowed files: (file-", "Allowed files: note.txt, (file-"))
-        flag = self._patch(self.fixture.tmp / "bin" / "workro", remote=False)
+        flag = self._patch(self.fixture.tmp / "bin" / "workro", stage="local_accept")
         self._check(flag, {"FAKE_BATCH_MIXED": "1"}, ["--allowed-file", "file-0.txt", "--implement-placement", "local_orca_worker"],
                     ["t1-rev", "t1-impl"])
 

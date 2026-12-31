@@ -135,22 +135,22 @@ def preflight(cfg_dir, repo, verify, env, **kwargs):
 def run_policy_document(cfg_dir, repo, verify):
     ap = policy.read_optional_config_object(Path(cfg_dir, "accept-policy.json"))
     if verify:
-        if any(not cmd.strip() for cmd in verify):
-            fail("preflight: --verify command must not be empty")
+        if any(not cmd.strip() for cmd in verify): fail("preflight: --verify command must not be empty")
         ap.pop("verify_commands", None); ap.pop("verify_groups", None)
         repos = ap.setdefault("repos", {})
-        if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict):
-            fail("preflight: invalid accept-policy.json repository mapping")
+        if not isinstance(repos, dict) or not isinstance(entry := repos.setdefault(repo, {}), dict): fail("preflight: invalid accept-policy.json repository mapping")
         entry.pop("verify_groups", None); entry.update(repo=repo, verify_commands=verify)
     return ap
-def policy_commands(doc, repo):
+def _policy_entry(doc, repo):
     _, error, _ = accept._extract_trusted_verify_commands(doc, expected_repo=repo)
-    if error == "missing_verify_commands" or error == "missing_repo_policy":
-        fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
-    if error:
-        fail(f"preflight: invalid accept policy for {repo}: {error}")
-    entry, _, _ = accept._select_verify_policy_entry(doc, repo)
+    if error in ("missing_verify_commands", "missing_repo_policy"): fail(f"preflight: missing --verify and accept-policy.json has no verify_commands for {repo}")
+    if error: fail(f"preflight: invalid accept policy for {repo}: {error}")
+    return accept._select_verify_policy_entry(doc, repo)[0]
+def policy_commands(doc, repo):
+    entry = _policy_entry(doc, repo)
     return entry["verify_commands"] if entry.get("verify_groups") is None else [c for g in entry["verify_groups"] for c in g]
+def policy_verify_groups(doc, repo):
+    return _policy_entry(doc, repo).get("verify_groups")
 def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
     directory = run_dir / "accept"
     path, digest_path = directory / "accept-policy.json", directory / "sha256"
@@ -162,20 +162,16 @@ def pin_run_policy(history, run_dir, cfg_dir, repo, verify):
             digest = hashlib.sha256(payload).hexdigest()
             run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".accept-", dir=run_dir) as temp:
-                staged = Path(temp) / "pin"
-                staged.mkdir(mode=0o700)
+                staged = Path(temp) / "pin"; staged.mkdir(mode=0o700)
                 for name, data in ((path.name, payload), (digest_path.name, (digest + "\n").encode("ascii"))):
                     target = staged / name
-                    exec_local._atomic_write_bytes(str(target), data)
-                    target.chmod(0o400)
+                    exec_local._atomic_write_bytes(str(target), data); target.chmod(0o400)
                 staged.rename(directory)
         else:
-            if accept._has_symlink_component(digest_path):
-                raise ValueError("accept policy digest path contains a symlink")
+            if accept._has_symlink_component(digest_path): raise ValueError("accept policy digest path contains a symlink")
             digest = dispatch.read_regular_text(str(digest_path)).strip()
         commands = policy_commands(plan_check.check_policy_pin(path, digest), repo)
-        if verify and commands != verify:
-            raise ValueError("--verify disagrees with the pinned accept policy for this run")
+        if verify and commands != verify: raise ValueError("--verify disagrees with the pinned accept policy for this run")
     return path, digest, commands
 def build_resume_cmd(raw_argv: list[str], rid: str, sd: str) -> list[str]:
     return [str(Path(__file__).resolve()), *accept.driver_resume_args(raw_argv, rid, sd)]
@@ -312,6 +308,8 @@ def _run_task(a, raw_argv, batch):
     )
     goal, feedback = raw_task.strip(), ""; accept.stop_on_refused_base(git_cmd, repo_path, base_sha, a.allowed_file)
     original_base, guard_path, verify_text = base_sha, run_dir / f"{impl_id}-accept-guard.json", [c.strip() if isinstance(c, str) else shlex.join(c) for c in verify_cmds]
+    scoped_accept = lambda: plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=False)
+    load_cmds, load_grps = (lambda scoped: policy_commands(checked_policy(Path(scoped, policy_path.name)), a.repo)), (lambda scoped: policy_verify_groups(checked_policy(Path(scoped, policy_path.name)), a.repo))
     if rework := accept.resume_rework_state(history, impl_id, guard_path, a.no_rework, state=review_state, state_path=review_state_path, verify_commands=verify_cmds):
         (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)
     while True:
@@ -325,6 +323,8 @@ def _run_task(a, raw_argv, batch):
         review_time_left()
         preflight_gate.check_writer_revision(impl_id, repo=a.repo, base_sha=wbase, tip_sha=tip, allowed_files=a.allowed_file, risk=wrisk, accept_policy=lambda: plan_check.check_policy_pin(policy_path, policy_digest), remote_writer=remote_writer, writer_worktree=wt, branch=branch, git_cmd=git_cmd, push_url=push_url, push_cred=push_cred, state_dir=sd, repo_path=repo_path, on_reject=lambda: setattr(_task, "hook", None))
         accept.start_review(review_state_path, review_state, tip, submit=sub, events=history.read_events())
+        if rework := early.verify_before_review(history, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout, scoped_config=scoped_accept, load_commands=load_cmds, load_groups=load_grps, check_pin=checked_policy, writer_worktree=wt, git_cmd=git_cmd):
+            (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S); continue
         _task.review_deadline, stem = None, (f"{rid}-rev-attempt-{attempt}" if attempt > 1 else first_review_id); early.before_review(remote_writer, tip)
         target = f"{a.repo} base {a.base_branch} ({wbase}) branch {branch} commit {tip} (fetch branch in own workspace)" if remote_writer else f"{a.repo} ({wbase}..{tip})"
         reviews, rejected = accept.review_revision(
@@ -337,11 +337,9 @@ def _run_task(a, raw_argv, batch):
         _task.review_deadline = accept.resume_review(review_state, REVIEW_BUDGET_S) if reviews is None or rejected else None
         if reviews is None: continue
         if not rejected:
-            rework = early.accept_revision(history, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout, ci_check=early.number and (lambda result: red_ci.settle(ship.Hosted(a.repo), early.number, result)),
-                scoped_config=lambda: plan_check.accept_config(cfg_dir, policy_path, fmt_cmd(resume_cmd, cfg_dir), fail, include_repo_policy=False), load_commands=lambda scoped: policy_commands(checked_policy(Path(scoped, policy_path.name)), a.repo), check_pin=checked_policy)
+            rework = early.accept_revision(history, sub, tip, branch, guard_path, a.no_rework, remote=remote_writer, state=review_state, state_path=review_state_path, verify_commands=verify_cmds, repo_key=a.repo, expected_base=wbase, allowed_files=list(a.allowed_file), timeout_s=a.timeout, ci_check=early.number and (lambda result: red_ci.settle(ship.Hosted(a.repo), early.number, result)), scoped_config=scoped_accept, load_commands=load_cmds, verify_groups=policy_verify_groups(checked_policy(), a.repo), check_pin=checked_policy)
             if rework is None: break
-            (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S)
-            continue
+            (base_sha, feedback), _task.review_deadline = rework, accept.resume_review(review_state, REVIEW_BUDGET_S); continue
         checked_policy(); base_sha, feedback = accept.rework_revision(history, impl_id, sub, tip, branch, rejected, a.no_rework, state=review_state, state_path=review_state_path, family=fam)
         if early.number: feedback += red_ci.failed_tests_text(ship.Hosted(a.repo), early.number, tip)
     _task.review_deadline = None
