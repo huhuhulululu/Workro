@@ -383,10 +383,13 @@ const ensureNode = (id) => {
 // Wire tab-3 containers inside plug-workspace so workspace.contains(activeElement) mirrors the real DOM!
 const ws = ensureNode('plug-workspace');
 for (const childId of [
-  'plug-target-meta', 'plug-task-tabs', 'plug-rating-query', 'plug-ratings-list',
-  'plug-models-grid', 'plug-bans-wrap', 'plug-lanes-grid',
-  'diff-routing-list', 'diff-lanes-list', 'btn-save-routing', 'btn-save-lanes',
-  'select-backup-routing', 'select-backup-lanes', 'btn-rollback-routing', 'btn-rollback-lanes'
+  'plug-subview-tabs', 'plug-history-drawer', 'plug-target-meta',
+  'plug-view-models', 'plug-models-grid',
+  'plug-view-lanes', 'plug-lane-status-tabs', 'plug-lane-plane-tabs', 'plug-lanes-grid',
+  'plug-view-ratings', 'plug-task-tabs', 'plug-rating-query', 'plug-ratings-list',
+  'plug-diff-drawer', 'diff-routing-list', 'diff-lanes-list', 'btn-save-routing', 'btn-save-lanes',
+  'backup-list-routing', 'backup-list-lanes', 'btn-rollback-routing', 'btn-rollback-lanes',
+  'plug-save-bar', 'btn-plug-history', 'btn-plug-reload', 'btn-plug-toggle-diff', 'btn-plug-reset', 'btn-plug-save-all'
 ]) {
   ws.appendChild(ensureNode(childId));
 }
@@ -593,32 +596,31 @@ class LiveBoardUxContractAndContrastTest(unittest.TestCase):
   byId('tab-plug').fire('click');
   await settle();
 
-  // 4a. Priority input rebuild preserves focus & selectionStart
-  const prioBefore = byFocusKey('rating:r-a:priority');
-  assert.ok(prioBefore, 'missing priority input focus key');
-  prioBefore.focus();
-  prioBefore.selectionStart = 1;
-  prioBefore.selectionEnd = 1;
-  prioBefore.value = '9';
-  prioBefore.fire('change');
+  // 4a. Switch to ratings sub-view and verify priority stepper rebuild preserves focus
+  byFocusKey('subview:ratings').fire('click');
   await settle();
-  const prioAfter = byFocusKey('rating:r-a:priority');
+  const prioBefore = byFocusKey('rating:r-a:prio-down');
+  assert.ok(prioBefore, 'missing priority stepper focus key');
+  prioBefore.focus();
+  prioBefore.fire('click');
+  await settle();
+  const prioAfter = byFocusKey('rating:r-a:prio-down');
   assert.notStrictEqual(prioAfter, prioBefore, 'expected DOM rebuild');
-  assert.strictEqual(document.activeElement, prioAfter, 'focus must stay on rebuilt priority input');
-  assert.deepStrictEqual(prioAfter.selectionHistory, [[1, 1]]);
+  assert.strictEqual(document.activeElement, prioAfter, 'focus must stay on rebuilt priority stepper');
 
-  // 4b. Effort select rebuild preserves focus
-  const effBefore = byFocusKey('rating:r-a:effort:single');
+  // 4b. Effort tap pill rebuild preserves focus
+  const effBefore = byFocusKey('rating:r-a:effort:xhigh');
   assert.ok(effBefore);
   effBefore.focus();
-  effBefore.value = 'xhigh';
-  effBefore.fire('change');
+  effBefore.fire('click');
   await settle();
-  const effAfter = byFocusKey('rating:r-a:effort:single');
+  const effAfter = byFocusKey('rating:r-a:effort:xhigh');
   assert.notStrictEqual(effAfter, effBefore);
-  assert.strictEqual(document.activeElement, effAfter, 'focus must stay on rebuilt effort select');
+  assert.strictEqual(document.activeElement, effAfter, 'focus must stay on rebuilt effort pill');
 
   // 4c. Model switch rebuild preserves focus
+  byFocusKey('subview:models').fire('click');
+  await settle();
   const modBefore = byFocusKey('model-switch:model-b');
   assert.ok(modBefore);
   modBefore.focus();
@@ -629,6 +631,8 @@ class LiveBoardUxContractAndContrastTest(unittest.TestCase):
   assert.strictEqual(document.activeElement, modAfter, 'focus must stay on rebuilt model switch');
 
   // 4d. Lane switch rebuild preserves focus
+  byFocusKey('subview:lanes').fire('click');
+  await settle();
   const laneBefore = byFocusKey('lane-switch:lane-a');
   assert.ok(laneBefore);
   laneBefore.focus();
@@ -639,6 +643,8 @@ class LiveBoardUxContractAndContrastTest(unittest.TestCase):
   assert.strictEqual(document.activeElement, laneAfter, 'focus must stay on rebuilt lane switch');
 
   // 4e. Task-type filter button preserves focus
+  byFocusKey('subview:ratings').fire('click');
+  await settle();
   const taskBefore = byFocusKey('task-tab:review');
   assert.ok(taskBefore);
   taskBefore.focus();

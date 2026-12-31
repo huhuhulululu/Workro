@@ -503,8 +503,20 @@ const byId = (id) => document.getElementById(id);
 const walk = (node, pred) => { if (pred(node)) return node; for (const c of node.children) { const hit = walk(c, pred); if (hit) return hit; } return null; };
 const control = (rootId, label) => { const n = walk(byId(rootId), (x) => x.attrs['aria-label'] === label); assert.ok(n, `missing control ${label}`); return n; };
 const click = async (id) => { byId(id).fire('click'); await settle(); };
-const setPriority = async (rid, value) => { const n = control('plug-ratings-list', `${rid} 优先级`); n.value = String(value); n.fire('change'); await settle(); };
-const toggleLane = async (lid) => { control('plug-lanes-grid', `切换车道 ${lid} 状态`).fire('click'); await settle(); };
+const setPriority = async (rid, value) => {
+  for (let i = 0; i < 20; i += 1) {
+    const cur = Number(String(control('plug-ratings-list', `${rid} 快速选择优先级`).textContent || '').replace(/^P/, ''));
+    if (cur === value) return;
+    control('plug-ratings-list', cur > value ? `${rid} 提高优先级` : `${rid} 降低优先级`).fire('click');
+    await settle();
+  }
+  throw new Error(`failed to set priority ${rid} -> ${value}`);
+};
+const toggleLane = async (lid) => {
+  let btn = walk(byId('plug-lanes-grid'), (x) => x.attrs['aria-label'] === `切换车道 ${lid} 状态`);
+  if (!btn) { control('plug-lane-status-tabs', '筛选全部车道').fire('click'); await settle(); btn = control('plug-lanes-grid', `切换车道 ${lid} 状态`); }
+  btn.fire('click'); await settle();
+};
 const toggleModel = async (m) => { control('plug-models-grid', `切换模型 ${m} 启停状态`).fire('click'); await settle(); };
 const diff = (t) => byId(`diff-${t}-list`).children.map((li) => ({ text: li.textContent, cls: li.className }));
 const diffTexts = (t) => diff(t).map((x) => x.text);
