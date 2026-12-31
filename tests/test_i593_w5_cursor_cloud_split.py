@@ -271,7 +271,8 @@ class CursorCloudReexportAndMonkeypatchParityTests(unittest.TestCase):
     def test_monkeypatch_execute_and_poll_and_max_bytes_via_cursor_cloud(self) -> None:
         dispatch = _make_review_dispatch()
         ex = _make_review_execution(branch="workro/rv-x")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = str(Path(os.path.realpath(raw_tmp)))
             ledger = Ledger(tmp)
             with patch.object(
                 cursor_cloud,
@@ -336,7 +337,8 @@ class CursorCloudReexportAndMonkeypatchParityTests(unittest.TestCase):
         # 2. CloudReviewDispatchResult patched on cursor_cloud is used by execute_cursor_cloud_review.
         dispatch = _make_review_dispatch()
         ex = _make_review_execution(branch="workro/rv-x")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = str(Path(os.path.realpath(raw_tmp)))
             ledger = Ledger(tmp)
             with patch.object(
                 cursor_cloud,
@@ -487,7 +489,8 @@ class CursorCloudReviewBehaviorParityTests(unittest.TestCase):
         self.assertEqual(cursor_cloud._claude_review_unparseable_reason("bad_first_line"), "invalid_review_verdict")
 
     def test_cursor_review_head_pinning_and_tamper_rejection(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = str(Path(os.path.realpath(raw_tmp)))
             ex = _make_review_execution()
             submit = {
                 "review_nonce": _NONCE,
@@ -516,7 +519,8 @@ class CursorCloudReviewBehaviorParityTests(unittest.TestCase):
             self.assertEqual(cursor_cloud._cursor_review_head(tmp, ex, tampered), (None, "invalid_cursor_meta"))
 
     def test_collect_cursor_cloud_review_happy_and_error_paths_with_monkeypatched_cursor_cloud(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = str(Path(os.path.realpath(raw_tmp)))
             ledger = Ledger(tmp)
             # 1. Invalid dispatch_result type, unsubmitted, non-review node_type.
             self.assertEqual(
