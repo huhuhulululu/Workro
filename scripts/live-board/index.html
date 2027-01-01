@@ -175,7 +175,8 @@ a:hover { text-decoration: underline; }
 .diff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--space-3); }
 
 .plane-card, .group-card, .run-card, .lane-card, .rating-card { background: var(--bg-surface-alt); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
-.plane-card.is-disabled { background: var(--bg-disabled); border-color: var(--border-disabled); border-style: dashed; color: var(--text-secondary); }
+.plane-card.is-idle { padding: 8px 11px; gap: 5px; }
+.plane-card.is-disabled { background: var(--bg-disabled); border-color: var(--border-disabled); border-style: dashed; color: var(--text-secondary); padding: 8px 11px; gap: 5px; }
 
 .plane-name { font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plane-meter { height: 7px; border-radius: var(--radius-pill); background: var(--bg-inset); overflow: hidden; border: 1px solid var(--border); }
@@ -185,6 +186,7 @@ a:hover { text-decoration: underline; }
 .plane-numbers { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; row-gap: 4px; column-gap: 8px; font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
 .plane-numbers > span { white-space: nowrap; flex-shrink: 0; }
 .seat-list, .run-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.seat-list.is-compact { font-size: 11px; line-height: 1.25; }
 .seat-chip, .tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: var(--radius-sm); background: var(--bg-elevated); color: var(--text-secondary); font-size: 11.5px; font-family: var(--font-mono); max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 .anomalies-list, .item-list, .ratings-list { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -193,7 +195,8 @@ a:hover { text-decoration: underline; }
 .anomaly-subject { font-family: var(--font-mono); font-weight: 700; }
 .anomaly-detail { color: var(--text-secondary); flex: 1 1 200px; word-break: break-word; }
 
-.kpi-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); display: flex; flex-direction: column; gap: 4px; box-shadow: var(--shadow-sm); }
+.kpi-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; box-shadow: var(--shadow-sm); text-align: left; width: 100%; cursor: pointer; transition: border-color var(--transition-fast), background var(--transition-fast); }
+.kpi-card:hover { background: var(--bg-surface-alt); border-color: var(--accent); }
 .kpi-label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
 .kpi-value { font-family: var(--font-mono); font-size: 24px; font-weight: 800; line-height: 1.15; }
 .kpi-card.is-alert .kpi-value { color: var(--status-err); }
@@ -201,21 +204,36 @@ a:hover { text-decoration: underline; }
 .kpi-card.is-accent .kpi-value { color: var(--accent); }
 
 .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.routing-filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.filter-group-label { font-size: 12px; font-weight: 700; color: var(--text-muted); min-width: 30px; }
 .input, .select { padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-primary); font-size: 13px; min-width: 0; max-width: 100%; }
-.input-search { flex: 1 1 180px; max-width: 320px; }
-.segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-.seg-btn { padding: 5px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; }
-.seg-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.input-search { flex: 1 1 220px; min-width: 220px; max-width: 320px; }
+.segmented { display: inline-flex; flex-wrap: wrap; gap: 6px; max-width: 100%; min-width: 0; }
 
-.needs-card { background: var(--status-err-bg); border: 1px solid var(--status-err); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.needs-grid.is-empty { display: block; }
+.needs-ok-strip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 9px 12px; border-radius: var(--radius-md); background: var(--bg-surface-alt); border: 1px solid var(--border); border-left: 3px solid var(--status-ok); color: var(--text-secondary); font-size: 13px; }
+.needs-card { background: var(--bg-surface-alt); border: 1px solid var(--border); border-left: 3px solid var(--status-err); border-radius: var(--radius-md); padding: var(--space-3); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding-bottom: var(--space-2); border-bottom: 1px solid var(--border); }
 .item-row { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .item-title { font-weight: 600; font-size: 13px; word-break: break-word; }
 .item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: 11.5px; color: var(--text-muted); }
 
 .run-card.is-recent { background: var(--bg-surface); }
-.run-id { font-family: var(--font-mono); font-weight: 700; font-size: 13px; word-break: break-all; }
-.run-reason { font-size: 12px; color: var(--status-warn); word-break: break-word; }
+.run-card.is-status-running { border-left: 3px solid var(--status-info); }
+.run-card.is-status-waiting { border-left: 3px solid var(--status-warn); }
+.run-card.is-status-ok { border-left: 3px solid var(--status-ok); }
+.run-card.is-status-err { border-left: 3px solid var(--status-err); }
+.run-head-left, .run-head-right, .run-subrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.run-repo-title { font-weight: 700; font-size: 13.5px; color: var(--text-primary); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-id-chip { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: border-color var(--transition-fast), color var(--transition-fast); }
+.run-id-chip:hover { border-color: var(--accent); color: var(--text-primary); }
+.run-reason { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border-radius: var(--radius-sm); background: var(--status-warn-bg); border-left: 3px solid var(--status-warn); color: var(--text-primary); font-size: 12px; word-break: break-word; }
+.run-reason.is-err { background: var(--status-err-bg); border-left-color: var(--status-err); }
+.run-reason-text.is-clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.reason-toggle { align-self: flex-start; padding: 0; border: none; background: transparent; color: var(--accent); font-size: 12px; font-weight: 700; cursor: pointer; }
+.reason-toggle:hover { text-decoration: underline; }
+.run-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.expand-btn { align-self: flex-start; }
 
 .plug-nav-card { padding: var(--space-3) var(--space-4); }
 .plug-subview-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: var(--radius-md); background: var(--bg-inset); border: 1px solid var(--border); }
@@ -228,11 +246,11 @@ a:hover { text-decoration: underline; }
 .subview-btn[aria-pressed="true"] .subview-count { background: var(--bg-inset); color: var(--text-primary); }
 .plug-drawer { border-color: var(--border-strong); background: var(--bg-surface-alt); }
 .plug-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; }
+.pill-tab { display: inline-block; text-align: center; line-height: 22px; vertical-align: middle; padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .pill-tab:hover:not(:disabled):not([aria-pressed="true"]), .backup-chip:hover:not(:disabled):not([aria-pressed="true"]) { border-color: var(--accent); color: var(--text-primary); }
 .chip-toggle { padding: 4px 11px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: transparent; color: var(--text-muted); font-size: 12px; }
-.chip-toggle:hover { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
-.chip-toggle[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.chip-toggle:hover:not([aria-pressed="true"]) { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
+.chip-toggle[aria-expanded="true"], .chip-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 
 .rating-card { padding: 10px 14px; gap: 8px; transition: border-color var(--transition-fast), background var(--transition-fast); }
 .rating-card.is-dirty, .lane-card.is-dirty, .model-toggle-card.is-dirty { border-color: var(--accent); border-left: 3px solid var(--accent); }
@@ -294,7 +312,7 @@ a:hover { text-decoration: underline; }
   .topbar { padding: var(--space-3); }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .planes-grid, .needs-grid, .models-grid, .diff-grid { grid-template-columns: 1fr; }
-  .input-search { max-width: 100%; flex-basis: 100%; }
+  .input-search { min-width: 0; max-width: 100%; flex-basis: 100%; }
   .plug-subview-tabs { width: 100%; }
   .subview-btn { flex: 1 1 auto; justify-content: center; padding: 6px 10px; }
   .plug-save-bar { bottom: 8px; padding: 10px 12px; }
@@ -359,29 +377,31 @@ a:hover { text-decoration: underline; }
 
   <main class="board-main">
     <section id="panel-mainline" class="tabpanel" role="tabpanel" aria-labelledby="tab-mainline" aria-hidden="false">
-      <div class="section-card">
-        <div class="section-head"><h2 class="section-title">执行平面水位</h2><span id="planes-meta" class="section-meta">--</span></div>
-        <div id="planes-grid" class="planes-grid"></div>
-      </div>
-
-      <div class="section-card">
-        <div class="section-head"><h2 class="section-title">异常信号</h2><span id="anomalies-meta" class="section-meta">--</span></div>
-        <div id="anomalies-list" class="anomalies-list"></div>
-      </div>
-
       <div id="kpi-strip" class="kpi-strip" aria-label="总览指标"></div>
 
-      <div class="section-card">
+      <div id="needs-section" class="section-card">
         <div class="section-head"><h2 class="section-title">待你处理（Needs You）</h2><span id="needs-meta" class="section-meta">--</span></div>
         <div id="needs-grid" class="needs-grid"></div>
       </div>
 
-      <div class="section-card">
+      <div id="planes-section" class="section-card">
+        <div class="section-head"><h2 class="section-title">执行平面水位</h2><span id="planes-meta" class="section-meta">--</span></div>
+        <div id="planes-grid" class="planes-grid"></div>
+      </div>
+
+      <div id="anomalies-section" class="section-card">
+        <div class="section-head"><h2 class="section-title">异常信号</h2><span id="anomalies-meta" class="section-meta">--</span></div>
+        <div id="anomalies-filters" class="filter-bar" role="group" aria-label="按异常类型筛选" hidden></div>
+        <div id="anomalies-list" class="anomalies-list"></div>
+      </div>
+
+      <div id="groups-section" class="section-card">
         <div class="section-head"><h2 class="section-title">主线分组</h2><span id="groups-meta" class="section-meta">--</span></div>
+        <div class="routing-filter-group"><span class="filter-group-label">Bot</span><div id="filter-mainline-bot" class="segmented" role="group" aria-label="按 Bot 筛选"></div></div>
+        <div class="routing-filter-group"><span class="filter-group-label">状态</span><div id="filter-mainline-bucket" class="segmented" role="group" aria-label="按状态桶筛选"></div></div>
         <div class="filter-bar">
-          <select id="filter-mainline-bot" class="select" aria-label="按 Bot 筛选"></select>
-          <div id="filter-mainline-bucket" class="segmented" role="group" aria-label="按状态桶筛选"></div>
           <input id="filter-mainline-query" type="search" class="input input-search" placeholder="搜索事项编号、标题或仓库" aria-label="搜索主线事项">
+          <button id="btn-toggle-empty-bots" type="button" class="chip-toggle" aria-pressed="false" aria-label="切换显示或隐藏空 Bot" data-focus-key="ml:empty-bots">显示空 Bot</button>
         </div>
         <div id="groups-grid" class="groups-grid"></div>
       </div>
@@ -390,26 +410,27 @@ a:hover { text-decoration: underline; }
     <section id="panel-routing" class="tabpanel" role="tabpanel" aria-labelledby="tab-routing" aria-hidden="true" hidden>
       <div class="section-card">
         <div class="section-head"><h2 class="section-title">分流实时筛选</h2><span id="routing-meta" class="section-meta">--</span></div>
-        <div class="filter-bar">
-          <select id="filter-routing-plane" class="select" aria-label="按平面筛选"></select>
-          <select id="filter-routing-repo" class="select" aria-label="按仓库筛选"></select>
-          <select id="filter-routing-scope" class="select" aria-label="按运行范围筛选">
-            <option value="all">全部运行</option>
-            <option value="active">仅活跃</option>
-            <option value="recent">仅 24h 近期</option>
-          </select>
-          <input id="filter-routing-query" type="search" class="input input-search" placeholder="搜索 run_id、模型、agent 或原因" aria-label="搜索分流运行">
+        <div class="plug-toolbar">
+          <div id="filter-routing-scope" class="plug-subview-tabs" role="group" aria-label="按运行范围筛选"></div>
+          <div class="filter-bar">
+            <input id="filter-routing-query" type="search" class="input input-search" placeholder="搜索 run_id / 模型 / 原因" aria-label="搜索分流运行">
+            <button id="btn-routing-reset" type="button" class="chip-toggle" aria-label="清空全部筛选条件" data-focus-key="rt:reset" hidden>清空筛选</button>
+          </div>
         </div>
+        <div class="routing-filter-group"><span class="filter-group-label">状态</span><div id="filter-routing-status" class="segmented" role="group" aria-label="按状态筛选"></div></div>
+        <div id="routing-repo-row" class="routing-filter-group" hidden><span class="filter-group-label">仓库</span><div id="filter-routing-repo" class="segmented" role="group" aria-label="按仓库筛选"></div></div>
+        <div id="routing-plane-row" class="routing-filter-group" hidden><span class="filter-group-label">平面</span><div id="filter-routing-plane" class="segmented" role="group" aria-label="按平面筛选"></div></div>
       </div>
 
-      <div class="section-card">
+      <div id="active-runs-section" class="section-card">
         <div class="section-head"><h2 class="section-title">活跃 Run</h2><span id="active-runs-meta" class="section-meta">--</span></div>
         <div id="active-runs-grid" class="runs-grid"></div>
       </div>
 
-      <div class="section-card">
-        <div class="section-head"><h2 class="section-title">近期 Run（24h）</h2><span id="recent-runs-meta" class="section-meta">--</span></div>
+      <div id="recent-runs-section" class="section-card">
+        <div class="section-head"><h2 class="section-title">近期 Run（24h）</h2><div class="topbar-meta"><span id="recent-runs-summary" class="section-meta"></span><span id="recent-runs-meta" class="section-meta">--</span></div></div>
         <div id="recent-runs-grid" class="runs-grid"></div>
+        <div id="recent-runs-more" hidden></div>
       </div>
     </section>
 
@@ -600,71 +621,49 @@ a:hover { text-decoration: underline; }
   const IMMUTABLE_RATING_KEYS = ['id', 'source', 'task_type', 'agent', 'family', 'group', 'model'];
   const GITHUB_PR_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]{0,8})$/;
 
-  const ANOMALY_LABELS = {
-    seat_full_starvation: '席位满载饥饿',
-    awaiting_files_lock: '文件锁等待',
-    rework_churn: '返工抖动',
-    stale_waiting: '长期等待',
-    needs_you_overdue: '待你处理超时',
-    source_degraded: '采集源降级'
-  };
-
+  const ANOMALY_LABELS = { seat_full_starvation: '席位满载饥饿', awaiting_files_lock: '文件锁等待', rework_churn: '返工抖动', stale_waiting: '长期等待', needs_you_overdue: '待你处理超时', source_degraded: '采集源降级' };
   const PLANE_STATUS_LABELS = { idle: '空闲', busy: '忙碌', full: '满载', disabled: '未启用', unmapped: '未映射', unknown: '未知' };
-
-  const LANE_BLOCK_REASONS = {
-    lane_forbidden_locked: '禁止态已锁定，不可切换',
-    lane_unprobed_locked: '未探测车道已锁定，不可切换',
-    lane_contract_missing: '车道契约字段不完整，不可切换'
-  };
+  const DEFAULT_PLANE_LABELS = { local: '本机', 'remote-a': '远端节点', agy_cloud: 'AGY 云端', agy_native_cloud: 'AGY 原生云端', claude_cloud: 'Claude 云端', codex_cloud: 'GPT 云端', cursor_cloud: 'Cursor 云端', vm_free: '免费虚拟机', vm_pro: '专业虚拟机' };
+  const PHASE_LABELS = { ship: '交付中', implement: '实现中', review: '审查中', split: '拆单中', drive: '推进中', gate: '门禁中', handoff: '交接中', go: '启动中', diagnose: '诊断中' };
+  const RISK_LABELS = { high: '高风险', normal: '普通', small: '小改' };
+  const LANE_BLOCK_REASONS = { lane_forbidden_locked: '禁止态已锁定，不可切换', lane_unprobed_locked: '未探测车道已锁定，不可切换', lane_contract_missing: '车道契约字段不完整，不可切换' };
 
   const ERROR_CODE_LABELS = {
-    version_conflict: '版本冲突（配置已被其他变更更新）',
-    schema_invalid: 'Schema 校验未通过',
-    immutable_rating_field: '评级不可变字段或数量被修改',
-    core_disabled_model_locked: '核心禁用模型不可启用',
-    disabled_model_in_launch_model: '已禁用模型仍被某评级的 launch_model 引用',
-    last_live_lane: '不能关闭最后一个活跃车道',
-    task_type_coverage: '核心任务类型缺少可用评级或活跃车道',
-    lane_forbidden_locked: '禁止态车道不可切换',
-    lane_unprobed_locked: '未探测车道不可切换',
-    lane_contract_missing: '车道契约字段缺失',
-    doctor_rejected: 'workro doctor 预检拒绝',
-    preflight_rejected: '路由 preflight 校验拒绝',
-    preflight_unavailable: '路由 preflight 暂不可用',
-    backup_missing: '指定备份不存在',
-    precondition_required: '缺少版本前置条件（If-Match）',
-    invalid_if_match: 'If-Match 头格式无效',
-    csrf_invalid: 'CSRF 令牌失效，请重新加载配置',
-    routing_config_disabled: '服务端未开启路由写入接口',
-    lock_busy: '配置写入锁正忙，请稍后重试',
-    commit_failed: '配置落盘提交失败',
-    stage_unavailable: '暂存目录不可用，无法执行预检',
-    backup_invalid: '备份文件格式无效，无法回滚',
-    unknown_routing_key: 'routing.json 包含未知顶层字段',
-    unknown_lane: 'lane_status 指定了不存在的车道',
-    invalid_payload: '请求载荷格式无效',
-    request_timeout: '请求体读取超时',
-    payload_too_large: '请求体超过大小限制',
-    origin_mismatch: 'Origin 与 Host 不匹配，请求被拒绝',
-    cross_site_forbidden: '禁止跨站写入请求',
-    live_config_invalid: '磁盘上的线上配置文件不是合法 JSON'
+    version_conflict: '版本冲突（配置已被其他变更更新）', schema_invalid: 'Schema 校验未通过', immutable_rating_field: '评级不可变字段或数量被修改',
+    core_disabled_model_locked: '核心禁用模型不可启用', disabled_model_in_launch_model: '已禁用模型仍被某评级的 launch_model 引用',
+    last_live_lane: '不能关闭最后一个活跃车道', task_type_coverage: '核心任务类型缺少可用评级或活跃车道',
+    lane_forbidden_locked: '禁止态车道不可切换', lane_unprobed_locked: '未探测车道不可切换', lane_contract_missing: '车道契约字段缺失',
+    doctor_rejected: 'workro doctor 预检拒绝', preflight_rejected: '路由 preflight 校验拒绝', preflight_unavailable: '路由 preflight 暂不可用',
+    backup_missing: '指定备份不存在', precondition_required: '缺少版本前置条件（If-Match）', invalid_if_match: 'If-Match 头格式无效',
+    csrf_invalid: 'CSRF 令牌失效，请重新加载配置', routing_config_disabled: '服务端未开启路由写入接口',
+    lock_busy: '配置写入锁正忙，请稍后重试', commit_failed: '配置落盘提交失败', stage_unavailable: '暂存目录不可用，无法执行预检',
+    backup_invalid: '备份文件格式无效，无法回滚', unknown_routing_key: 'routing.json 包含未知顶层字段',
+    unknown_lane: 'lane_status 指定了不存在的车道', invalid_payload: '请求载荷格式无效', request_timeout: '请求体读取超时',
+    payload_too_large: '请求体超过大小限制', origin_mismatch: 'Origin 与 Host 不匹配，请求被拒绝',
+    cross_site_forbidden: '禁止跨站写入请求', live_config_invalid: '磁盘上的线上配置文件不是合法 JSON'
   };
+
+  function translateAnomalyDetail(detail) {
+    if (typeof detail !== 'string' || !detail) return '';
+    const trimmed = detail.trim(), lower = trimmed.toLowerCase();
+    const exact = { 'item has been waiting for over a day': '事项已等待超过 24 小时', 'run has been waiting for over a day': '运行已等待超过 24 小时', 'item has needed a person for hours': '待你处理事项已等待超过 4 小时', 'needs_you item waiting too long': '待你处理事项等待超时', 'every seat is taken and the oldest has not moved': '席位已满且最早占座长时间未推进', 'run is waiting for files held by another run': '运行正在等待其他运行占用的文件锁', timeout: '采集超时', failed: '采集失败', unreadable: '状态不可读' };
+    if (exact[lower]) return exact[lower];
+    const rej = /^(\d+)\s+rejected rounds?$/i.exec(trimmed);
+    if (rej) return `已返工 ${rej[1]} 轮`;
+    return (/needs_you/i.test(lower) && /(waiting|overdue|hours?|too long)/i.test(lower)) ? '待你处理事项已超时等待' : detail;
+  }
+
+  const shortRepoName = (repo) => { const s = typeof repo === 'string' ? repo.trim() : '', idx = s.lastIndexOf('/'); return idx >= 0 && idx < s.length - 1 ? s.slice(idx + 1) : s; };
 
   function safeGithubUrl(value) {
     if (typeof value !== 'string') return null;
     const match = GITHUB_PR_RE.exec(value);
     if (!match) return null;
     const [, owner, repo] = match;
-    if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
-    return value;
+    return (owner === '.' || owner === '..' || repo === '.' || repo === '..') ? null : value;
   }
 
-  function sanitizeHostLabel(value) {
-    if (typeof value !== 'string') return '';
-    const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
-    return cleaned ? cleaned.slice(0, 64) : '';
-  }
-
+  const sanitizeHostLabel = (value) => (typeof value !== 'string' ? '' : value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 64));
   const byId = (id) => document.getElementById(id);
   const deepClone = (value) => JSON.parse(JSON.stringify(value));
   const clearNode = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
@@ -677,11 +676,7 @@ a:hover { text-decoration: underline; }
       if (props.type) node.type = props.type;
       if (props.value !== undefined) node.value = String(props.value);
       if (props.disabled !== undefined) node.disabled = Boolean(props.disabled);
-      if (props.attrs) {
-        for (const [k, v] of Object.entries(props.attrs)) {
-          if (v !== undefined && v !== null) node.setAttribute(k, String(v));
-        }
-      }
+      if (props.attrs) for (const [k, v] of Object.entries(props.attrs)) if (v !== undefined && v !== null) node.setAttribute(k, String(v));
     }
     for (const child of children) {
       if (child === null || child === undefined || child === false) continue;
@@ -691,49 +686,25 @@ a:hover { text-decoration: underline; }
   }
 
   const createPill = (text, tone) => el('span', { className: tone ? `pill pill-${tone}` : 'pill', text });
-
-  function createSafeExternalLink(url, label, className) {
-    const checked = safeGithubUrl(url);
-    if (!checked) return null;
-    return el('a', { className: className || 'mono', text: label, attrs: { href: checked, target: '_blank', rel: 'noopener noreferrer' } });
-  }
-
-  function fillSelect(selectEl, options, selectedValue) {
-    const cur = selectEl.children || [];
-    const same = cur.length === options.length && options.every(([v, t], i) => cur[i] && cur[i].value === String(v) && cur[i].textContent === String(t));
-    if (!same) {
-      clearNode(selectEl);
-      for (const [value, text] of options) selectEl.appendChild(el('option', { value, text }));
-    }
-    const nextVal = String(selectedValue);
-    if (selectEl.value !== nextVal) selectEl.value = nextVal;
-  }
+  const createSafeExternalLink = (url, label, focusKey) => { const checked = safeGithubUrl(url); return checked ? el('a', { className: 'mono', text: label, attrs: { href: checked, target: '_blank', rel: 'noopener noreferrer', ...(focusKey ? { 'data-focus-key': focusKey } : {}) } }) : null; };
 
   function formatAge(ageSeconds) {
     if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds) || ageSeconds < 0) return '--';
-    const s = Math.floor(ageSeconds);
-    if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60);
-    if (m < 60) return `${m}m`;
-    const h = Math.floor(m / 60);
-    if (h < 24) return m % 60 > 0 ? `${h}h ${m % 60}m` : `${h}h`;
-    const d = Math.floor(h / 24);
-    return h % 24 > 0 ? `${d}d ${h % 24}h` : `${d}d`;
+    const s = Math.floor(ageSeconds); if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60); if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60); if (h < 24) return m % 60 > 0 ? `${h}h ${m % 60}m` : `${h}h`;
+    const d = Math.floor(h / 24); return h % 24 > 0 ? `${d}d ${h % 24}h` : `${d}d`;
   }
 
   function formatIsoShort(iso) {
     if (typeof iso !== 'string' || !iso) return '--';
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return iso;
+    const date = new Date(iso); if (Number.isNaN(date.getTime())) return iso;
     const pad = (n) => (n < 10 ? `0${n}` : String(n));
     return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
   function readStoredTheme() {
-    try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === 'dark' || saved === 'light') return saved;
-    } catch (_err) { /* ignore storage restrictions */ }
+    try { const saved = window.localStorage.getItem(THEME_STORAGE_KEY); if (saved === 'dark' || saved === 'light') return saved; } catch (_err) {}
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   }
 
@@ -741,36 +712,19 @@ a:hover { text-decoration: underline; }
     const next = theme === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
     const btn = byId('btn-theme');
-    if (btn) {
-      btn.textContent = next === 'dark' ? '浅色模式' : '深色模式';
-      btn.setAttribute('aria-label', next === 'dark' ? '切换到浅色主题' : '切换到深色主题');
-    }
-    if (persist) {
-      try { window.localStorage.setItem(THEME_STORAGE_KEY, next); } catch (_err) { /* ignore */ }
-    }
+    if (btn) { btn.textContent = next === 'dark' ? '浅色模式' : '深色模式'; btn.setAttribute('aria-label', next === 'dark' ? '切换到浅色主题' : '切换到深色主题'); }
+    if (persist) try { window.localStorage.setItem(THEME_STORAGE_KEY, next); } catch (_err) {}
     return next;
   }
 
-  function normalizeEffortDisplay(effort) {
-    if (typeof effort === 'string') return effort;
-    if (effort && typeof effort === 'object') return `S:${effort.small || '-'} / N:${effort.normal || '-'} / H:${effort.high || '-'}`;
-    return '--';
-  }
-
-  function sameEffort(a, b) {
-    if (typeof a === 'string' && typeof b === 'string') return a === b;
-    if (a && b && typeof a === 'object' && typeof b === 'object') {
-      return a.small === b.small && a.normal === b.normal && a.high === b.high;
-    }
-    return false;
-  }
+  const normalizeEffortDisplay = (e) => (typeof e === 'string' ? e : (e && typeof e === 'object' ? `S:${e.small || '-'} / N:${e.normal || '-'} / H:${e.high || '-'}` : '--'));
+  const sameEffort = (a, b) => (typeof a === 'string' && typeof b === 'string' ? a === b : Boolean(a && b && typeof a === 'object' && typeof b === 'object' && a.small === b.small && a.normal === b.normal && a.high === b.high));
 
   window.AroBoardCore = {
     THEME_STORAGE_KEY, POLL_INTERVAL_MS, SNAPSHOT_TIMEOUT_MS, EFFORT_OPTIONS, RISK_TIERS, IMMUTABLE_RATING_KEYS,
-    ANOMALY_LABELS, PLANE_STATUS_LABELS, LANE_BLOCK_REASONS, ERROR_CODE_LABELS,
-    safeGithubUrl, sanitizeHostLabel, byId, deepClone, clearNode, el, createPill,
-    createSafeExternalLink, fillSelect, formatAge, formatIsoShort, readStoredTheme,
-    applyTheme, normalizeEffortDisplay, sameEffort
+    ANOMALY_LABELS, PLANE_STATUS_LABELS, DEFAULT_PLANE_LABELS, PHASE_LABELS, RISK_LABELS, LANE_BLOCK_REASONS, ERROR_CODE_LABELS,
+    safeGithubUrl, sanitizeHostLabel, translateAnomalyDetail, shortRepoName, byId, deepClone, clearNode, el, createPill,
+    createSafeExternalLink, formatAge, formatIsoShort, readStoredTheme, applyTheme, normalizeEffortDisplay, sameEffort
   };
 })();
 </script>
@@ -780,8 +734,51 @@ a:hover { text-decoration: underline; }
   'use strict';
 
   const Core = window.AroBoardCore;
-  const { byId, el, clearNode, createPill, createSafeExternalLink, fillSelect } = Core;
+  const { byId, el, clearNode, createPill, createSafeExternalLink } = Core;
   const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
+  const readAttr = (node, name) => (!node ? '' : (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : (node.attrs && node.attrs[name] ? String(node.attrs[name]) : '')));
+  const scrollToEl = (id) => { const n = byId(id); if (n && typeof n.scrollIntoView === 'function') try { n.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) { try { n.scrollIntoView(); } catch (_e2) {} } };
+  const SNAP_FOCUS_ROOTS = {
+    mainline: ['panel-mainline', 'kpi-strip', 'needs-grid', 'anomalies-filters', 'anomalies-list', 'filter-mainline-bot', 'filter-mainline-bucket', 'btn-toggle-empty-bots', 'groups-grid'],
+    routing: ['panel-routing', 'filter-routing-scope', 'filter-routing-status', 'filter-routing-repo', 'filter-routing-plane', 'btn-routing-reset', 'active-runs-grid', 'recent-runs-grid', 'recent-runs-more']
+  };
+  function withSnapFocus(tabId, fn) {
+    const roots = (SNAP_FOCUS_ROOTS[tabId] || []).map(byId).filter(Boolean);
+    let saved = null;
+    for (const r of roots) { saved = capturePlugFocus(r); if (saved) break; }
+    fn();
+    if (!saved) return;
+    for (const r of roots) {
+      const hit = (saved.focusKey ? findByFocusKey(r, saved.focusKey) : null) || (saved.id ? byId(saved.id) : null);
+      if (hit && !hit.disabled && !hit.hidden) { restorePlugFocus(r, saved); return; }
+    }
+  }
+  function syncPillGroup(wrap, items, activeVal, onPick, keyPrefix = '', cls = 'pill-tab') {
+    const cur = wrap.children || [];
+    const sameKeys = cur.length === items.length && items.every(([val], i) => cur[i] && readAttr(cur[i], 'data-val') === String(val));
+    if (sameKeys) {
+      items.forEach(([val, label, aria, title], i) => {
+        const b = cur[i];
+        if (b.textContent !== String(label)) b.textContent = String(label);
+        b.setAttribute('aria-pressed', String(activeVal) === String(val) ? 'true' : 'false');
+        if (keyPrefix) b.setAttribute('data-focus-key', `${keyPrefix}:${val}`);
+        if (aria) b.setAttribute('aria-label', aria);
+        if (title) b.setAttribute('title', title);
+      });
+      return;
+    }
+    clearNode(wrap);
+    for (const [val, label, aria, title] of items) {
+      const attrs = { 'data-val': String(val), 'aria-pressed': String(activeVal) === String(val) ? 'true' : 'false' };
+      if (keyPrefix) attrs['data-focus-key'] = `${keyPrefix}:${val}`;
+      if (aria) attrs['aria-label'] = aria;
+      if (title) attrs.title = title;
+      const btn = el('button', { type: 'button', className: cls, text: label, attrs });
+      btn.addEventListener('click', () => onPick(val));
+      wrap.appendChild(btn);
+    }
+  }
 
   /* ========================================================================
      Module 2: Isolated State Containers
@@ -791,18 +788,13 @@ a:hover { text-decoration: underline; }
   const params = new URLSearchParams(window.location.search);
 
   const snapState = {
-    activeTab: 'mainline',
-    theme: Core.readStoredTheme(),
-    demo: params.get('demo') === '1',
-    paused: false,
-    inFlight: false,
-    timerId: null,
-    snapshot: null,
-    lastGoodSnapshot: null,
-    renderedSnap: { mainline: null, routing: null },
-    offlineError: null,
-    mainlineFilter: { bot: 'all', bucket: 'all', query: '' },
-    routingFilter: { plane: 'all', repo: 'all', scope: 'all', query: '' }
+    activeTab: 'mainline', theme: Core.readStoredTheme(), demo: params.get('demo') === '1',
+    paused: false, inFlight: false, timerId: null, snapshot: null, lastGoodSnapshot: null,
+    renderedSnap: { mainline: null, routing: null }, offlineError: null,
+    anomalyKind: 'all', anomaliesExpanded: false, expandedBots: {},
+    expandedRuns: {}, expandedReasons: {}, recentRunsExpanded: false,
+    mainlineFilter: { bot: 'all', bucket: 'all', query: '', hideEmptyBots: true },
+    routingFilter: { plane: 'all', repo: 'all', scope: 'all', status: 'all', query: '' }
   };
 
   const plugState = {
@@ -823,43 +815,25 @@ a:hover { text-decoration: underline; }
      Module 3: Tab Switching (ARIA + Keyboard Navigation)
      ======================================================================== */
   const TAB_IDS = ['mainline', 'routing', 'plug'];
-
   function switchTab(nextTab) {
     if (!TAB_IDS.includes(nextTab)) return;
     snapState.activeTab = nextTab;
     for (const id of TAB_IDS) {
-      const selected = id === nextTab;
-      const btn = byId(`tab-${id}`);
-      const panel = byId(`panel-${id}`);
-      if (btn) {
-        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
-        btn.setAttribute('tabindex', selected ? '0' : '-1');
-      }
-      if (panel) {
-        panel.hidden = !selected;
-        panel.setAttribute('aria-hidden', selected ? 'false' : 'true');
-      }
+      const selected = id === nextTab, btn = byId(`tab-${id}`), panel = byId(`panel-${id}`);
+      if (btn) { btn.setAttribute('aria-selected', selected ? 'true' : 'false'); btn.setAttribute('tabindex', selected ? '0' : '-1'); }
+      if (panel) { panel.hidden = !selected; panel.setAttribute('aria-hidden', selected ? 'false' : 'true'); }
     }
     if (nextTab === 'plug' && !plugState.initialized) initPlugSubsystem();
-    else if (nextTab === 'mainline' || nextTab === 'routing') {
-      const snap = isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null);
-      renderActiveSnapshotTab(snap);
-    }
+    else if (nextTab === 'mainline' || nextTab === 'routing') renderActiveSnapshotTab(curSnap());
   }
 
   function bindTabs() {
     TAB_IDS.forEach((tabId, idx) => {
-      const btn = byId(`tab-${tabId}`);
-      if (!btn) return;
+      const btn = byId(`tab-${tabId}`); if (!btn) return;
       btn.addEventListener('click', () => switchTab(tabId));
       btn.addEventListener('keydown', (ev) => {
         const move = { ArrowRight: (idx + 1) % TAB_IDS.length, ArrowLeft: (idx - 1 + TAB_IDS.length) % TAB_IDS.length, Home: 0, End: TAB_IDS.length - 1 };
-        if (move[ev.key] !== undefined) {
-          ev.preventDefault();
-          const targetId = TAB_IDS[move[ev.key]];
-          switchTab(targetId);
-          byId(`tab-${targetId}`).focus();
-        }
+        if (move[ev.key] !== undefined) { ev.preventDefault(); const targetId = TAB_IDS[move[ev.key]]; switchTab(targetId); byId(`tab-${targetId}`).focus(); }
       });
     });
   }
@@ -871,79 +845,59 @@ a:hover { text-decoration: underline; }
     const hostName = snap ? Core.sanitizeHostLabel(snap.host) : '';
     byId('host-badge').textContent = hostName ? `HOST ${hostName}` : 'HOST --';
     byId('demo-badge').hidden = !snapState.demo;
-
-    const livePill = byId('live-pill');
-    const liveDot = byId('live-dot');
-    const liveLabel = byId('live-label');
-    liveDot.className = 'live-dot';
-    livePill.className = 'pill';
-    if (snapState.demo) {
-      livePill.classList.add('pill-info'); liveDot.classList.add('is-demo'); liveLabel.textContent = '演示模式';
-    } else if (snapState.offlineError) {
-      livePill.classList.add('pill-err'); liveDot.classList.add('is-offline'); liveLabel.textContent = '离线降级';
-    } else if (snapState.paused) {
-      livePill.classList.add('pill-warn'); liveDot.classList.add('is-paused'); liveLabel.textContent = '已暂停';
-    } else {
-      livePill.classList.add('pill-ok'); liveLabel.textContent = '实时 5s';
-    }
-
-    if (!snap) {
-      byId('cache-pill').textContent = '等待首帧';
-      byId('footer-updated').textContent = '尚未同步';
-      return;
-    }
-    const ageText = snap.cached ? `缓存 ${snap.cache_age_ms || 0}ms` : '实时采集';
-    byId('cache-pill').textContent = `${ageText} · ${Core.formatIsoShort(snap.generated_at)}`;
+    const livePill = byId('live-pill'), liveDot = byId('live-dot'), liveLabel = byId('live-label');
+    liveDot.className = 'live-dot'; livePill.className = 'pill';
+    if (snapState.demo) { livePill.classList.add('pill-info'); liveDot.classList.add('is-demo'); liveLabel.textContent = '演示模式'; }
+    else if (snapState.offlineError) { livePill.classList.add('pill-err'); liveDot.classList.add('is-offline'); liveLabel.textContent = '离线降级'; }
+    else if (snapState.paused) { livePill.classList.add('pill-warn'); liveDot.classList.add('is-paused'); liveLabel.textContent = '已暂停'; }
+    else { livePill.classList.add('pill-ok'); liveLabel.textContent = '实时 5s'; }
+    if (!snap) { byId('cache-pill').textContent = '等待首帧'; byId('footer-updated').textContent = '尚未同步'; return; }
+    byId('cache-pill').textContent = `${snap.cached ? `缓存 ${snap.cache_age_ms || 0}ms` : '实时采集'} · ${Core.formatIsoShort(snap.generated_at)}`;
     byId('footer-updated').textContent = `最近快照：${snap.generated_at || '--'}`;
   }
 
   function renderBanners(snap) {
-    const offlineBanner = byId('offline-banner');
+    const offlineBanner = byId('offline-banner'), degradedBanner = byId('degraded-banner');
     if (snapState.offlineError) {
-      const lastTime = snapState.lastGoodSnapshot ? Core.formatIsoShort(snapState.lastGoodSnapshot.generated_at) : '无';
-      byId('offline-detail').textContent = `${snapState.offlineError}（上次正常快照时间：${lastTime}）`;
+      byId('offline-detail').textContent = `${snapState.offlineError}（上次正常快照时间：${snapState.lastGoodSnapshot ? Core.formatIsoShort(snapState.lastGoodSnapshot.generated_at) : '无'}）`;
       offlineBanner.hidden = false;
-    } else {
-      offlineBanner.hidden = true;
-    }
-
-    const degradedBanner = byId('degraded-banner');
+    } else offlineBanner.hidden = true;
     const sources = snap && snap.sources ? snap.sources : null;
     if (sources && (!sources.workro_ok || !sources.occupancy_ok || !sources.orca_items_ok || (sources.errors && sources.errors.length > 0))) {
       const parts = [];
       if (!sources.workro_ok) parts.push('workro 不可用');
       if (!sources.occupancy_ok) parts.push('occupancy 不可用');
       if (!sources.orca_items_ok) parts.push('orca 事项部分失败');
-      for (const errRow of Array.isArray(sources.errors) ? sources.errors : []) {
-        if (errRow && errRow.source) parts.push(`${errRow.source}: ${errRow.reason || 'failed'}`);
-      }
+      for (const errRow of Array.isArray(sources.errors) ? sources.errors : []) if (errRow && errRow.source) parts.push(`${errRow.source}: ${errRow.reason || 'failed'}`);
       byId('degraded-detail').textContent = parts.join(' · ');
       degradedBanner.hidden = false;
-    } else {
-      degradedBanner.hidden = true;
-    }
+    } else degradedBanner.hidden = true;
+  }
+
+  const curSnap = () => (isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null));
+
+  function buildPlaneLabelMap(planes) {
+    const map = Object.assign({}, Core.DEFAULT_PLANE_LABELS);
+    for (const p of (Array.isArray(planes) ? planes : []).filter(isPlainObj)) if (p.id) map[p.id] = p.label || p.id;
+    return map;
   }
 
   function renderPlanes(planes) {
-    const container = byId('planes-grid');
-    clearNode(container);
+    const container = byId('planes-grid'); clearNode(container);
     const list = (Array.isArray(planes) ? planes : []).filter(isPlainObj);
+    const tierOf = (p) => { const inf = Number.isFinite(p.inflight) ? p.inflight : 0, st = typeof p.status === 'string' && p.status ? p.status : 'unknown'; return (inf > 0 || st === 'busy' || st === 'full') ? 0 : (st === 'disabled' ? 2 : 1); };
+    const sorted = list.map((p, idx) => [p, idx]).sort((a, b) => (tierOf(a[0]) - tierOf(b[0])) || (a[1] - b[1])).map((x) => x[0]);
     const toneMap = { idle: 'ok', busy: 'info', full: 'err', disabled: 'muted', unknown: 'warn', unmapped: 'muted' };
-    let totalInflight = 0;
-    let totalCap = 0;
-    let hasUncapped = false;
+    let totalInflight = 0, totalCap = 0, hasUncapped = false;
 
-    for (const plane of list) {
+    for (const plane of sorted) {
       const inflight = typeof plane.inflight === 'number' && Number.isFinite(plane.inflight) ? plane.inflight : 0;
-      const hasCap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) && plane.cap >= 0;
-      const cap = hasCap ? plane.cap : 0;
+      const hasCap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) && plane.cap >= 0, cap = hasCap ? plane.cap : 0;
       const heavyInflight = typeof plane.heavy_inflight === 'number' && Number.isFinite(plane.heavy_inflight) ? plane.heavy_inflight : 0;
       const heavyCap = typeof plane.heavy_cap === 'number' && Number.isFinite(plane.heavy_cap) ? plane.heavy_cap : 0;
       const status = typeof plane.status === 'string' && plane.status ? plane.status : 'unknown';
-      const isCloud = plane.mode === 'cloud';
-      const isDisabled = status === 'disabled';
-      const isUncapped = !isDisabled && status !== 'unmapped' && status !== 'unknown'
-        && (plane.uncapped === true || (isCloud && plane.uncapped !== false && (!hasCap || cap === 0)));
+      const isCloud = plane.mode === 'cloud', isDisabled = status === 'disabled', isIdle = status === 'idle' && inflight === 0;
+      const isUncapped = !isDisabled && status !== 'unmapped' && status !== 'unknown' && (plane.uncapped === true || (isCloud && plane.uncapped !== false && (!hasCap || cap === 0)));
       const liveLanes = typeof plane.live_lanes === 'number' && Number.isFinite(plane.live_lanes) && plane.live_lanes >= 0 ? plane.live_lanes : 0;
 
       totalInflight += inflight;
@@ -951,46 +905,20 @@ a:hover { text-decoration: underline; }
       else if (!isDisabled && status !== 'unmapped' && status !== 'unknown') totalCap += cap;
 
       const pct = isUncapped ? (inflight > 0 ? 35 : 0) : (cap > 0 ? Math.min(100, Math.max(0, Math.round((inflight / cap) * 100))) : 0);
-      const fillClass = plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill');
-      const meterFill = el('div', { className: fillClass });
+      const meterFill = el('div', { className: plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill') });
       meterFill.style.width = `${pct}%`;
 
-      let primaryMetric;
-      let secondaryMetric;
-      if (isUncapped) {
-        primaryMetric = `总席位 ${inflight}/不限`;
-        secondaryMetric = `${liveLanes} 条车道`;
-      } else if (isDisabled || (isCloud && status !== 'unmapped' && status !== 'unknown')) {
-        primaryMetric = `总席位 ${inflight}/${cap}`;
-        secondaryMetric = `${liveLanes} 条车道`;
-      } else if (isCloud && status === 'unknown') {
-        primaryMetric = `总席位 ${inflight}/${hasCap ? cap : '--'}`;
-        secondaryMetric = `${liveLanes} 条车道`;
-      } else {
-        primaryMetric = `总席位 ${inflight}/${cap}`;
-        secondaryMetric = `重型 ${heavyInflight}/${heavyCap}`;
-      }
-
+      const primaryMetric = isUncapped ? `总席位 ${inflight}/不限` : (isCloud && status === 'unknown' ? `总席位 ${inflight}/${hasCap ? cap : '--'}` : `总席位 ${inflight}/${cap}`);
+      const secondaryMetric = (isUncapped || isDisabled || (isCloud && status !== 'unmapped')) ? `${liveLanes} 条车道` : `重型 ${heavyInflight}/${heavyCap}`;
       const seats = (Array.isArray(plane.seats) ? plane.seats : []).filter(isPlainObj);
-      const seatsWrap = el('div', { className: 'seat-list' });
-      if (seats.length === 0) {
-        seatsWrap.appendChild(el('span', { className: 'section-meta', text: isDisabled ? '未启用' : '无占座' }));
-      } else {
-        for (const seat of seats) {
-          seatsWrap.appendChild(el('span', { className: 'seat-chip', text: `${seat.node || 'seat'} · ${seat.kind || '-'} · ${Core.formatAge(seat.age_s)}` }));
-        }
-      }
+      const seatsWrap = el('div', { className: seats.length === 0 && (isIdle || isDisabled) ? 'seat-list is-compact' : 'seat-list' });
+      if (seats.length === 0) seatsWrap.appendChild(el('span', { className: 'section-meta', text: isDisabled ? '未启用' : '无占座' }));
+      else for (const seat of seats) seatsWrap.appendChild(el('span', { className: 'seat-chip', text: `${seat.node || 'seat'} · ${seat.kind || '-'} · ${Core.formatAge(seat.age_s)}` }));
 
-      container.appendChild(el('article', { className: isDisabled ? 'plane-card is-disabled' : 'plane-card' },
-        el('div', { className: 'plane-head' },
-          el('span', { className: 'plane-name', text: plane.label || plane.id || '--' }),
-          createPill(Core.PLANE_STATUS_LABELS[status] || status, toneMap[status] || 'muted')
-        ),
+      container.appendChild(el('article', { className: isDisabled ? 'plane-card is-disabled' : (isIdle ? 'plane-card is-idle' : 'plane-card') },
+        el('div', { className: 'plane-head' }, el('span', { className: 'plane-name', text: plane.label || plane.id || '--' }), createPill(Core.PLANE_STATUS_LABELS[status] || status, toneMap[status] || 'muted')),
         el('div', { className: 'plane-meter', attrs: { 'aria-hidden': 'true' } }, meterFill),
-        el('div', { className: 'plane-numbers' },
-          el('span', { text: primaryMetric }),
-          el('span', { text: secondaryMetric })
-        ),
+        el('div', { className: 'plane-numbers' }, el('span', { text: primaryMetric }), el('span', { text: secondaryMetric })),
         seatsWrap
       ));
     }
@@ -998,43 +926,68 @@ a:hover { text-decoration: underline; }
   }
 
   function renderAnomalies(anomalies) {
-    const container = byId('anomalies-list');
-    clearNode(container);
+    const container = byId('anomalies-list'), filtersWrap = byId('anomalies-filters'); clearNode(container);
     const list = (Array.isArray(anomalies) ? anomalies : []).filter(isPlainObj);
     byId('anomalies-meta').textContent = list.length > 0 ? `共 ${list.length} 条异常` : '无异常';
     if (list.length === 0) {
-      container.appendChild(el('div', { className: 'empty-state', text: '当前无异常信号，各平面与队列运行平稳。' }));
+      filtersWrap.hidden = true;
+      container.appendChild(el('div', { className: 'needs-ok-strip' }, createPill('平稳', 'ok'), el('span', { text: '当前无异常信号，各平面与队列运行平稳。' })));
       return;
     }
-    for (const row of list) {
-      const isErr = row.severity === 'error';
+    const kindOf = (r) => (typeof r.kind === 'string' && r.kind ? r.kind : (r.kind !== null && r.kind !== undefined ? String(r.kind) : 'unknown'));
+    const kindCounts = new Map();
+    for (const row of list) { const k = kindOf(row); kindCounts.set(k, (kindCounts.get(k) || 0) + 1); }
+    if (snapState.anomalyKind !== 'all' && !kindCounts.has(snapState.anomalyKind)) snapState.anomalyKind = 'all';
+    const kindEntries = Array.from(kindCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+    const filterItems = [['all', `全部 (${list.length})`, '显示全部异常'], ...kindEntries.map(([k, n]) => [k, `${Core.ANOMALY_LABELS[k] || k} (${n})`, `按异常类型筛选 ${Core.ANOMALY_LABELS[k] || k}`])];
+    filtersWrap.hidden = false;
+    syncPillGroup(filtersWrap, filterItems, snapState.anomalyKind, (nextKind) => withSnapFocus('mainline', () => { snapState.anomalyKind = nextKind; const s = curSnap(); if (s) renderAnomalies(s.anomalies); }), 'anom-kind');
+
+    const ageVal = (r) => (typeof r.age_s === 'number' && Number.isFinite(r.age_s) ? r.age_s : -1);
+    const sorted = list.slice().sort((a, b) => ((b.severity === 'error' ? 1 : 0) - (a.severity === 'error' ? 1 : 0)) || (ageVal(b) - ageVal(a)));
+    const filtered = snapState.anomalyKind === 'all' ? sorted : sorted.filter((r) => kindOf(r) === snapState.anomalyKind);
+    for (const row of (snapState.anomaliesExpanded ? filtered : filtered.slice(0, 3))) {
+      const isErr = row.severity === 'error', rk = kindOf(row);
       container.appendChild(el('div', { className: isErr ? 'anomaly-row is-error' : 'anomaly-row' },
-        createPill(Core.ANOMALY_LABELS[row.kind] || row.kind || '异常', isErr ? 'err' : 'warn'),
+        createPill(Core.ANOMALY_LABELS[rk] || rk || '异常', isErr ? 'err' : 'warn'),
         el('span', { className: 'anomaly-subject', text: row.subject || '--' }),
-        el('span', { className: 'anomaly-detail', text: row.detail || '' }),
+        el('span', { className: 'anomaly-detail', text: Core.translateAnomalyDetail(row.detail) }),
         row.age_s !== null && row.age_s !== undefined ? createPill(Core.formatAge(row.age_s), 'muted') : null
       ));
+    }
+    if (filtered.length > 3) {
+      const toggleBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.anomaliesExpanded ? '收起异常' : `展开全部 ${filtered.length} 条异常`, attrs: { 'aria-expanded': snapState.anomaliesExpanded ? 'true' : 'false', 'data-action': 'toggle-anomalies', 'data-focus-key': 'anom:expand' } });
+      toggleBtn.addEventListener('click', () => withSnapFocus('mainline', () => { snapState.anomaliesExpanded = !snapState.anomaliesExpanded; const s = curSnap(); if (s) renderAnomalies(s.anomalies); }));
+      container.appendChild(toggleBtn);
     }
   }
 
   function renderKpis(summary) {
-    const container = byId('kpi-strip');
-    clearNode(container);
+    const container = byId('kpi-strip'); clearNode(container);
     const s = summary || {};
+    const jumpBucket = (b) => {
+      snapState.mainlineFilter.bucket = b; snapState.mainlineFilter.bot = 'all'; snapState.mainlineFilter.query = '';
+      const mq = byId('filter-mainline-query'); if (mq) mq.value = '';
+      const snap = curSnap(); if (snap) { renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline); }
+      scrollToEl('groups-section');
+    };
+    const jumpRouting = (sc) => {
+      snapState.routingFilter = { plane: 'all', repo: 'all', scope: sc, status: 'all', query: '' };
+      const rq = byId('filter-routing-query'); if (rq) rq.value = '';
+      snapState.renderedSnap.routing = null; switchTab('routing');
+    };
     const specs = [
-      ['待你处理', s.needs_you_total || 0, (s.needs_you_total || 0) > 0 ? 'is-alert' : ''],
-      ['进行中事项', s.in_progress_items || 0, 'is-accent'],
-      ['等待中事项', s.waiting_items || 0, (s.waiting_items || 0) > 0 ? 'is-warn' : ''],
-      ['计划中事项', s.planned_items || 0, ''],
-      ['活跃 Run', s.workro_active_runs || 0, 'is-accent'],
-      ['24h Run', s.workro_24h_runs || 0, ''],
-      ['异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '']
+      ['needs', '待你处理', s.needs_you_total || 0, (s.needs_you_total || 0) > 0 ? 'is-alert' : '', () => scrollToEl('needs-section')],
+      ['in_progress', '进行中事项', s.in_progress_items || 0, 'is-accent', () => jumpBucket('in_progress')],
+      ['waiting', '等待中事项', s.waiting_items || 0, (s.waiting_items || 0) > 0 ? 'is-warn' : '', () => jumpBucket('waiting')],
+      ['planned', '计划中事项', s.planned_items || 0, '', () => jumpBucket('planned')],
+      ['active_runs', '活跃 Run', s.workro_active_runs || 0, 'is-accent', () => jumpRouting('active')],
+      ['recent_runs', '24h Run', s.workro_24h_runs || 0, '', () => jumpRouting('recent')],
+      ['anomalies', '异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '', () => { snapState.anomalyKind = 'all'; snapState.anomaliesExpanded = true; const snap = curSnap(); if (snap) renderAnomalies(snap.anomalies); scrollToEl('anomalies-section'); }]
     ];
-    for (const [label, value, cls] of specs) {
-      container.appendChild(el('div', { className: `kpi-card ${cls}` },
-        el('span', { className: 'kpi-label', text: label }),
-        el('span', { className: 'kpi-value', text: value })
-      ));
+    for (const [action, label, value, cls, onClick] of specs) {
+      const btn = el('button', { type: 'button', className: cls ? `kpi-card ${cls}` : 'kpi-card', attrs: { 'data-kpi-action': action, 'data-focus-key': `kpi:${action}`, 'aria-label': `${label} ${value}` } }, el('span', { className: 'kpi-label', text: label }), el('span', { className: 'kpi-value', text: value }));
+      btn.addEventListener('click', onClick); container.appendChild(btn);
     }
   }
 
@@ -1044,65 +997,52 @@ a:hover { text-decoration: underline; }
     const list = (mainline && Array.isArray(mainline.needs_you) ? mainline.needs_you : []).filter(isPlainObj);
     byId('needs-meta').textContent = `${list.length} 项待确认`;
     if (list.length === 0) {
-      container.appendChild(el('div', { className: 'empty-state', text: '暂无需要人工介入的事项。' }));
+      container.className = 'needs-grid is-empty';
+      container.appendChild(el('div', { className: 'needs-ok-strip' }, createPill('全部清空', 'ok'), el('span', { text: '暂无需要人工介入的事项。' })));
       return;
     }
+    container.className = 'needs-grid';
     for (const item of list) {
       container.appendChild(el('article', { className: 'needs-card' },
-        el('div', { className: 'item-top' },
-          el('span', { className: 'mono', text: `#${item.id || '--'} · ${item.bot || '--'}` }),
-          createPill(Core.formatAge(item.age_s), 'err')
-        ),
+        el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'} · ${item.bot || '--'}` }), createPill(Core.formatAge(item.age_s), 'err')),
         el('div', { className: 'item-title', text: item.title || '(无标题)' }),
-        el('div', { className: 'item-meta' },
-          item.repo ? el('span', { className: 'mono', text: item.repo }) : null,
-          el('span', { text: `状态：${item.status || 'needs_you'}` }),
-          createSafeExternalLink(item.pr_url, '查看 PR')
-        )
+        el('div', { className: 'item-meta' }, item.repo ? el('span', { className: 'mono', text: item.repo }) : null, createSafeExternalLink(item.pr_url, '查看 PR', `needs-pr:${item.bot || ''}:${item.id || ''}`))
       ));
     }
   }
 
+  const groupBucketLen = (g, b) => (Array.isArray(g[b]) ? g[b].filter(isPlainObj).length : 0);
+  const groupTotalLen = (g) => groupBucketLen(g, 'in_progress') + groupBucketLen(g, 'waiting') + groupBucketLen(g, 'planned');
+
   function renderMainlineFilters(mainline) {
     const groups = (mainline && Array.isArray(mainline.groups) ? mainline.groups : []).filter(isPlainObj);
-    const botOpts = [['all', `全部 Bot（${groups.length}）`], ...groups.map((g) => [g.bot || '', g.bot || ''])];
-    if (!botOpts.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
-    fillSelect(byId('filter-mainline-bot'), botOpts, snapState.mainlineFilter.bot);
+    const totalAll = groups.reduce((acc, g) => acc + groupTotalLen(g), 0);
+    const botItems = [['all', `全部 (${totalAll})`, '筛选全部 Bot'], ...groups.map((g) => [g.bot || '', `${g.bot || '--'} (${groupTotalLen(g)})`, `按 Bot 筛选 ${g.bot || '--'}`])];
+    if (!botItems.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
+    syncPillGroup(byId('filter-mainline-bot'), botItems, snapState.mainlineFilter.bot, (nextBot) => withSnapFocus('mainline', () => {
+      snapState.mainlineFilter.bot = nextBot; const s = curSnap(); if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
+    }), 'ml-bot');
 
-    const bucketDefs = [['all', '全部状态'], ['in_progress', '进行中'], ['waiting', '等待中'], ['planned', '计划中']];
-    const bucketWrap = byId('filter-mainline-bucket');
-    if (!bucketWrap.children || bucketWrap.children.length !== bucketDefs.length) {
-      clearNode(bucketWrap);
-      for (const [id, label] of bucketDefs) {
-        const btn = el('button', { type: 'button', className: 'seg-btn', text: label, attrs: { 'aria-pressed': snapState.mainlineFilter.bucket === id ? 'true' : 'false' } });
-        btn.addEventListener('click', () => {
-          snapState.mainlineFilter.bucket = id;
-          if (snapState.snapshot) {
-            renderMainlineFilters(snapState.snapshot.mainline);
-            renderMainlineGroups(snapState.snapshot.mainline);
-          }
-        });
-        bucketWrap.appendChild(btn);
-      }
-    } else {
-      for (let i = 0; i < bucketDefs.length; i += 1) {
-        bucketWrap.children[i].setAttribute('aria-pressed', snapState.mainlineFilter.bucket === bucketDefs[i][0] ? 'true' : 'false');
-      }
-    }
+    const scopedGroups = snapState.mainlineFilter.bot === 'all' ? groups : groups.filter((g) => g.bot === snapState.mainlineFilter.bot);
+    const cProg = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'in_progress'), 0), cWait = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'waiting'), 0), cPlan = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'planned'), 0);
+    const bucketItems = [['all', `全部 (${cProg + cWait + cPlan})`, '筛选全部状态'], ['in_progress', `进行中 (${cProg})`, '筛选进行中'], ['waiting', `等待中 (${cWait})`, '筛选等待中'], ['planned', `计划中 (${cPlan})`, '筛选计划中']];
+    syncPillGroup(byId('filter-mainline-bucket'), bucketItems, snapState.mainlineFilter.bucket, (nextBucket) => withSnapFocus('mainline', () => {
+      snapState.mainlineFilter.bucket = nextBucket; const s = curSnap(); if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
+    }), 'ml-bucket');
+
+    const emptyBtn = byId('btn-toggle-empty-bots');
+    if (emptyBtn) { emptyBtn.textContent = snapState.mainlineFilter.hideEmptyBots ? '显示空 Bot' : '隐藏空 Bot'; emptyBtn.setAttribute('aria-pressed', snapState.mainlineFilter.hideEmptyBots ? 'false' : 'true'); }
   }
 
   function renderMainlineGroups(mainline) {
-    const container = byId('groups-grid');
-    clearNode(container);
+    const container = byId('groups-grid'); clearNode(container);
     const groups = (mainline && Array.isArray(mainline.groups) ? mainline.groups : []).filter(isPlainObj);
     const failed = mainline && Array.isArray(mainline.bots_failed) ? mainline.bots_failed : [];
     const queried = mainline && typeof mainline.bots_queried === 'number' ? mainline.bots_queried : groups.length;
-    byId('groups-meta').textContent = `已查 ${queried} 个 Bot${failed.length > 0 ? ` · 失败：${failed.join(', ')}` : ''}`;
-
     const query = (snapState.mainlineFilter.query || '').trim().toLowerCase();
-    const { bot: botFilter, bucket: bucketFilter } = snapState.mainlineFilter;
+    const { bot: botFilter, bucket: bucketFilter, hideEmptyBots } = snapState.mainlineFilter;
     const bucketNames = { in_progress: ['进行中', 'info'], waiting: ['等待中', 'warn'], planned: ['计划中', 'muted'] };
-    let shownGroups = 0;
+    let shownGroups = 0, hiddenEmpty = 0;
 
     for (const group of groups) {
       if (botFilter !== 'all' && group.bot !== botFilter) continue;
@@ -1114,171 +1054,265 @@ a:hover { text-decoration: underline; }
           matchedItems.push({ bucket: bName, item: card });
         }
       }
-      if (query && matchedItems.length === 0) continue;
+      if (matchedItems.length === 0 && (query || (hideEmptyBots && botFilter === 'all'))) { hiddenEmpty += 1; continue; }
 
       shownGroups += 1;
       const itemList = el('div', { className: 'item-list' });
-      if (matchedItems.length === 0) {
-        itemList.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下无事项。' }));
-      } else {
-        for (const { bucket, item } of matchedItems) {
+      if (matchedItems.length === 0) itemList.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下无事项。' }));
+      else {
+        const botKey = group.bot || '', isExpanded = Boolean(snapState.expandedBots[botKey]);
+        for (const { bucket, item } of ((isExpanded || matchedItems.length <= 5) ? matchedItems : matchedItems.slice(0, 5))) {
           const [bLabel, bTone] = bucketNames[bucket];
           itemList.appendChild(el('div', { className: 'item-row' },
             el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'}` }), createPill(bLabel, bTone)),
             el('div', { className: 'item-title', text: item.title || '(无标题)' }),
-            el('div', { className: 'item-meta' }, el('span', { text: `状态 ${item.status || '--'}` }), el('span', { text: `耗时 ${Core.formatAge(item.age_s)}` }), createSafeExternalLink(item.pr_url, 'PR'))
+            el('div', { className: 'item-meta' }, el('span', { text: `状态 ${item.status || '--'}` }), el('span', { text: `耗时 ${Core.formatAge(item.age_s)}` }), createSafeExternalLink(item.pr_url, 'PR', `group-pr:${group.bot || ''}:${item.id || ''}`))
           ));
+        }
+        if (matchedItems.length > 5) {
+          const moreBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: isExpanded ? '收起' : `展开其余 ${matchedItems.length - 5} 条`, attrs: { 'aria-expanded': isExpanded ? 'true' : 'false', 'data-bot-expand': botKey, 'data-focus-key': `ml-expand:${botKey}` } });
+          moreBtn.addEventListener('click', () => withSnapFocus('mainline', () => { snapState.expandedBots[botKey] = !isExpanded; const s = curSnap(); if (s) renderMainlineGroups(s.mainline); }));
+          itemList.appendChild(moreBtn);
         }
       }
 
-      container.appendChild(el('article', { className: 'group-card' },
+      container.appendChild(el('article', { className: 'group-card', attrs: { 'data-bot': group.bot || '' } },
         el('div', { className: 'group-head' },
           el('div', null, el('strong', { text: group.bot || '--' }), group.repo ? el('div', { className: 'section-meta mono', text: group.repo }) : null),
           el('div', { className: 'topbar-meta' }, createPill(group.remote ? '远端' : '本机', group.remote ? 'info' : 'muted'), createPill(group.ok ? '正常' : '采样失败', group.ok ? 'ok' : 'err'))
         ),
-        el('div', { className: 'item-meta' },
-          el('span', { text: `进行中 ${(group.in_progress || []).length}` }),
-          el('span', { text: `等待 ${(group.waiting || []).length}` }),
-          el('span', { text: `计划 ${(group.planned || []).length}` })
-        ),
+        el('div', { className: 'item-meta' }, el('span', { text: `进行中 ${(group.in_progress || []).length}` }), el('span', { text: `等待 ${(group.waiting || []).length}` }), el('span', { text: `计划 ${(group.planned || []).length}` })),
         itemList
       ));
     }
+    byId('groups-meta').textContent = `已查 ${queried} 个 Bot · 显示 ${shownGroups}/${groups.length}${hiddenEmpty > 0 ? ` · 隐藏 ${hiddenEmpty} 个空 Bot` : ''}${failed.length > 0 ? ` · 失败：${failed.join(', ')}` : ''}`;
     if (shownGroups === 0) container.appendChild(el('div', { className: 'empty-state', text: '没有匹配当前筛选条件的主线分组。' }));
   }
 
+  function matchesStatusQuick(run, statusKey) {
+    if (statusKey === 'all') return true;
+    if (statusKey === 'running') return run.status === 'running' || run.status === 'waiting';
+    if (statusKey === 'done') return run.status === 'done' || run.status === 'merged';
+    if (statusKey === 'err') return run.status === 'failed' || run.status === 'blocked' || run.status === 'refused';
+    if (statusKey === 'rework') return (run.rework_rounds || 0) > 0;
+    return true;
+  }
+
+  function updateRoutingResetBtn() {
+    const f = snapState.routingFilter;
+    byId('btn-routing-reset').hidden = !(f.scope !== 'all' || f.status !== 'all' || f.repo !== 'all' || f.plane !== 'all' || Boolean((f.query || '').trim()));
+  }
+
+  const refreshRoutingView = () => withSnapFocus('routing', () => { const s = curSnap(); if (s) { renderRoutingFilters(s.routing, s.planes); renderRoutingTab(s.routing, s.planes); } });
+
   function renderRoutingFilters(routing, planes) {
-    const activeList = routing && Array.isArray(routing.active_runs) ? routing.active_runs : [];
-    const recentList = routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : [];
-    const allRuns = activeList.concat(recentList).filter(isPlainObj);
-    const planeMap = {};
-    const repoSet = new Set();
-    for (const plane of (Array.isArray(planes) ? planes : []).filter(isPlainObj)) if (plane.id) planeMap[plane.id] = plane.label || plane.id;
-    for (const run of allRuns) {
-      if (run.repo) repoSet.add(run.repo);
-      for (const pl of Array.isArray(run.placements) ? run.placements : []) if (pl && !planeMap[pl]) planeMap[pl] = pl;
+    const activeRuns = (routing && Array.isArray(routing.active_runs) ? routing.active_runs : []).filter(isPlainObj);
+    const recentRuns = (routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : []).filter(isPlainObj);
+    const allRuns = activeRuns.concat(recentRuns), planeLabels = buildPlaneLabelMap(planes);
+
+    const scopeWrap = byId('filter-routing-scope'); clearNode(scopeWrap);
+    for (const [val, label, count] of [['all', '全部运行', allRuns.length], ['active', '活跃中', activeRuns.length], ['recent', '24h 近期', recentRuns.length]]) {
+      const btn = el('button', { type: 'button', className: 'subview-btn', attrs: { 'data-val': val, 'data-focus-key': `rt-scope:${val}`, 'aria-pressed': snapState.routingFilter.scope === val ? 'true' : 'false', 'aria-label': `运行范围 ${label}` } }, el('span', { text: label }), el('span', { className: 'subview-count', text: count }));
+      btn.addEventListener('click', () => { snapState.routingFilter.scope = val; refreshRoutingView(); });
+      scopeWrap.appendChild(btn);
     }
 
-    const planeOpts = [['all', '全部平面'], ...Object.entries(planeMap).map(([id, label]) => [id, `${label} (${id})`])];
-    if (!planeOpts.some(([v]) => v === snapState.routingFilter.plane)) snapState.routingFilter.plane = 'all';
-    fillSelect(byId('filter-routing-plane'), planeOpts, snapState.routingFilter.plane);
+    const scopedRuns = snapState.routingFilter.scope === 'active' ? activeRuns : (snapState.routingFilter.scope === 'recent' ? recentRuns : allRuns);
+    const statusItems = [
+      ['all', `全部 (${scopedRuns.length})`, '全部状态'],
+      ['running', `运行中 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'running')).length})`, '筛选运行中'],
+      ['done', `已完成 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'done')).length})`, '筛选已完成'],
+      ['err', `失败·拒绝 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'err')).length})`, '筛选失败与拒绝'],
+      ['rework', `有返工 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'rework')).length})`, '筛选有返工']
+    ];
+    syncPillGroup(byId('filter-routing-status'), statusItems, snapState.routingFilter.status, (v) => { snapState.routingFilter.status = v; refreshRoutingView(); }, 'rt-status');
 
-    const repoOpts = [['all', '全部仓库'], ...Array.from(repoSet).sort().map((r) => [r, r])];
-    if (!repoOpts.some(([v]) => v === snapState.routingFilter.repo)) snapState.routingFilter.repo = 'all';
-    fillSelect(byId('filter-routing-repo'), repoOpts, snapState.routingFilter.repo);
+    const repoCounts = new Map(), shortCounts = new Map(), planeCounts = new Map();
+    for (const run of allRuns) {
+      if (typeof run.repo === 'string' && run.repo) repoCounts.set(run.repo, (repoCounts.get(run.repo) || 0) + 1);
+      for (const pl of strList(run.placements)) planeCounts.set(pl, (planeCounts.get(pl) || 0) + 1);
+    }
+    for (const repo of repoCounts.keys()) { const sh = Core.shortRepoName(repo); shortCounts.set(sh, (shortCounts.get(sh) || 0) + 1); }
+
+    const repoSorted = Array.from(repoCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+    if (snapState.routingFilter.repo !== 'all' && !repoCounts.has(snapState.routingFilter.repo)) snapState.routingFilter.repo = 'all';
+    byId('routing-repo-row').hidden = repoSorted.length === 0;
+    if (repoSorted.length > 0) {
+      const repoItems = [['all', '全部仓库', '筛选全部仓库'], ...repoSorted.map(([r, c]) => { const sh = Core.shortRepoName(r); return [r, `${(shortCounts.get(sh) || 0) > 1 ? r : sh} (${c})`, `按仓库筛选 ${r}`, r]; })];
+      syncPillGroup(byId('filter-routing-repo'), repoItems, snapState.routingFilter.repo, (v) => { snapState.routingFilter.repo = v; refreshRoutingView(); }, 'rt-repo');
+    }
+
+    const planeSorted = Array.from(planeCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+    if (snapState.routingFilter.plane !== 'all' && !planeCounts.has(snapState.routingFilter.plane)) snapState.routingFilter.plane = 'all';
+    byId('routing-plane-row').hidden = planeSorted.length === 0;
+    if (planeSorted.length > 0) {
+      const planeItems = [['all', '全部平面', '筛选全部平面'], ...planeSorted.map(([id, c]) => [id, `${planeLabels[id] || id} (${c})`, `按平面筛选 ${planeLabels[id] || id}`, id])];
+      syncPillGroup(byId('filter-routing-plane'), planeItems, snapState.routingFilter.plane, (v) => { snapState.routingFilter.plane = v; refreshRoutingView(); }, 'rt-plane');
+    }
+    updateRoutingResetBtn();
   }
 
   function matchesRoutingFilter(run) {
-    const f = snapState.routingFilter;
-    if (f.plane !== 'all' && !(Array.isArray(run.placements) && run.placements.includes(f.plane))) return false;
-    if (f.repo !== 'all' && run.repo !== f.repo) return false;
+    const f = snapState.routingFilter, placements = strList(run.placements);
+    if (!matchesStatusQuick(run, f.status)) return false;
+    if (f.plane !== 'all' && !placements.includes(f.plane)) return false;
+    if (f.repo !== 'all' && (typeof run.repo !== 'string' || run.repo !== f.repo)) return false;
     const q = (f.query || '').trim().toLowerCase();
     if (!q) return true;
-    return [run.run_id, run.repo, run.phase, run.status, run.reason, (run.agents || []).join(' '), (run.models || []).join(' '), (run.placements || []).join(' ')].join(' ').toLowerCase().includes(q);
+    const parts = [run.run_id, run.repo, run.phase, run.status, run.reason].filter((x) => typeof x === 'string');
+    return parts.concat(strList(run.agents), strList(run.models), placements).join(' ').toLowerCase().includes(q);
   }
 
-  function createRunCard(run, isRecent) {
-    const toneMap = { running: 'info', waiting: 'warn', done: 'ok', merged: 'ok', failed: 'err', blocked: 'err', refused: 'err' };
-    const tags = el('div', { className: 'run-tags' });
-    if (run.risk) tags.appendChild(el('span', { className: 'tag', text: `risk:${run.risk}` }));
-    if (run.phase) tags.appendChild(el('span', { className: 'tag', text: `phase:${run.phase}` }));
-    if (run.wave !== null && run.wave !== undefined) tags.appendChild(el('span', { className: 'tag', text: `wave:${run.wave}` }));
-    tags.appendChild(el('span', { className: 'tag', text: `nodes:${run.nodes || 0}` }));
-    if (run.rework_rounds > 0) tags.appendChild(createPill(`返工 ${run.rework_rounds}`, 'warn'));
-    for (const pl of Array.isArray(run.placements) ? run.placements : []) tags.appendChild(el('span', { className: 'tag', text: `plane:${pl}` }));
-    for (const ag of Array.isArray(run.agents) ? run.agents : []) tags.appendChild(el('span', { className: 'tag', text: `agent:${ag}` }));
-    for (const md of Array.isArray(run.models) ? run.models : []) tags.appendChild(el('span', { className: 'tag', text: md }));
+  function cleanRunPlanes(placements, planeLabels) {
+    const raw = strList(placements), hasLocal = raw.includes('local'), seen = new Set(), out = [];
+    for (const pl of raw) {
+      if (hasLocal && pl !== 'local' && /-local$/i.test(pl)) continue;
+      const label = planeLabels[pl] || pl;
+      if (!seen.has(label)) { seen.add(label); out.push(label); }
+    }
+    return out;
+  }
 
-    return el('article', { className: isRecent ? 'run-card is-recent' : 'run-card' },
-      el('div', { className: 'run-head' }, el('span', { className: 'run-id', text: run.run_id || '--' }), createPill(run.status || '--', toneMap[run.status] || 'muted')),
-      el('div', { className: 'item-meta' },
-        el('span', { className: 'mono', text: run.repo || '(未记录仓库)' }),
-        el('span', { text: `距今 ${Core.formatAge(run.age_s)}` }),
-        run.last_event ? el('span', { text: `末事件 ${run.last_event}` }) : null,
-        createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR')
+  function createRunCard(run, isRecent, planeLabels) {
+    const toneMap = { running: 'info', waiting: 'warn', done: 'ok', merged: 'ok', failed: 'err', blocked: 'err', refused: 'err' };
+    const statusClsMap = { running: 'is-status-running', waiting: 'is-status-waiting', done: 'is-status-ok', merged: 'is-status-ok', failed: 'is-status-err', blocked: 'is-status-err', refused: 'is-status-err' };
+    const fullId = String(run.run_id || '--'), shortId = fullId.length > 8 ? fullId.slice(0, 8) : fullId;
+    const isErrStatus = run.status === 'failed' || run.status === 'blocked' || run.status === 'refused';
+    const repoStr = typeof run.repo === 'string' ? run.repo : '', reasonStr = typeof run.reason === 'string' ? run.reason : '';
+    const rawPlacements = strList(run.placements), rawAgents = strList(run.agents), rawModels = strList(run.models);
+
+    const idChip = el('button', { type: 'button', className: 'run-id-chip', text: shortId, attrs: { title: '点击复制完整 run_id', 'aria-label': `复制 run_id ${fullId}`, 'data-run-id': fullId, 'data-focus-key': `run:${fullId}:copy` } });
+    idChip.addEventListener('click', () => {
+      const flash = (msg) => { idChip.textContent = msg; const t = setTimeout(() => { idChip.textContent = shortId; }, 1200); if (t && typeof t.unref === 'function') t.unref(); };
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        Promise.resolve().then(() => navigator.clipboard.writeText(fullId)).then(() => flash('已复制'), () => flash('复制失败'));
+      } else flash('复制失败');
+    });
+
+    const tags = el('div', { className: 'run-tags' });
+    for (const md of Array.from(new Set(rawModels))) tags.appendChild(el('span', { className: 'tag', text: md }));
+    for (const plLabel of cleanRunPlanes(rawPlacements, planeLabels)) tags.appendChild(el('span', { className: 'tag', text: plLabel }));
+
+    const isDetailOpen = Boolean(snapState.expandedRuns[fullId]);
+    const detailBtn = el('button', { type: 'button', className: 'chip-toggle', text: isDetailOpen ? '收起' : '详情', attrs: { 'aria-expanded': isDetailOpen ? 'true' : 'false', 'data-run-detail': fullId, 'data-focus-key': `run:${fullId}:detail` } });
+    detailBtn.addEventListener('click', () => withSnapFocus('routing', () => { snapState.expandedRuns[fullId] = !isDetailOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
+
+    let reasonBox = null;
+    if (reasonStr) {
+      const longReason = reasonStr.length > 100, isReasonOpen = Boolean(snapState.expandedReasons[fullId]);
+      const reasonToggle = longReason ? el('button', { type: 'button', className: 'reason-toggle', text: isReasonOpen ? '收起' : '展开全文', attrs: { 'aria-expanded': isReasonOpen ? 'true' : 'false', 'data-reason-toggle': fullId, 'data-focus-key': `run:${fullId}:reason` } }) : null;
+      if (reasonToggle) reasonToggle.addEventListener('click', () => withSnapFocus('routing', () => { snapState.expandedReasons[fullId] = !isReasonOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
+      reasonBox = el('div', { className: isErrStatus ? 'run-reason is-err' : 'run-reason' }, el('span', { className: longReason && !isReasonOpen ? 'run-reason-text is-clamped' : 'run-reason-text', text: reasonStr }), reasonToggle);
+    }
+
+    let detailDrawer = null;
+    if (isDetailOpen) {
+      const meta = [`run_id: ${fullId}`];
+      if (repoStr) meta.push(`repo: ${repoStr}`);
+      if (run.wave !== null && run.wave !== undefined) meta.push(`wave: ${run.wave}`);
+      if (run.last_event) meta.push(`last_event: ${run.last_event}`);
+      if (rawPlacements.length > 0) meta.push(`placements: ${rawPlacements.join(', ')}`);
+      if (rawAgents.length > 0) meta.push(`agents: ${rawAgents.join(', ')}`);
+      detailDrawer = el('div', { className: 'lane-detail-drawer mono', text: meta.join(' · ') });
+    }
+
+    const phaseText = run.phase ? (Core.PHASE_LABELS[run.phase] || run.phase) : '', riskText = run.risk ? (Core.RISK_LABELS[run.risk] || run.risk) : '';
+    const cls = ['run-card', isRecent ? 'is-recent' : '', statusClsMap[run.status] || ''].filter(Boolean).join(' ');
+    return el('article', { className: cls },
+      el('div', { className: 'run-head' },
+        el('div', { className: 'run-head-left' }, el('span', { className: 'run-repo-title', text: Core.shortRepoName(repoStr) || '(未记录仓库)', attrs: repoStr ? { title: repoStr } : null }), phaseText ? el('span', { className: 'tag', text: phaseText }) : null, createPill(run.status || '--', toneMap[run.status] || 'muted')),
+        el('div', { className: 'run-head-right item-meta' }, el('span', { text: Core.formatAge(run.age_s) }), createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR', `run-pr:${run.run_id || ''}`))
       ),
-      run.reason ? el('div', { className: 'run-reason', text: `原因：${run.reason}` }) : null,
-      tags
+      el('div', { className: 'run-subrow item-meta' }, idChip, riskText ? (run.risk === 'high' ? createPill(riskText, 'warn') : el('span', { text: riskText })) : null, el('span', { text: `${run.nodes || 0} 节点` }), run.rework_rounds > 0 ? createPill(`返工 ${run.rework_rounds}`, 'warn') : null),
+      reasonBox, el('div', { className: 'run-footer' }, tags, detailBtn), detailDrawer
     );
   }
 
-  function renderRoutingTab(routing) {
-    const activeGrid = byId('active-runs-grid');
-    const recentGrid = byId('recent-runs-grid');
-    clearNode(activeGrid);
-    clearNode(recentGrid);
-
-    const { scope } = snapState.routingFilter;
+  function renderRoutingTab(routing, planes) {
+    const activeGrid = byId('active-runs-grid'), recentGrid = byId('recent-runs-grid'), moreWrap = byId('recent-runs-more');
+    clearNode(activeGrid); clearNode(recentGrid); clearNode(moreWrap);
+    const { scope } = snapState.routingFilter, planeLabels = buildPlaneLabelMap(planes || (curSnap() ? curSnap().planes : []));
     const activeRuns = (routing && Array.isArray(routing.active_runs) ? routing.active_runs : []).filter(isPlainObj);
     const recentRuns = (routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : []).filter(isPlainObj);
+
+    byId('active-runs-section').hidden = scope === 'recent';
+    byId('recent-runs-section').hidden = scope === 'active';
     const filteredActive = scope === 'recent' ? [] : activeRuns.filter(matchesRoutingFilter);
     const filteredRecent = scope === 'active' ? [] : recentRuns.filter(matchesRoutingFilter);
+    const shownRecent = snapState.recentRunsExpanded ? filteredRecent : filteredRecent.slice(0, 10);
 
     byId('routing-meta').textContent = `活跃 ${activeRuns.length} · 24h 近期 ${recentRuns.length}`;
     byId('active-runs-meta').textContent = `显示 ${filteredActive.length} / ${activeRuns.length}`;
-    byId('recent-runs-meta').textContent = `显示 ${filteredRecent.length} / ${recentRuns.length}`;
+    byId('recent-runs-summary').textContent = `完成 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'done')).length} · 失败/拒绝 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'err')).length} · 返工 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'rework')).length}`;
+    byId('recent-runs-meta').textContent = `显示 ${shownRecent.length} / ${recentRuns.length}`;
 
     if (filteredActive.length === 0) activeGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的活跃 Run。' }));
-    else for (const run of filteredActive) activeGrid.appendChild(createRunCard(run, false));
+    else for (const run of filteredActive) activeGrid.appendChild(createRunCard(run, false, planeLabels));
 
-    if (filteredRecent.length === 0) recentGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的近期 Run。' }));
-    else for (const run of filteredRecent) recentGrid.appendChild(createRunCard(run, true));
+    if (filteredRecent.length === 0) {
+      recentGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的近期 Run。' }));
+      moreWrap.hidden = true;
+    } else {
+      for (const run of shownRecent) recentGrid.appendChild(createRunCard(run, true, planeLabels));
+      moreWrap.hidden = filteredRecent.length <= 10;
+      if (filteredRecent.length > 10) {
+        const btn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.recentRunsExpanded ? '收起' : `展开全部 ${filteredRecent.length} 条`, attrs: { 'aria-expanded': snapState.recentRunsExpanded ? 'true' : 'false', 'data-action': 'toggle-recent-runs', 'data-focus-key': 'rt:recent-expand' } });
+        btn.addEventListener('click', () => withSnapFocus('routing', () => { snapState.recentRunsExpanded = !snapState.recentRunsExpanded; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
+        moreWrap.appendChild(btn);
+      }
+    }
   }
 
   function renderActiveSnapshotTab(snap) {
     if (!snap) return;
     if (snapState.activeTab === 'mainline' && snapState.renderedSnap.mainline !== snap) {
-      renderPlanes(snap.planes);
-      renderAnomalies(snap.anomalies);
-      renderKpis(isPlainObj(snap.summary) ? snap.summary : {});
-      renderNeedsYou(snap.mainline);
-      renderMainlineFilters(snap.mainline);
-      renderMainlineGroups(snap.mainline);
+      withSnapFocus('mainline', () => {
+        renderKpis(isPlainObj(snap.summary) ? snap.summary : {}); renderNeedsYou(snap.mainline); renderPlanes(snap.planes);
+        renderAnomalies(snap.anomalies); renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline);
+      });
       snapState.renderedSnap.mainline = snap;
     } else if (snapState.activeTab === 'routing' && snapState.renderedSnap.routing !== snap) {
-      renderRoutingFilters(snap.routing, snap.planes);
-      renderRoutingTab(snap.routing);
+      withSnapFocus('routing', () => { renderRoutingFilters(snap.routing, snap.planes); renderRoutingTab(snap.routing, snap.planes); });
       snapState.renderedSnap.routing = snap;
     }
   }
 
   function renderSnapshotViews() {
-    const snap = isPlainObj(snapState.snapshot) ? snapState.snapshot : (isPlainObj(snapState.lastGoodSnapshot) ? snapState.lastGoodSnapshot : null);
+    const snap = curSnap();
     try {
-      renderTopbar(snap);
-      renderBanners(snap);
-      if (!snap) return;
+      renderTopbar(snap); renderBanners(snap);
+      if (!snap) return true;
       const summary = isPlainObj(snap.summary) ? snap.summary : {};
       byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
       byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
       renderActiveSnapshotTab(snap);
+      return true;
     } catch (err) {
       snapState.offlineError = `渲染快照失败：${err && err.message ? err.message : '数据格式异常'}`;
       try {
-        renderTopbar(snapState.lastGoodSnapshot);
-        renderBanners(snapState.lastGoodSnapshot);
-      } catch (_nested) { /* keep polling loop alive */ }
+        const good = snapState.lastGoodSnapshot;
+        renderTopbar(good); renderBanners(good);
+        if (good && good !== snap) {
+          snapState.renderedSnap = { mainline: null, routing: null };
+          const gs = isPlainObj(good.summary) ? good.summary : {};
+          byId('tab-count-mainline').textContent = String((gs.needs_you_total || 0) + (gs.in_progress_items || 0));
+          byId('tab-count-routing').textContent = String(gs.workro_active_runs || 0);
+          renderActiveSnapshotTab(good);
+        }
+      } catch (_nested) {}
+      return false;
     }
   }
 
   /* ========================================================================
      Module 5: 5-Second Snapshot Poller (Completely Isolated from plugState)
      ======================================================================== */
-  function loadDemoSnapshot() {
-    const scriptEl = byId('demo-snapshot');
-    if (!scriptEl || !scriptEl.textContent) return null;
-    try { return JSON.parse(scriptEl.textContent); } catch (_err) { return null; }
-  }
+  function loadDemoSnapshot() { const s = byId('demo-snapshot'); if (!s || !s.textContent) return null; try { return JSON.parse(s.textContent); } catch (_err) { return null; } }
 
   async function fetchSnapshot(forceRefresh) {
     if (snapState.demo) {
       const demoDoc = loadDemoSnapshot();
-      if (isPlainObj(demoDoc)) {
-        snapState.snapshot = demoDoc;
-        snapState.lastGoodSnapshot = demoDoc;
-        snapState.offlineError = null;
-        renderSnapshotViews();
-      }
+      if (isPlainObj(demoDoc)) { snapState.snapshot = demoDoc; snapState.offlineError = null; if (renderSnapshotViews()) snapState.lastGoodSnapshot = demoDoc; }
       return;
     }
     if (snapState.inFlight) return;
@@ -1294,35 +1328,26 @@ a:hover { text-decoration: underline; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const doc = await res.json();
       if (!isPlainObj(doc)) throw new Error('快照格式无效');
-      snapState.snapshot = doc;
-      snapState.lastGoodSnapshot = doc;
-      snapState.offlineError = null;
+      const prevSnap = snapState.snapshot;
+      snapState.snapshot = doc; snapState.offlineError = null;
+      if (renderSnapshotViews()) snapState.lastGoodSnapshot = doc;
+      else snapState.snapshot = prevSnap;
     } catch (err) {
-      const msg = timedOut || (err && err.name === 'AbortError')
-        ? `请求超时（>${Math.round(Core.SNAPSHOT_TIMEOUT_MS / 1000)}s）`
-        : (err && err.message ? err.message : '网络错误');
+      const msg = timedOut || (err && err.name === 'AbortError') ? `请求超时（>${Math.round(Core.SNAPSHOT_TIMEOUT_MS / 1000)}s）` : (err && err.message ? err.message : '网络错误');
       snapState.offlineError = `获取 /api/snapshot 失败：${msg}`;
+      try { renderSnapshotViews(); } catch (_err) {}
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
       snapState.inFlight = false;
-      try { renderSnapshotViews(); } catch (_err) { /* keep polling loop alive */ }
     }
   }
 
   function startPolling() {
     stopPolling();
     if (snapState.demo || snapState.paused || document.hidden) return;
-    snapState.timerId = window.setInterval(() => {
-      if (!snapState.paused && !document.hidden) Promise.resolve().then(() => fetchSnapshot(false)).catch(() => {});
-    }, Core.POLL_INTERVAL_MS);
+    snapState.timerId = window.setInterval(() => { if (!snapState.paused && !document.hidden) Promise.resolve().then(() => fetchSnapshot(false)).catch(() => {}); }, Core.POLL_INTERVAL_MS);
   }
-
-  function stopPolling() {
-    if (snapState.timerId !== null) {
-      window.clearInterval(snapState.timerId);
-      snapState.timerId = null;
-    }
-  }
+  function stopPolling() { if (snapState.timerId !== null) { window.clearInterval(snapState.timerId); snapState.timerId = null; } }
 
   /* ========================================================================
      Module 6: Isolated Routing Plug Subsystem
@@ -1684,7 +1709,6 @@ a:hover { text-decoration: underline; }
     byId('tab-count-plug').textContent = dirtyTotal > 0 ? `${dirtyTotal} 待存` : '已同步';
   }
 
-  const readAttr = (node, name) => (!node ? '' : (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : (node.attrs && node.attrs[name] ? String(node.attrs[name]) : '')));
   function findByFocusKey(root, key) {
     if (!root || !key) return null;
     if (readAttr(root, 'data-focus-key') === key) return root;
@@ -2080,71 +2104,45 @@ a:hover { text-decoration: underline; }
       pauseBtn.textContent = snapState.paused ? '继续' : '暂停';
       pauseBtn.setAttribute('aria-pressed', snapState.paused ? 'true' : 'false');
       pauseBtn.setAttribute('aria-label', snapState.paused ? '恢复自动轮询' : '暂停自动轮询');
-      if (snapState.paused) stopPolling();
-      else { fetchSnapshot(false); startPolling(); }
-      renderTopbar(snapState.snapshot || snapState.lastGoodSnapshot);
+      if (snapState.paused) stopPolling(); else { fetchSnapshot(false); startPolling(); }
+      renderTopbar(curSnap());
     });
-
     byId('btn-refresh').addEventListener('click', () => fetchSnapshot(true));
     byId('btn-retry-snapshot').addEventListener('click', () => fetchSnapshot(true));
     byId('btn-theme').addEventListener('click', () => { snapState.theme = Core.applyTheme(snapState.theme === 'dark' ? 'light' : 'dark', true); });
-
-    byId('filter-mainline-bot').addEventListener('change', (ev) => { snapState.mainlineFilter.bot = ev.target.value; if (snapState.snapshot) renderMainlineGroups(snapState.snapshot.mainline); });
-    byId('filter-mainline-query').addEventListener('input', (ev) => { snapState.mainlineFilter.query = ev.target.value; if (snapState.snapshot) renderMainlineGroups(snapState.snapshot.mainline); });
-    byId('filter-routing-plane').addEventListener('change', (ev) => { snapState.routingFilter.plane = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
-    byId('filter-routing-repo').addEventListener('change', (ev) => { snapState.routingFilter.repo = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
-    byId('filter-routing-scope').addEventListener('change', (ev) => { snapState.routingFilter.scope = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
-    byId('filter-routing-query').addEventListener('input', (ev) => { snapState.routingFilter.query = ev.target.value; if (snapState.snapshot) renderRoutingTab(snapState.snapshot.routing); });
+    byId('btn-toggle-empty-bots').addEventListener('click', () => {
+      snapState.mainlineFilter.hideEmptyBots = !snapState.mainlineFilter.hideEmptyBots;
+      const s = curSnap(); if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
+    });
+    byId('filter-mainline-query').addEventListener('input', (ev) => { snapState.mainlineFilter.query = ev.target.value; const s = curSnap(); if (s) renderMainlineGroups(s.mainline); });
+    byId('filter-routing-query').addEventListener('input', (ev) => { snapState.routingFilter.query = ev.target.value; updateRoutingResetBtn(); const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); });
+    byId('btn-routing-reset').addEventListener('click', () => { snapState.routingFilter = { plane: 'all', repo: 'all', scope: 'all', status: 'all', query: '' }; byId('filter-routing-query').value = ''; refreshRoutingView(); });
     byId('plug-rating-query').addEventListener('input', (ev) => { plugState.ratingQuery = ev.target.value; renderPlugRatings(); });
-
     const reloadPlug = (opts) => { clearPlugFeedback(); loadPlugConfig(opts); loadPlugCatalog(); };
     byId('btn-plug-reload').addEventListener('click', () => reloadPlug({ resetRouting: true, resetLanes: true }));
     byId('btn-plug-feedback-reload').addEventListener('click', () => reloadPlug({ rebase: true }));
     const dismissFeedbackBtn = byId('btn-plug-feedback-dismiss');
     if (dismissFeedbackBtn) dismissFeedbackBtn.addEventListener('click', () => clearPlugFeedback());
     byId('btn-plug-reset').addEventListener('click', () => {
-      plugState.draftRatings = Core.deepClone(plugState.serverRatings);
-      plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
-      plugState.draftLaneStatus = {};
-      plugState.rebaseNotes = { routing: emptyNotes(), lanes: emptyNotes() };
-      plugState.showDiffDrawer = false;
-      clearPlugFeedback();
-      renderPlugWorkspace();
+      plugState.draftRatings = Core.deepClone(plugState.serverRatings); plugState.draftDisabledModels = Core.deepClone(plugState.serverDisabledModels);
+      plugState.draftLaneStatus = {}; plugState.rebaseNotes = { routing: emptyNotes(), lanes: emptyNotes() }; plugState.showDiffDrawer = false;
+      clearPlugFeedback(); renderPlugWorkspace();
     });
-
-    byId('btn-plug-history').addEventListener('click', () => {
-      plugState.showHistoryDrawer = !plugState.showHistoryDrawer;
-      renderPlugSubviewBar();
-    });
-    byId('btn-plug-toggle-diff').addEventListener('click', () => {
-      plugState.showDiffDrawer = !plugState.showDiffDrawer;
-      renderDiffAndCommitBar();
-    });
+    byId('btn-plug-history').addEventListener('click', () => { plugState.showHistoryDrawer = !plugState.showHistoryDrawer; renderPlugSubviewBar(); });
+    byId('btn-plug-toggle-diff').addEventListener('click', () => { plugState.showDiffDrawer = !plugState.showDiffDrawer; renderDiffAndCommitBar(); });
     byId('btn-plug-save-all').addEventListener('click', () => submitSaveAll());
     byId('btn-save-routing').addEventListener('click', () => submitSave('routing'));
     byId('btn-save-lanes').addEventListener('click', () => submitSave('lanes'));
     byId('btn-rollback-routing').addEventListener('click', () => submitRollback('routing'));
     byId('btn-rollback-lanes').addEventListener('click', () => submitRollback('lanes'));
     if (typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden) stopPolling();
-        else if (!snapState.demo && !snapState.paused) { fetchSnapshot(false); startPolling(); }
-      });
-      document.addEventListener('keydown', (ev) => {
-        if (ev && ev.key === 'Escape' && plugState.feedback) clearPlugFeedback();
-      });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) stopPolling(); else if (!snapState.demo && !snapState.paused) { fetchSnapshot(false); startPolling(); } });
+      document.addEventListener('keydown', (ev) => { if (ev && ev.key === 'Escape' && plugState.feedback) clearPlugFeedback(); });
     }
   }
 
-  function bootstrap() {
-    snapState.theme = Core.applyTheme(snapState.theme, false);
-    bindTabs();
-    bindControls();
-    fetchSnapshot(false).catch(() => {}).finally(() => startPolling());
-  }
-
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap);
-  else bootstrap();
+  function bootstrap() { snapState.theme = Core.applyTheme(snapState.theme, false); bindTabs(); bindControls(); fetchSnapshot(false).catch(() => {}).finally(() => startPolling()); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap); else bootstrap();
 })();
 </script>
 </body>
