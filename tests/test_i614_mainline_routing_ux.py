@@ -299,7 +299,8 @@ buildSnapshot = (seq) => ({
     { kind: 'stale_waiting', severity: 'warn', subject: '102', detail: 'item has been waiting for over a day', age_s: 120000 },
     { kind: 'needs_you_overdue', severity: 'error', subject: '103', detail: 'item has needed a person for hours', age_s: 18000 },
     { kind: 'rework_churn', severity: 'warn', subject: 'run-churn', detail: '4 rejected rounds', age_s: 3600 },
-    { kind: 'stale_waiting', severity: 'warn', subject: '104', detail: 'custom raw diagnostic text', age_s: 100000 }
+    { kind: 'source_degraded', severity: 'warn', subject: 'limits', detail: 'timeout', age_s: 2000 },
+    { kind: 404, severity: 'warn', subject: '104', detail: 'custom raw diagnostic text', age_s: 100000 }
   ],
   mainline: {
     bots_queried: 2, bots_failed: [],
@@ -344,22 +345,27 @@ buildSnapshot = (seq) => ({
   assert.strictEqual(planeCards[2].className, 'plane-card is-idle');
   assert.strictEqual(planeCards[3].className, 'plane-card is-disabled');
 
-  // 4. Anomalies: error sorted first, V1 translation applied, collapsed to 3 by default.
+  // 4. Anomalies: error sorted first, 4h overdue + source_degraded translations applied, non-string kind safe, collapsed to 3 by default.
   const anomalyRows = byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row'));
   assert.strictEqual(anomalyRows.length, 3);
   assert.ok(anomalyRows[0].className.includes('is-error'));
-  assert.ok(anomalyRows[0].textContent.includes('待你处理事项已等待超过 1 小时'), anomalyRows[0].textContent);
+  assert.ok(anomalyRows[0].textContent.includes('待你处理事项已等待超过 4 小时'), anomalyRows[0].textContent);
   assert.ok(anomalyRows[1].textContent.includes('102') && anomalyRows[1].textContent.includes('事项已等待超过 24 小时'));
   assert.ok(anomalyRows[2].textContent.includes('104') && anomalyRows[2].textContent.includes('custom raw diagnostic text'));
+  assert.strictEqual(window.AroBoardCore.translateAnomalyDetail('timeout'), '采集超时');
+  assert.strictEqual(window.AroBoardCore.translateAnomalyDetail('failed'), '采集失败');
+  assert.strictEqual(window.AroBoardCore.translateAnomalyDetail('unreadable'), '状态不可读');
 
   // 4b. Filtering anomalies to one category then clicking 异常数 KPI resets anomalyKind to 'all' and expands all!
-  byId('anomalies-filters').children.find((b) => b.getAttribute('data-val') === 'rework_churn').fire('click');
+  byId('anomalies-filters').children.find((b) => b.getAttribute('data-val') === 'source_degraded').fire('click');
   await settle();
-  assert.strictEqual(byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row')).length, 1);
+  const degRows = byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row'));
+  assert.strictEqual(degRows.length, 1);
+  assert.ok(degRows[0].textContent.includes('采集超时'), degRows[0].textContent);
   kpis.find((b) => b.getAttribute('data-kpi-action') === 'anomalies').fire('click');
   await settle();
   assert.strictEqual(byId('anomalies-filters').children[0].getAttribute('aria-pressed'), 'true', '异常数 KPI must reset anomalyKind to all');
-  assert.strictEqual(byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row')).length, 5, '异常数 KPI must expand all anomalies');
+  assert.strictEqual(byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row')).length, 6, '异常数 KPI must expand all anomalies');
   assert.ok(byId('anomalies-section').scrollCalls >= 1);
 
   // 5. KPI click on 进行中事项 resets conflicting bot & search query filters!
@@ -425,7 +431,10 @@ buildSnapshot = (seq) => ({
   ],
   mainline: {
     bots_queried: 2, bots_failed: [],
-    needs_you: [{ id: '90', bot: 'bot-a', repo: 'org/app-alpha', title: '确认发布', status: 'needs_you', age_s: 600, pr_url: 'https://github.com/org/app-alpha/pull/90' }],
+    needs_you: [
+      { id: '90', bot: 'bot-a', repo: 'org/app-alpha', title: '确认发布', status: 'needs_you', age_s: 600, pr_url: 'https://github.com/org/app-alpha/pull/90' },
+      { id: '90', bot: 'bot-b', repo: 'org/app-beta', title: '确认第二仓库', status: 'needs_you', age_s: 500, pr_url: 'https://github.com/org/app-beta/pull/90' }
+    ],
     groups: [
       {
         bot: 'bot-a', repo: 'org/app-alpha', remote: false, ok: true,
@@ -472,8 +481,8 @@ buildSnapshot = (seq) => ({
   assert.strictEqual(byId('filter-mainline-bot').children[0], botBtnRef, 'bot pill must be reused in place');
   assert.strictEqual(byId('filter-mainline-bucket').children[0], bucketBtnRef, 'bucket pill must be reused in place');
 
-  // 2b. Tab 1: Needs You PR link & group item PR link focus survive 5s poll!
-  for (const [rootId, key] of [['needs-grid', 'needs-pr:90'], ['groups-grid', 'group-pr:bot-a:1']]) {
+  // 2b. Tab 1: Needs You PR links (bot-scoped keys, no collision on same item id) & group item PR link focus survive 5s poll!
+  for (const [rootId, key] of [['needs-grid', 'needs-pr:bot-a:90'], ['needs-grid', 'needs-pr:bot-b:90'], ['groups-grid', 'group-pr:bot-a:1']]) {
     const linkBefore = findKey(rootId, key);
     assert.ok(linkBefore, `missing PR link ${key}`);
     linkBefore.focus();

@@ -646,7 +646,7 @@ a:hover { text-decoration: underline; }
   function translateAnomalyDetail(detail) {
     if (typeof detail !== 'string' || !detail) return '';
     const trimmed = detail.trim(), lower = trimmed.toLowerCase();
-    const exact = { 'item has been waiting for over a day': '事项已等待超过 24 小时', 'run has been waiting for over a day': '运行已等待超过 24 小时', 'item has needed a person for hours': '待你处理事项已等待超过 1 小时', 'needs_you item waiting too long': '待你处理事项等待超时', 'every seat is taken and the oldest has not moved': '席位已满且最早占座长时间未推进', 'run is waiting for files held by another run': '运行正在等待其他运行占用的文件锁' };
+    const exact = { 'item has been waiting for over a day': '事项已等待超过 24 小时', 'run has been waiting for over a day': '运行已等待超过 24 小时', 'item has needed a person for hours': '待你处理事项已等待超过 4 小时', 'needs_you item waiting too long': '待你处理事项等待超时', 'every seat is taken and the oldest has not moved': '席位已满且最早占座长时间未推进', 'run is waiting for files held by another run': '运行正在等待其他运行占用的文件锁', timeout: '采集超时', failed: '采集失败', unreadable: '状态不可读' };
     if (exact[lower]) return exact[lower];
     const rej = /^(\d+)\s+rejected rounds?$/i.exec(trimmed);
     if (rej) return `已返工 ${rej[1]} 轮`;
@@ -934,8 +934,9 @@ a:hover { text-decoration: underline; }
       container.appendChild(el('div', { className: 'needs-ok-strip' }, createPill('平稳', 'ok'), el('span', { text: '当前无异常信号，各平面与队列运行平稳。' })));
       return;
     }
+    const kindOf = (r) => (typeof r.kind === 'string' && r.kind ? r.kind : (r.kind !== null && r.kind !== undefined ? String(r.kind) : 'unknown'));
     const kindCounts = new Map();
-    for (const row of list) { const k = row.kind || 'unknown'; kindCounts.set(k, (kindCounts.get(k) || 0) + 1); }
+    for (const row of list) { const k = kindOf(row); kindCounts.set(k, (kindCounts.get(k) || 0) + 1); }
     if (snapState.anomalyKind !== 'all' && !kindCounts.has(snapState.anomalyKind)) snapState.anomalyKind = 'all';
     const kindEntries = Array.from(kindCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
     const filterItems = [['all', `全部 (${list.length})`, '显示全部异常'], ...kindEntries.map(([k, n]) => [k, `${Core.ANOMALY_LABELS[k] || k} (${n})`, `按异常类型筛选 ${Core.ANOMALY_LABELS[k] || k}`])];
@@ -944,11 +945,11 @@ a:hover { text-decoration: underline; }
 
     const ageVal = (r) => (typeof r.age_s === 'number' && Number.isFinite(r.age_s) ? r.age_s : -1);
     const sorted = list.slice().sort((a, b) => ((b.severity === 'error' ? 1 : 0) - (a.severity === 'error' ? 1 : 0)) || (ageVal(b) - ageVal(a)));
-    const filtered = snapState.anomalyKind === 'all' ? sorted : sorted.filter((r) => (r.kind || 'unknown') === snapState.anomalyKind);
+    const filtered = snapState.anomalyKind === 'all' ? sorted : sorted.filter((r) => kindOf(r) === snapState.anomalyKind);
     for (const row of (snapState.anomaliesExpanded ? filtered : filtered.slice(0, 3))) {
-      const isErr = row.severity === 'error';
+      const isErr = row.severity === 'error', rk = kindOf(row);
       container.appendChild(el('div', { className: isErr ? 'anomaly-row is-error' : 'anomaly-row' },
-        createPill(Core.ANOMALY_LABELS[row.kind] || row.kind || '异常', isErr ? 'err' : 'warn'),
+        createPill(Core.ANOMALY_LABELS[rk] || rk || '异常', isErr ? 'err' : 'warn'),
         el('span', { className: 'anomaly-subject', text: row.subject || '--' }),
         el('span', { className: 'anomaly-detail', text: Core.translateAnomalyDetail(row.detail) }),
         row.age_s !== null && row.age_s !== undefined ? createPill(Core.formatAge(row.age_s), 'muted') : null
@@ -1005,7 +1006,7 @@ a:hover { text-decoration: underline; }
       container.appendChild(el('article', { className: 'needs-card' },
         el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'} · ${item.bot || '--'}` }), createPill(Core.formatAge(item.age_s), 'err')),
         el('div', { className: 'item-title', text: item.title || '(无标题)' }),
-        el('div', { className: 'item-meta' }, item.repo ? el('span', { className: 'mono', text: item.repo }) : null, createSafeExternalLink(item.pr_url, '查看 PR', `needs-pr:${item.id || ''}`))
+        el('div', { className: 'item-meta' }, item.repo ? el('span', { className: 'mono', text: item.repo }) : null, createSafeExternalLink(item.pr_url, '查看 PR', `needs-pr:${item.bot || ''}:${item.id || ''}`))
       ));
     }
   }
@@ -1288,7 +1289,17 @@ a:hover { text-decoration: underline; }
       return true;
     } catch (err) {
       snapState.offlineError = `渲染快照失败：${err && err.message ? err.message : '数据格式异常'}`;
-      try { renderTopbar(snapState.lastGoodSnapshot); renderBanners(snapState.lastGoodSnapshot); } catch (_nested) {}
+      try {
+        const good = snapState.lastGoodSnapshot;
+        renderTopbar(good); renderBanners(good);
+        if (good && good !== snap) {
+          snapState.renderedSnap = { mainline: null, routing: null };
+          const gs = isPlainObj(good.summary) ? good.summary : {};
+          byId('tab-count-mainline').textContent = String((gs.needs_you_total || 0) + (gs.in_progress_items || 0));
+          byId('tab-count-routing').textContent = String(gs.workro_active_runs || 0);
+          renderActiveSnapshotTab(good);
+        }
+      } catch (_nested) {}
       return false;
     }
   }
