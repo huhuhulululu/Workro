@@ -246,7 +246,7 @@ a:hover { text-decoration: underline; }
 .subview-btn[aria-pressed="true"] .subview-count { background: var(--bg-inset); color: var(--text-primary); }
 .plug-drawer { border-color: var(--border-strong); background: var(--bg-surface-alt); }
 .plug-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.pill-tab { display: inline-block; text-align: center; line-height: 22px; vertical-align: middle; padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .pill-tab:hover:not(:disabled):not([aria-pressed="true"]), .backup-chip:hover:not(:disabled):not([aria-pressed="true"]) { border-color: var(--accent); color: var(--text-primary); }
 .chip-toggle { padding: 4px 11px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: transparent; color: var(--text-muted); font-size: 12px; }
 .chip-toggle:hover:not([aria-pressed="true"]) { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
@@ -686,7 +686,7 @@ a:hover { text-decoration: underline; }
   }
 
   const createPill = (text, tone) => el('span', { className: tone ? `pill pill-${tone}` : 'pill', text });
-  const createSafeExternalLink = (url, label, className) => { const checked = safeGithubUrl(url); return checked ? el('a', { className: className || 'mono', text: label, attrs: { href: checked, target: '_blank', rel: 'noopener noreferrer' } }) : null; };
+  const createSafeExternalLink = (url, label, focusKey) => { const checked = safeGithubUrl(url); return checked ? el('a', { className: 'mono', text: label, attrs: { href: checked, target: '_blank', rel: 'noopener noreferrer', ...(focusKey ? { 'data-focus-key': focusKey } : {}) } }) : null; };
 
   function formatAge(ageSeconds) {
     if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds) || ageSeconds < 0) return '--';
@@ -740,7 +740,7 @@ a:hover { text-decoration: underline; }
   const readAttr = (node, name) => (!node ? '' : (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : (node.attrs && node.attrs[name] ? String(node.attrs[name]) : '')));
   const scrollToEl = (id) => { const n = byId(id); if (n && typeof n.scrollIntoView === 'function') try { n.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) { try { n.scrollIntoView(); } catch (_e2) {} } };
   const SNAP_FOCUS_ROOTS = {
-    mainline: ['panel-mainline', 'kpi-strip', 'anomalies-filters', 'anomalies-list', 'filter-mainline-bot', 'filter-mainline-bucket', 'btn-toggle-empty-bots', 'groups-grid'],
+    mainline: ['panel-mainline', 'kpi-strip', 'needs-grid', 'anomalies-filters', 'anomalies-list', 'filter-mainline-bot', 'filter-mainline-bucket', 'btn-toggle-empty-bots', 'groups-grid'],
     routing: ['panel-routing', 'filter-routing-scope', 'filter-routing-status', 'filter-routing-repo', 'filter-routing-plane', 'btn-routing-reset', 'active-runs-grid', 'recent-runs-grid', 'recent-runs-more']
   };
   function withSnapFocus(tabId, fn) {
@@ -982,7 +982,7 @@ a:hover { text-decoration: underline; }
       ['planned', '计划中事项', s.planned_items || 0, '', () => jumpBucket('planned')],
       ['active_runs', '活跃 Run', s.workro_active_runs || 0, 'is-accent', () => jumpRouting('active')],
       ['recent_runs', '24h Run', s.workro_24h_runs || 0, '', () => jumpRouting('recent')],
-      ['anomalies', '异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '', () => { snapState.anomaliesExpanded = true; const snap = curSnap(); if (snap) renderAnomalies(snap.anomalies); scrollToEl('anomalies-section'); }]
+      ['anomalies', '异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '', () => { snapState.anomalyKind = 'all'; snapState.anomaliesExpanded = true; const snap = curSnap(); if (snap) renderAnomalies(snap.anomalies); scrollToEl('anomalies-section'); }]
     ];
     for (const [action, label, value, cls, onClick] of specs) {
       const btn = el('button', { type: 'button', className: cls ? `kpi-card ${cls}` : 'kpi-card', attrs: { 'data-kpi-action': action, 'data-focus-key': `kpi:${action}`, 'aria-label': `${label} ${value}` } }, el('span', { className: 'kpi-label', text: label }), el('span', { className: 'kpi-value', text: value }));
@@ -1005,7 +1005,7 @@ a:hover { text-decoration: underline; }
       container.appendChild(el('article', { className: 'needs-card' },
         el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'} · ${item.bot || '--'}` }), createPill(Core.formatAge(item.age_s), 'err')),
         el('div', { className: 'item-title', text: item.title || '(无标题)' }),
-        el('div', { className: 'item-meta' }, item.repo ? el('span', { className: 'mono', text: item.repo }) : null, createSafeExternalLink(item.pr_url, '查看 PR'))
+        el('div', { className: 'item-meta' }, item.repo ? el('span', { className: 'mono', text: item.repo }) : null, createSafeExternalLink(item.pr_url, '查看 PR', `needs-pr:${item.id || ''}`))
       ));
     }
   }
@@ -1065,7 +1065,7 @@ a:hover { text-decoration: underline; }
           itemList.appendChild(el('div', { className: 'item-row' },
             el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'}` }), createPill(bLabel, bTone)),
             el('div', { className: 'item-title', text: item.title || '(无标题)' }),
-            el('div', { className: 'item-meta' }, el('span', { text: `状态 ${item.status || '--'}` }), el('span', { text: `耗时 ${Core.formatAge(item.age_s)}` }), createSafeExternalLink(item.pr_url, 'PR'))
+            el('div', { className: 'item-meta' }, el('span', { text: `状态 ${item.status || '--'}` }), el('span', { text: `耗时 ${Core.formatAge(item.age_s)}` }), createSafeExternalLink(item.pr_url, 'PR', `group-pr:${group.bot || ''}:${item.id || ''}`))
           ));
         }
         if (matchedItems.length > 5) {
@@ -1220,7 +1220,7 @@ a:hover { text-decoration: underline; }
     return el('article', { className: cls },
       el('div', { className: 'run-head' },
         el('div', { className: 'run-head-left' }, el('span', { className: 'run-repo-title', text: Core.shortRepoName(repoStr) || '(未记录仓库)', attrs: repoStr ? { title: repoStr } : null }), phaseText ? el('span', { className: 'tag', text: phaseText }) : null, createPill(run.status || '--', toneMap[run.status] || 'muted')),
-        el('div', { className: 'run-head-right item-meta' }, el('span', { text: Core.formatAge(run.age_s) }), createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR'))
+        el('div', { className: 'run-head-right item-meta' }, el('span', { text: Core.formatAge(run.age_s) }), createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR', `run-pr:${run.run_id || ''}`))
       ),
       el('div', { className: 'run-subrow item-meta' }, idChip, riskText ? (run.risk === 'high' ? createPill(riskText, 'warn') : el('span', { text: riskText })) : null, el('span', { text: `${run.nodes || 0} 节点` }), run.rework_rounds > 0 ? createPill(`返工 ${run.rework_rounds}`, 'warn') : null),
       reasonBox, el('div', { className: 'run-footer' }, tags, detailBtn), detailDrawer

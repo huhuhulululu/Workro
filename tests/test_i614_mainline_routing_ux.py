@@ -263,7 +263,7 @@ class MainlineAndRoutingTapFirstUxTest(unittest.TestCase):
         # P2: Long filter pill ellipsis protection for 390px mobile
         pill_tab_css = re.search(r"\.pill-tab\s*\{([^}]*)\}", self.css)
         self.assertIsNotNone(pill_tab_css)
-        for decl in ("max-width: 100%", "overflow: hidden", "text-overflow: ellipsis"):
+        for decl in ("display: inline-block", "max-width: 100%", "overflow: hidden", "text-overflow: ellipsis"):
             self.assertIn(decl, pill_tab_css.group(1))
 
         # Verify WCAG AA >= 4.5:1 contrast for Tab 1 & Tab 2 tokens/states in BOTH dark and light themes.
@@ -352,6 +352,16 @@ buildSnapshot = (seq) => ({
   assert.ok(anomalyRows[1].textContent.includes('102') && anomalyRows[1].textContent.includes('事项已等待超过 24 小时'));
   assert.ok(anomalyRows[2].textContent.includes('104') && anomalyRows[2].textContent.includes('custom raw diagnostic text'));
 
+  // 4b. Filtering anomalies to one category then clicking 异常数 KPI resets anomalyKind to 'all' and expands all!
+  byId('anomalies-filters').children.find((b) => b.getAttribute('data-val') === 'rework_churn').fire('click');
+  await settle();
+  assert.strictEqual(byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row')).length, 1);
+  kpis.find((b) => b.getAttribute('data-kpi-action') === 'anomalies').fire('click');
+  await settle();
+  assert.strictEqual(byId('anomalies-filters').children[0].getAttribute('aria-pressed'), 'true', '异常数 KPI must reset anomalyKind to all');
+  assert.strictEqual(byId('anomalies-list').children.filter((n) => n.className.includes('anomaly-row')).length, 5, '异常数 KPI must expand all anomalies');
+  assert.ok(byId('anomalies-section').scrollCalls >= 1);
+
   // 5. KPI click on 进行中事项 resets conflicting bot & search query filters!
   byId('filter-mainline-bot').children.find((b) => b.getAttribute('data-val') === 'bot-empty').fire('click');
   byId('filter-mainline-query').value = 'nonexistent-query';
@@ -414,11 +424,12 @@ buildSnapshot = (seq) => ({
     { kind: 'stale_waiting', severity: 'warn', subject: 'a4', detail: 'item has been waiting for over a day', age_s: 97000 }
   ],
   mainline: {
-    bots_queried: 2, bots_failed: [], needs_you: [],
+    bots_queried: 2, bots_failed: [],
+    needs_you: [{ id: '90', bot: 'bot-a', repo: 'org/app-alpha', title: '确认发布', status: 'needs_you', age_s: 600, pr_url: 'https://github.com/org/app-alpha/pull/90' }],
     groups: [
       {
         bot: 'bot-a', repo: 'org/app-alpha', remote: false, ok: true,
-        in_progress: [{ id: '1', title: 'P1', status: 'in_progress', age_s: 10 }, { id: '2', title: 'P2', status: 'in_progress', age_s: 20 }],
+        in_progress: [{ id: '1', title: 'P1', status: 'in_progress', age_s: 10, pr_url: 'https://github.com/org/app-alpha/pull/1' }, { id: '2', title: 'P2', status: 'in_progress', age_s: 20 }],
         waiting: [{ id: '3', title: 'W1', status: 'waiting', age_s: 30 }, { id: '4', title: 'W2', status: 'waiting', age_s: 40 }, { id: '5', title: 'W3', status: 'waiting', age_s: 50 }],
         planned: [{ id: '6', title: 'L1', status: 'planned', age_s: 60 }, { id: '7', title: 'L2', status: 'planned', age_s: 70 }]
       },
@@ -429,7 +440,8 @@ buildSnapshot = (seq) => ({
     active_runs: [{ run_id: 'run-act-11111111', repo: 'org/app-alpha', risk: 'normal', phase: 'drive', status: 'running', reason: '', wave: 1, age_s: 30, nodes: 1, rework_rounds: 0, placements: ['local'], agents: ['codex'], models: ['gpt-5'] }],
     recent_runs: Array.from({ length: 12 }, (_, idx) => ({
       run_id: `run-rec-${String(idx + 1).padStart(2, '0')}-abcdef`, repo: 'org/app-alpha', risk: 'small', phase: 'ship', status: 'done',
-      reason: '', wave: 1, age_s: 200 + idx, nodes: 1, rework_rounds: 0, placements: ['local'], agents: ['codex'], models: ['gpt-5']
+      reason: '', wave: 1, age_s: 200 + idx, nodes: 1, rework_rounds: 0, placements: ['local'], agents: ['codex'], models: ['gpt-5'],
+      pr_number: idx === 0 ? 55 : null, pr_url: idx === 0 ? 'https://github.com/org/app-alpha/pull/55' : null
     }))
   },
   sources: { workro_ok: true, occupancy_ok: true, orca_items_ok: true, errors: [] }
@@ -460,6 +472,18 @@ buildSnapshot = (seq) => ({
   assert.strictEqual(byId('filter-mainline-bot').children[0], botBtnRef, 'bot pill must be reused in place');
   assert.strictEqual(byId('filter-mainline-bucket').children[0], bucketBtnRef, 'bucket pill must be reused in place');
 
+  // 2b. Tab 1: Needs You PR link & group item PR link focus survive 5s poll!
+  for (const [rootId, key] of [['needs-grid', 'needs-pr:90'], ['groups-grid', 'group-pr:bot-a:1']]) {
+    const linkBefore = findKey(rootId, key);
+    assert.ok(linkBefore, `missing PR link ${key}`);
+    linkBefore.focus();
+    pollCb();
+    await settle();
+    const linkAfter = findKey(rootId, key);
+    assert.notStrictEqual(linkAfter, linkBefore);
+    assert.strictEqual(document.activeElement, linkAfter, `PR link focus must survive 5s poll: ${key}`);
+  }
+
   // 3. External focus (e.g. #btn-refresh) is NEVER stolen by 5s poll!
   const extBtn = byId('btn-refresh');
   extBtn.focus();
@@ -467,25 +491,19 @@ buildSnapshot = (seq) => ({
   await settle();
   assert.strictEqual(document.activeElement, extBtn, 'external focus must not be stolen');
 
-  // 4. Tab 2: scope pill, run detail button, and recent-expand button focus survive 5s poll!
+  // 4. Tab 2: run detail button, run PR link, and recent-expand button focus survive 5s poll!
   byId('tab-routing').fire('click');
   await settle();
-  const detailBefore = findKey('recent-runs-grid', 'run:run-rec-01-abcdef:detail');
-  assert.ok(detailBefore);
-  detailBefore.focus();
-  pollCb();
-  await settle();
-  const detailAfter = findKey('recent-runs-grid', 'run:run-rec-01-abcdef:detail');
-  assert.notStrictEqual(detailAfter, detailBefore);
-  assert.strictEqual(document.activeElement, detailAfter, 'run detail focus must survive 5s poll');
-
-  const recentMoreBefore = findKey('recent-runs-more', 'rt:recent-expand');
-  assert.ok(recentMoreBefore);
-  recentMoreBefore.focus();
-  pollCb();
-  await settle();
-  const recentMoreAfter = findKey('recent-runs-more', 'rt:recent-expand');
-  assert.strictEqual(document.activeElement, recentMoreAfter, 'recent-expand focus must survive 5s poll');
+  for (const [rootId, key] of [['recent-runs-grid', 'run:run-rec-01-abcdef:detail'], ['recent-runs-grid', 'run-pr:run-rec-01-abcdef'], ['recent-runs-more', 'rt:recent-expand']]) {
+    const before = findKey(rootId, key);
+    assert.ok(before, `missing focus control ${key}`);
+    before.focus();
+    pollCb();
+    await settle();
+    const after = findKey(rootId, key);
+    assert.notStrictEqual(after, before);
+    assert.strictEqual(document.activeElement, after, `Tab 2 focus must survive 5s poll: ${key}`);
+  }
   assertZeroRuntimeSelects();
 """)
 
