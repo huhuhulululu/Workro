@@ -207,8 +207,8 @@ a:hover { text-decoration: underline; }
 .routing-filter-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .filter-group-label { font-size: 12px; font-weight: 700; color: var(--text-muted); min-width: 30px; }
 .input, .select { padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text-primary); font-size: 13px; min-width: 0; max-width: 100%; }
-.input-search { flex: 1 1 180px; max-width: 320px; }
-.segmented { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.input-search { flex: 1 1 220px; min-width: 220px; max-width: 320px; }
+.segmented { display: inline-flex; flex-wrap: wrap; gap: 6px; max-width: 100%; min-width: 0; }
 
 .needs-grid.is-empty { display: block; }
 .needs-ok-strip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 9px 12px; border-radius: var(--radius-md); background: var(--bg-surface-alt); border: 1px solid var(--border); border-left: 3px solid var(--status-ok); color: var(--text-secondary); font-size: 13px; }
@@ -246,7 +246,7 @@ a:hover { text-decoration: underline; }
 .subview-btn[aria-pressed="true"] .subview-count { background: var(--bg-inset); color: var(--text-primary); }
 .plug-drawer { border-color: var(--border-strong); background: var(--bg-surface-alt); }
 .plug-filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; }
+.pill-tab { padding: 6px 13px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-surface-alt); color: var(--text-secondary); font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .pill-tab:hover:not(:disabled):not([aria-pressed="true"]), .backup-chip:hover:not(:disabled):not([aria-pressed="true"]) { border-color: var(--accent); color: var(--text-primary); }
 .chip-toggle { padding: 4px 11px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: transparent; color: var(--text-muted); font-size: 12px; }
 .chip-toggle:hover:not([aria-pressed="true"]) { background: var(--bg-elevated); color: var(--text-primary); border-color: var(--border-strong); }
@@ -312,7 +312,7 @@ a:hover { text-decoration: underline; }
   .topbar { padding: var(--space-3); }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .planes-grid, .needs-grid, .models-grid, .diff-grid { grid-template-columns: 1fr; }
-  .input-search { max-width: 100%; flex-basis: 100%; }
+  .input-search { min-width: 0; max-width: 100%; flex-basis: 100%; }
   .plug-subview-tabs { width: 100%; }
   .subview-btn { flex: 1 1 auto; justify-content: center; padding: 6px 10px; }
   .plug-save-bar { bottom: 8px; padding: 10px 12px; }
@@ -397,11 +397,11 @@ a:hover { text-decoration: underline; }
 
       <div id="groups-section" class="section-card">
         <div class="section-head"><h2 class="section-title">主线分组</h2><span id="groups-meta" class="section-meta">--</span></div>
+        <div class="routing-filter-group"><span class="filter-group-label">Bot</span><div id="filter-mainline-bot" class="segmented" role="group" aria-label="按 Bot 筛选"></div></div>
+        <div class="routing-filter-group"><span class="filter-group-label">状态</span><div id="filter-mainline-bucket" class="segmented" role="group" aria-label="按状态桶筛选"></div></div>
         <div class="filter-bar">
-          <div id="filter-mainline-bot" class="segmented" role="group" aria-label="按 Bot 筛选"></div>
-          <div id="filter-mainline-bucket" class="segmented" role="group" aria-label="按状态桶筛选"></div>
-          <button id="btn-toggle-empty-bots" type="button" class="chip-toggle" aria-pressed="false" aria-label="切换显示或隐藏空 Bot">显示空 Bot</button>
           <input id="filter-mainline-query" type="search" class="input input-search" placeholder="搜索事项编号、标题或仓库" aria-label="搜索主线事项">
+          <button id="btn-toggle-empty-bots" type="button" class="chip-toggle" aria-pressed="false" aria-label="切换显示或隐藏空 Bot" data-focus-key="ml:empty-bots">显示空 Bot</button>
         </div>
         <div id="groups-grid" class="groups-grid"></div>
       </div>
@@ -413,8 +413,8 @@ a:hover { text-decoration: underline; }
         <div class="plug-toolbar">
           <div id="filter-routing-scope" class="plug-subview-tabs" role="group" aria-label="按运行范围筛选"></div>
           <div class="filter-bar">
-            <input id="filter-routing-query" type="search" class="input input-search" placeholder="搜索 run_id、模型、agent 或原因" aria-label="搜索分流运行">
-            <button id="btn-routing-reset" type="button" class="chip-toggle" aria-label="清空全部筛选条件" hidden>清空筛选</button>
+            <input id="filter-routing-query" type="search" class="input input-search" placeholder="搜索 run_id / 模型 / 原因" aria-label="搜索分流运行">
+            <button id="btn-routing-reset" type="button" class="chip-toggle" aria-label="清空全部筛选条件" data-focus-key="rt:reset" hidden>清空筛选</button>
           </div>
         </div>
         <div class="routing-filter-group"><span class="filter-group-label">状态</span><div id="filter-routing-status" class="segmented" role="group" aria-label="按状态筛选"></div></div>
@@ -646,7 +646,7 @@ a:hover { text-decoration: underline; }
   function translateAnomalyDetail(detail) {
     if (typeof detail !== 'string' || !detail) return '';
     const trimmed = detail.trim(), lower = trimmed.toLowerCase();
-    const exact = { 'item has been waiting for over a day': '事项已等待超过 24 小时', 'run has been waiting for over a day': '运行已等待超过 24 小时', 'item has needed a person for hours': '待你处理事项已超时等待数小时', 'needs_you item waiting too long': '待你处理事项等待超时', 'every seat is taken and the oldest has not moved': '席位已满且最早占座长时间未推进', 'run is waiting for files held by another run': '运行正在等待其他运行占用的文件锁' };
+    const exact = { 'item has been waiting for over a day': '事项已等待超过 24 小时', 'run has been waiting for over a day': '运行已等待超过 24 小时', 'item has needed a person for hours': '待你处理事项已等待超过 1 小时', 'needs_you item waiting too long': '待你处理事项等待超时', 'every seat is taken and the oldest has not moved': '席位已满且最早占座长时间未推进', 'run is waiting for files held by another run': '运行正在等待其他运行占用的文件锁' };
     if (exact[lower]) return exact[lower];
     const rej = /^(\d+)\s+rejected rounds?$/i.exec(trimmed);
     if (rej) return `已返工 ${rej[1]} 轮`;
@@ -736,14 +736,25 @@ a:hover { text-decoration: underline; }
   const Core = window.AroBoardCore;
   const { byId, el, clearNode, createPill, createSafeExternalLink } = Core;
   const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
   const readAttr = (node, name) => (!node ? '' : (typeof node.getAttribute === 'function' ? (node.getAttribute(name) || '') : (node.attrs && node.attrs[name] ? String(node.attrs[name]) : '')));
-  const scrollToEl = (id) => {
-    const node = byId(id);
-    if (node && typeof node.scrollIntoView === 'function') {
-      try { node.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) { try { node.scrollIntoView(); } catch (_e2) {} }
-    }
+  const scrollToEl = (id) => { const n = byId(id); if (n && typeof n.scrollIntoView === 'function') try { n.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) { try { n.scrollIntoView(); } catch (_e2) {} } };
+  const SNAP_FOCUS_ROOTS = {
+    mainline: ['panel-mainline', 'kpi-strip', 'anomalies-filters', 'anomalies-list', 'filter-mainline-bot', 'filter-mainline-bucket', 'btn-toggle-empty-bots', 'groups-grid'],
+    routing: ['panel-routing', 'filter-routing-scope', 'filter-routing-status', 'filter-routing-repo', 'filter-routing-plane', 'btn-routing-reset', 'active-runs-grid', 'recent-runs-grid', 'recent-runs-more']
   };
-  function syncPillGroup(wrap, items, activeVal, onPick, cls = 'pill-tab') {
+  function withSnapFocus(tabId, fn) {
+    const roots = (SNAP_FOCUS_ROOTS[tabId] || []).map(byId).filter(Boolean);
+    let saved = null;
+    for (const r of roots) { saved = capturePlugFocus(r); if (saved) break; }
+    fn();
+    if (!saved) return;
+    for (const r of roots) {
+      const hit = (saved.focusKey ? findByFocusKey(r, saved.focusKey) : null) || (saved.id ? byId(saved.id) : null);
+      if (hit && !hit.disabled && !hit.hidden) { restorePlugFocus(r, saved); return; }
+    }
+  }
+  function syncPillGroup(wrap, items, activeVal, onPick, keyPrefix = '', cls = 'pill-tab') {
     const cur = wrap.children || [];
     const sameKeys = cur.length === items.length && items.every(([val], i) => cur[i] && readAttr(cur[i], 'data-val') === String(val));
     if (sameKeys) {
@@ -751,6 +762,7 @@ a:hover { text-decoration: underline; }
         const b = cur[i];
         if (b.textContent !== String(label)) b.textContent = String(label);
         b.setAttribute('aria-pressed', String(activeVal) === String(val) ? 'true' : 'false');
+        if (keyPrefix) b.setAttribute('data-focus-key', `${keyPrefix}:${val}`);
         if (aria) b.setAttribute('aria-label', aria);
         if (title) b.setAttribute('title', title);
       });
@@ -759,6 +771,7 @@ a:hover { text-decoration: underline; }
     clearNode(wrap);
     for (const [val, label, aria, title] of items) {
       const attrs = { 'data-val': String(val), 'aria-pressed': String(activeVal) === String(val) ? 'true' : 'false' };
+      if (keyPrefix) attrs['data-focus-key'] = `${keyPrefix}:${val}`;
       if (aria) attrs['aria-label'] = aria;
       if (title) attrs.title = title;
       const btn = el('button', { type: 'button', className: cls, text: label, attrs });
@@ -870,28 +883,21 @@ a:hover { text-decoration: underline; }
   }
 
   function renderPlanes(planes) {
-    const container = byId('planes-grid');
-    clearNode(container);
+    const container = byId('planes-grid'); clearNode(container);
     const list = (Array.isArray(planes) ? planes : []).filter(isPlainObj);
-    const tierOf = (p) => {
-      const inf = typeof p.inflight === 'number' && Number.isFinite(p.inflight) ? p.inflight : 0;
-      const st = typeof p.status === 'string' && p.status ? p.status : 'unknown';
-      return (inf > 0 || st === 'busy' || st === 'full') ? 0 : (st === 'disabled' ? 2 : 1);
-    };
+    const tierOf = (p) => { const inf = Number.isFinite(p.inflight) ? p.inflight : 0, st = typeof p.status === 'string' && p.status ? p.status : 'unknown'; return (inf > 0 || st === 'busy' || st === 'full') ? 0 : (st === 'disabled' ? 2 : 1); };
     const sorted = list.map((p, idx) => [p, idx]).sort((a, b) => (tierOf(a[0]) - tierOf(b[0])) || (a[1] - b[1])).map((x) => x[0]);
     const toneMap = { idle: 'ok', busy: 'info', full: 'err', disabled: 'muted', unknown: 'warn', unmapped: 'muted' };
     let totalInflight = 0, totalCap = 0, hasUncapped = false;
 
     for (const plane of sorted) {
       const inflight = typeof plane.inflight === 'number' && Number.isFinite(plane.inflight) ? plane.inflight : 0;
-      const hasCap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) && plane.cap >= 0;
-      const cap = hasCap ? plane.cap : 0;
+      const hasCap = typeof plane.cap === 'number' && Number.isFinite(plane.cap) && plane.cap >= 0, cap = hasCap ? plane.cap : 0;
       const heavyInflight = typeof plane.heavy_inflight === 'number' && Number.isFinite(plane.heavy_inflight) ? plane.heavy_inflight : 0;
       const heavyCap = typeof plane.heavy_cap === 'number' && Number.isFinite(plane.heavy_cap) ? plane.heavy_cap : 0;
       const status = typeof plane.status === 'string' && plane.status ? plane.status : 'unknown';
       const isCloud = plane.mode === 'cloud', isDisabled = status === 'disabled', isIdle = status === 'idle' && inflight === 0;
-      const isUncapped = !isDisabled && status !== 'unmapped' && status !== 'unknown'
-        && (plane.uncapped === true || (isCloud && plane.uncapped !== false && (!hasCap || cap === 0)));
+      const isUncapped = !isDisabled && status !== 'unmapped' && status !== 'unknown' && (plane.uncapped === true || (isCloud && plane.uncapped !== false && (!hasCap || cap === 0)));
       const liveLanes = typeof plane.live_lanes === 'number' && Number.isFinite(plane.live_lanes) && plane.live_lanes >= 0 ? plane.live_lanes : 0;
 
       totalInflight += inflight;
@@ -902,19 +908,14 @@ a:hover { text-decoration: underline; }
       const meterFill = el('div', { className: plane.full || status === 'full' ? 'plane-meter-fill is-full' : (inflight > 0 ? 'plane-meter-fill is-busy' : 'plane-meter-fill') });
       meterFill.style.width = `${pct}%`;
 
-      let primaryMetric, secondaryMetric;
-      if (isUncapped) { primaryMetric = `总席位 ${inflight}/不限`; secondaryMetric = `${liveLanes} 条车道`; }
-      else if (isDisabled || (isCloud && status !== 'unmapped' && status !== 'unknown')) { primaryMetric = `总席位 ${inflight}/${cap}`; secondaryMetric = `${liveLanes} 条车道`; }
-      else if (isCloud && status === 'unknown') { primaryMetric = `总席位 ${inflight}/${hasCap ? cap : '--'}`; secondaryMetric = `${liveLanes} 条车道`; }
-      else { primaryMetric = `总席位 ${inflight}/${cap}`; secondaryMetric = `重型 ${heavyInflight}/${heavyCap}`; }
-
+      const primaryMetric = isUncapped ? `总席位 ${inflight}/不限` : (isCloud && status === 'unknown' ? `总席位 ${inflight}/${hasCap ? cap : '--'}` : `总席位 ${inflight}/${cap}`);
+      const secondaryMetric = (isUncapped || isDisabled || (isCloud && status !== 'unmapped')) ? `${liveLanes} 条车道` : `重型 ${heavyInflight}/${heavyCap}`;
       const seats = (Array.isArray(plane.seats) ? plane.seats : []).filter(isPlainObj);
       const seatsWrap = el('div', { className: seats.length === 0 && (isIdle || isDisabled) ? 'seat-list is-compact' : 'seat-list' });
       if (seats.length === 0) seatsWrap.appendChild(el('span', { className: 'section-meta', text: isDisabled ? '未启用' : '无占座' }));
       else for (const seat of seats) seatsWrap.appendChild(el('span', { className: 'seat-chip', text: `${seat.node || 'seat'} · ${seat.kind || '-'} · ${Core.formatAge(seat.age_s)}` }));
 
-      const cardCls = isDisabled ? 'plane-card is-disabled' : (isIdle ? 'plane-card is-idle' : 'plane-card');
-      container.appendChild(el('article', { className: cardCls },
+      container.appendChild(el('article', { className: isDisabled ? 'plane-card is-disabled' : (isIdle ? 'plane-card is-idle' : 'plane-card') },
         el('div', { className: 'plane-head' }, el('span', { className: 'plane-name', text: plane.label || plane.id || '--' }), createPill(Core.PLANE_STATUS_LABELS[status] || status, toneMap[status] || 'muted')),
         el('div', { className: 'plane-meter', attrs: { 'aria-hidden': 'true' } }, meterFill),
         el('div', { className: 'plane-numbers' }, el('span', { text: primaryMetric }), el('span', { text: secondaryMetric })),
@@ -925,8 +926,7 @@ a:hover { text-decoration: underline; }
   }
 
   function renderAnomalies(anomalies) {
-    const container = byId('anomalies-list'), filtersWrap = byId('anomalies-filters');
-    clearNode(container);
+    const container = byId('anomalies-list'), filtersWrap = byId('anomalies-filters'); clearNode(container);
     const list = (Array.isArray(anomalies) ? anomalies : []).filter(isPlainObj);
     byId('anomalies-meta').textContent = list.length > 0 ? `共 ${list.length} 条异常` : '无异常';
     if (list.length === 0) {
@@ -940,17 +940,12 @@ a:hover { text-decoration: underline; }
     const kindEntries = Array.from(kindCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
     const filterItems = [['all', `全部 (${list.length})`, '显示全部异常'], ...kindEntries.map(([k, n]) => [k, `${Core.ANOMALY_LABELS[k] || k} (${n})`, `按异常类型筛选 ${Core.ANOMALY_LABELS[k] || k}`])];
     filtersWrap.hidden = false;
-    syncPillGroup(filtersWrap, filterItems, snapState.anomalyKind, (nextKind) => {
-      snapState.anomalyKind = nextKind;
-      const s = curSnap();
-      if (s) renderAnomalies(s.anomalies);
-    });
+    syncPillGroup(filtersWrap, filterItems, snapState.anomalyKind, (nextKind) => withSnapFocus('mainline', () => { snapState.anomalyKind = nextKind; const s = curSnap(); if (s) renderAnomalies(s.anomalies); }), 'anom-kind');
 
     const ageVal = (r) => (typeof r.age_s === 'number' && Number.isFinite(r.age_s) ? r.age_s : -1);
     const sorted = list.slice().sort((a, b) => ((b.severity === 'error' ? 1 : 0) - (a.severity === 'error' ? 1 : 0)) || (ageVal(b) - ageVal(a)));
     const filtered = snapState.anomalyKind === 'all' ? sorted : sorted.filter((r) => (r.kind || 'unknown') === snapState.anomalyKind);
-    const visible = snapState.anomaliesExpanded ? filtered : filtered.slice(0, 3);
-    for (const row of visible) {
+    for (const row of (snapState.anomaliesExpanded ? filtered : filtered.slice(0, 3))) {
       const isErr = row.severity === 'error';
       container.appendChild(el('div', { className: isErr ? 'anomaly-row is-error' : 'anomaly-row' },
         createPill(Core.ANOMALY_LABELS[row.kind] || row.kind || '异常', isErr ? 'err' : 'warn'),
@@ -960,8 +955,8 @@ a:hover { text-decoration: underline; }
       ));
     }
     if (filtered.length > 3) {
-      const toggleBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.anomaliesExpanded ? '收起异常' : `展开全部 ${filtered.length} 条异常`, attrs: { 'aria-expanded': snapState.anomaliesExpanded ? 'true' : 'false', 'data-action': 'toggle-anomalies' } });
-      toggleBtn.addEventListener('click', () => { snapState.anomaliesExpanded = !snapState.anomaliesExpanded; const s = curSnap(); if (s) renderAnomalies(s.anomalies); });
+      const toggleBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.anomaliesExpanded ? '收起异常' : `展开全部 ${filtered.length} 条异常`, attrs: { 'aria-expanded': snapState.anomaliesExpanded ? 'true' : 'false', 'data-action': 'toggle-anomalies', 'data-focus-key': 'anom:expand' } });
+      toggleBtn.addEventListener('click', () => withSnapFocus('mainline', () => { snapState.anomaliesExpanded = !snapState.anomaliesExpanded; const s = curSnap(); if (s) renderAnomalies(s.anomalies); }));
       container.appendChild(toggleBtn);
     }
   }
@@ -969,8 +964,17 @@ a:hover { text-decoration: underline; }
   function renderKpis(summary) {
     const container = byId('kpi-strip'); clearNode(container);
     const s = summary || {};
-    const jumpBucket = (b) => { snapState.mainlineFilter.bucket = b; const snap = curSnap(); if (snap) { renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline); } scrollToEl('groups-section'); };
-    const jumpRouting = (sc) => { snapState.routingFilter.scope = sc; snapState.renderedSnap.routing = null; switchTab('routing'); };
+    const jumpBucket = (b) => {
+      snapState.mainlineFilter.bucket = b; snapState.mainlineFilter.bot = 'all'; snapState.mainlineFilter.query = '';
+      const mq = byId('filter-mainline-query'); if (mq) mq.value = '';
+      const snap = curSnap(); if (snap) { renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline); }
+      scrollToEl('groups-section');
+    };
+    const jumpRouting = (sc) => {
+      snapState.routingFilter = { plane: 'all', repo: 'all', scope: sc, status: 'all', query: '' };
+      const rq = byId('filter-routing-query'); if (rq) rq.value = '';
+      snapState.renderedSnap.routing = null; switchTab('routing');
+    };
     const specs = [
       ['needs', '待你处理', s.needs_you_total || 0, (s.needs_you_total || 0) > 0 ? 'is-alert' : '', () => scrollToEl('needs-section')],
       ['in_progress', '进行中事项', s.in_progress_items || 0, 'is-accent', () => jumpBucket('in_progress')],
@@ -981,7 +985,7 @@ a:hover { text-decoration: underline; }
       ['anomalies', '异常数', s.anomalies_count || 0, (s.anomalies_count || 0) > 0 ? 'is-alert' : '', () => { snapState.anomaliesExpanded = true; const snap = curSnap(); if (snap) renderAnomalies(snap.anomalies); scrollToEl('anomalies-section'); }]
     ];
     for (const [action, label, value, cls, onClick] of specs) {
-      const btn = el('button', { type: 'button', className: cls ? `kpi-card ${cls}` : 'kpi-card', attrs: { 'data-kpi-action': action, 'aria-label': `${label} ${value}` } }, el('span', { className: 'kpi-label', text: label }), el('span', { className: 'kpi-value', text: value }));
+      const btn = el('button', { type: 'button', className: cls ? `kpi-card ${cls}` : 'kpi-card', attrs: { 'data-kpi-action': action, 'data-focus-key': `kpi:${action}`, 'aria-label': `${label} ${value}` } }, el('span', { className: 'kpi-label', text: label }), el('span', { className: 'kpi-value', text: value }));
       btn.addEventListener('click', onClick); container.appendChild(btn);
     }
   }
@@ -1014,38 +1018,23 @@ a:hover { text-decoration: underline; }
     const totalAll = groups.reduce((acc, g) => acc + groupTotalLen(g), 0);
     const botItems = [['all', `全部 (${totalAll})`, '筛选全部 Bot'], ...groups.map((g) => [g.bot || '', `${g.bot || '--'} (${groupTotalLen(g)})`, `按 Bot 筛选 ${g.bot || '--'}`])];
     if (!botItems.some(([v]) => v === snapState.mainlineFilter.bot)) snapState.mainlineFilter.bot = 'all';
-    syncPillGroup(byId('filter-mainline-bot'), botItems, snapState.mainlineFilter.bot, (nextBot) => {
-      snapState.mainlineFilter.bot = nextBot;
-      const s = curSnap();
-      if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
-    });
+    syncPillGroup(byId('filter-mainline-bot'), botItems, snapState.mainlineFilter.bot, (nextBot) => withSnapFocus('mainline', () => {
+      snapState.mainlineFilter.bot = nextBot; const s = curSnap(); if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
+    }), 'ml-bot');
 
     const scopedGroups = snapState.mainlineFilter.bot === 'all' ? groups : groups.filter((g) => g.bot === snapState.mainlineFilter.bot);
-    const cProg = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'in_progress'), 0);
-    const cWait = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'waiting'), 0);
-    const cPlan = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'planned'), 0);
-    const bucketItems = [
-      ['all', `全部 (${cProg + cWait + cPlan})`, '筛选全部状态'],
-      ['in_progress', `进行中 (${cProg})`, '筛选进行中'],
-      ['waiting', `等待中 (${cWait})`, '筛选等待中'],
-      ['planned', `计划中 (${cPlan})`, '筛选计划中']
-    ];
-    syncPillGroup(byId('filter-mainline-bucket'), bucketItems, snapState.mainlineFilter.bucket, (nextBucket) => {
-      snapState.mainlineFilter.bucket = nextBucket;
-      const s = curSnap();
-      if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
-    });
+    const cProg = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'in_progress'), 0), cWait = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'waiting'), 0), cPlan = scopedGroups.reduce((a, g) => a + groupBucketLen(g, 'planned'), 0);
+    const bucketItems = [['all', `全部 (${cProg + cWait + cPlan})`, '筛选全部状态'], ['in_progress', `进行中 (${cProg})`, '筛选进行中'], ['waiting', `等待中 (${cWait})`, '筛选等待中'], ['planned', `计划中 (${cPlan})`, '筛选计划中']];
+    syncPillGroup(byId('filter-mainline-bucket'), bucketItems, snapState.mainlineFilter.bucket, (nextBucket) => withSnapFocus('mainline', () => {
+      snapState.mainlineFilter.bucket = nextBucket; const s = curSnap(); if (s) { renderMainlineFilters(s.mainline); renderMainlineGroups(s.mainline); }
+    }), 'ml-bucket');
 
     const emptyBtn = byId('btn-toggle-empty-bots');
-    if (emptyBtn) {
-      emptyBtn.textContent = snapState.mainlineFilter.hideEmptyBots ? '显示空 Bot' : '隐藏空 Bot';
-      emptyBtn.setAttribute('aria-pressed', snapState.mainlineFilter.hideEmptyBots ? 'false' : 'true');
-    }
+    if (emptyBtn) { emptyBtn.textContent = snapState.mainlineFilter.hideEmptyBots ? '显示空 Bot' : '隐藏空 Bot'; emptyBtn.setAttribute('aria-pressed', snapState.mainlineFilter.hideEmptyBots ? 'false' : 'true'); }
   }
 
   function renderMainlineGroups(mainline) {
-    const container = byId('groups-grid');
-    clearNode(container);
+    const container = byId('groups-grid'); clearNode(container);
     const groups = (mainline && Array.isArray(mainline.groups) ? mainline.groups : []).filter(isPlainObj);
     const failed = mainline && Array.isArray(mainline.bots_failed) ? mainline.bots_failed : [];
     const queried = mainline && typeof mainline.bots_queried === 'number' ? mainline.bots_queried : groups.length;
@@ -1068,13 +1057,10 @@ a:hover { text-decoration: underline; }
 
       shownGroups += 1;
       const itemList = el('div', { className: 'item-list' });
-      if (matchedItems.length === 0) {
-        itemList.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下无事项。' }));
-      } else {
-        const botKey = group.bot || '';
-        const isExpanded = Boolean(snapState.expandedBots[botKey]);
-        const visibleItems = (isExpanded || matchedItems.length <= 5) ? matchedItems : matchedItems.slice(0, 5);
-        for (const { bucket, item } of visibleItems) {
+      if (matchedItems.length === 0) itemList.appendChild(el('div', { className: 'empty-state', text: '当前筛选条件下无事项。' }));
+      else {
+        const botKey = group.bot || '', isExpanded = Boolean(snapState.expandedBots[botKey]);
+        for (const { bucket, item } of ((isExpanded || matchedItems.length <= 5) ? matchedItems : matchedItems.slice(0, 5))) {
           const [bLabel, bTone] = bucketNames[bucket];
           itemList.appendChild(el('div', { className: 'item-row' },
             el('div', { className: 'item-top' }, el('span', { className: 'mono', text: `#${item.id || '--'}` }), createPill(bLabel, bTone)),
@@ -1083,8 +1069,8 @@ a:hover { text-decoration: underline; }
           ));
         }
         if (matchedItems.length > 5) {
-          const moreBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: isExpanded ? '收起' : `展开其余 ${matchedItems.length - 5} 条`, attrs: { 'aria-expanded': isExpanded ? 'true' : 'false', 'data-bot-expand': botKey } });
-          moreBtn.addEventListener('click', () => { snapState.expandedBots[botKey] = !isExpanded; const s = curSnap(); if (s) renderMainlineGroups(s.mainline); });
+          const moreBtn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: isExpanded ? '收起' : `展开其余 ${matchedItems.length - 5} 条`, attrs: { 'aria-expanded': isExpanded ? 'true' : 'false', 'data-bot-expand': botKey, 'data-focus-key': `ml-expand:${botKey}` } });
+          moreBtn.addEventListener('click', () => withSnapFocus('mainline', () => { snapState.expandedBots[botKey] = !isExpanded; const s = curSnap(); if (s) renderMainlineGroups(s.mainline); }));
           itemList.appendChild(moreBtn);
         }
       }
@@ -1113,27 +1099,19 @@ a:hover { text-decoration: underline; }
 
   function updateRoutingResetBtn() {
     const f = snapState.routingFilter;
-    const isDirty = f.scope !== 'all' || f.status !== 'all' || f.repo !== 'all' || f.plane !== 'all' || Boolean((f.query || '').trim());
-    byId('btn-routing-reset').hidden = !isDirty;
+    byId('btn-routing-reset').hidden = !(f.scope !== 'all' || f.status !== 'all' || f.repo !== 'all' || f.plane !== 'all' || Boolean((f.query || '').trim()));
   }
 
-  function refreshRoutingView() {
-    const s = curSnap();
-    if (s) { renderRoutingFilters(s.routing, s.planes); renderRoutingTab(s.routing, s.planes); }
-  }
+  const refreshRoutingView = () => withSnapFocus('routing', () => { const s = curSnap(); if (s) { renderRoutingFilters(s.routing, s.planes); renderRoutingTab(s.routing, s.planes); } });
 
   function renderRoutingFilters(routing, planes) {
     const activeRuns = (routing && Array.isArray(routing.active_runs) ? routing.active_runs : []).filter(isPlainObj);
     const recentRuns = (routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : []).filter(isPlainObj);
-    const allRuns = activeRuns.concat(recentRuns);
-    const planeLabels = buildPlaneLabelMap(planes);
+    const allRuns = activeRuns.concat(recentRuns), planeLabels = buildPlaneLabelMap(planes);
 
-    const scopeWrap = byId('filter-routing-scope');
-    clearNode(scopeWrap);
+    const scopeWrap = byId('filter-routing-scope'); clearNode(scopeWrap);
     for (const [val, label, count] of [['all', '全部运行', allRuns.length], ['active', '活跃中', activeRuns.length], ['recent', '24h 近期', recentRuns.length]]) {
-      const btn = el('button', { type: 'button', className: 'subview-btn', attrs: { 'data-val': val, 'aria-pressed': snapState.routingFilter.scope === val ? 'true' : 'false', 'aria-label': `运行范围 ${label}` } },
-        el('span', { text: label }), el('span', { className: 'subview-count', text: count })
-      );
+      const btn = el('button', { type: 'button', className: 'subview-btn', attrs: { 'data-val': val, 'data-focus-key': `rt-scope:${val}`, 'aria-pressed': snapState.routingFilter.scope === val ? 'true' : 'false', 'aria-label': `运行范围 ${label}` } }, el('span', { text: label }), el('span', { className: 'subview-count', text: count }));
       btn.addEventListener('click', () => { snapState.routingFilter.scope = val; refreshRoutingView(); });
       scopeWrap.appendChild(btn);
     }
@@ -1146,12 +1124,12 @@ a:hover { text-decoration: underline; }
       ['err', `失败·拒绝 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'err')).length})`, '筛选失败与拒绝'],
       ['rework', `有返工 (${scopedRuns.filter((r) => matchesStatusQuick(r, 'rework')).length})`, '筛选有返工']
     ];
-    syncPillGroup(byId('filter-routing-status'), statusItems, snapState.routingFilter.status, (v) => { snapState.routingFilter.status = v; refreshRoutingView(); });
+    syncPillGroup(byId('filter-routing-status'), statusItems, snapState.routingFilter.status, (v) => { snapState.routingFilter.status = v; refreshRoutingView(); }, 'rt-status');
 
     const repoCounts = new Map(), shortCounts = new Map(), planeCounts = new Map();
     for (const run of allRuns) {
-      if (run.repo) repoCounts.set(run.repo, (repoCounts.get(run.repo) || 0) + 1);
-      for (const pl of Array.isArray(run.placements) ? run.placements : []) if (pl) planeCounts.set(pl, (planeCounts.get(pl) || 0) + 1);
+      if (typeof run.repo === 'string' && run.repo) repoCounts.set(run.repo, (repoCounts.get(run.repo) || 0) + 1);
+      for (const pl of strList(run.placements)) planeCounts.set(pl, (planeCounts.get(pl) || 0) + 1);
     }
     for (const repo of repoCounts.keys()) { const sh = Core.shortRepoName(repo); shortCounts.set(sh, (shortCounts.get(sh) || 0) + 1); }
 
@@ -1159,12 +1137,8 @@ a:hover { text-decoration: underline; }
     if (snapState.routingFilter.repo !== 'all' && !repoCounts.has(snapState.routingFilter.repo)) snapState.routingFilter.repo = 'all';
     byId('routing-repo-row').hidden = repoSorted.length === 0;
     if (repoSorted.length > 0) {
-      const repoItems = [['all', '全部仓库', '筛选全部仓库'], ...repoSorted.map(([r, c]) => {
-        const sh = Core.shortRepoName(r);
-        const disp = (shortCounts.get(sh) || 0) > 1 ? r : sh;
-        return [r, `${disp} (${c})`, `按仓库筛选 ${r}`, r];
-      })];
-      syncPillGroup(byId('filter-routing-repo'), repoItems, snapState.routingFilter.repo, (v) => { snapState.routingFilter.repo = v; refreshRoutingView(); });
+      const repoItems = [['all', '全部仓库', '筛选全部仓库'], ...repoSorted.map(([r, c]) => { const sh = Core.shortRepoName(r); return [r, `${(shortCounts.get(sh) || 0) > 1 ? r : sh} (${c})`, `按仓库筛选 ${r}`, r]; })];
+      syncPillGroup(byId('filter-routing-repo'), repoItems, snapState.routingFilter.repo, (v) => { snapState.routingFilter.repo = v; refreshRoutingView(); }, 'rt-repo');
     }
 
     const planeSorted = Array.from(planeCounts.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
@@ -1172,25 +1146,24 @@ a:hover { text-decoration: underline; }
     byId('routing-plane-row').hidden = planeSorted.length === 0;
     if (planeSorted.length > 0) {
       const planeItems = [['all', '全部平面', '筛选全部平面'], ...planeSorted.map(([id, c]) => [id, `${planeLabels[id] || id} (${c})`, `按平面筛选 ${planeLabels[id] || id}`, id])];
-      syncPillGroup(byId('filter-routing-plane'), planeItems, snapState.routingFilter.plane, (v) => { snapState.routingFilter.plane = v; refreshRoutingView(); });
+      syncPillGroup(byId('filter-routing-plane'), planeItems, snapState.routingFilter.plane, (v) => { snapState.routingFilter.plane = v; refreshRoutingView(); }, 'rt-plane');
     }
     updateRoutingResetBtn();
   }
 
   function matchesRoutingFilter(run) {
-    const f = snapState.routingFilter;
+    const f = snapState.routingFilter, placements = strList(run.placements);
     if (!matchesStatusQuick(run, f.status)) return false;
-    if (f.plane !== 'all' && !(Array.isArray(run.placements) && run.placements.includes(f.plane))) return false;
-    if (f.repo !== 'all' && run.repo !== f.repo) return false;
+    if (f.plane !== 'all' && !placements.includes(f.plane)) return false;
+    if (f.repo !== 'all' && (typeof run.repo !== 'string' || run.repo !== f.repo)) return false;
     const q = (f.query || '').trim().toLowerCase();
     if (!q) return true;
-    return [run.run_id, run.repo, run.phase, run.status, run.reason, (run.agents || []).join(' '), (run.models || []).join(' '), (run.placements || []).join(' ')].join(' ').toLowerCase().includes(q);
+    const parts = [run.run_id, run.repo, run.phase, run.status, run.reason].filter((x) => typeof x === 'string');
+    return parts.concat(strList(run.agents), strList(run.models), placements).join(' ').toLowerCase().includes(q);
   }
 
   function cleanRunPlanes(placements, planeLabels) {
-    const raw = (Array.isArray(placements) ? placements : []).filter(Boolean);
-    const hasLocal = raw.includes('local');
-    const seen = new Set(), out = [];
+    const raw = strList(placements), hasLocal = raw.includes('local'), seen = new Set(), out = [];
     for (const pl of raw) {
       if (hasLocal && pl !== 'local' && /-local$/i.test(pl)) continue;
       const label = planeLabels[pl] || pl;
@@ -1204,95 +1177,73 @@ a:hover { text-decoration: underline; }
     const statusClsMap = { running: 'is-status-running', waiting: 'is-status-waiting', done: 'is-status-ok', merged: 'is-status-ok', failed: 'is-status-err', blocked: 'is-status-err', refused: 'is-status-err' };
     const fullId = String(run.run_id || '--'), shortId = fullId.length > 8 ? fullId.slice(0, 8) : fullId;
     const isErrStatus = run.status === 'failed' || run.status === 'blocked' || run.status === 'refused';
+    const repoStr = typeof run.repo === 'string' ? run.repo : '', reasonStr = typeof run.reason === 'string' ? run.reason : '';
+    const rawPlacements = strList(run.placements), rawAgents = strList(run.agents), rawModels = strList(run.models);
 
-    const idChip = el('button', { type: 'button', className: 'run-id-chip', text: shortId, attrs: { title: '点击复制完整 run_id', 'aria-label': `复制 run_id ${fullId}`, 'data-run-id': fullId } });
+    const idChip = el('button', { type: 'button', className: 'run-id-chip', text: shortId, attrs: { title: '点击复制完整 run_id', 'aria-label': `复制 run_id ${fullId}`, 'data-run-id': fullId, 'data-focus-key': `run:${fullId}:copy` } });
     idChip.addEventListener('click', () => {
+      const flash = (msg) => { idChip.textContent = msg; const t = setTimeout(() => { idChip.textContent = shortId; }, 1200); if (t && typeof t.unref === 'function') t.unref(); };
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        Promise.resolve(navigator.clipboard.writeText(fullId)).catch(() => {});
-      }
-      idChip.textContent = '已复制';
-      const t = setTimeout(() => { idChip.textContent = shortId; }, 1200);
-      if (t && typeof t.unref === 'function') t.unref();
+        Promise.resolve().then(() => navigator.clipboard.writeText(fullId)).then(() => flash('已复制'), () => flash('复制失败'));
+      } else flash('复制失败');
     });
 
     const tags = el('div', { className: 'run-tags' });
-    for (const md of Array.from(new Set((Array.isArray(run.models) ? run.models : []).filter(Boolean)))) tags.appendChild(el('span', { className: 'tag', text: md }));
-    for (const plLabel of cleanRunPlanes(run.placements, planeLabels)) tags.appendChild(el('span', { className: 'tag', text: plLabel }));
+    for (const md of Array.from(new Set(rawModels))) tags.appendChild(el('span', { className: 'tag', text: md }));
+    for (const plLabel of cleanRunPlanes(rawPlacements, planeLabels)) tags.appendChild(el('span', { className: 'tag', text: plLabel }));
 
     const isDetailOpen = Boolean(snapState.expandedRuns[fullId]);
-    const detailBtn = el('button', { type: 'button', className: 'chip-toggle', text: isDetailOpen ? '收起' : '详情', attrs: { 'aria-expanded': isDetailOpen ? 'true' : 'false', 'data-run-detail': fullId } });
-    detailBtn.addEventListener('click', () => { snapState.expandedRuns[fullId] = !isDetailOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); });
+    const detailBtn = el('button', { type: 'button', className: 'chip-toggle', text: isDetailOpen ? '收起' : '详情', attrs: { 'aria-expanded': isDetailOpen ? 'true' : 'false', 'data-run-detail': fullId, 'data-focus-key': `run:${fullId}:detail` } });
+    detailBtn.addEventListener('click', () => withSnapFocus('routing', () => { snapState.expandedRuns[fullId] = !isDetailOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
 
     let reasonBox = null;
-    if (run.reason) {
-      const longReason = run.reason.length > 100, isReasonOpen = Boolean(snapState.expandedReasons[fullId]);
-      const reasonToggle = longReason ? el('button', { type: 'button', className: 'reason-toggle', text: isReasonOpen ? '收起' : '展开全文', attrs: { 'aria-expanded': isReasonOpen ? 'true' : 'false', 'data-reason-toggle': fullId } }) : null;
-      if (reasonToggle) reasonToggle.addEventListener('click', () => { snapState.expandedReasons[fullId] = !isReasonOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); });
-      reasonBox = el('div', { className: isErrStatus ? 'run-reason is-err' : 'run-reason' },
-        el('span', { className: longReason && !isReasonOpen ? 'run-reason-text is-clamped' : 'run-reason-text', text: run.reason }),
-        reasonToggle
-      );
+    if (reasonStr) {
+      const longReason = reasonStr.length > 100, isReasonOpen = Boolean(snapState.expandedReasons[fullId]);
+      const reasonToggle = longReason ? el('button', { type: 'button', className: 'reason-toggle', text: isReasonOpen ? '收起' : '展开全文', attrs: { 'aria-expanded': isReasonOpen ? 'true' : 'false', 'data-reason-toggle': fullId, 'data-focus-key': `run:${fullId}:reason` } }) : null;
+      if (reasonToggle) reasonToggle.addEventListener('click', () => withSnapFocus('routing', () => { snapState.expandedReasons[fullId] = !isReasonOpen; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
+      reasonBox = el('div', { className: isErrStatus ? 'run-reason is-err' : 'run-reason' }, el('span', { className: longReason && !isReasonOpen ? 'run-reason-text is-clamped' : 'run-reason-text', text: reasonStr }), reasonToggle);
     }
 
     let detailDrawer = null;
     if (isDetailOpen) {
       const meta = [`run_id: ${fullId}`];
-      if (run.repo) meta.push(`repo: ${run.repo}`);
+      if (repoStr) meta.push(`repo: ${repoStr}`);
       if (run.wave !== null && run.wave !== undefined) meta.push(`wave: ${run.wave}`);
       if (run.last_event) meta.push(`last_event: ${run.last_event}`);
-      if (Array.isArray(run.placements) && run.placements.length > 0) meta.push(`placements: ${run.placements.join(', ')}`);
-      if (Array.isArray(run.agents) && run.agents.length > 0) meta.push(`agents: ${run.agents.join(', ')}`);
+      if (rawPlacements.length > 0) meta.push(`placements: ${rawPlacements.join(', ')}`);
+      if (rawAgents.length > 0) meta.push(`agents: ${rawAgents.join(', ')}`);
       detailDrawer = el('div', { className: 'lane-detail-drawer mono', text: meta.join(' · ') });
     }
 
-    const phaseText = run.phase ? (Core.PHASE_LABELS[run.phase] || run.phase) : '';
-    const riskText = run.risk ? (Core.RISK_LABELS[run.risk] || run.risk) : '';
+    const phaseText = run.phase ? (Core.PHASE_LABELS[run.phase] || run.phase) : '', riskText = run.risk ? (Core.RISK_LABELS[run.risk] || run.risk) : '';
     const cls = ['run-card', isRecent ? 'is-recent' : '', statusClsMap[run.status] || ''].filter(Boolean).join(' ');
     return el('article', { className: cls },
       el('div', { className: 'run-head' },
-        el('div', { className: 'run-head-left' },
-          el('span', { className: 'run-repo-title', text: Core.shortRepoName(run.repo) || '(未记录仓库)', attrs: run.repo ? { title: run.repo } : null }),
-          phaseText ? el('span', { className: 'tag', text: phaseText }) : null,
-          createPill(run.status || '--', toneMap[run.status] || 'muted')
-        ),
-        el('div', { className: 'run-head-right item-meta' },
-          el('span', { text: Core.formatAge(run.age_s) }),
-          createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR')
-        )
+        el('div', { className: 'run-head-left' }, el('span', { className: 'run-repo-title', text: Core.shortRepoName(repoStr) || '(未记录仓库)', attrs: repoStr ? { title: repoStr } : null }), phaseText ? el('span', { className: 'tag', text: phaseText }) : null, createPill(run.status || '--', toneMap[run.status] || 'muted')),
+        el('div', { className: 'run-head-right item-meta' }, el('span', { text: Core.formatAge(run.age_s) }), createSafeExternalLink(run.pr_url, run.pr_number ? `PR #${run.pr_number}` : '查看 PR'))
       ),
-      el('div', { className: 'run-subrow item-meta' },
-        idChip,
-        riskText ? (run.risk === 'high' ? createPill(riskText, 'warn') : el('span', { text: riskText })) : null,
-        el('span', { text: `${run.nodes || 0} 节点` }),
-        run.rework_rounds > 0 ? createPill(`返工 ${run.rework_rounds}`, 'warn') : null
-      ),
-      reasonBox,
-      el('div', { className: 'run-footer' }, tags, detailBtn),
-      detailDrawer
+      el('div', { className: 'run-subrow item-meta' }, idChip, riskText ? (run.risk === 'high' ? createPill(riskText, 'warn') : el('span', { text: riskText })) : null, el('span', { text: `${run.nodes || 0} 节点` }), run.rework_rounds > 0 ? createPill(`返工 ${run.rework_rounds}`, 'warn') : null),
+      reasonBox, el('div', { className: 'run-footer' }, tags, detailBtn), detailDrawer
     );
   }
 
   function renderRoutingTab(routing, planes) {
     const activeGrid = byId('active-runs-grid'), recentGrid = byId('recent-runs-grid'), moreWrap = byId('recent-runs-more');
     clearNode(activeGrid); clearNode(recentGrid); clearNode(moreWrap);
-    const { scope } = snapState.routingFilter;
-    const planeLabels = buildPlaneLabelMap(planes || (curSnap() ? curSnap().planes : []));
+    const { scope } = snapState.routingFilter, planeLabels = buildPlaneLabelMap(planes || (curSnap() ? curSnap().planes : []));
     const activeRuns = (routing && Array.isArray(routing.active_runs) ? routing.active_runs : []).filter(isPlainObj);
     const recentRuns = (routing && Array.isArray(routing.recent_runs) ? routing.recent_runs : []).filter(isPlainObj);
 
     byId('active-runs-section').hidden = scope === 'recent';
     byId('recent-runs-section').hidden = scope === 'active';
-
     const filteredActive = scope === 'recent' ? [] : activeRuns.filter(matchesRoutingFilter);
     const filteredRecent = scope === 'active' ? [] : recentRuns.filter(matchesRoutingFilter);
-    const okCount = filteredRecent.filter((r) => matchesStatusQuick(r, 'done')).length;
-    const errCount = filteredRecent.filter((r) => matchesStatusQuick(r, 'err')).length;
-    const reworkCount = filteredRecent.filter((r) => matchesStatusQuick(r, 'rework')).length;
+    const shownRecent = snapState.recentRunsExpanded ? filteredRecent : filteredRecent.slice(0, 10);
 
     byId('routing-meta').textContent = `活跃 ${activeRuns.length} · 24h 近期 ${recentRuns.length}`;
     byId('active-runs-meta').textContent = `显示 ${filteredActive.length} / ${activeRuns.length}`;
-    byId('recent-runs-summary').textContent = `完成 ${okCount} · 失败/拒绝 ${errCount} · 返工 ${reworkCount}`;
-    byId('recent-runs-meta').textContent = `显示 ${filteredRecent.length} / ${recentRuns.length}`;
+    byId('recent-runs-summary').textContent = `完成 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'done')).length} · 失败/拒绝 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'err')).length} · 返工 ${filteredRecent.filter((r) => matchesStatusQuick(r, 'rework')).length}`;
+    byId('recent-runs-meta').textContent = `显示 ${shownRecent.length} / ${recentRuns.length}`;
 
     if (filteredActive.length === 0) activeGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的活跃 Run。' }));
     else for (const run of filteredActive) activeGrid.appendChild(createRunCard(run, false, planeLabels));
@@ -1301,11 +1252,11 @@ a:hover { text-decoration: underline; }
       recentGrid.appendChild(el('div', { className: 'empty-state', text: '暂无匹配的近期 Run。' }));
       moreWrap.hidden = true;
     } else {
-      for (const run of (snapState.recentRunsExpanded ? filteredRecent : filteredRecent.slice(0, 10))) recentGrid.appendChild(createRunCard(run, true, planeLabels));
+      for (const run of shownRecent) recentGrid.appendChild(createRunCard(run, true, planeLabels));
       moreWrap.hidden = filteredRecent.length <= 10;
       if (filteredRecent.length > 10) {
-        const btn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.recentRunsExpanded ? '收起' : `展开全部 ${filteredRecent.length} 条`, attrs: { 'aria-expanded': snapState.recentRunsExpanded ? 'true' : 'false', 'data-action': 'toggle-recent-runs' } });
-        btn.addEventListener('click', () => { snapState.recentRunsExpanded = !snapState.recentRunsExpanded; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); });
+        const btn = el('button', { type: 'button', className: 'chip-toggle expand-btn', text: snapState.recentRunsExpanded ? '收起' : `展开全部 ${filteredRecent.length} 条`, attrs: { 'aria-expanded': snapState.recentRunsExpanded ? 'true' : 'false', 'data-action': 'toggle-recent-runs', 'data-focus-key': 'rt:recent-expand' } });
+        btn.addEventListener('click', () => withSnapFocus('routing', () => { snapState.recentRunsExpanded = !snapState.recentRunsExpanded; const s = curSnap(); if (s) renderRoutingTab(s.routing, s.planes); }));
         moreWrap.appendChild(btn);
       }
     }
@@ -1314,11 +1265,13 @@ a:hover { text-decoration: underline; }
   function renderActiveSnapshotTab(snap) {
     if (!snap) return;
     if (snapState.activeTab === 'mainline' && snapState.renderedSnap.mainline !== snap) {
-      renderKpis(isPlainObj(snap.summary) ? snap.summary : {}); renderNeedsYou(snap.mainline); renderPlanes(snap.planes);
-      renderAnomalies(snap.anomalies); renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline);
+      withSnapFocus('mainline', () => {
+        renderKpis(isPlainObj(snap.summary) ? snap.summary : {}); renderNeedsYou(snap.mainline); renderPlanes(snap.planes);
+        renderAnomalies(snap.anomalies); renderMainlineFilters(snap.mainline); renderMainlineGroups(snap.mainline);
+      });
       snapState.renderedSnap.mainline = snap;
     } else if (snapState.activeTab === 'routing' && snapState.renderedSnap.routing !== snap) {
-      renderRoutingFilters(snap.routing, snap.planes); renderRoutingTab(snap.routing, snap.planes);
+      withSnapFocus('routing', () => { renderRoutingFilters(snap.routing, snap.planes); renderRoutingTab(snap.routing, snap.planes); });
       snapState.renderedSnap.routing = snap;
     }
   }
@@ -1327,14 +1280,16 @@ a:hover { text-decoration: underline; }
     const snap = curSnap();
     try {
       renderTopbar(snap); renderBanners(snap);
-      if (!snap) return;
+      if (!snap) return true;
       const summary = isPlainObj(snap.summary) ? snap.summary : {};
       byId('tab-count-mainline').textContent = String((summary.needs_you_total || 0) + (summary.in_progress_items || 0));
       byId('tab-count-routing').textContent = String(summary.workro_active_runs || 0);
       renderActiveSnapshotTab(snap);
+      return true;
     } catch (err) {
       snapState.offlineError = `渲染快照失败：${err && err.message ? err.message : '数据格式异常'}`;
       try { renderTopbar(snapState.lastGoodSnapshot); renderBanners(snapState.lastGoodSnapshot); } catch (_nested) {}
+      return false;
     }
   }
 
@@ -1346,7 +1301,7 @@ a:hover { text-decoration: underline; }
   async function fetchSnapshot(forceRefresh) {
     if (snapState.demo) {
       const demoDoc = loadDemoSnapshot();
-      if (isPlainObj(demoDoc)) { snapState.snapshot = demoDoc; snapState.lastGoodSnapshot = demoDoc; snapState.offlineError = null; renderSnapshotViews(); }
+      if (isPlainObj(demoDoc)) { snapState.snapshot = demoDoc; snapState.offlineError = null; if (renderSnapshotViews()) snapState.lastGoodSnapshot = demoDoc; }
       return;
     }
     if (snapState.inFlight) return;
@@ -1362,14 +1317,17 @@ a:hover { text-decoration: underline; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const doc = await res.json();
       if (!isPlainObj(doc)) throw new Error('快照格式无效');
-      snapState.snapshot = doc; snapState.lastGoodSnapshot = doc; snapState.offlineError = null;
+      const prevSnap = snapState.snapshot;
+      snapState.snapshot = doc; snapState.offlineError = null;
+      if (renderSnapshotViews()) snapState.lastGoodSnapshot = doc;
+      else snapState.snapshot = prevSnap;
     } catch (err) {
       const msg = timedOut || (err && err.name === 'AbortError') ? `请求超时（>${Math.round(Core.SNAPSHOT_TIMEOUT_MS / 1000)}s）` : (err && err.message ? err.message : '网络错误');
       snapState.offlineError = `获取 /api/snapshot 失败：${msg}`;
+      try { renderSnapshotViews(); } catch (_err) {}
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
       snapState.inFlight = false;
-      try { renderSnapshotViews(); } catch (_err) {}
     }
   }
 
