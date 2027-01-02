@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, exec_local, host_reservations, notify, orca_probe, ship, split_worker
@@ -46,6 +47,7 @@ _NOTICE_PAUSE = 300
 _MAX_RELEASE_ATTEMPTS = 3
 _RELEASE_ATTEMPTS_FILE = "release-attempts.json"
 _RELEASE_LOCK_FILE = "sweep-release.lock"
+_RELEASE_SPAWNED = threading.local()
 _READ_ERRORS = entry_wait._READ_ERRORS + (AttributeError, ship.Refused, split_worker.SplitRefused)
 
 
@@ -875,6 +877,7 @@ def _release_seats(directory, executable, env, *, stopped):
             subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
             started = True
+            _RELEASE_SPAWNED.value = True
     return started
 
 
@@ -911,6 +914,16 @@ def _write_release_attempts(directory, key, attempts):
     entry._write_json(directory / _RELEASE_ATTEMPTS_FILE, dict(key=key, attempts=attempts))
 
 
+def _rollback_release_attempts(directory, key, attempts):
+    try:
+        if attempts > 0:
+            _write_release_attempts(directory, key, attempts)
+        else:
+            (directory / _RELEASE_ATTEMPTS_FILE).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _try_release_unknown(directory, executable, env):
     """Serialize release attempts per run directory, persisting the incremented cap before spawning.
 
@@ -927,18 +940,15 @@ def _try_release_unknown(directory, executable, env):
                 _write_release_attempts(directory, release_key, attempts + 1)
             except Exception:
                 return "not_started"
+            _RELEASE_SPAWNED.value = False
             try:
                 started = _release_seats(directory, executable, env, stopped=False)
             except Exception:
+                if not getattr(_RELEASE_SPAWNED, "value", False):
+                    _rollback_release_attempts(directory, release_key, attempts)
                 return "not_started"  # Asking for the release must never cost the person the notice.
             if not started:
-                try:
-                    if attempts > 0:
-                        _write_release_attempts(directory, release_key, attempts)
-                    else:
-                        (directory / _RELEASE_ATTEMPTS_FILE).unlink(missing_ok=True)
-                except Exception:
-                    pass
+                _rollback_release_attempts(directory, release_key, attempts)
                 return "not_started"
             return "started"
     except ship.Refused as exc:

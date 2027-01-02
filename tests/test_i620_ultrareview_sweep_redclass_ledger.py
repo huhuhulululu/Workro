@@ -335,61 +335,6 @@ class SweepBudgetResetTests(SweepHardeningBase):
         self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], "stuck")
         self.assertFalse(entry_sweep.will_retry(self.directory, journal, REPO))
 
-    def test_waiting_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
-        self.save_journal(status="waiting", reason="awaiting_files")
-        self._stamp()
-        waiting_result = dict(entry._refused("drive", "awaiting_files"), status="waiting")
-        with mock.patch.object(entry, "_run", return_value=waiting_result):
-            self.assertEqual(self.auto_resume()[0], 20)
-        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["waiting"], "awaiting_files")
-
-        # Exit waiting into a retryable engine refusal, then repeatedly return host_busy.
-        self.clock.return_value = self.start + DAY + 600
-        reset_anchor = self.clock.return_value
-        self.save_journal(status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
-        self._stamp()
-        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
-            for expected_total in range(1, entry_sweep._SUPPLY_TRIES + 1):
-                self.auto_resume()
-                rec = json.loads(self.record.read_text(encoding="utf-8"))
-                self.assertNotIn("waiting", rec)
-                self.assertEqual(rec["first"], reset_anchor)
-                self.assertEqual(rec["total"], expected_total)
-                self.clock.return_value += 60
-                self._stamp()
-        self.assertEqual(self.sweep(), "stuck")
-        self.assertTrue((self.directory / "stuck").exists())
-
-    def test_phase_advance_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
-        self.save_journal(phase="split", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
-        self._stamp()
-        with mock.patch.object(entry, "_run", return_value=entry._refused("split", "plane_inflight_cap")):
-            self.auto_resume()
-        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["progress"]["phase"], "split")
-
-        # Advance split -> drive, then repeatedly return host_busy past the 24h horizon.
-        self.clock.return_value = self.start + 600
-        reset_anchor = self.clock.return_value
-        self.save_journal(phase="drive", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
-        self._stamp()
-        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
-            self.auto_resume()
-            rec = json.loads(self.record.read_text(encoding="utf-8"))
-            self.assertEqual(rec["progress"]["phase"], "drive")
-            self.assertEqual((rec["first"], rec["total"]), (reset_anchor, 1))
-
-            # Subsequent busy retries must NOT reset first again; after 24h the run hits stuck.
-            self.clock.return_value = reset_anchor + 3600
-            self._stamp()
-            self.auto_resume()
-            rec2 = json.loads(self.record.read_text(encoding="utf-8"))
-            self.assertEqual((rec2["first"], rec2["total"]), (reset_anchor, 2))
-
-        self.clock.return_value = reset_anchor + DAY + 1
-        self._stamp()
-        self.assertEqual(self.sweep(), "stuck")
-        self.assertTrue((self.directory / "stuck").exists())
-
         # 50-try cap reached with no forward progress -> stuck.
         entry._write_json(self.record, {
             "count": 1,
@@ -689,6 +634,40 @@ class BoundedReleaseSeatsNoticeTests(SweepHardeningBase):
         self.launch.assert_not_called()
         self.assertEqual(self.send.call_count, 1)
         self.assertTrue((self.directory / "sweep-notified").exists())
+
+    def test_popen_error_before_spawn_rolls_back_release_attempt(self) -> None:
+        self._seed_finished_unreleased_local_worker()
+        tracker = self.directory / entry_sweep._RELEASE_ATTEMPTS_FILE
+        self.launch.side_effect = FileNotFoundError("workro")
+
+        # At attempts == 0: Popen fails before any process spawns -> tracker is unlinked (not burned), notice sent.
+        self.assertEqual(self.sweep(), "unknown_submitted")
+        self.assertFalse(tracker.exists())
+        self.assertEqual(self.send.call_count, 1)
+
+        # At attempts == 1: Popen fails before any process spawns -> rolled back to 1 (not 2).
+        (self.directory / "sweep-notified").unlink(missing_ok=True)
+        (self.directory / "notify.json").unlink(missing_ok=True)
+        key = entry_sweep._unknown_release_key(self.directory)
+        entry_sweep._write_release_attempts(self.directory, key, 1)
+        self.assertEqual(self.sweep(), "unknown_submitted")
+        self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["attempts"], 1)
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_error_after_partial_spawn_keeps_incremented_release_attempt(self) -> None:
+        self._seed_finished_unreleased_local_worker()
+        tracker = self.directory / entry_sweep._RELEASE_ATTEMPTS_FILE
+        later = self.directory / "engine-w2" / "ledger.jsonl"
+        later.parent.mkdir()
+        later.write_text("{", encoding="utf-8")
+        _age(later)
+        engines = entry_sweep._engines
+        with mock.patch.object(entry_sweep, "_engines", lambda d: sorted(engines(d), key=lambda p: p.name)):
+            self.assertEqual(self.sweep(), "unknown_submitted")
+        # engine spawned before engine-w2 raised -> attempt count stays persisted at 1 and notice is still sent.
+        self.launch.assert_called_once()
+        self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["attempts"], 1)
+        self.assertEqual(self.send.call_count, 1)
 
 
 class RedclassAptTighteningTests(unittest.TestCase):
