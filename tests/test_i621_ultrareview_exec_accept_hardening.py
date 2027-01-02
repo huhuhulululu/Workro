@@ -86,7 +86,7 @@ def _make_lane_cfg() -> exec_local_model.LaneConfig:
     )
 
 
-class TestS2_1SecondRulesRecheckPreservesRetryableError(unittest.TestCase):
+class SecondRulesRecheckTests(unittest.TestCase):
     """[S2-1] Second _reverify_rules_at_base preserves retryable non-rules ExecLocalError."""
 
     def _run_second_reverify(self, second_exc: exec_local_model.ExecLocalError) -> tuple:
@@ -167,7 +167,7 @@ class TestS2_1SecondRulesRecheckPreservesRetryableError(unittest.TestCase):
                 self.assertEqual(events, [])
 
 
-class TestS2_2ReadWorkerListBounds(unittest.TestCase):
+class ReadWorkerListBoundsTests(unittest.TestCase):
     """[S2-2] _read_worker_list enforces max page limit and total wall-clock deadline."""
 
     def test_multipage_within_bounds_succeeds(self) -> None:
@@ -317,7 +317,7 @@ class TestS2_2ReadWorkerListBounds(unittest.TestCase):
         self.assertEqual((status2, reason2), (orca_stop_confirm.STOP_UNCONFIRMED, "orca_worker_list_deadline_exceeded"))
 
 
-class TestS2_3OpenPrPreservesAcceptOnNonConflictLsRemote(unittest.TestCase):
+class OpenPrLsRemoteTests(unittest.TestCase):
     """[S2-3] open_pr passes void_accept=False on remote_branch_missing/ls_remote_malformed/ls_remote_ambiguous."""
 
     def _seed_accept(self, led: ledger_mod.Ledger) -> None:
@@ -448,7 +448,7 @@ class TestS2_3OpenPrPreservesAcceptOnNonConflictLsRemote(unittest.TestCase):
             self.assertEqual(led.read_events()[-1]["type"], "reject")
 
 
-class TestS2_4AndS2_6SplitWorkerBindRetryAndFinalizeDedup(unittest.TestCase):
+class SplitWorkerBindRetryTests(unittest.TestCase):
     """[S2-4] & [S2-6] Bounded bind_local_worker retry, state persistence, launch_guard cleanup & codex finalize."""
 
     def _setup_split_env(self, root: Path):
@@ -726,7 +726,7 @@ class TestS2_4AndS2_6SplitWorkerBindRetryAndFinalizeDedup(unittest.TestCase):
             )
 
 
-class TestS2_7StopIdentityLookupsBatchFlush(unittest.TestCase):
+class StopIdentityBatchFlushTests(unittest.TestCase):
     """[S2-7] _StopIdentityLookups batches persistence into a single atomic write on flush()."""
 
     def test_multiple_remembers_perform_single_atomic_write_on_flush(self) -> None:
@@ -843,7 +843,7 @@ class TestS2_7StopIdentityLookupsBatchFlush(unittest.TestCase):
             self.assertEqual(set(persisted["local"].keys()), set(sparse_ids))
 
 
-class TestS2_5PushGitCredentialArgsHelper(unittest.TestCase):
+class PushCredentialArgsTests(unittest.TestCase):
     """[S2-5] Shared _push_git_credential_args helper in accept_core used by accept_decide."""
 
     def test_helper_output_and_accept_decide_usage(self) -> None:
@@ -862,7 +862,7 @@ class TestS2_5PushGitCredentialArgsHelper(unittest.TestCase):
         self.assertGreaterEqual(src.count("_push_git_credential_args("), 2)
 
 
-class TestS1_8S1_9S1_10HostReservationsDedup(unittest.TestCase):
+class HostReservationsDedupTests(unittest.TestCase):
     """[S1-8], [S1-9], [S1-10] Env scrubber reuse, shared _flock_file, and _release_marker_for_entry reuse."""
 
     def test_s1_8_scrubbed_orca_env_delegates_without_cycle_or_regression(self) -> None:
