@@ -22,7 +22,7 @@ from workro.slot_hold import DRIVER_SLOT_ENV
 # Seat wait keeps DEFAULT_TIMEOUT_S. The plan worker counts its own limit from when that wait starts.
 DEFAULT_TIMEOUT_S, DEFAULT_WORKER_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 900.0, 2.0, 1024 * 1024
 _START_TRIES, _RELEASE_REPEATS = 3, 5
-_BIND_TIMEOUT_S, _BIND_RETRY_BASE_S, _BIND_RETRY_MAX_S = 30.0, 0.1, 2.0
+_BIND_RETRY_BASE_S, _BIND_RETRY_MAX_S = 0.1, 1.0
 _LOCK_BUSY = "reservation_lock_timeout"
 _RELEASE_RETRY = frozenset({_LOCK_BUSY, "reservation_live"})
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
@@ -616,56 +616,8 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             terminal = shown.get("terminal")
                     state.update(status="running", dispatch_id=did, terminal=terminal)
                     state_saved = False
-
-                    def _abort_bind_timeout(exc: host_reservations.HostReservationError) -> None:
-                        nonlocal started
-                        stop_argv = [
-                            cfg.orca_cmd, "orchestration", "worker-stop",
-                            "--environment", orca_probe.LOCAL_ENVIRONMENT,
-                            "--dispatch", did,
-                        ]
-                        try:
-                            runner(stop_argv, cwd=None, env=env, timeout=15.0)
-                        except (OSError, subprocess.TimeoutExpired, exec_local.ExecLocalError):
-                            pass
-                        try:
-                            stopped, stop_detail, _ = exec_local._read_orca_worker_stopped(
-                                {"sample_ref": did, "placement": "local"},
-                                resolved_placement="local",
-                                runner=runner,
-                                config_dir=cfg_dir,
-                                timeout_s=15.0,
-                            )
-                        except (OSError, subprocess.TimeoutExpired, exec_local.ExecLocalError) as stop_exc:
-                            stopped, stop_detail = False, f"worker_status_unreadable:{stop_exc.__class__.__name__}"
-                        if stopped:
-                            _cleanup_split_worktree()
-                            started = False
-                            state.pop("worktree_id", None)
-                            state.update(status="closed", closed_reason="split_bind_timeout_stopped")
-                            _save_state(work_dir, state)
-                            raise SplitRefused(
-                                exc.code,
-                                f"timed out binding split worker {did} to host reservation; worker stopped ({stop_detail})",
-                            ) from exc
-                        final_bound = False
-                        try:
-                            host_reservations.bind_local_worker(
-                                token, attempt, launch_id, did, terminal, config_dir=cfg_dir,
-                            )
-                            final_bound = True
-                        except host_reservations.HostReservationError:
-                            pass
-                        bind_note = "final_bind=bound" if final_bound else "final_bind=unbound"
-                        raise SplitRefused(
-                            exc.code,
-                            f"timed out binding split worker {did} to host reservation; "
-                            f"stop_unconfirmed ({stop_detail}, {bind_note})",
-                        ) from exc
-
-                    # Keep the launch guard through bounded registry contention until the seat belongs to the worker.
+                    # Keep the launch guard through registry contention until the seat belongs to the worker.
                     if host_reservations.is_valid_terminal_handle(terminal):
-                        bind_deadline = clock() + _BIND_TIMEOUT_S
                         backoff_s = _BIND_RETRY_BASE_S
                         while True:
                             try:
@@ -677,12 +629,7 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                     state_saved = True
                                 if exc.code != _LOCK_BUSY:
                                     raise
-                                remaining = bind_deadline - clock()
-                                if remaining <= 0:
-                                    _abort_bind_timeout(exc)
-                                sleep(min(backoff_s, remaining))
-                                if clock() >= bind_deadline:
-                                    _abort_bind_timeout(exc)
+                                sleep(backoff_s)
                                 backoff_s = min(backoff_s * 2.0, _BIND_RETRY_MAX_S)
                     if not state_saved:
                         _save_state(work_dir, state)
