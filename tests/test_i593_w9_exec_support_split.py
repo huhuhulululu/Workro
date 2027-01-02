@@ -322,6 +322,8 @@ class OrcaStopConfirmMonkeypatchParityTests(unittest.TestCase):
             lookups.identities = {}
             with mock.patch.object(exec_local_support, "_atomic_write_bytes", side_effect=spy_atomic_write):
                 lookups._remember("ctx_cache_1", ("task_1", "term_1", "wt_1"))
+                self.assertEqual(len(writes), 0)
+                lookups.flush()
 
             self.assertEqual(len(writes), 1)
             self.assertEqual(writes[0][0], str(state_dir / "orca-stop-identities.json"))

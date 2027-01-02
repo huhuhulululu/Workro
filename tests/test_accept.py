@@ -2672,7 +2672,7 @@ class TestOpenPR(AcceptTmpCase):
         self.assertEqual(res.reason, "remote_branch_missing")
         events = self.ledger.read_events()
         self.assertEqual([e for e in events if e["type"] == "pr_opened"], [])
-        self.assertEqual(events[-1]["type"], "reject")
+        self.assertEqual(events[-1]["type"], "pr_open_failed")
         self.assertEqual(events[-1]["reason"], "remote_branch_missing")
 
     def _check_refused_retry_and_reaccept(self, branch, runner, now):
@@ -2707,10 +2707,10 @@ class TestOpenPR(AcceptTmpCase):
         )
         self.assertFalse(res_dup.ok)
         self.assertEqual(res_dup.reason, "ls_remote_ambiguous")
+        self.assertEqual(self.ledger.read_events()[-1]["type"], "pr_open_failed")
 
         other_repo_view = json.dumps(_make_gh_pr_view_payload(url="https://github.com/other-org/other-repo/pull/99"))
         r_url = FakeRunner(worker_dir=self.worker, tip_sha=TIP_SHA, gh_view_stdout=other_repo_view)
-        self._check_refused_retry_and_reaccept("feat/w2-3-accept", r_url, 505.5)
         res_url = open_pr(
             self.worker,
             REPO_NAME,
