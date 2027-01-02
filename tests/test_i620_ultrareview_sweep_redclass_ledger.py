@@ -25,6 +25,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -203,6 +204,23 @@ class TornLedgerTailSweepTests(SweepHardeningBase):
                 self.assertEqual(entry_sweep._look(self.directory)[1], "ledger_unreadable")
                 self.assertEqual(self.sweep(), "ledger_unreadable")
 
+    def test_whitespace_only_and_lone_fragment_parity_with_ledger_read_events(self) -> None:
+        ledger = Ledger(str(self.engine))
+        for label, payload in (("space_newline", b" \n"), ("spaces_only", b"   "), ("blank_lines", b"\n  \n")):
+            with self.subTest(case=label):
+                self.ledger_path.write_bytes(payload)
+                self.assertEqual(ledger.read_events(), [])
+                self.assertEqual(entry_sweep._read_ledger_events(self.engine), [])
+
+        for label, payload in (("lone_brace", b"{"), ("space_nl_brace", b" \n{"), ("nl_brace", b"\n{")):
+            with self.subTest(case=label):
+                self.ledger_path.write_bytes(payload)
+                with self.assertRaises(LedgerError):
+                    ledger.read_events()
+                with self.assertRaises(host_reservations.HostReservationError) as ctx:
+                    entry_sweep._read_ledger_events(self.engine)
+                self.assertEqual(ctx.exception.code, "ledger_unreadable")
+
 
 class SweepBudgetResetTests(SweepHardeningBase):
     """[S1-2] Reset 24h/50-try budget on wait exit, phase/wave advance, or manual resume."""
@@ -317,6 +335,61 @@ class SweepBudgetResetTests(SweepHardeningBase):
         self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], "stuck")
         self.assertFalse(entry_sweep.will_retry(self.directory, journal, REPO))
 
+    def test_waiting_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
+        self.save_journal(status="waiting", reason="awaiting_files")
+        self._stamp()
+        waiting_result = dict(entry._refused("drive", "awaiting_files"), status="waiting")
+        with mock.patch.object(entry, "_run", return_value=waiting_result):
+            self.assertEqual(self.auto_resume()[0], 20)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["waiting"], "awaiting_files")
+
+        # Exit waiting into a retryable engine refusal, then repeatedly return host_busy.
+        self.clock.return_value = self.start + DAY + 600
+        reset_anchor = self.clock.return_value
+        self.save_journal(status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
+            for expected_total in range(1, entry_sweep._SUPPLY_TRIES + 1):
+                self.auto_resume()
+                rec = json.loads(self.record.read_text(encoding="utf-8"))
+                self.assertNotIn("waiting", rec)
+                self.assertEqual(rec["first"], reset_anchor)
+                self.assertEqual(rec["total"], expected_total)
+                self.clock.return_value += 60
+                self._stamp()
+        self.assertEqual(self.sweep(), "stuck")
+        self.assertTrue((self.directory / "stuck").exists())
+
+    def test_phase_advance_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
+        self.save_journal(phase="split", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("split", "plane_inflight_cap")):
+            self.auto_resume()
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["progress"]["phase"], "split")
+
+        # Advance split -> drive, then repeatedly return host_busy past the 24h horizon.
+        self.clock.return_value = self.start + 600
+        reset_anchor = self.clock.return_value
+        self.save_journal(phase="drive", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
+            self.auto_resume()
+            rec = json.loads(self.record.read_text(encoding="utf-8"))
+            self.assertEqual(rec["progress"]["phase"], "drive")
+            self.assertEqual((rec["first"], rec["total"]), (reset_anchor, 1))
+
+            # Subsequent busy retries must NOT reset first again; after 24h the run hits stuck.
+            self.clock.return_value = reset_anchor + 3600
+            self._stamp()
+            self.auto_resume()
+            rec2 = json.loads(self.record.read_text(encoding="utf-8"))
+            self.assertEqual((rec2["first"], rec2["total"]), (reset_anchor, 2))
+
+        self.clock.return_value = reset_anchor + DAY + 1
+        self._stamp()
+        self.assertEqual(self.sweep(), "stuck")
+        self.assertTrue((self.directory / "stuck").exists())
+
         # 50-try cap reached with no forward progress -> stuck.
         entry._write_json(self.record, {
             "count": 1,
@@ -328,6 +401,61 @@ class SweepBudgetResetTests(SweepHardeningBase):
         })
         self.assertEqual(entry_sweep._decision(self.directory, journal, REPO)[0], "stuck")
         self.assertFalse(entry_sweep.will_retry(self.directory, journal, REPO))
+
+    def test_waiting_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
+        self.save_journal(status="waiting", reason="awaiting_files")
+        self._stamp()
+        waiting_result = dict(entry._refused("drive", "awaiting_files"), status="waiting")
+        with mock.patch.object(entry, "_run", return_value=waiting_result):
+            self.assertEqual(self.auto_resume()[0], 20)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["waiting"], "awaiting_files")
+
+        # Exit waiting into a retryable engine refusal, then repeatedly return host_busy.
+        self.clock.return_value = self.start + DAY + 600
+        reset_anchor = self.clock.return_value
+        self.save_journal(status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
+            for expected_total in range(1, entry_sweep._SUPPLY_TRIES + 1):
+                self.auto_resume()
+                rec = json.loads(self.record.read_text(encoding="utf-8"))
+                self.assertNotIn("waiting", rec)
+                self.assertEqual(rec["first"], reset_anchor)
+                self.assertEqual(rec["total"], expected_total)
+                self.clock.return_value += 60
+                self._stamp()
+        self.assertEqual(self.sweep(), "stuck")
+        self.assertTrue((self.directory / "stuck").exists())
+
+    def test_phase_advance_then_busy_retry_loop_consumes_reset_and_hits_stuck(self) -> None:
+        self.save_journal(phase="split", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("split", "plane_inflight_cap")):
+            self.auto_resume()
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["progress"]["phase"], "split")
+
+        # Advance split -> drive, then repeatedly return host_busy past the 24h horizon.
+        self.clock.return_value = self.start + 600
+        reset_anchor = self.clock.return_value
+        self.save_journal(phase="drive", status="refused", reason="plane_inflight_cap", next_command=RESUME_CMD)
+        self._stamp()
+        with mock.patch.object(entry, "_run", return_value=entry._refused("drive", "host_busy")):
+            self.auto_resume()
+            rec = json.loads(self.record.read_text(encoding="utf-8"))
+            self.assertEqual(rec["progress"]["phase"], "drive")
+            self.assertEqual((rec["first"], rec["total"]), (reset_anchor, 1))
+
+            # Subsequent busy retries must NOT reset first again; after 24h the run hits stuck.
+            self.clock.return_value = reset_anchor + 3600
+            self._stamp()
+            self.auto_resume()
+            rec2 = json.loads(self.record.read_text(encoding="utf-8"))
+            self.assertEqual((rec2["first"], rec2["total"]), (reset_anchor, 2))
+
+        self.clock.return_value = reset_anchor + DAY + 1
+        self._stamp()
+        self.assertEqual(self.sweep(), "stuck")
+        self.assertTrue((self.directory / "stuck").exists())
 
 
 class SweepNotifiedRecoveryTests(SweepHardeningBase):
@@ -486,6 +614,82 @@ class BoundedReleaseSeatsNoticeTests(SweepHardeningBase):
         self.assertEqual(self.send.call_count, 1)
         self.assertTrue((self.directory / "sweep-notified").exists())
 
+    def test_release_attempt_is_persisted_before_spawn_and_survives_crash(self) -> None:
+        self._seed_finished_unreleased_local_worker()
+        tracker = self.directory / entry_sweep._RELEASE_ATTEMPTS_FILE
+        seen_before_spawn = []
+
+        def spawn_then_crash(*args, **kwargs):
+            seen_before_spawn.append(json.loads(tracker.read_text(encoding="utf-8"))["attempts"])
+            raise KeyboardInterrupt("simulated crash right after spawn")
+
+        self.launch.side_effect = spawn_then_crash
+        for expected_attempt in range(1, entry_sweep._MAX_RELEASE_ATTEMPTS + 1):
+            with self.assertRaises(KeyboardInterrupt):
+                self.sweep()
+            self.assertEqual(seen_before_spawn[-1], expected_attempt)
+            self.assertEqual(json.loads(tracker.read_text(encoding="utf-8"))["attempts"], expected_attempt)
+
+        # After MAX attempts (even though every sweep crashed mid-spawn), next sweep delivers notice.
+        self.launch.side_effect = None
+        self.launch.reset_mock()
+        self.assertEqual(self.sweep(), "unknown_submitted")
+        self.launch.assert_not_called()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertTrue((self.directory / "sweep-notified").exists())
+
+    def test_concurrent_sweeps_serialize_release_cap_without_double_spawn(self) -> None:
+        self._seed_finished_unreleased_local_worker()
+        # Pre-seed attempts to MAX - 1 so only ONE final release attempt remains.
+        key = entry_sweep._unknown_release_key(self.directory)
+        entry_sweep._write_release_attempts(self.directory, key, entry_sweep._MAX_RELEASE_ATTEMPTS - 1)
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        orig_release = entry_sweep._release_seats
+
+        def slow_release(directory, executable, env, *, stopped):
+            entered.set()
+            proceed.wait(timeout=10)
+            return orig_release(directory, executable, env, stopped=stopped)
+
+        results = []
+
+        def run_scan():
+            args = cli._build_parser().parse_args(["go", "--sweep", "--repo", REPO])
+            deps = cli._GoDeps(args, self.state, None, None, None, None)
+            with contextlib.redirect_stderr(io.StringIO()):
+                results.append(entry_sweep.sweep(REPO, deps, "workro", cli.orca_session_env_error))
+
+        with mock.patch.object(entry_sweep, "_release_seats", side_effect=slow_release):
+            t1 = threading.Thread(target=run_scan)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=10))
+            t2 = threading.Thread(target=run_scan)
+            t2.start()
+            t2.join(timeout=10)
+            proceed.set()
+            t1.join(timeout=10)
+
+        # Only ONE sweep spawned the final release; the concurrent sweep neither double-spawned nor notified.
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertEqual(self.send.call_count, 0)
+        # Next sweep sees cap exhausted and delivers notice.
+        self.assertEqual(self.sweep(), "unknown_submitted")
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertTrue((self.directory / "sweep-notified").exists())
+
+    def test_symlinked_release_lock_fails_safe_to_notify(self) -> None:
+        self._seed_finished_unreleased_local_worker()
+        outside = self.root / "outside.lock"
+        outside.write_text("", encoding="utf-8")
+        (self.directory / entry_sweep._RELEASE_LOCK_FILE).symlink_to(outside)
+        self.assertEqual(self.sweep(), "unknown_submitted")
+        self.launch.assert_not_called()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertTrue((self.directory / "sweep-notified").exists())
+
 
 class RedclassAptTighteningTests(unittest.TestCase):
     """[S1-3] Bare token `apt` must not swallow real unit test failures as infra_red."""
@@ -499,6 +703,8 @@ class RedclassAptTighteningTests(unittest.TestCase):
             {"step": "unit tests", "exit_reason": "apt helper assertion failed with exit_code=1"},
             {"step": "unit tests", "exit_reason": "apt-get mock returned unexpected payload"},
             {"step": "apt unit tests", "exit_reason": "1 failed, 12 passed"},
+            {"step": "apt unit tests", "exit_reason": "expected HTTP 200 got 404"},
+            {"step": "api tests", "exit_reason": "apt client expected HTTP 200 got 404"},
         )
         for summary in cases:
             with self.subTest(summary=summary):
@@ -510,6 +716,8 @@ class RedclassAptTighteningTests(unittest.TestCase):
             {"step": "playwright install", "exit_reason": "apt install failed"},
             {"step": "setup", "exit_reason": "apt-get update failed with 404"},
             {"step": "setup", "exit_reason": "apt-get update: 404 Not Found"},
+            {"step": "setup", "exit_reason": "apt-get: 404"},
+            {"step": "setup", "exit_reason": "apt: 404 Not Found"},
             {"step": "setup", "exit_reason": "apt-get: Failed to fetch http://example.invalid/Packages"},
             {"step": "setup", "exit_reason": "apt-get: Unable to fetch some archives"},
             {"step": "setup", "exit_reason": "apt: Temporary failure resolving 'archive.example.invalid'"},
@@ -517,6 +725,9 @@ class RedclassAptTighteningTests(unittest.TestCase):
             {"step": "setup", "exit_reason": "apt-get: E: Unable to locate package libexample"},
             {"step": "setup", "exit_reason": "apt: dpkg was interrupted"},
             {"step": "apt-get update", "exit_reason": "exit_code=100"},
+            {"step": "apt-get -y install libexample", "exit_reason": "exit_code=100"},
+            {"step": "apt-get -qq --no-install-recommends -o acquire::retries=3 install libexample", "exit_reason": "failed"},
+            {"step": "apt -y update", "exit_reason": "error"},
         )
         for summary in cases:
             with self.subTest(summary=summary):

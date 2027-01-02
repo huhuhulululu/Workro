@@ -45,6 +45,7 @@ _SUPPLY_TRIES = 50
 _NOTICE_PAUSE = 300
 _MAX_RELEASE_ATTEMPTS = 3
 _RELEASE_ATTEMPTS_FILE = "release-attempts.json"
+_RELEASE_LOCK_FILE = "sweep-release.lock"
 _READ_ERRORS = entry_wait._READ_ERRORS + (AttributeError, ship.Refused, split_worker.SplitRefused)
 
 
@@ -58,8 +59,8 @@ def _read_ledger_events(engine):
     except OSError:
         return rows
     if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-        # A non-empty file with zero valid rows (e.g. a lone corrupt fragment) must fail closed,
-        # matching Ledger.read_events().
+        # Match Ledger.read_events(): whitespace-only files return [], while a lone corrupt
+        # fragment with zero prior valid events fails closed as ledger_unreadable.
         return host_reservations._read_ledger_events_readonly(str(engine), ignore_fragment=False)
     return rows
 
@@ -553,6 +554,7 @@ def resume_locked(directory, journal, deps, repo):
         return skip
     path = directory / "resumes.json"
     previous = entry_wait._read_regular_json(path) if path.exists() else {}
+    budget_reset = _budget_reset(directory, previous, journal, record["progress"])
 
     def check_stop():
         if entry_parts.stopped(directory):
@@ -601,12 +603,21 @@ def resume_locked(directory, journal, deps, repo):
         if entry._read_notify_record(directory / "notify.json") == prior_notify:
             (directory / "notify.json").unlink(missing_ok=True)
     if result["reason"] in _BUSY:
-        # A busy host spends no try, but the run was resumed: keep first and total.
-        if previous:
-            spared = previous
-        else:
+        # A busy host spends no try, but never restore stale recovery indicators that _decision()
+        # already consumed (otherwise an unrecovered busy loop could reset first/total forever).
+        if not previous:
             spared = dict(count=0, last_resume=record["last_resume"], progress=record["progress"],
                           wave=record["wave"], busy_only=True)
+        elif budget_reset:
+            spared = dict(count=0, last_resume=record["last_resume"], progress=record["progress"],
+                          wave=record["wave"])
+        else:
+            spared = dict(previous)
+            if journal["status"] != "waiting":
+                spared.pop("waiting", None)
+            if journal["reason"] not in _BUSY:
+                spared.pop("busy_only", None)
+            spared.pop("stuck_notified", None)
         entry._write_json(path, dict(spared, first=record["first"], total=record["total"]))
     elif result["reason"] in _WAIT and result["reason"] != deps.notified_wait:
         record_wait(result["reason"])
@@ -900,6 +911,42 @@ def _write_release_attempts(directory, key, attempts):
     entry._write_json(directory / _RELEASE_ATTEMPTS_FILE, dict(key=key, attempts=attempts))
 
 
+def _try_release_unknown(directory, executable, env):
+    """Serialize release attempts per run directory, persisting the incremented cap before spawning.
+
+    Returns "started" if a release was spawned, "busy" if another sweep holds the release lock,
+    or "not_started" if no release was started (cap exhausted, nothing releasable, or error).
+    """
+    try:
+        with ship.file_lock(directory / _RELEASE_LOCK_FILE, readonly=False):
+            release_key = _unknown_release_key(directory)
+            attempts = _read_release_attempts(directory, release_key)
+            if attempts >= _MAX_RELEASE_ATTEMPTS:
+                return "not_started"
+            try:
+                _write_release_attempts(directory, release_key, attempts + 1)
+            except Exception:
+                return "not_started"
+            try:
+                started = _release_seats(directory, executable, env, stopped=False)
+            except Exception:
+                return "not_started"  # Asking for the release must never cost the person the notice.
+            if not started:
+                try:
+                    if attempts > 0:
+                        _write_release_attempts(directory, release_key, attempts)
+                    else:
+                        (directory / _RELEASE_ATTEMPTS_FILE).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return "not_started"
+            return "started"
+    except ship.Refused as exc:
+        return "busy" if str(exc) == "ship_busy" else "not_started"
+    except Exception:
+        return "not_started"
+
+
 def _record_stop(directory, deps, executable):
     """Record the stop of a run whose process ended without a last write. Tell nobody: a person made the stop."""
     try:
@@ -944,18 +991,10 @@ def sweep(_repo, deps, executable, session_error):
                 continue
             started = False
             if action == "unknown_submitted" and _journal_fresh(directory / "journal.json"):
-                release_key = _unknown_release_key(directory)
-                attempts = _read_release_attempts(directory, release_key)
-                if attempts < _MAX_RELEASE_ATTEMPTS:
-                    try:
-                        started = _release_seats(directory, executable, env, stopped=False)
-                    except Exception:
-                        pass  # Asking for the release must never cost the person the notice.
-                    if started:
-                        try:
-                            _write_release_attempts(directory, release_key, attempts + 1)
-                        except Exception:
-                            started = False
+                outcome = _try_release_unknown(directory, executable, env)
+                if outcome == "busy":
+                    continue
+                started = outcome == "started"
                 if not started:
                     # Another release can have freed the seat while this scan waited for the ledger.
                     journal, again = _look(directory)
