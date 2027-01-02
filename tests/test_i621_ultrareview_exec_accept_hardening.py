@@ -489,10 +489,19 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
         decision = {"placement": "local", "agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium"}
         return cfg_dir, work_dir, cfg, node, decision
 
-    def test_persistent_lock_busy_bounds_retry_persists_dispatch_and_finalizes_guard(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="workro-i621-s2-4-") as tmp:
+    def test_persistent_lock_busy_stop_confirmed_closes_state_cleans_worktree_and_releases_seat(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="workro-i621-s2-4-stop-") as tmp:
             root = Path(os.path.realpath(tmp))
-            cfg_dir, work_dir, cfg, node, decision = self._setup_split_env(root)
+            cfg_dir, work_dir, cfg, node, _ = self._setup_split_env(root)
+            cfg = exec_local_model.LocalExecConfig(
+                orca_cmd="orca",
+                git_cmd="git",
+                repos={REPO_NAME: str(root / "repo")},
+                repo_selectors={REPO_NAME: "id:proj_synth_1"},
+                worktree_selectors={REPO_NAME: orca_probe.DEFAULT_WORKTREE_MODE},
+                agents={"opencode": "opencode"},
+            )
+            decision = {"placement": "local", "agent": "opencode", "model": "magpie/gpt-5.4", "effort": "medium"}
             now = [0.0]
             sleeps: list[float] = []
 
@@ -505,28 +514,51 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
 
             did = "ctx_split_bind_1"
             term = "term_split_bind_1"
+            wt_id = "wt_split_bind_1"
+            runner_calls: list[tuple] = []
+            observed_launch_id: list[str] = []
+            guard_held_during_stop: list[bool] = []
 
-            def fake_start(argv, **_kwargs):
-                return exec_local_model.CommandResult(
-                    0, f"dispatchId={did} terminal={term} workspace=/tmp/wt\n", "",
-                )
+            def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+                runner_calls.append((list(argv), timeout))
+                if argv[1:3] == ["worktree", "create"]:
+                    return exec_local_model.CommandResult(
+                        0, json.dumps({"ok": True, "result": {"worktree": {"id": wt_id, "path": str(root / "wt")}}}), "",
+                    )
+                if argv[1:3] == ["orchestration", "worker-start"]:
+                    return exec_local_model.CommandResult(
+                        0, f"dispatchId={did} terminal={term} workspace=/tmp/wt\n", "",
+                    )
+                if argv[1:3] == ["orchestration", "worker-stop"]:
+                    guard_held_during_stop.append(host_reservations._launch_lock_held(cfg_dir, observed_launch_id[0]))
+                    return exec_local_model.CommandResult(0, json.dumps({"ok": True}), "")
+                if argv[1:3] == ["orchestration", "worker-show"]:
+                    return exec_local_model.CommandResult(
+                        0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": "stopped", "liveness": "exited"}}), "",
+                    )
+                if argv[1:3] == ["worktree", "rm"]:
+                    return exec_local_model.CommandResult(0, json.dumps({"ok": True}), "")
+                raise AssertionError(f"unexpected argv: {argv}")
 
             bind_calls = []
             call_times: list[float] = []
             saved_before_retry = {}
-            observed_launch_id = []
 
             def always_busy(token, fence, launch_id, dispatch_id, terminal_handle, *, config_dir):
                 call_times.append(clock())
                 bind_calls.append((token, fence, launch_id, dispatch_id, terminal_handle))
                 if len(bind_calls) == 1:
                     observed_launch_id.append(launch_id)
-                    # Launch guard must still be held while bind_local_worker is invoked.
                     self.assertTrue(host_reservations._launch_lock_held(Path(config_dir), launch_id))
                 elif len(bind_calls) == 2:
-                    # Persisted dispatch_id before retrying after the initial lock-busy error.
                     saved_before_retry.update(json.loads((work_dir / "state.json").read_text(encoding="utf-8")))
                 raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
+
+            released_calls = []
+
+            def spy_release(token, fence, **kwargs):
+                released_calls.append((token, fence, kwargs.get("launch_id")))
+                return True, None
 
             with mock.patch.object(split_worker, "_BIND_TIMEOUT_S", 1.0), \
                     mock.patch.object(split_worker, "_BIND_RETRY_BASE_S", 0.1), \
@@ -535,7 +567,8 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
                     mock.patch.object(split_worker, "_load_split_ban_map", return_value={}), \
                     mock.patch.object(exec_local, "load_local_exec_config", return_value=cfg), \
                     mock.patch.object(host_reservations, "reserve", return_value=(True, None)), \
-                    mock.patch.object(host_reservations, "bind_local_worker", side_effect=always_busy):
+                    mock.patch.object(host_reservations, "bind_local_worker", side_effect=always_busy), \
+                    mock.patch.object(host_reservations, "release", side_effect=spy_release):
                 with self.assertRaises(intake_split.SplitRefused) as caught:
                     split_worker._start(
                         work_dir,
@@ -546,8 +579,8 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
                         decision,
                         cfg,
                         cfg_dir,
-                        fake_start,
-                        fake_start,
+                        fake_runner,
+                        fake_runner,
                         seat_timeout_s=10.0,
                         worker_timeout_s=30.0,
                         poll_s=2.0,
@@ -557,6 +590,7 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
                     )
 
             self.assertEqual(caught.exception.kind, "reservation_lock_timeout")
+            self.assertIn("worker stopped", caught.exception.message)
             # Persisted dispatch_id BEFORE retrying bind_local_worker contention.
             self.assertEqual(saved_before_retry.get("status"), "running")
             self.assertEqual(saved_before_retry.get("dispatch_id"), did)
@@ -568,9 +602,118 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
             self.assertEqual(len(bind_calls), 4)
             self.assertAlmostEqual(sum(sleeps), 1.0, places=6)
             self.assertAlmostEqual(clock(), 1.0, places=6)
-            # launch_guard was finalized after exiting the context manager.
-            self.assertEqual(len(observed_launch_id), 1)
+            # worker-stop ran while launch_guard was still held, then worktree was removed.
+            self.assertEqual(guard_held_during_stop, [True])
+            stop_calls = [(argv, t) for argv, t in runner_calls if argv[1:3] == ["orchestration", "worker-stop"]]
+            self.assertEqual(stop_calls, [(["orca", "orchestration", "worker-stop", "--environment", "local", "--dispatch", did], 15.0)])
+            rm_calls = [argv for argv, _ in runner_calls if argv[1:3] == ["worktree", "rm"]]
+            self.assertEqual(len(rm_calls), 1)
+            self.assertIn(f"id:{wt_id}", rm_calls[0])
+            # Final state is closed cleanly and the reservation seat was released after launch_guard exited.
+            final_state = json.loads((work_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(final_state.get("status"), "closed")
+            self.assertEqual(final_state.get("closed_reason"), "split_bind_timeout_stopped")
+            self.assertNotIn("worktree_id", final_state)
+            self.assertEqual(len(released_calls), 1)
+            self.assertEqual(released_calls[0][2], observed_launch_id[0])
             self.assertFalse(host_reservations._launch_lock_held(cfg_dir, observed_launch_id[0]))
+
+    def test_persistent_lock_busy_stop_unconfirmed_attempts_final_bind_and_keeps_running_state(self) -> None:
+        for final_bind_succeeds in (False, True):
+            with self.subTest(final_bind_succeeds=final_bind_succeeds), \
+                    tempfile.TemporaryDirectory(prefix="workro-i621-s2-4-unconf-") as tmp:
+                root = Path(os.path.realpath(tmp))
+                cfg_dir, work_dir, cfg, node, decision = self._setup_split_env(root)
+                now = [0.0]
+                sleeps: list[float] = []
+
+                def clock() -> float:
+                    return now[0]
+
+                def sleep(dt: float) -> None:
+                    sleeps.append(dt)
+                    now[0] += dt
+
+                did = "ctx_split_bind_2"
+                term = "term_split_bind_2"
+                stop_invoked = [False]
+                observed_launch_id: list[str] = []
+
+                def fake_runner(argv, *, cwd=None, env=None, timeout=None):
+                    if argv[1:3] == ["orchestration", "worker-start"]:
+                        return exec_local_model.CommandResult(
+                            0, f"dispatchId={did} terminal={term} workspace=/tmp/wt\n", "",
+                        )
+                    if argv[1:3] == ["orchestration", "worker-stop"]:
+                        stop_invoked[0] = True
+                        return exec_local_model.CommandResult(1, "", "stop rpc failed")
+                    if argv[1:3] == ["orchestration", "worker-show"]:
+                        return exec_local_model.CommandResult(
+                            0, json.dumps({"ok": True, "result": {"dispatchId": did, "state": "running", "liveness": "live"}}), "",
+                        )
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                retry_call_times: list[float] = []
+                final_bind_calls: list[bool] = []
+
+                def flaky_until_post_stop(token, fence, launch_id, dispatch_id, terminal_handle, *, config_dir):
+                    if not observed_launch_id:
+                        observed_launch_id.append(launch_id)
+                    if stop_invoked[0]:
+                        # Final bind attempt must run while launch_guard is still held.
+                        final_bind_calls.append(host_reservations._launch_lock_held(Path(config_dir), launch_id))
+                        if final_bind_succeeds:
+                            return
+                        raise host_reservations.HostReservationError("still busy", code="reservation_lock_timeout")
+                    retry_call_times.append(clock())
+                    raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
+
+                released_calls = []
+
+                with mock.patch.object(split_worker, "_BIND_TIMEOUT_S", 1.0), \
+                        mock.patch.object(split_worker, "_BIND_RETRY_BASE_S", 0.1), \
+                        mock.patch.object(split_worker, "_BIND_RETRY_MAX_S", 0.4), \
+                        mock.patch.object(split_worker, "_derive_split_data_level", return_value=("internal", {})), \
+                        mock.patch.object(split_worker, "_load_split_ban_map", return_value={}), \
+                        mock.patch.object(exec_local, "load_local_exec_config", return_value=cfg), \
+                        mock.patch.object(host_reservations, "reserve", return_value=(True, None)), \
+                        mock.patch.object(host_reservations, "bind_local_worker", side_effect=flaky_until_post_stop), \
+                        mock.patch.object(host_reservations, "release", side_effect=lambda *a, **k: (released_calls.append(a), (True, None))[1]):
+                    with self.assertRaises(intake_split.SplitRefused) as caught:
+                        split_worker._start(
+                            work_dir,
+                            1,
+                            f"Base commit: {BASE_SHA}\n# Goal\nTest",
+                            BASE_SHA,
+                            node,
+                            decision,
+                            cfg,
+                            cfg_dir,
+                            fake_runner,
+                            fake_runner,
+                            seat_timeout_s=10.0,
+                            worker_timeout_s=30.0,
+                            poll_s=2.0,
+                            clock=clock,
+                            sleep=sleep,
+                            on_stage=None,
+                        )
+
+                self.assertEqual(caught.exception.kind, "reservation_lock_timeout")
+                self.assertIn("stop_unconfirmed", caught.exception.message)
+                self.assertIn("worker_still_live", caught.exception.message)
+                self.assertIn("final_bind=bound" if final_bind_succeeds else "final_bind=unbound", caught.exception.message)
+                # Retry loop never started an attempt at or past deadline.
+                self.assertEqual([round(t, 6) for t in retry_call_times], [0.0, 0.1, 0.3, 0.7])
+                # Exactly one final bind attempt occurred after unconfirmed stop while launch_guard was held.
+                self.assertEqual(final_bind_calls, [True])
+                # Seat was NOT released, and state.json preserves running + dispatch_id for recovery.
+                self.assertEqual(released_calls, [])
+                persisted = json.loads((work_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(persisted.get("status"), "running")
+                self.assertEqual(persisted.get("dispatch_id"), did)
+                self.assertEqual(persisted.get("terminal"), term)
+                self.assertFalse(host_reservations._launch_lock_held(cfg_dir, observed_launch_id[0]))
 
     def test_transient_lock_busy_retries_and_succeeds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="workro-i621-s2-4-ok-") as tmp:
