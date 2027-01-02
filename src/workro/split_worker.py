@@ -22,6 +22,7 @@ from workro.slot_hold import DRIVER_SLOT_ENV
 # Seat wait keeps DEFAULT_TIMEOUT_S. The plan worker counts its own limit from when that wait starts.
 DEFAULT_TIMEOUT_S, DEFAULT_WORKER_TIMEOUT_S, DEFAULT_POLL_S, MAX_REPLY_BYTES = 1800.0, 900.0, 2.0, 1024 * 1024
 _START_TRIES, _RELEASE_REPEATS = 3, 5
+_BIND_RETRY_BASE_S, _BIND_RETRY_MAX_S = 0.1, 1.0
 _LOCK_BUSY = "reservation_lock_timeout"
 _RELEASE_RETRY = frozenset({_LOCK_BUSY, "reservation_live"})
 _BASE_RE = re.compile(r"^Base commit:\s*([0-9a-f]{40})\s*$", re.MULTILINE)
@@ -538,6 +539,26 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                     start_unknown_exc = None
                     runner_invoked = False
                     guard_finalized = False
+
+                    def _finalize(
+                        status: str,
+                        submitted: Optional[bool],
+                        dispatch_id: Optional[str] = None,
+                        receipt_fields: Optional[Mapping[str, Any]] = None,
+                    ) -> None:
+                        exec_local._finalize_orca_oauth_codex_launch(
+                            cfg_dir,
+                            runner=runner,
+                            orca_cmd=cfg.orca_cmd,
+                            status=status,
+                            submitted=submitted,
+                            dispatch_id=dispatch_id,
+                            receipt_fields=receipt_fields,
+                            account_handle=guard_account_handle,
+                            recorded_at=guard_recorded_at,
+                            timeout_s=worker_timeout_s,
+                        )
+
                     try:
                         _save_state(work_dir, state)
                         started = True
@@ -559,62 +580,18 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             refused = "Orca refused the start"
                         if use_codex_lock:
                             if refused:
-                                exec_local._finalize_orca_oauth_codex_launch(
-                                    cfg_dir,
-                                    runner=runner,
-                                    orca_cmd=cfg.orca_cmd,
-                                    status="rejected",
-                                    submitted=False,
-                                    dispatch_id=None,
-                                    receipt_fields=None,
-                                    account_handle=guard_account_handle,
-                                    recorded_at=guard_recorded_at,
-                                    timeout_s=worker_timeout_s,
-                                )
+                                _finalize("rejected", False)
                             elif start_unknown_exc is not None or not receipt:
-                                exec_local._finalize_orca_oauth_codex_launch(
-                                    cfg_dir,
-                                    runner=runner,
-                                    orca_cmd=cfg.orca_cmd,
-                                    status="unknown_submitted",
-                                    submitted=None,
-                                    dispatch_id=None,
-                                    receipt_fields=None,
-                                    account_handle=guard_account_handle,
-                                    recorded_at=guard_recorded_at,
-                                    timeout_s=worker_timeout_s,
-                                )
+                                _finalize("unknown_submitted", None)
                             else:
-                                exec_local._finalize_orca_oauth_codex_launch(
-                                    cfg_dir,
-                                    runner=runner,
-                                    orca_cmd=cfg.orca_cmd,
-                                    status="submitted",
-                                    submitted=True,
-                                    dispatch_id=receipt["dispatchId"],
-                                    receipt_fields=receipt,
-                                    account_handle=guard_account_handle,
-                                    recorded_at=guard_recorded_at,
-                                    timeout_s=worker_timeout_s,
-                                )
+                                _finalize("submitted", True, dispatch_id=receipt["dispatchId"], receipt_fields=receipt)
                             guard_finalized = True
                     finally:
                         try:
                             if not runner_invoked:
                                 _cleanup_split_worktree()
                             if use_codex_lock and not guard_finalized and not runner_invoked:
-                                exec_local._finalize_orca_oauth_codex_launch(
-                                    cfg_dir,
-                                    runner=runner,
-                                    orca_cmd=cfg.orca_cmd,
-                                    status="rejected",
-                                    submitted=False,
-                                    dispatch_id=None,
-                                    receipt_fields=None,
-                                    account_handle=guard_account_handle,
-                                    recorded_at=guard_recorded_at,
-                                    timeout_s=worker_timeout_s,
-                                )
+                                _finalize("rejected", False)
                         finally:
                             if lock_cm is not None:
                                 lock_cm.__exit__(None, None, None)
@@ -637,17 +614,23 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             resolved_placement="local", runner=runner, config_dir=cfg_dir)
                         if shown and shown.get("dispatchId") == did:
                             terminal = shown.get("terminal")
-                    state.update(status="running", dispatch_id=did, terminal=terminal)
+                    state.update(dispatch_id=did, terminal=terminal)
+                    _save_state(work_dir, state)
                     # Keep the launch guard through registry contention until the seat belongs to the worker.
                     if host_reservations.is_valid_terminal_handle(terminal):
+                        backoff_s = _BIND_RETRY_BASE_S
                         while True:
                             try:
                                 host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
                                 break
                             except host_reservations.HostReservationError as exc:
                                 if exc.code != _LOCK_BUSY:
+                                    state.update(status="running")
                                     _save_state(work_dir, state)
                                     raise
+                                sleep(backoff_s)
+                                backoff_s = min(backoff_s * 2.0, _BIND_RETRY_MAX_S)
+                    state.update(status="running")
                     _save_state(work_dir, state)
                     break
         finally:

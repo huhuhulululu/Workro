@@ -607,7 +607,7 @@ def open_pr(
 
         push_repo, clean_roots, push_home = Path(repo_path), [], None
         clean_repos_root = os.path.realpath(str(Path(ledger.state_dir) / "clean-repos"))
-        cred_args = ["-c", f"credential.https://{cred.host}.helper=", "-c", f"credential.https://{cred.host}.helper={cred.helper}"] if cred else []
+        cred_args = _push_git_credential_args(cred)
         try:
             if (os.path.lexists(push_repo / ".git") or os.path.isfile(push_repo / "HEAD")) and not _is_path_within_dir(push_repo, clean_repos_root):
                 c_dir, c_home, f_err, f_detail = _ensure_and_fetch_clean_repo(
@@ -668,7 +668,11 @@ def open_pr(
                     return _fail_pr("ls_remote_failed", ls_err or (ls_res.stderr.strip() if ls_res else "git ls-remote failed"), exit_code=ls_res.returncode if ls_res else -1, void_accept=False)
                 remote_sha, ls_reason, ls_detail = _parse_ls_remote_heads_strict(ls_res.stdout, branch)
                 if ls_reason is not None or remote_sha is None:
-                    return _fail_pr(ls_reason or "remote_branch_missing", ls_detail or "ls-remote verification failed")
+                    return _fail_pr(
+                        ls_reason or "remote_branch_missing",
+                        ls_detail or "ls-remote verification failed",
+                        void_accept=False,
+                    )
                 if remote_sha != norm_tip:
                     return _fail_pr("remote_branch_sha_mismatch", f"remote branch SHA {remote_sha} != expected tip {norm_tip}")
 
@@ -895,7 +899,7 @@ def _open_remote_pr_locked(
             cred, cred_reason = parse_push_credential(push_credential, forbidden_roots=(*forbidden_roots, tmp), push_url=push_url)
             if cred_reason is not None or cred is None:
                 return OpenPRResult(ok=False, reason=cred_reason or "invalid_push_credential", detail="invalid push_credential")
-        cred_args = ["-c", f"credential.https://{cred.host}.helper=", "-c", f"credential.https://{cred.host}.helper={cred.helper}"] if cred else []
+        cred_args = _push_git_credential_args(cred)
         home, gh_cwd = os.path.join(tmp, "home"), os.path.join(tmp, "gh")
         os.mkdir(home, 0o700)
         os.mkdir(gh_cwd, 0o700)

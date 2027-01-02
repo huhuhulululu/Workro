@@ -324,6 +324,10 @@ def _read_orca_worker_stopped(
 _TERMINAL_TASK_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled", "canceled", "stopped"})
 _RELEASED_TERMINAL_STATE = "released"
 _WORKER_LIST_READS = 2
+_WORKER_LIST_MAX_PAGES = 100
+_WORKER_LIST_DEADLINE_SECONDS = 60.0
+_WORKER_LIST_PAGE_LIMIT_EXCEEDED = "orca_worker_list_page_limit_exceeded"
+_WORKER_LIST_DEADLINE_EXCEEDED = "orca_worker_list_deadline_exceeded"
 _IDENTITY_LOOKUP_LIMIT = 400
 _IDENTITY_LOOKUP_SECONDS = 90.0
 _IDENTITY_BUDGET_EXCEEDED = "orca_worker_list_identity_lookup_budget_exceeded"
@@ -519,34 +523,68 @@ def _worker_list_next_cursor(result: Mapping[str, Any]) -> Tuple[Any, bool]:
 
 
 def _read_worker_list(
-    runner: RunnerFn, command: str, environment: str, run_id: str, *, timeout_s: float,
+    runner: RunnerFn,
+    command: str,
+    environment: str,
+    run_id: str,
+    *,
+    timeout_s: float,
+    max_pages: Optional[int] = None,
+    deadline_s: Optional[float] = None,
+    error_out: Optional[List[str]] = None,
 ) -> Optional[List[Mapping[str, Any]]]:
     """One complete ``worker-list`` read: every page until no next cursor, else None."""
+    def _fail(reason: Optional[str] = None) -> None:
+        if error_out is not None and reason is not None:
+            error_out.append(reason)
+        return None
+
     rows: List[Mapping[str, Any]] = []
     cursor: Optional[str] = None
     seen_cursors: set = set()
     bad_page = _els_attr("_BAD_PAGE")
     is_canon = _els_attr("_is_canonical_str")
+    time_mod = _els_attr("time")
+    page_limit = _els_attr("_WORKER_LIST_MAX_PAGES") if max_pages is None else max_pages
+    total_deadline_s = _els_attr("_WORKER_LIST_DEADLINE_SECONDS") if deadline_s is None else deadline_s
+    if not isinstance(page_limit, int) or isinstance(page_limit, bool) or page_limit < 1:
+        return _fail(_els_attr("_WORKER_LIST_PAGE_LIMIT_EXCEEDED"))
+    if isinstance(total_deadline_s, bool) or not isinstance(total_deadline_s, (int, float)) or total_deadline_s <= 0:
+        return _fail(_els_attr("_WORKER_LIST_DEADLINE_EXCEEDED"))
+    deadline = time_mod.monotonic() + float(total_deadline_s)
+    pages = 0
     while True:
+        if pages >= page_limit:
+            return _fail(_els_attr("_WORKER_LIST_PAGE_LIMIT_EXCEEDED"))
+        remaining = deadline - time_mod.monotonic()
+        if remaining <= 0:
+            return _fail(_els_attr("_WORKER_LIST_DEADLINE_EXCEEDED"))
         try:
             argv = _els_attr("_stop_check_worker_list_argv")(command, environment, run_id, cursor=cursor)
         except ValueError:
-            return None
-        doc = _els_attr("_orca_json_call")(runner, argv, env=_els_attr("_scrubbed_worker_env")(), timeout_s=timeout_s)
-        result = doc.get("result") if doc is not None else None
+            return _fail()
+        doc = _els_attr("_orca_json_call")(
+            runner, argv, env=_els_attr("_scrubbed_worker_env")(), timeout_s=min(timeout_s, remaining),
+        )
+        pages += 1
+        if time_mod.monotonic() >= deadline:
+            return _fail(_els_attr("_WORKER_LIST_DEADLINE_EXCEEDED"))
+        if doc is None:
+            return _fail()
+        result = doc.get("result")
         if not isinstance(result, Mapping) or not isinstance(result.get("workers"), list):
-            return None
+            return _fail()
         if not all(isinstance(row, Mapping) for row in result["workers"]):
-            return None
+            return _fail()
         rows.extend(result["workers"])
         nxt, more = _els_attr("_worker_list_next_cursor")(result)
         if nxt is bad_page:
-            return None
+            return _fail()
         if nxt is None:
             # hasMore without a cursor means pages remain that cannot be read: not a complete read.
-            return None if more else rows
+            return _fail() if more else rows
         if not is_canon(nxt) or nxt in seen_cursors:
-            return None
+            return _fail()
         seen_cursors.add(nxt)
         cursor = nxt
 
@@ -830,16 +868,22 @@ class _StopIdentityLookups:
         self.unmaterialized: Dict[str, Tuple[str, str]] = {}  # task and worker stage from this snapshot
         self.count = 0
         self.deadline: Optional[float] = None
+        self._dirty = False
 
     def _remember(self, dispatch_id: str, entry: _StopCacheEntry) -> None:
         assert self.identities is not None
         self.identities.setdefault(self.environment, {})[dispatch_id] = entry
-        if self.path is not None:
-            try:
-                _els_attr("_atomic_write_bytes")(str(self.path), _els_attr("json").dumps(self.identities).encode("utf-8"))
-            except OSError:
-                # Persistence only saves work on retry. Later snapshots still use the in-memory entry.
-                pass
+        self._dirty = True
+
+    def flush(self) -> None:
+        if not self._dirty or self.path is None or self.identities is None:
+            return
+        try:
+            _els_attr("_atomic_write_bytes")(str(self.path), _els_attr("json").dumps(self.identities).encode("utf-8"))
+            self._dirty = False
+        except OSError:
+            # Persistence only saves work on retry. Later snapshots still use the in-memory entry.
+            pass
 
     def expired(self) -> bool:
         return self.deadline is not None and _els_attr("time").monotonic() >= self.deadline
@@ -1094,72 +1138,88 @@ def confirm_orca_operator_stop(
     lookups.run_id = list_run_id
     other_rows: List[Mapping[str, Any]] = []
     read_worker_list = _els_attr("_read_worker_list")
-    for read_number in range(1, worker_list_reads + 2):
-        rows = read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
-        if rows is None:
-            return stop_unconfirmed, "orca_worker_list_failed"
-        own_rows = [row for row in rows if row.get("dispatchId") == dispatch_id]
-        if len(own_rows) != 1:
-            return stop_unconfirmed, "orca_worker_list_missing_dispatch"
-        row = own_rows[0]
-        if unmaterialized_task is not None:
-            fresh, reason = lookups._call(own_full_argv)
-            if fresh is None:
+    supports_error_out = read_worker_list is _read_worker_list or (
+        getattr(read_worker_list, "__name__", None) == "<lambda>"
+        and getattr(read_worker_list, "__module__", None) == "workro.exec_local"
+    )
+    try:
+        for read_number in range(1, worker_list_reads + 2):
+            list_err: List[str] = []
+            if supports_error_out:
+                rows = read_worker_list(
+                    active_runner, command, environment, list_run_id, timeout_s=timeout_s, error_out=list_err,
+                )
+            else:
+                rows = read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
+            if rows is None:
+                reason = list_err[0] if list_err else "orca_worker_list_failed"
+                if reason == _els_attr("_WORKER_LIST_DEADLINE_EXCEEDED") and lookups.expired():
+                    return stop_unconfirmed, id_budget_exceeded
                 return stop_unconfirmed, reason
-            if (unmat_task_fn(fresh, dispatch_id) != unmaterialized_task
-                    or not unmat_row_fn(row, dispatch_id, fresh["worker"]["stage"], unmaterialized_task)):
-                return stop_unconfirmed, id_missing
-        handle = canon(row.get("agentTerminalHandle"))
-        if handle is not None:
-            handles.add(handle)
-        wt = row_worktree_id(row)
-        if wt is not None:
-            worktrees.add(wt)
-        if row.get("terminalState") is not None:
-            process_states.append(row.get("terminalState"))
-        if read_number >= worker_list_reads and unmaterialized_task is None:
-            if not handles:
-                return stop_unconfirmed, "orca_terminal_handle_missing"
-            if not worktrees:
-                return stop_unconfirmed, "orca_worktree_id_missing"
-
-        # A later snapshot can reveal another handle or worktree for the stopped writer. Compare it
-        # with every earlier unreleased row, including identities already resolved by worker-show.
-        other_rows.extend(row for row in rows if row.get("dispatchId") != dispatch_id
-                          and (row.get("terminalState") != released_state
-                               or canon(row.get("dispatchId")) in lookups.unmaterialized))
-        before = lookups.count
-        # Only the ids survive a snapshot. Each known absence needs another budgeted full show,
-        # even on the final read where discovering a new sparse identity would require a fourth list.
-        recheck = set(lookups.unmaterialized)
-        lookups.unmaterialized.clear()
-        for row in other_rows:
-            other_dispatch = canon(row.get("dispatchId"))
-            other_task = canon(row.get("taskId"))
-            other_handles = row_handles(row)
-            other_worktree = row_worktree_id(row)
-            if other_task in task_ids or handles.intersection(other_handles) or other_worktree in worktrees:
-                return stop_unconfirmed, "orca_successor_dispatch_live"
-            if other_dispatch is None:
-                return stop_unconfirmed, id_missing
-            if other_dispatch in recheck or other_task is None or not other_handles or other_worktree is None:
-                final_read = read_number > worker_list_reads and other_dispatch not in recheck
-                identity, reason = lookups.resolve(row, final_read=final_read)
-                if identity is None:
+            own_rows = [row for row in rows if row.get("dispatchId") == dispatch_id]
+            if len(own_rows) != 1:
+                return stop_unconfirmed, "orca_worker_list_missing_dispatch"
+            row = own_rows[0]
+            if unmaterialized_task is not None:
+                fresh, reason = lookups._call(own_full_argv)
+                if fresh is None:
                     return stop_unconfirmed, reason
-                task, handle, worktree = identity
-                if task in task_ids or handle in handles or worktree in worktrees:
-                    return stop_unconfirmed, "orca_successor_dispatch_live"
-                if other_dispatch in recheck and handle is not None:
+                if (unmat_task_fn(fresh, dispatch_id) != unmaterialized_task
+                        or not unmat_row_fn(row, dispatch_id, fresh["worker"]["stage"], unmaterialized_task)):
                     return stop_unconfirmed, id_missing
-                if handle is None:
-                    stage = lookups.unmaterialized[other_dispatch][1]
-                    if other_task != task or not unmat_row_fn(row, other_dispatch, stage, task):
+            handle = canon(row.get("agentTerminalHandle"))
+            if handle is not None:
+                handles.add(handle)
+            wt = row_worktree_id(row)
+            if wt is not None:
+                worktrees.add(wt)
+            if row.get("terminalState") is not None:
+                process_states.append(row.get("terminalState"))
+            if read_number >= worker_list_reads and unmaterialized_task is None:
+                if not handles:
+                    return stop_unconfirmed, "orca_terminal_handle_missing"
+                if not worktrees:
+                    return stop_unconfirmed, "orca_worktree_id_missing"
+
+            # A later snapshot can reveal another handle or worktree for the stopped writer. Compare it
+            # with every earlier unreleased row, including identities already resolved by worker-show.
+            other_rows.extend(row for row in rows if row.get("dispatchId") != dispatch_id
+                              and (row.get("terminalState") != released_state
+                                   or canon(row.get("dispatchId")) in lookups.unmaterialized))
+            before = lookups.count
+            # Only the ids survive a snapshot. Each known absence needs another budgeted full show,
+            # even on the final read where discovering a new sparse identity would require a fourth list.
+            recheck = set(lookups.unmaterialized)
+            lookups.unmaterialized.clear()
+            for row in other_rows:
+                other_dispatch = canon(row.get("dispatchId"))
+                other_task = canon(row.get("taskId"))
+                other_handles = row_handles(row)
+                other_worktree = row_worktree_id(row)
+                if other_task in task_ids or handles.intersection(other_handles) or other_worktree in worktrees:
+                    return stop_unconfirmed, "orca_successor_dispatch_live"
+                if other_dispatch is None:
+                    return stop_unconfirmed, id_missing
+                if other_dispatch in recheck or other_task is None or not other_handles or other_worktree is None:
+                    final_read = read_number > worker_list_reads and other_dispatch not in recheck
+                    identity, reason = lookups.resolve(row, final_read=final_read)
+                    if identity is None:
+                        return stop_unconfirmed, reason
+                    task, handle, worktree = identity
+                    if task in task_ids or handle in handles or worktree in worktrees:
+                        return stop_unconfirmed, "orca_successor_dispatch_live"
+                    if other_dispatch in recheck and handle is not None:
                         return stop_unconfirmed, id_missing
-        if lookups.expired():
-            return stop_unconfirmed, id_budget_exceeded
-        if read_number >= worker_list_reads and lookups.count - before == len(recheck):
-            break
+                    if handle is None:
+                        stage = lookups.unmaterialized[other_dispatch][1]
+                        if other_task != task or not unmat_row_fn(row, other_dispatch, stage, task):
+                            return stop_unconfirmed, id_missing
+            if lookups.expired():
+                return stop_unconfirmed, id_budget_exceeded
+            if read_number >= worker_list_reads and lookups.count - before == len(recheck):
+                break
+    finally:
+        lookups.flush()
     if remote:
         if not process_states:
             return stop_unconfirmed, "orca_remote_process_state_missing"
@@ -1183,6 +1243,10 @@ __all__ = [
     "_TERMINAL_TASK_STATUSES",
     "_RELEASED_TERMINAL_STATE",
     "_WORKER_LIST_READS",
+    "_WORKER_LIST_MAX_PAGES",
+    "_WORKER_LIST_DEADLINE_SECONDS",
+    "_WORKER_LIST_PAGE_LIMIT_EXCEEDED",
+    "_WORKER_LIST_DEADLINE_EXCEEDED",
     "_IDENTITY_LOOKUP_LIMIT",
     "_IDENTITY_LOOKUP_SECONDS",
     "_IDENTITY_BUDGET_EXCEEDED",

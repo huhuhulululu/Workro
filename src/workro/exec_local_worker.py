@@ -113,12 +113,9 @@ def _execute_local_orca_worker(
     try:
         _reverify_rules_at_base(target_repo_path, dispatch, runner, cfg, state_dir)
     except ExecLocalError as exc:
-        recheck_code = (
-            exc.code
-            if exc.code in (rule_bundle.RULES_UNREADABLE_REASON, rule_bundle.RULES_MISMATCH_REASON)
-            else rule_bundle.RULES_UNREADABLE_REASON
-        )
-        return _reject(dispatch, recheck_code)
+        if exc.code in (rule_bundle.RULES_UNREADABLE_REASON, rule_bundle.RULES_MISMATCH_REASON):
+            return _reject(dispatch, exc.code)
+        return _emit_pre(ledger, dispatch, ts, lane_cfg, saturation, exc.code)
 
     created_worktree_id: Optional[str] = None
     existing_worktree_selector: Optional[str] = None

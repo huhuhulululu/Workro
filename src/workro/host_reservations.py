@@ -117,7 +117,9 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
 _TERMINAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)")
+_ORCA_EXTRA_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)"
+)
 DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
 
 
@@ -210,10 +212,12 @@ def _normalize_deadline_utc(val: Any) -> Optional[str]:
 
 
 def _scrubbed_orca_env() -> Dict[str, str]:
+    from . import exec_local_support
+
     env = {
-        k: v for k, v in os.environ.items()
-        if not _SENSITIVE_ENV_KEY_RE.search(k)
-        and not k.startswith(("AWS_", "GH_", "GITHUB_", "OPENAI_", "ANTHROPIC_", "XAI_", "GEMINI_", "CURSOR_API"))
+        k: v
+        for k, v in exec_local_support._scrubbed_worker_env().items()
+        if not _ORCA_EXTRA_SENSITIVE_ENV_KEY_RE.search(k)
     }
     if env.get("HOME"):
         env["PATH"] = os.pathsep.join((env.get("PATH", os.defpath), os.path.join(env["HOME"], ".local", "bin")))
@@ -411,17 +415,17 @@ def lock_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
 
 
 @contextmanager
-def _host_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
-    """Take the registry flock on an independent open file description."""
+def _flock_file(lock_file: Path, lock_timeout_s: float, *, label: str) -> Iterator[None]:
+    """Take an exclusive non-blocking flock on an independent regular-file open description."""
     deadline = time.monotonic() + lock_timeout_s
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(cfg_dir / LOCK_FILENAME, flags, 0o600)
+        fd = os.open(lock_file, flags, 0o600)
     except OSError as exc:
-        raise HostReservationError("cannot open reservation lock", code="reservation_lock_invalid") from exc
+        raise HostReservationError(f"cannot open {label}", code="reservation_lock_invalid") from exc
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise HostReservationError("invalid reservation lock", code="reservation_lock_invalid")
+            raise HostReservationError(f"invalid {label}", code="reservation_lock_invalid")
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -429,13 +433,20 @@ def _host_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
             except (BlockingIOError, InterruptedError):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise HostReservationError("timed out acquiring reservation lock", code="reservation_lock_timeout")
+                    raise HostReservationError(f"timed out acquiring {label}", code="reservation_lock_timeout")
                 time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
             except OSError as exc:
-                raise HostReservationError("cannot acquire reservation lock", code="reservation_lock_invalid") from exc
+                raise HostReservationError(f"cannot acquire {label}", code="reservation_lock_invalid") from exc
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _host_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
+    """Take the registry flock on an independent open file description."""
+    with _flock_file(cfg_dir / LOCK_FILENAME, lock_timeout_s, label="reservation lock"):
+        yield
 
 
 def _launch_path(cfg_dir: Path, launch_id: str) -> Path:
@@ -741,29 +752,8 @@ def _entry_peers_lock(cfg_dir: Path, lock_timeout_s: float) -> Iterator[None]:
     Lock ordering: callers that hold ``_host_lock`` may acquire ``_entry_peers_lock``
     inside it; callers holding ``_entry_peers_lock`` must never acquire ``_host_lock``.
     """
-    deadline = time.monotonic() + lock_timeout_s
-    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        fd = os.open(cfg_dir / ENTRY_PEERS_LOCK_FILENAME, flags, 0o600)
-    except OSError as exc:
-        raise HostReservationError("cannot open entry-peers lock", code="reservation_lock_invalid") from exc
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise HostReservationError("invalid entry-peers lock", code="reservation_lock_invalid")
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except (BlockingIOError, InterruptedError):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise HostReservationError("timed out acquiring entry-peers lock", code="reservation_lock_timeout")
-                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
-            except OSError as exc:
-                raise HostReservationError("cannot acquire entry-peers lock", code="reservation_lock_invalid") from exc
+    with _flock_file(cfg_dir / ENTRY_PEERS_LOCK_FILENAME, lock_timeout_s, label="entry-peers lock"):
         yield
-    finally:
-        os.close(fd)
 
 
 def _read_entry_peers_locked(cfg_dir: Path) -> List[str]:
@@ -1359,14 +1349,7 @@ def release(
                     sd_events = []
                 unsettled = _extract_unsettled_ledger_attempts(sd_events)
                 if any(_entry_matches_event(released_entry, att["event"], require_fence=True) for att in unsettled):
-                    marker: Dict[str, Any] = {
-                        "attempt_token": released_entry["attempt_token"],
-                        "fence": released_entry["fence"],
-                        "state_dir": rel_sd,
-                    }
-                    for opt_key in ("node_id", "task_id", "attempt_id", "dispatch_id"):
-                        if opt_key in released_entry:
-                            marker[opt_key] = released_entry[opt_key]
+                    marker = _release_marker_for_entry(released_entry)
                     rel_list = list(doc.get("released", []))
                     if marker not in rel_list:
                         rel_list.append(marker)

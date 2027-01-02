@@ -500,6 +500,15 @@ def _push_git_env(clean_home: str, cred: Optional[PushCredential]) -> Tuple[Opti
         extra.update(cred.env_values)
     return _safe_verify_env(extra, clean_home), None
 
+
+def _push_git_credential_args(cred: Optional[PushCredential]) -> List[str]:
+    if cred is None:
+        return []
+    return [
+        "-c", f"credential.https://{cred.host}.helper=",
+        "-c", f"credential.https://{cred.host}.helper={cred.helper}",
+    ]
+
 def _safe_verify_env(extra: Mapping[str, str], clean_home: str) -> Dict[str, str]:
     env: Dict[str, str] = {k: os.environ[k] for k in _SAFE_VERIFY_ENV_KEYS if k in os.environ}
     env["HOME"] = clean_home
