@@ -441,6 +441,8 @@ def _validate_dict_against_schema(obj, schema, *, path_prefix="", require_all=Fa
         elif kind == "str_list":
             if not isinstance(v, list) or not v or not all(isinstance(item, str) and item for item in v):
                 raise LedgerError(f"field {full!r} must be a non-empty string list")
+            for idx, item in enumerate(v):
+                _scan_raw_string(f"{full}[{idx}]", item)
         elif kind in ("ask_lines", "review_findings"):
             if not isinstance(v, list) or not 1 <= len(v) <= ASK_MAX_LINES or not all(isinstance(item, str) for item in v):
                 raise LedgerError(f"field {full!r} must be 1..{ASK_MAX_LINES} strings of at most {ASK_MAX_LINE_BYTES} UTF-8 bytes")

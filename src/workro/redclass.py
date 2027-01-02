@@ -6,8 +6,29 @@ import re
 VALID_RED_CLASSES = frozenset({"infra_red", "test_red"})
 
 # Token-boundary patterns avoid substring false positives such as "snapshot",
-# "adapter", "capture", "test_apt_parser", "my-apt-mock", or "4040".
-_APT_TOKEN_RE = re.compile(r"(?<![a-z0-9_-])apt(?:-get)?(?![a-z0-9_-])")
+# "adapter", "capture", "test_apt_parser", "my-apt-mock", "tests/apt.py", or "4040".
+_APT_TOKEN_RE = re.compile(r"(?<![a-z0-9_-])apt(?:-get)?(?![a-z0-9_-]|\.[a-z0-9])")
+_APT_CMD_RE = re.compile(
+    r"(?<![a-z0-9_-])apt(?:-get)?\s+(?:update|install|upgrade|dist-upgrade|full-upgrade|build-dep)(?![a-z0-9_-])"
+)
+_APT_CMD_FAIL_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:404|fail(?:ed|ure)?|error|unable|could\s+not|timed\s+out|timeout|dpkg|exit[\s_]+code)(?![a-z0-9_-])"
+    r"|(?:^|[\s\n])e:\s"
+)
+_APT_ERROR_SIGNAL_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:"
+    r"404"
+    r"|failed\s+to\s+fetch"
+    r"|unable\s+to\s+(?:fetch|locate\s+package|correct\s+problems)"
+    r"|temporary\s+failure\s+resolving"
+    r"|could\s+not\s+(?:resolve|get\s+lock)"
+    r"|hash\s+sum\s+mismatch"
+    r"|does\s+not\s+have\s+a\s+release\s+file"
+    r"|package[\s-]+index"
+    r"|dpkg"
+    r")(?![a-z0-9_-])"
+    r"|(?:^|[\s\n])e:\s"
+)
 _PACKAGE_INDEX_RE = re.compile(r"(?<![a-z0-9_-])package[\s-]+index(?![a-z0-9_-])")
 _PACKAGE_404_RE = re.compile(
     r"(?<![a-z0-9_-])package(?:[\s-]+index)?[\s:_-]+404(?![a-z0-9_-])"
@@ -26,7 +47,9 @@ _RUNNER_OFFLINE_RE = re.compile(
 
 
 def _match_apt_package_404(text):
-    if _APT_TOKEN_RE.search(text):
+    if _APT_CMD_RE.search(text) and _APT_CMD_FAIL_RE.search(text):
+        return True
+    if _APT_TOKEN_RE.search(text) and _APT_ERROR_SIGNAL_RE.search(text):
         return True
     if _PACKAGE_404_RE.search(text):
         return True
