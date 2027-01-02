@@ -14,7 +14,7 @@ import stat
 import struct
 import subprocess
 import sys
-import threading
+from threading import local as _thread_state
 import time
 
 from . import deploy_hosts, dispatch, entry, entry_bot_repo, entry_parts, entry_wait, exec_local, host_reservations, notify, orca_probe, ship, split_worker
@@ -47,7 +47,7 @@ _NOTICE_PAUSE = 300
 _MAX_RELEASE_ATTEMPTS = 3
 _RELEASE_ATTEMPTS_FILE = "release-attempts.json"
 _RELEASE_LOCK_FILE = "sweep-release.lock"
-_RELEASE_SPAWNED = threading.local()
+_RELEASE_SPAWNED = _thread_state()
 _READ_ERRORS = entry_wait._READ_ERRORS + (AttributeError, ship.Refused, split_worker.SplitRefused)
 
 
