@@ -614,8 +614,8 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                             resolved_placement="local", runner=runner, config_dir=cfg_dir)
                         if shown and shown.get("dispatchId") == did:
                             terminal = shown.get("terminal")
-                    state.update(status="running", dispatch_id=did, terminal=terminal)
-                    state_saved = False
+                    state.update(dispatch_id=did, terminal=terminal)
+                    _save_state(work_dir, state)
                     # Keep the launch guard through registry contention until the seat belongs to the worker.
                     if host_reservations.is_valid_terminal_handle(terminal):
                         backoff_s = _BIND_RETRY_BASE_S
@@ -624,15 +624,14 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                 host_reservations.bind_local_worker(token, attempt, launch_id, did, terminal, config_dir=cfg_dir)
                                 break
                             except host_reservations.HostReservationError as exc:
-                                if not state_saved:
-                                    _save_state(work_dir, state)
-                                    state_saved = True
                                 if exc.code != _LOCK_BUSY:
+                                    state.update(status="running")
+                                    _save_state(work_dir, state)
                                     raise
                                 sleep(backoff_s)
                                 backoff_s = min(backoff_s * 2.0, _BIND_RETRY_MAX_S)
-                    if not state_saved:
-                        _save_state(work_dir, state)
+                    state.update(status="running")
+                    _save_state(work_dir, state)
                     break
         finally:
             # A held launch guard makes release treat the reservation as live.

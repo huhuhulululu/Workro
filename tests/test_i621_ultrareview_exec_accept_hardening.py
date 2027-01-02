@@ -503,15 +503,15 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
             attempts = [0]
             observed_launch_id: list[str] = []
             guard_held_per_attempt: list[bool] = []
-            saved_before_first_retry = {}
+            saved_on_first_attempt = {}
 
             def busy_then_ok(token, fence, launch_id, dispatch_id, terminal_handle, *, config_dir):
                 attempts[0] += 1
                 if not observed_launch_id:
                     observed_launch_id.append(launch_id)
                 guard_held_per_attempt.append(host_reservations._launch_lock_held(Path(config_dir), launch_id))
-                if attempts[0] == 2:
-                    saved_before_first_retry.update(json.loads((work_dir / "state.json").read_text(encoding="utf-8")))
+                if attempts[0] == 1:
+                    saved_on_first_attempt.update(json.loads((work_dir / "state.json").read_text(encoding="utf-8")))
                 if attempts[0] <= 5:
                     raise host_reservations.HostReservationError("busy", code="reservation_lock_timeout")
 
@@ -542,10 +542,14 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
             self.assertEqual(attempts[0], 6)
             self.assertEqual([round(s, 6) for s in sleeps], [0.1, 0.2, 0.4, 0.8, 1.0])
             self.assertEqual(guard_held_per_attempt, [True] * 6)
-            # Persisted dispatch_id and running status BEFORE retrying.
-            self.assertEqual(saved_before_first_retry.get("status"), "running")
-            self.assertEqual(saved_before_first_retry.get("dispatch_id"), did)
-            self.assertEqual(saved_before_first_retry.get("terminal"), term)
+            # dispatch_id/terminal are already persisted on attempt 1 (still status="starting" until seat is bound).
+            self.assertEqual(saved_on_first_attempt.get("status"), "starting")
+            self.assertEqual(saved_on_first_attempt.get("dispatch_id"), did)
+            self.assertEqual(saved_on_first_attempt.get("terminal"), term)
+            # Once bound, state.json is published as status="running".
+            final_state = json.loads((work_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(final_state.get("status"), "running")
+            self.assertEqual(final_state.get("dispatch_id"), did)
             self.assertEqual(state["dispatch_id"], did)
             self.assertFalse(host_reservations._launch_lock_held(cfg_dir, observed_launch_id[0]))
 
