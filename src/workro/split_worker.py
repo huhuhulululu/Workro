@@ -637,6 +637,11 @@ def _start(work_dir, attempt, brief, base_sha, node, decision, cfg, cfg_dir, run
                                         f"timed out binding split worker {did} to host reservation: {exc}",
                                     ) from exc
                                 sleep(min(backoff_s, remaining))
+                                if clock() >= bind_deadline:
+                                    raise SplitRefused(
+                                        exc.code,
+                                        f"timed out binding split worker {did} to host reservation: {exc}",
+                                    ) from exc
                                 backoff_s = min(backoff_s * 2.0, _BIND_RETRY_MAX_S)
                     if not state_saved:
                         _save_state(work_dir, state)

@@ -235,6 +235,27 @@ class ReadWorkerListBoundsTests(unittest.TestCase):
         self.assertEqual(timeouts, [10.0, 3.0])
         self.assertEqual(err, [orca_stop_confirm._WORKER_LIST_DEADLINE_EXCEEDED])
 
+    def test_slow_final_page_exceeding_deadline_fails_closed(self) -> None:
+        now = [500.0]
+        fake_time = types.SimpleNamespace(monotonic=lambda: now[0])
+        calls = 0
+
+        def runner(_argv, *, timeout=None, **_kwargs):
+            nonlocal calls
+            calls += 1
+            now[0] += 1.1
+            payload = {"ok": True, "result": {"workers": [{"dispatchId": "ctx_final"}]}}
+            return exec_local_model.CommandResult(0, json.dumps(payload), "")
+
+        err: list[str] = []
+        with mock.patch.object(exec_local_support, "time", fake_time):
+            rows = orca_stop_confirm._read_worker_list(
+                runner, "orca", "local", "run_1", timeout_s=15.0, max_pages=10, deadline_s=1.0, error_out=err,
+            )
+        self.assertIsNone(rows)
+        self.assertEqual(calls, 1)
+        self.assertEqual(err, [orca_stop_confirm._WORKER_LIST_DEADLINE_EXCEEDED])
+
     def test_confirm_stop_surfaces_page_limit_and_deadline_reason_codes(self) -> None:
         submit = {"sample_ref": "ctx_own", "placement": "local"}
 
@@ -491,10 +512,12 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
                 )
 
             bind_calls = []
+            call_times: list[float] = []
             saved_before_retry = {}
             observed_launch_id = []
 
             def always_busy(token, fence, launch_id, dispatch_id, terminal_handle, *, config_dir):
+                call_times.append(clock())
                 bind_calls.append((token, fence, launch_id, dispatch_id, terminal_handle))
                 if len(bind_calls) == 1:
                     observed_launch_id.append(launch_id)
@@ -538,10 +561,13 @@ class SplitWorkerBindRetryTests(unittest.TestCase):
             self.assertEqual(saved_before_retry.get("status"), "running")
             self.assertEqual(saved_before_retry.get("dispatch_id"), did)
             self.assertEqual(saved_before_retry.get("terminal"), term)
-            # Bounded retry with backoff sleeps summing to the bind timeout.
-            self.assertGreater(len(bind_calls), 1)
-            self.assertLess(len(bind_calls), 20)
+            # Bounded retry with backoff sleeps summing to the bind timeout,
+            # and no new bind_local_worker attempt started at or past the deadline.
+            self.assertEqual([round(t, 6) for t in call_times], [0.0, 0.1, 0.3, 0.7])
+            self.assertTrue(all(t < 1.0 for t in call_times))
+            self.assertEqual(len(bind_calls), 4)
             self.assertAlmostEqual(sum(sleeps), 1.0, places=6)
+            self.assertAlmostEqual(clock(), 1.0, places=6)
             # launch_guard was finalized after exiting the context manager.
             self.assertEqual(len(observed_launch_id), 1)
             self.assertFalse(host_reservations._launch_lock_held(cfg_dir, observed_launch_id[0]))
@@ -872,6 +898,16 @@ class HostReservationsDedupTests(unittest.TestCase):
             "AWS" + "_SECRET_ACCESS_KEY",
             "WORKRO_PUSH_" + "CREDENTIAL",
             "ORCA_" + "COOKIE",
+            "PG" + "PASSWORD",
+            "DATABASE" + "PASSWORD",
+            "Authori" + "zation",
+            "MY" + "TOKEN",
+            "MY" + "SECRET",
+            "MY" + "PASSWD",
+            "MY" + "PRIVATE_KEY",
+            "MY" + "API_KEY",
+            "MY" + "ACCESS_KEY",
+            "AUTH" + "HEADER",
         )
         fake_env = {
             "HOME": "/tmp/home-synth",

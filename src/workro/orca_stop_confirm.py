@@ -567,9 +567,9 @@ def _read_worker_list(
             runner, argv, env=_els_attr("_scrubbed_worker_env")(), timeout_s=min(timeout_s, remaining),
         )
         pages += 1
+        if time_mod.monotonic() >= deadline:
+            return _fail(_els_attr("_WORKER_LIST_DEADLINE_EXCEEDED"))
         if doc is None:
-            if time_mod.monotonic() >= deadline:
-                return _fail(_els_attr("_WORKER_LIST_DEADLINE_EXCEEDED"))
             return _fail()
         result = doc.get("result")
         if not isinstance(result, Mapping) or not isinstance(result.get("workers"), list):
@@ -1152,7 +1152,10 @@ def confirm_orca_operator_stop(
             else:
                 rows = read_worker_list(active_runner, command, environment, list_run_id, timeout_s=timeout_s)
             if rows is None:
-                return stop_unconfirmed, (list_err[0] if list_err else "orca_worker_list_failed")
+                reason = list_err[0] if list_err else "orca_worker_list_failed"
+                if reason == _els_attr("_WORKER_LIST_DEADLINE_EXCEEDED") and lookups.expired():
+                    return stop_unconfirmed, id_budget_exceeded
+                return stop_unconfirmed, reason
             own_rows = [row for row in rows if row.get("dispatchId") == dispatch_id]
             if len(own_rows) != 1:
                 return stop_unconfirmed, "orca_worker_list_missing_dispatch"

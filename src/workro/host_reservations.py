@@ -117,7 +117,9 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LAUNCH_ID_RE = re.compile(r"[0-9a-f]{32}")
 _TERMINAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SSH_HOST_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_ORCA_EXTRA_SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:CREDENTIAL|COOKIE)")
+_ORCA_EXTRA_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?i)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH|CREDENTIAL|COOKIE)"
+)
 DEFAULT_TERMINAL_CLOSE_TIMEOUT_S = 30.0
 
 
